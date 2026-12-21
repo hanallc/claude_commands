@@ -1,6 +1,7 @@
 """Verify startup gives nested and detached steps one live run identity."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.lib.checkout_test_support import copy_runtime, fixture_shim_source, python_tool_source
@@ -21,8 +22,8 @@ from unittest import mock
 from scripts.agents import detached_run_record, detached_runs
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
 from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
-from scripts.lib import conf
 from scripts.lib.process_start import Started, process_start
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.process_group import send_process_group
 from scripts.lib.process_supervisor import ManagedProcess, launch
@@ -196,6 +197,46 @@ fi
             self.assertEqual(second["first_step"], {})
             self.assertEqual(first["run"], second["run"])
 
+    def test_a_handed_local_grant_keeps_its_reservation_grant_and_sidecar(self) -> None:
+        # List 2714: a merge search hands a held local grant to its first verify step; no new request is sent.
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        harness = folder / "placement.sh"
+        _ = harness.write_text(shell_functions(VERIFY, "placement_once") + """
+verify_helper() {
+    printf '%s\\n' "$*" >> "$HELPER_CALLS"
+    case "$2" in
+        source-key) echo key ;;
+        assigned-info) printf 'settings\\tlinux\\tsession\\n' ;;
+    esac
+}
+record_verify_step_plan() { :; }
+placement_once || exit $?
+printf '%s\\n' "$PLACEMENT_PROVIDER" "$PLACEMENT_GRANT_FILE" "$BUILDLOG_PEAK" "$PLACEMENT_ASSIGNMENT_FILE" \\
+    "${BUILDLOG_FIRST_STEP_GRANT-unset}" "${BUILDLOG_FIRST_STEP_PEAK-unset}"
+""")
+        bash = shutil.which("bash")
+        assert bash is not None
+        environment = {"PATH": os.environ["PATH"], "HELPER_CALLS": str(folder / "calls"),
+                       "HOLD_WAIT_DIR": str(folder), "BUILDLOG_CALL_ID": "call", "BUILDLOG_RUN": "41:900",
+                       "BUILDLOG_PEAK": str(folder / "own.peak"), "PLACEMENT_EPISODE": "",
+                       "BUILDLOG_FIRST_STEP_ASSIGNMENT": str(folder / "assignment.json"),
+                       "BUILDLOG_FIRST_STEP_ROUTE": "local\tnatedev\thost\t0\theld-episode\tattempt",
+                       "BUILDLOG_FIRST_STEP_SINCE": "123",
+                       "BUILDLOG_FIRST_STEP_GRANT": str(folder / "grant.sh"),
+                       "BUILDLOG_FIRST_STEP_PEAK": str(folder / "held.peak")}
+        result = subprocess.run([bash, str(harness)], cwd=folder, env=environment, capture_output=True, text=True,
+                                timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["local", str(folder / "grant.sh"), str(folder / "held.peak"),
+                                                      str(folder / "assignment.json"), "unset", "unset"])
+        self.assertNotIn("place-step", (folder / "calls").read_text())
+
+        missing = {name: value for name, value in environment.items() if name != "BUILDLOG_FIRST_STEP_GRANT"}
+        refused = subprocess.run([bash, str(harness)], cwd=folder, env=missing, capture_output=True, text=True,
+                                 timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn("no shell grant file", refused.stderr)
+
     def test_verb_list_stops_its_child_without_setting_signal_traps(self) -> None:
         with AdmissionFixture() as fixture:
             traps = fixture.root / "traps"
@@ -219,10 +260,9 @@ fi
         return expected
 
     def limit_runs_to_one(self, fixture: AdmissionFixture) -> None:
-        """Write a run limit of one with the exempt unit the reader requires."""
-        config = fixture.root / "build_admission.conf"
-        _ = config.write_text(config.read_text()
-            + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
+        """Write a run limit of one."""
+        config = fixture.root / "build_targets.conf"
+        _ = config.write_text(config.read_text() + "\nlanes.natedev.fixture=1\n")
 
     def finish_verify_step(self, fixture: AdmissionFixture, probe: RunProbe, run: wire.RunIdentity, *,
                            step: records.VerifyVerb = "check") -> wire.Owner:
@@ -246,7 +286,7 @@ fi
             self.assertEqual(probe["run"], memory_run)
             self.assertFalse(fixture.server.verify_run_slots)
             owner = self.finish_verify_step(fixture, probe, run)
-            self.assertEqual(list(fixture.server.verify_run_slots.values()), [service.VerifyRunSlot("fixture", owner)])
+            self.assertEqual(list(fixture.server.verify_run_slots.values()), [admission_state.VerifyRunSlot("fixture", owner)])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
@@ -262,7 +302,7 @@ fi
             inner = self.probe(process)
             self.assertNotEqual(inner["pid"], outer["pid"])
             _ = self.finish_verify_step(fixture, inner, run)
-            self.assertEqual(list(fixture.server.verify_run_slots.values()), [service.VerifyRunSlot("fixture", owner)])
+            self.assertEqual(list(fixture.server.verify_run_slots.values()), [admission_state.VerifyRunSlot("fixture", owner)])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
@@ -280,7 +320,7 @@ fi
             owner = fixture.proc.owner_start(outer["pid"])
             assert isinstance(owner, service.LiveOwnerIdentity)
             self.assertEqual(list(fixture.server.verify_run_slots.values()),
-                             [service.VerifyRunSlot("fixture", wire.Owner(outer["pid"], owner.start_time))])
+                             [admission_state.VerifyRunSlot("fixture", wire.Owner(outer["pid"], owner.start_time))])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)

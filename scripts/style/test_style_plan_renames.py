@@ -458,6 +458,42 @@ class StylePlanTests(StylePlanFixture):
                 finally:
                     case.doCleanups()
 
+    def test_dispatch_claims_only_the_file_for_a_restructure_that_keeps_its_module(self) -> None:
+        project = "crates/alpha/src/project.rs"
+        self.write(project, "pub fn heading() { beta::fit_heading(); }\n")
+        self.write(self.sources[0], "mod project;\n")
+        self.write(self.sources[2], "pub fn format(path: &str) {}\n")
+        self.commit_to_every_checkout()
+        rule = self.rule("frontend-boundaries")
+        issue = self.approved_decision(rule, (), "restructure")
+        ledger = self.ledger()
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        finding = ledger.hold(rule, project, 1, "heading", "restructure", "Format the heading inline.",
+                              "Call beta::fit_heading. Add the helper to beta. Keep the project module.", blob, "outside")
+        ledger.file_held(finding.finding_id, issue)
+        ticket = ledger.next_ticket_id()
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [project], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+        ledger.ticket_assign(ticket, "main")
+
+        self.assertEqual(style_plan.ticket_dispatch_paths(ledger, ledger.ticket_get(ticket)), (project,))
+
+    def test_dispatch_claims_a_file_move_destination_and_its_module_edits(self) -> None:
+        folder = "crates/alpha/src"
+        old, new = f"{folder}/probe.rs", f"{folder}/frame_log.rs"
+        rule = self.rule("read")
+        issue = self.file_rename_decision(rule, ((old, "Rename probe.rs to frame_log.rs."),),
+                                          ((self.sources[2], "pub fn format(path: &str) {}\n"),))
+        ledger = self.ledger()
+        finding, = ledger.proposal_findings(issue)
+        ticket = ledger.next_ticket_id()
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [old], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+        ledger.ticket_assign(ticket, "main")
+
+        self.assertEqual(set(style_plan.ticket_dispatch_paths(ledger, ledger.ticket_get(ticket))),
+                         {old, new, self.sources[0], f"{folder}/render.rs"})
+
     def test_ticket_footprints_approve_both_destinations_of_a_compound_rename(self) -> None:
         folder = "crates/alpha/src"
         old, companion = f"{folder}/probe.rs", f"{folder}/probe_tests.rs"
@@ -1017,6 +1053,7 @@ class StylePlanTests(StylePlanFixture):
             paths.unlink()
             style_plan.widen(self.repo, ticket, (destination,), "move the tests", worker)
         self.assertEqual(paths.read_text().splitlines(), [self.sources[0], destination])
+        self.assertEqual((phase / "files").read_text().splitlines(), [self.sources[0], destination])
         self.assertEqual(json.loads(manifest.read_text()), {**original, "paths": [self.sources[0], destination]})
         self.assertEqual(list(phase.glob("dispatch_*_paths.json")), [manifest])
         self.write(destination, "fn sample() {}\n")

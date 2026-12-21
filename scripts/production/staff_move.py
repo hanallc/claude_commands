@@ -11,6 +11,7 @@ import json
 import sys
 from dataclasses import dataclass
 
+from scripts.production.development_roles import base_kind
 from scripts.production import staff, staff_sources  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr import herdr  # noqa: E402
@@ -62,9 +63,9 @@ def move_unit(production_name: str, unit: str, new_showrunner: str, *, identity:
         if isinstance(identity, LocateUnit) and isinstance(found, staff_sources.NoSuchMember):
             # A completed parent change precedes the source updates in a transfer.
             found = staff_sources.member(staff_sources.UnitMember(new_showrunner, unit), record)
-        if isinstance(found, staff_sources.NoSuchMember) or found.row.kind != "unit":
+        if isinstance(found, staff_sources.NoSuchMember) or base_kind(found.row.kind) != "unit":
             raise staff.StaffRefused(f"{production_name}/{unit}: no matching unit staff row")
-        if isinstance(parent, staff_sources.NoSuchMember) or parent.row.kind != "showrunner":
+        if isinstance(parent, staff_sources.NoSuchMember) or base_kind(parent.row.kind) != "showrunner":
             raise staff.StaffRefused(f"{new_showrunner}: no matching showrunner staff row")
         row = found.row if found.row.parent == staff.ReportsTo(parent.row.id) else staff.move(found.row.id, staff.ReportsTo(parent.row.id))
         try:

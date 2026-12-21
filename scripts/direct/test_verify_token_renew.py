@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import NamedTuple, override
+from typing import NamedTuple
 import unittest
 from unittest import mock
 
@@ -28,7 +28,7 @@ SCRIPTS = VERIFY.parent.parent
 
 
 def token_renewal_functions() -> str:
-    return shell_functions(VERIFY, "collect_child", "start_token_renewer", "stop_token_renewer")
+    return shell_functions(VERIFY, "collect_child", "wait_for_token_renewal", "start_token_renewer", "stop_token_renewer")
 
 
 def token_admission_functions() -> str:
@@ -72,6 +72,11 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
             self.assertFalse(lock.exists())
+            # The exit status can arrive before the remaining group members stop.
+            members = self.live_group_processes(process.pid) + self.live_group_processes(step_group)
+            if members:
+                wait_until(lambda: not (self.live_group_processes(process.pid) or self.live_group_processes(step_group)),
+                           self.root, processes=[StepMember(pid) for pid in members])
             self.assert_no_step_survivors(process.pid, step_group)
 
     def test_expired_matching_live_step_keeps_ownership_but_dead_holder_is_freed(self) -> None:
@@ -374,12 +379,27 @@ release_token
 
 
 class LintInputIdentityTests(VerifyLintCacheFixture):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
-        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+    def test_helper_replacement_keeps_size_and_mtime_but_runs_new_code(self) -> None:
+        helper = self.root / "fixture_answer.py"
+
+        def answer() -> str:
+            result = subprocess.run(
+                [sys.executable, "-c", "import fixture_answer; print(fixture_answer.value)"],
+                cwd=self.root, env=self.environment, text=True, capture_output=True, check=True,
+                timeout=TEST_HANG_GUARD_SECS,
+            )
+            return result.stdout
+
+        self.write_executable(helper, "value = 1\n")
+        original = helper.stat()
+        self.assertEqual(answer(), "1\n")
+        cache = self.root.parent / "bytecode"
+        self.assertTrue(any(cache.rglob("fixture_answer.*.pyc")))
+        self.write_executable(helper, "value = 2\n")
+        os.utime(helper, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(helper.stat().st_size, original.st_size)
+        self.assertEqual(helper.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(answer(), "2\n")
 
     def private_scripts(self) -> tuple[Path, Path]:
         scripts = Path(self.environment["HOME"]) / ".claude" / "scripts"
@@ -462,7 +482,7 @@ class LintKeyInputTests(unittest.TestCase):
             config = root / "lint.conf"
             _ = script.write_text(shell_functions(VERIFY, "lint_code_files", "tree_key") + "\n" + r'''
 verify_helper() { printf '%s\0' "$@"; }
-CMD=lint ARGS=(sample) FILTER_RUN=0 CACHE_DIR=cache GATE_METADATA={} VERIFY_USER_ENVIRONMENT=()
+CMD=lint ARGS=(sample) FILTER_RUN=0 CACHE_DIR=cache VERIFY_USER_ENVIRONMENT=()
 TREE_WATCH_SCRIPT=tree_watch.py FIX_RETURN_SCRIPT=fix_return.py
 BUILD_HELPER_ROOT=$HOME/.claude/scripts
 tree_key --with-tree-content

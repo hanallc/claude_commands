@@ -20,7 +20,9 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast, override
 
+from scripts.production.list_destination import InvestigationError, ListDestination
 from scripts.console_text import check as console_text
+from scripts.notify import review
 
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
@@ -33,14 +35,15 @@ from scripts.production.record_store import state_root as state_root
 ANSWER_SECTION = record_store.section("Answer")
 
 
-class InvestigationError(ValueError):
-    """An investigation cannot accept the requested operation."""
-
-
 class InvestigationState(StrEnum):
     OPEN = "open"
     ANSWER_READY = "answer ready"
     READ = "read"
+
+
+class InvestigationReviewPresence(StrEnum):
+    LISTED = "listed"
+    REMOVED = "removed"
 
 
 class InvestigationKind(StrEnum):
@@ -54,6 +57,7 @@ class InvestigationPurpose(StrEnum):
     BUG_REPORT = "bug report"
     MOVING_LEGACY_BUG = "moving legacy bug"
     ENHANCEMENT = "enhancement"
+    FEATURE = "feature"
     TASK = "task"
 
 
@@ -69,27 +73,6 @@ def file_for_list(purpose: InvestigationPurpose) -> Generator[None]:
         yield
     finally:
         _filing_purpose.reset(token)
-
-
-@dataclass(frozen=True)
-class ListDestination:
-    """The List row that owns the report workflow."""
-
-    keeper: staff.StaffId
-    number: int
-
-    def encode(self) -> str:
-        return json.dumps((self.keeper, self.number))
-
-    @staticmethod
-    def decode(raw: str) -> ListDestination:
-        match cast(object, json.loads(raw)):
-            case [str(keeper), int(number)] if (keeper and Path(keeper).name == keeper
-                                                and keeper not in (".", "..")
-                                                and type(number) is int and number > 0):
-                return ListDestination(staff.StaffId(keeper), number)
-            case _:
-                raise InvestigationError("invalid List destination")
 
 
 class NoListDestination(Enum):
@@ -154,6 +137,14 @@ class Investigation:
     purpose: InvestigationPurpose = InvestigationPurpose.INVESTIGATE
     cli_output: CliFilingOutput = CliFilingOutput.NONE
     list_move: PendingListMove | NoListMove = NoListMove.ABSENT
+    review_presence: InvestigationReviewPresence = InvestigationReviewPresence.LISTED
+
+    @property
+    def display_title(self) -> str:
+        destination = self.list_destination
+        if isinstance(self.list_move, PendingListMove) and isinstance(self.list_move.destination, ListDestination):
+            destination = self.list_move.destination
+        return f"List {destination.number} · {self.title}" if isinstance(destination, ListDestination) else self.title
 
     @property
     def belongs_on_list(self) -> bool:
@@ -210,6 +201,10 @@ class Investigations(record_store.NumberedRecords):
                 yield
             finally:
                 _held_recipients.reset(token)
+
+
+def investigation_record_key(record: Investigation) -> str:
+    return f"investigation/{record.owner}/{record.id}"
 
 
 def _store(owner: staff.StaffId) -> Investigations:
@@ -321,10 +316,16 @@ def review_owner(path: Path) -> staff.StaffId:
     return staff.StaffId(parts[0])
 
 
-def read_review_record(path: Path) -> Investigation:
+class InvestigationRead(Enum):
+    FROM_DISK = 'Read the Investigation from disk.'
+
+
+def read_review_record(path: Path, *, content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK
+                       ) -> Investigation:
     store = _store(review_owner(path))
-    identity = store.field(path.stem, "id", path=path)
-    return _load(store, identity, path)
+    identity = (content.fields['id'] if isinstance(content, record_store.RecordText)
+                else store.field(path.stem, 'id', path=path))
+    return _load(store, identity, path, content=content)
 
 
 def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Investigation]]:
@@ -332,7 +333,9 @@ def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Inv
     for path, identity in review_record_ids(owner, strict=True):
         header = record_store.read_header(path, keys=frozenset(("state", "review_submission")), strict=True)
         if header.get("state") != [InvestigationState.READ] and header.get("review_submission"):
-            yield path, _load(_store(owner), identity, path)
+            item = _load(_store(owner), identity, path)
+            if item.review_presence is InvestigationReviewPresence.LISTED:
+                yield path, item
 
 
 def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, request_id: str
@@ -346,10 +349,12 @@ def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, reques
     return None
 
 
-def _load(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None) -> Investigation:
+def _load(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None,
+          content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK) -> Investigation:
     if not store.valid_id(identity):
         raise InvestigationError(f"{identity}: invalid investigation ID")
-    fields, body = store.read(identity, sources=sources, path=path)
+    fields, body = (content if isinstance(content, record_store.RecordText)
+                    else store.read(identity, sources=sources, path=path))
     try:
         submission = new_item_dialog.decode_submission(fields.get("review_submission", ""))
         kind = InvestigationKind(fields.get("kind", "investigation"))
@@ -368,7 +373,8 @@ def _load(store: Investigations, identity: str, path: Path, *, sources: list[Pat
                              review_events.waiting_why(fields.get("waiting_why", "")), kind,
                              submission, _read_list_destination(fields.get("list_destination", "")),
                              InvestigationPurpose(fields.get("purpose", InvestigationPurpose.INVESTIGATE)),
-                             CliFilingOutput(fields.get("cli_output", "")), _read_list_move(fields))
+                             CliFilingOutput(fields.get("cli_output", "")), _read_list_move(fields),
+                             InvestigationReviewPresence(fields.get("review_presence", InvestigationReviewPresence.LISTED)))
         if not item.title.strip() or record_store.has_line_break(item.title):
             raise ValueError("title must have one line")
         for name, value, required in (
@@ -403,7 +409,8 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
                 items.append(read_review_record(path))
         except (OSError, ValueError, KeyError) as error:
             print(f"investigation: {path}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
-    return sorted((item for item in items if include_read or item.state != InvestigationState.READ),
+    return sorted((item for item in items if item.review_presence is InvestigationReviewPresence.LISTED
+                   and (include_read or item.state != InvestigationState.READ)),
                   key=lambda item: int(item.id[1:]))
 
 
@@ -433,6 +440,8 @@ def _save(store: Investigations, item: Investigation, path: Path,
             fields["list_move_destination"] = pending.destination.encode()
     if item.cli_output is CliFilingOutput.PENDING:
         fields["cli_output"] = item.cli_output
+    if item.review_presence is InvestigationReviewPresence.REMOVED:
+        fields["review_presence"] = item.review_presence
     body = f"{item.question}{ANSWER_SECTION}{item.answer}"
     with investigation_numbers() if numbers is None else nullcontext(numbers) as sequence:
         with sequence.write(path, item.id, store.owner, folder=store.folder(), new_record=new_record,
@@ -518,11 +527,20 @@ def _filing_title(title: str) -> str:
     return normalized
 
 
-def file(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
+def file(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "") -> Investigation:
+    """File an Investigation and its List row."""
+    file_report = cast(Callable[[staff.StaffId, str, str, str, staff.StaffSnapshot], AbstractContextManager[str]],
+                       import_module("scripts.production.the_list").file_cli_investigation)
+    with file_report(owner, title, question, waiting_why, staff.snapshot()) as identity:
+        filed = identity
+    return load(owner, filed)
+
+
+def write_record(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
          kind: InvestigationKind = InvestigationKind.INVESTIGATION,
          submission: new_item_dialog.SubmissionOrigin = _NO_REVIEW_SUBMISSION,
          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Investigation:
-    """File an Investigation with the next number on this machine."""
+    """Save the native record for a filing that manages its List row."""
     _ = _filing_title(title)
     if not question.strip():
         raise InvestigationError("question must not be empty")
@@ -561,7 +579,7 @@ def _cli_filing_words(title: str, question: str, reason: str) -> CliFilingWords:
 
 
 @contextmanager
-def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
+def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, check_title: Callable[[str], None]
                ) -> Generator[tuple[Path, Investigation]]:
     """Resume an unfinished CLI filing with the same words."""
     reason = review_events.require_waiting_why(reason)
@@ -593,8 +611,9 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str
             if _cli_filing_words(report.title, report.question, report.waiting_why) == requested:
                 break
         else:
+            check_title(requested.title)
             with file_for_list(InvestigationPurpose.LIST_INVESTIGATION):
-                report = file(owner, title, question, waiting_why=reason)
+                report = write_record(owner, title, question, waiting_why=reason)
             path = _record_path(store, report.id)
         yield path, report
         current = read_review_record(path)
@@ -646,10 +665,34 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     return lambda: save()[1]
 
 
+def answer_review_key(owner: staff.StaffId, identity: str, question_id: str) -> review.QuestionKey:
+    """Return the review key of a native answer. The save and its repeat share it (List 2495)."""
+    return _answer_key(_record_path(_store(owner), identity), question_id)
+
+
+def _answer_key(path: Path, exchange: str) -> review.QuestionKey:
+    return console_text.key_for_identity("investigation answer", f"{path}/{exchange}")
+
+
 def _answer_target(store: Investigations, identity: str, text: str, question_id: str,
                    reply: SubmissionReply | NativeReply, source: Path | None) -> tuple[Path, Investigation, bool]:
     path = _record_path(store, identity) if source is None else source
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    text = console_text.saved_form(text, _answer_key(path, reply.key.request_id if isinstance(reply, SubmissionReply)
+                                                     else question_id))
     item = _load(store, identity, path)
+    if not isinstance(item.list_destination, ListDestination):
+        _require_review_entry(item)
+    elif item.state == InvestigationState.OPEN:
+        from scripts.production import list_exchange
+
+        destination = item.list_destination
+        records = record_store.NumberedRecords(destination.keeper, "list", "L", "list item", InvestigationError)
+        fields = records.read(f"L{destination.number}").fields
+        conversation = list_exchange.decode_conversation(fields.get("conversation", ""))
+        prefix = list_exchange.work_prefix(investigation_record_key(item))
+        if conversation and any(message.request.startswith(prefix) for message in conversation.messages):
+            raise InvestigationError("This request has a replacement. Use the List reply command.")
     if isinstance(reply, SubmissionReply):
         key = reply.key
         if (item.kind.value != key.kind.value
@@ -681,10 +724,9 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
     if not text.strip():
         raise InvestigationError("answer must not be empty")
     selected_path, selected, repeated = _answer_target(store, identity, text, question_id, reply, source)
-    if not repeated:
-        exchange = reply.key.request_id if isinstance(reply, SubmissionReply) else question_id
-        console_text.require(text, "investigation answer", identity=f"{selected_path}/{exchange}",
-                             refusal=InvestigationError)
+    key = _answer_key(selected_path, reply.key.request_id if isinstance(reply, SubmissionReply) else question_id)
+    # List 2495: an answer saves at the first call, in its simple form when it fails the check.
+    answer = text if repeated else console_text.settle(text, "investigation answer", key=key).words
 
     def save() -> tuple[Investigation, bool]:
         with store.locked():
@@ -693,9 +735,10 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
                 return item, False
             if (path, item) != (selected_path, selected):
                 raise InvestigationError("The selected investigation changed.")
-            item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=text,
-                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+text)))
+            item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=answer,
+                           log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+answer)))
             _ = _save(store, item, path)
+            console_text.clear_refusal(key)
             return item, True
 
     return save
@@ -707,6 +750,8 @@ def file_on_list(path: Path, write_list_item: Callable[[Investigation], ListDest
     store = _store(review_owner(path))
     with store.locked():
         item = read_review_record(path)
+        if not isinstance(item.list_destination, ListDestination):
+            _require_review_entry(item)
         pending = item.list_move
         if isinstance(pending, PendingListMove):
             if not resume_move or mode is not pending.mode:
@@ -776,7 +821,49 @@ def _require_no_list_move(item: Investigation) -> None:
         raise InvestigationError(LIST_MOVE_PENDING)
 
 
+def _require_review_entry(item: Investigation) -> None:
+    if item.review_presence is InvestigationReviewPresence.REMOVED:
+        raise InvestigationError(f"{item.id}: no investigation for owner {item.owner}")
+
+
+def remove(owner: staff.StaffId, identity: str, *, caller: staff.StaffRow,
+           members: staff.StaffSnapshot) -> Investigation:
+    """Remove an investigation from Review and retain its List evidence."""
+    store = _store(owner)
+    with store.locked():
+        path = _record_path(store, identity)
+        item = _load(store, identity, path)
+        _require_review_entry(item)
+        _require_no_list_move(item)
+        if caller.id not in owner_chain(owner, members):
+            if not isinstance(item.list_destination, ListDestination):
+                raise InvestigationError(f"{identity}: only the owner or a parent can remove this investigation")
+            close_report = cast(Callable[[ListDestination, str, staff.StaffRow], None],
+                                import_module("scripts.production.the_list").close_mistaken_report)
+            close_report(item.list_destination, investigation_record_key(item), caller)
+        return _save(store, replace(item, review_presence=InvestigationReviewPresence.REMOVED), path)
+
+
+def repair_list_source_mockup(owner: staff.StaffId, identity: str, destination: ListDestination,
+                              *, write: bool) -> bool:
+    """Remove the false mockup line from the native copy of a List report."""
+    store = _store(owner)
+    with store.locked():
+        path = _record_path(store, identity)
+        item = _load(store, identity, path)
+        if item.list_destination != destination:
+            raise InvestigationError(f"{identity}: the List destination changed")
+        words = item.question.removesuffix("\n\n" + new_item_dialog.MOCKUP_FIRST)
+        if words == item.question:
+            return False
+        if write:
+            with record_store.keep_file_on_error(path):
+                _ = _save(store, replace(item, question=words), path)
+        return True
+
+
 def _list_owns_review_actions(item: Investigation) -> bool:
+    _require_review_entry(item)
     _require_no_list_move(item)
     if item.belongs_on_list:
         return True
@@ -787,91 +874,116 @@ def _list_owns_review_actions(item: Investigation) -> bool:
     return saved(f"investigation/{item.owner}/{item.id}", item.submission_scope)
 
 
-def mark_read(owner: staff.StaffId, identity: str, words: str = "", *,
-              check: Callable[[], object] | None = None) -> Investigation:
-    """Mark an answer read once; accept an exact repeat without writing."""
-    store = _store(owner)
-    with store.locked(check=check):
-        path = _record_path(store, identity)
-        item = _load(store, identity, path)
-        _require_no_list_move(item)
-        if item.state == InvestigationState.READ:
-            return item
-        if _list_owns_review_actions(item):
-            raise InvestigationError("Open the report on the List.")
-        if item.state != InvestigationState.ANSWER_READY:
-            raise InvestigationError(f"{identity}: cannot read an investigation in state {item.state}")
-        item = replace(item, state=InvestigationState.READ, read=_now(),
-                       log=(*item.log, ReviewLog(datetime.now(timezone.utc), "nate", "Marked read"+(': '+words if words else ''))))
-        _ = _save(store, item, path)
-        return item
+class InvestigationReviewChanged(InvestigationError):
+    """The selected Investigation changed after Review opened."""
+
+
+@dataclass(frozen=True)
+class InvestigationReviewCopy:
+    """The path and identity of the Investigation shown in Studio."""
+
+    path: Path
+    shown: Investigation
+
+
+class InvestigationPathSelection(Enum):
+    BY_ID = "Read the Investigation with this owner and ID."
 
 
 def review_action(owner: staff.StaffId, identity: str, action: str, words: str, *,
+                  path: InvestigationReviewCopy | InvestigationPathSelection = InvestigationPathSelection.BY_ID,
                   new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof = reply_tokens.MINT_REPLY_PROOF,
-                  check: Callable[[], object] | None = None) -> Investigation:
-    """Record feedback or a question and keep each previous answer in the log."""
-    if not words.strip():
+                  check: Callable[[], object] | None = None, feedback_key: str = "") -> Investigation:
+    """Record a Review action at the selected Investigation path."""
+    return _write_review_action(owner, identity, action, words, path=path, new_reply_proof=new_reply_proof,
+                                check=check, feedback_key=feedback_key)
+
+
+@dataclass(frozen=True)
+class WaitingInvestigationReview:
+    """The Investigation must still wait for the same reply."""
+
+    shown: Investigation
+
+
+def _write_review_action(owner: staff.StaffId, identity: str, action: str, words: str, *,
+                         path: InvestigationReviewCopy | InvestigationPathSelection | WaitingInvestigationReview,
+                         new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof,
+                         check: Callable[[], object] | None, feedback_key: str = "") -> Investigation:
+    check_wait = isinstance(path, WaitingInvestigationReview)
+    if action not in ("read", "log") and not check_wait and not words.strip():
         raise InvestigationError("enter your words")
     store = _store(owner)
     with store.locked(check=check):
-        path = _record_path(store, identity)
-        item = _load(store, identity, path)
+        exact = isinstance(path, InvestigationReviewCopy)
+        target = path.path if exact else _record_path(store, identity)
+        if exact and review_owner(target) != owner:
+            raise InvestigationReviewChanged("The selected investigation changed.")
+        item = _load(store, identity, target)
+        if exact:
+            shown = path.shown
+            if (item.id != shown.id or item.owner != shown.owner or item.filed != shown.filed
+                    or item.submission != shown.submission or item.state != shown.state):
+                raise InvestigationReviewChanged("The selected investigation changed.")
+        waiting = item.state == InvestigationState.OPEN
+        _require_no_list_move(item)
+        if action == "read" and item.state == InvestigationState.READ and not exact and not check_wait:
+            return item
         if _list_owns_review_actions(item):
             raise InvestigationError("Open the report on the List.")
-        replace_wait = (item.state == InvestigationState.OPEN and action == 'question'
-                        and isinstance(new_reply_proof, reply_tokens.ReplyTokenProof)
-                        and isinstance(item.submission, new_item_dialog.ReviewSubmission))
-        if item.state != InvestigationState.ANSWER_READY and not replace_wait:
-            raise InvestigationError(f"{identity}: the answer is no longer ready")
-        words_before = 'Answer: '+item.answer
-        if item.answer and not any(entry.words == words_before for entry in item.log):
-            previous = ReviewLog(datetime.fromisoformat(item.answered), str(owner), words_before)
-            item = replace(item, log=tuple(sorted((*item.log, previous), key=lambda entry: entry.time)))
-        event = ReviewLog(datetime.now(timezone.utc), 'nate', ('feedback sent' if action == 'feedback' else action)+': '+words)
-        if action == 'question':
+        if check_wait and (item.submission != path.shown.submission or not waiting):
+            raise InvestigationReviewChanged("The selected investigation changed.")
+
+        scoped = isinstance(new_reply_proof, reply_tokens.ReplyTokenProof)
+        if action != "log" and not exact and not check_wait and item.state != InvestigationState.ANSWER_READY:
+            if action == "read":
+                raise InvestigationError(f"{identity}: cannot read an investigation in state {item.state}")
+            if not (waiting and action == "question" and scoped
+                    and isinstance(item.submission, new_item_dialog.ReviewSubmission)):
+                raise InvestigationError(f"{identity}: the answer is no longer ready")
+
+        local_time = waiting and not scoped and action != "log"
+        now = datetime.now(user_zone() if local_time else timezone.utc)
+        log = item.log
+        if not waiting and action not in ("read", "log") and item.answer:
+            answer = "Answer: " + item.answer
+            if not any(entry.words == answer for entry in log):
+                previous = ReviewLog(datetime.fromisoformat(item.answered), str(owner), answer)
+                log = tuple(sorted((*log, previous), key=lambda entry: entry.time))
+        label = {"read": "Marked read", "feedback": "feedback sent"}.get(action, action)
+        event = words if action == "log" else label + (": " + words if words else "")
+        entry = ReviewLog(now, "nate", event, feedback_request_id=feedback_key)
+        log = (review_events.append(log, entry) if action == "log" or local_time and not feedback_key
+               else (*log, entry))
+        updated = replace(item, log=log)
+        if action == "question" and (not waiting or scoped):
             submission = item.submission
             if isinstance(submission, new_item_dialog.ReviewSubmission):
-                proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()
+                proof = new_reply_proof if scoped else reply_tokens.mint()
                 submission = submission.next_reply_wait(item.id, proof)
-            item = replace(item,state=InvestigationState.OPEN,answered='',read='',log=(*item.log,event),
-                           waiting_why=review_events.require_waiting_why(words),submission=submission)
-        else:
-            item = replace(item,state=InvestigationState.READ,read=_now(),log=(*item.log,event))
-        _ = _save(store, item, path)
-        return item
+            updated = replace(updated, state=InvestigationState.OPEN, answered="", read="",
+                              waiting_why=review_events.require_waiting_why(words), submission=submission)
+        elif action != "log" and action != "question":
+            stamp = now.isoformat()
+            updated = replace(updated, state=InvestigationState.READ, answered=item.answered or stamp, read=stamp)
+        return _save(store, updated, target)
+
+
+def mark_read(owner: staff.StaffId, identity: str, words: str = "", *,
+              check: Callable[[], object] | None = None) -> Investigation:
+    """Mark an answer read once; accept an exact repeat without writing."""
+    return review_action(owner, identity, "read", words, check=check)
 
 
 def record_review_log(owner: staff.StaffId, identity: str, words: str, *,
                       check: Callable[[], object] | None = None) -> None:
-    store = _store(owner)
-    with store.locked(check=check):
-        path = _record_path(store, identity)
-        item = _load(store, identity, path)
-        if _list_owns_review_actions(item):
-            raise InvestigationError("Open the report on the List.")
-        event = ReviewLog(datetime.now(timezone.utc), 'nate', words)
-        _ = _save(store, replace(item, log=review_events.append(item.log, event)), path)
+    _ = review_action(owner, identity, "log", words, check=check)
 
 
 def change_waiting(record: Investigation, action: str, words: str, *, check: Callable[[], object] | None = None) -> None:
-    """Update a waiting investigation selected by its owner and ID."""
-    store = _store(record.owner)
-    with store.locked(check=check):
-        path = _record_path(store, record.id)
-        item = _load(store, record.id, path)
-        if _list_owns_review_actions(item):
-            raise InvestigationError("Open the report on the List.")
-        if item.submission != record.submission or item.state != InvestigationState.OPEN:
-            raise InvestigationError("The selected investigation changed.")
-        now = datetime.now(user_zone())
-        label = "Marked read" if action == "read" else "feedback sent" if action == "feedback" else action
-        event = ReviewLog(now, "nate", label + (": " + words if words else ""))
-        log = review_events.append(item.log, event)
-        updated = (replace(item, log=log) if action == "question" else
-                   replace(item, state=InvestigationState.READ, answered=item.answered or now.isoformat(),
-                           read=now.isoformat(), log=log))
-        _ = _save(store, updated, path)
+    """Update a waiting Investigation selected by its owner and ID."""
+    _ = _write_review_action(record.owner, record.id, action, words, path=WaitingInvestigationReview(record),
+                             new_reply_proof=reply_tokens.MINT_REPLY_PROOF, check=check)
 
 
 def set_waiting_why(owner: staff.StaffId, identity: str, text: str) -> None:
@@ -901,17 +1013,21 @@ def main(argv: list[str] | None = None) -> int:
     read = subcommands.add_parser("read")
     _ = read.add_argument("--id", required=True)
     _ = read.add_argument("--owner", default="")
+    delete = subcommands.add_parser("remove")
+    _ = delete.add_argument("--id", required=True)
+    _ = delete.add_argument("--owner", default="")
     listing = subcommands.add_parser("list")
     _ = listing.add_argument("--all", action="store_true")
     args = parser.parse_args(argv)
     try:
+        command = cast(str, args.command)
         record = staff.snapshot()
-        caller = record.by_current_session(staff.caller_identity())
+        session = staff.runtime_id() if command == "remove" else staff.caller_identity()
+        caller = record.by_current_session(session) if session else None
         if caller is None:
             raise InvestigationError("the current session has no staff row")
-        command = cast(str, args.command)
         owner = caller.id
-        if command in ("answer", "read") and (reference := cast(str, args.owner)):
+        if command in ("answer", "read", "remove") and (reference := cast(str, args.owner)):
             target = record.by_id(staff.StaffId(reference))
             if target is None:
                 raise InvestigationError("owner has no staff row")
@@ -927,9 +1043,17 @@ def main(argv: list[str] | None = None) -> int:
                                                                                 cast(str, args.new_item)))
         elif command == "read":
             _ = mark_read(owner, cast(str, args.id))
+        elif command == "remove":
+            identity = cast(str, args.id)
+            removed = remove(owner, identity, caller=caller, members=record)
+            if caller.id in owner_chain(owner, record):
+                print(f"removed from Review: {removed.display_title}")
+            else:
+                assert isinstance(removed.list_destination, ListDestination)
+                print(f"{removed.id} removed from Review. L{removed.list_destination.number} closed.")
         else:
             for item in records(owner, include_read=cast(bool, args.all)):
-                print(f"{item.id} | {item.state} | {item.title}")
+                print(f"{item.state} | {item.display_title}")
         return 0
     except (ValueError, staff.StaffRefused, OSError, UnicodeError) as error:
         print(f"investigation: {str(error).replace(chr(10), ' ')}", file=sys.stderr)

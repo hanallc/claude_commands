@@ -207,7 +207,7 @@ def sessions_command() -> list[str]:
 
 def send_command() -> list[str]:
     override = os.environ.get("CONVERSATION_PAUSE_SEND")
-    return [override] if override else session_send.send_argv()
+    return [override] if override else session_send.send_argv(urgent=False)
 
 
 def first_error_line(message: str) -> str:
@@ -310,8 +310,9 @@ def prompt_source(
     if script_text.startswith(SCRIPT_ENVELOPE_START):
         return PromptSource.SCHEDULED
     recorded_script = typed_by_script(script_text)
-    if CROSS_SESSION_TAG.match(text) is not None:
-        opening_tag = text.partition(">")[0]
+    envelope = text.removeprefix("Another Claude session sent a message:\n")
+    if CROSS_SESSION_TAG.match(envelope) is not None:
+        opening_tag = envelope.partition(">")[0]
         match = FROM_NAME.search(opening_tag)
         name = message_sender_name(match.group(1)) if match is not None else ""
         return (PromptSource.SCHEDULED if name in JOB_SENDERS or name in senders()

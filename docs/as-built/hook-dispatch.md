@@ -10,9 +10,16 @@ PostToolUse, and a Stop started 4. Each interpreter pays its start-up and
 import cost again.
 
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
-The events are `pre_tool_use`, `post_tool_use` and `stop`.
-The dispatcher reads stdin once and forks one child per matching hook in table order.
-The decisions, the text to Claude and the user, and the exit codes stay the same.
+Claude registers `pre_tool_use`, `post_tool_use`, and `stop`.
+Private Codex accounts also register `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, and `codex_stop`.
+The private Codex shell dispatcher checks Bash calls.
+The private Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
+Document jobs use `codex_hooks.py job-tool <claude|codex>` for the PreToolUse check of their client family.
+The dispatcher reads stdin once and starts the matching hooks in table order.
+Each hook runs in a child process.
+The dispatcher reports an invalid deadline or result frame as a hook error.
+A blank line is an invalid frame. End of stream without a frame keeps the child's exit code and no output.
+A timeout counts as no result.
 
 ## The tables
 
@@ -29,9 +36,32 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
    before the first commit. `make_worktree.sh` makes the same check.
    `config/origin_branches.conf` sets the time for the origin reads; a slower origin allows the branch.
 
+transcript-guard (`scripts/hooks/transcript_guard.py`, List 922) denies a change to a
+conversation file: a `.jsonl` file under a `~/.claude*/projects` folder. It denies Write,
+Edit and MultiEdit on such a file. In Bash it denies a redirection, `tee`, `rm`, `mv`,
+`truncate`, a copy to one, `sed -i`, `dd of=`, `find -delete`, and inline program text that
+writes while it names a projects folder. Inline Python (`-c` text or a here-document) passes when
+the code proves that each write target is another file: a target built only from text, safe path
+calls and plainly assigned names, that names no projects folder or only a memory file. The checks
+follow a `cd` or `pushd` that the text fixes; for the Python proof, a folder change that the text
+does not fix counts as a move into a projects folder. It also denies a move or removal of a folder that
+holds a conversation file. Reads and memory files stay allowed. The check reads command
+text, so a script that builds the path at run time gets past it.
+The same hook also denies a write to a memory file (`~/.claude*/projects/*/memory`) by a unit director,
+a worker (List 3192) or a showrunner (List 5689). It reads the staff row of the session only when the payload names a memory folder.
+The memory check runs the same Write, Edit, Bash and `apply_patch` checks with a memory path counted as a
+conversation file. The refusal tells a unit director or a worker to put the note in its List item or send it
+to its showrunner. It tells a showrunner to put the note in the List item or send it to its producer.
+Only producers and sessions with no staff row still write memory files.
+Codex runs the same guard in every account home through its own `transcript-guard` handlers on `Bash` and `apply_patch` (`codex_hooks.py`). It reads a Codex command word list, its `workdir`, and each path an `apply_patch` text adds, changes, deletes or moves to. A shell flag group such as `bash -lc` counts as `-c`.
+Each refusal appends one line to `~/.local/state/transcript-guard/refusals.log`: UTC time, session name,
+tool and the refused form, with no file content. `config/transcript_guard.conf` `enabled=off`
+turns the hook off; it reads the switch only for a refusal, and any other value keeps it on.
+
 | Event | Hooks, in order | Matcher |
 | --- | --- | --- |
-| `pre_tool_use` | heredoc-guard, tool-output-read, showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
+| `pre_tool_use` | heredoc-guard, tool-output-read, procfd-guard (5 s), showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
+| | transcript-guard (10 s) | `Bash\|Write\|Edit\|MultiEdit\|NotebookEdit` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |
@@ -41,13 +71,16 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
 
 `settings.json` has one dispatcher entry per event:
 
-- PreToolUse: matcher `Bash|Write|NotebookEdit`, timeout 3050 s.
+- PreToolUse: matcher `Bash|Write|Edit|MultiEdit|NotebookEdit`, timeout 3060 s.
 - PostToolUse: no matcher, timeout 2430 s.
 - Stop: no matcher, timeout 1850 s.
 
 Each outer timeout covers the largest sum of hook budgets that match one tool.
 It also covers 30 s of dispatcher overhead.
-The PostToolUse and Stop timeouts retain 600 s each from the retired hooks.
+`permissions.deny` also holds `Edit(~/.claude*/projects/**/*.jsonl)`.
+It also holds `Edit(~/.local/state/prompt-ledger/**)` for the prompt record (List 923, `worker-holds.md`).
+An `Edit` rule applies to every built-in tool that edits files, `Write` included.
+The PostToolUse and Stop timeouts each retain 600 s from a retired hook.
 
 `scripts/hooks/test_hook_dispatch.py` checks that the tables match
 `settings.json`: a dispatched hook file must no longer appear as an entry of
@@ -64,6 +97,11 @@ A pending CLI background task permits a stop for every director.
 A merge unit stops without a wake when it has no live worker run, active worker dispatch, or queued message.
 An own detached run supplies a later completion notice and does not count as merge work.
 An open recorder phase or an old worker status file alone does not prove that the merge unit has work.
+A direct unit stops without a wake when it has no queued work, open worker pass, pending plan phase, or open phase at work.
+An open phase is at work only when it had an event in the last `work_folder` `keep_days` days and no open wait names it.
+An open wait that names no open phase holds each phase that has no event after the wait started.
+The hook reads the plan in the worktree of the unit's staff row when the recorder state stores no worktree.
+A plan file that does not exist counts as no plan.
 The hook reads the staff unit type, active dispatches, live detached runs, and CLI background tasks.
 It reads queued messages for the fixed staff ID and the current session without consuming them.
 This merge work permits a wake above the threshold when no CLI background task is pending.
@@ -86,7 +124,7 @@ that turns it on again.
 
 ## How a hook runs
 
-- The copy policy child calls the entry point from the module that supplies its budget.
+- The copy policy calls its entry point directly.
   Each other child loads its hook as a fresh `__main__` module through importlib's bytecode cache.
   The child has its own input, output, argv, environment, working directory, import path and signal state.
 - The child reports its exit code, stdout and stderr to the dispatcher through a pipe.
@@ -98,8 +136,7 @@ that turns it on again.
   If the worker misses the deadline, the dispatcher kills and reaps it. The dispatcher then runs the hooks without shared imports.
   The preload worker waits for approval before it starts a hook.
   The worker checks its connection before each hook. If the dispatcher exits, the worker stops scheduling hooks.
-- The copy policy child has a separate 10-second deadline to read its configured budget.
-  The dispatcher applies the hook's usual output rules to diagnostics from this read.
+- Each hook with a configured budget has 10 seconds to read its budget.
 - The preload worker pauses garbage collection during shared imports and restores the previous setting.
   The process that forks hooks freezes its objects to reduce page copying during child garbage collection.
   Imports made in one hook child end with that child.

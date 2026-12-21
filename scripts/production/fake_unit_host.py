@@ -14,7 +14,7 @@ from typing import cast, final
 from unittest import mock
 
 from scripts.production import unit_lookup
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.fake_herdr import CommandResponse, herdr_listener
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -69,10 +69,10 @@ def confirm_tab_close(responses: dict[str, CommandResponse | list[CommandRespons
     command = f"--session {session} pane list"
     response = responses[command]
     assert not isinstance(response, list)
-    result = herdr.json_object(cast(object, json.loads(response["stdout"])), "fixture response")
-    inventory = herdr.json_object(result["result"], "fixture inventory")
-    inventory["panes"] = [pane for pane in herdr.json_items(inventory["panes"], "fixture panes")
-                          if herdr.json_object(pane, "fixture pane").get("tab_id") != tab]
+    result = pane_reader.json_object(cast(object, json.loads(response["stdout"])), "fixture response")
+    inventory = pane_reader.json_object(result["result"], "fixture inventory")
+    inventory["panes"] = [pane for pane in pane_reader.json_items(inventory["panes"], "fixture panes")
+                          if pane_reader.json_object(pane, "fixture pane").get("tab_id") != tab]
     after = {**responses, command: CommandResponse(code=0, stdout=json.dumps(result))}
     _ = responses.setdefault(f"--session {session} tab close {tab}", CommandResponse(
         code=0, stdout="", write_files={str(path): json.dumps(after)}))
@@ -292,7 +292,7 @@ class PaneShellFixture:
             shutil.rmtree(process_root / str(self.director))
             _write_children(process_root)
         case.enterContext(mock.patch.dict(os.environ, self.environment))
-        _ = case.enterContext(mock.patch.object(herdr.Herdr, "result", PANE_RESULT))
+        _ = case.enterContext(mock.patch.object(pane_reader.HerdrReader, "result", PANE_RESULT))
         _ = case.enterContext(mock.patch.object(unit_move, "processes_inside", side_effect=self.inside_pids))
         _ = case.enterContext(mock.patch.object(unit_lookup, "labeled_session", side_effect=self.labeled_session))
         _ = case.enterContext(mock.patch.object(unit_lookup, "labeled_sessions", side_effect=self.labeled_sessions))

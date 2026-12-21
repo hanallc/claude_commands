@@ -50,7 +50,7 @@ class VerifyRun:
             "place-step", "--once", "--wait-events", "--episode", self.unit, "--since", str(self.since),
             "--pid", str(self.owner.pid), "--run", f"{self.owner.pid}:{self.owner.start_time}",
             "--repo-root", str(checkout), "--kind", "check", "--source-key", "fixture-source",
-            "--assignment-file", str(self.assignment_file(checkout)), "--local-only", "--token", "none",
+            "--assignment-file", str(self.assignment_file(checkout)), "--needs", "linux-only", "--token", "none",
             "--", "cargo", "check",
         ]
 
@@ -169,12 +169,13 @@ class AdmissionReloadOrderTests(unittest.TestCase):
         for bump in (False, True):
             with self.subTest(natemerge_bump=bump), PlacementFixture() as fixture:
                 fixture.configure()
-                settings = fixture.root / "build_admission.conf"
-                _ = settings.write_text(settings.read_text()
-                    + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
-                _ = write_config_fixture(conf.path("build_targets"), "targets=natedev\n")
+                _ = write_config_fixture(conf.path("build_targets"), "targets=natedev\nlanes.natedev.fixture=1\n")
                 checkout = fixture.root / "fixture"
-                checkout.mkdir()
+                _ = subprocess.run(["git", "init", "--quiet", str(checkout)], check=True,
+                                   timeout=TEST_HANG_GUARD_SECS)
+                _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                                    "https://example.invalid/team/fixture.git"], check=True,
+                                   timeout=TEST_HANG_GUARD_SECS)
                 _ = (checkout / "Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
                 reason = records.RunLimitWait(1, 1, "fixture", fixture.server.host)
                 holder = VerifyRun("holder", fixture.run_owner(), fixture.clock.now())

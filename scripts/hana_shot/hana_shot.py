@@ -12,9 +12,9 @@ from functools import partial
 import argparse
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, time as local_time, timezone
 from difflib import get_close_matches
 from enum import StrEnum
 from functools import cache, cached_property
@@ -43,14 +43,20 @@ from xml.parsers.expat import ExpatError
 
 from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import cancellation, conf, process_group, process_start, scratch
+from scripts.lib import cancellation, conf, process_group, process_start, process_stop, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-# hana's strip tool; it removes the parts of a saved scene that a test copy must not load.
-STRIP_SCENE_TOOL = Path(".local/share/hana-tools/strip_scene.py")
+STRIP_SCENE_TOOL = Path("scripts/hana_shot/strip_scene.py")
+SCENE_HELP = (
+    "Start Hana with a copy of scene.hana.ron and the adjacent toolbox. "
+    "Remove cameras and the entire outermost assembly that owns each camera. "
+    "Keep other Screens, even those without Capture or Output members. "
+    "Disconnect Screen Capture and Output members before switching them off and clearing their devices and targets. "
+    "Remove Screen Capture and Output tools outside Screens with their descendants and cables."
+)
 # Hana writes these when it replaces a saved scene instead of loading it.
 SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
 # The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
@@ -65,6 +71,7 @@ AABB = "bevy_camera::primitives::Aabb"
 PICKABLE = "bevy_picking::Pickable"
 RAY_CAST_BACKFACES = "bevy_picking::mesh_picking::ray_cast::RayCastBackfaces"
 CHILD_OF = "bevy_ecs::hierarchy::ChildOf"
+SELECTED = "hana::movable::state::Selected"
 DRAWN_BY_SHOW = "hana_mimesis_tools::show::DrawnByShow"
 NAME = "bevy_ecs::name::Name"
 VIEW_VISIBILITY = "bevy_camera::visibility::ViewVisibility"
@@ -78,6 +85,7 @@ WINDOW = "bevy_window::window::Window"
 PRIMARY_WINDOW = "bevy_window::window::PrimaryWindow"
 ANIMATE_TO_FIT = "hana_lagrange::fit::triggers::animate::AnimateToFit"
 ZOOM_TO_TARGET = "hana::camera::zoom_to_target::ZoomToTarget"
+FOCUS_TARGET_COMMAND = "camera::focus_target"
 RESET_HOME_COMMAND = "camera::reset_home"
 CAMERA_SETTINGS = "hana::camera::settings::CameraSettings"
 HOME_DURATION = ".home.animation_duration_milliseconds"
@@ -854,7 +862,15 @@ def camera_state(components: dict[str, object]) -> CameraState:
 class MacConsole(StrEnum):
     UNLOCKED = "unlocked"
     LOCKED = "locked"
+    LOGIN_REQUIRED = "login required"
     UNAVAILABLE = "unavailable"
+
+
+class MacConsoleReadFailure(Failure):
+    """The ioreg output has no valid lock state."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(f"cannot read the Mac lock state: {cause}")
 
 
 MAC_LOCK_TEXT = "hana_shot.mac_locked"
@@ -864,36 +880,40 @@ SSH_PROBE = ("ssh", "-T", "-o", "BatchMode=yes", "--")
 
 
 def mac_console_state(output: bytes) -> MacConsole:
-    """Read the lock state of the logged-in console session."""
+    """Read the Mac console login and lock state."""
     try:
-        roots = cast(object, plistlib.loads(output))
-    except (ValueError, ExpatError, OverflowError, AttributeError, IndexError):
-        return MacConsole.UNAVAILABLE
-    if not isinstance(roots, list):
-        return MacConsole.UNAVAILABLE
-    rows = cast(list[object], roots)
-    if len(rows) != 1 or not isinstance(rows[0], dict):
-        return MacConsole.UNAVAILABLE
-    properties = cast(dict[str, object], rows[0])
+        root = cast(object, plistlib.loads(output))
+    except (ValueError, ExpatError, OverflowError, AttributeError, LookupError) as exc:
+        raise MacConsoleReadFailure("invalid ioreg property list") from exc
+    if not isinstance(root, dict):
+        raise MacConsoleReadFailure("the ioreg property list must have a top-level dictionary")
+    properties = cast(dict[str, object], root)
+    locked = properties.get("IOConsoleLocked")
+    if "IOConsoleLocked" in properties and not isinstance(locked, bool):
+        raise MacConsoleReadFailure("IOConsoleLocked must be a boolean")
     users = properties.get("IOConsoleUsers")
     if not isinstance(users, list):
-        return MacConsole.UNAVAILABLE
-    console: list[dict[str, object]] = []
+        raise MacConsoleReadFailure("IOConsoleUsers must be an array")
+    console_users = 0
     for user in cast(list[object], users):
         if not isinstance(user, dict):
-            return MacConsole.UNAVAILABLE
+            raise MacConsoleReadFailure("IOConsoleUsers must contain dictionaries")
         session = cast(dict[str, object], user)
-        if session.get("CGSSessionOnConsoleKey") is True and session.get("CGSSessionLoginDoneKey") is True:
-            console.append(session)
-    if len(console) != 1:
-        return MacConsole.UNAVAILABLE
-    locked = properties.get("IOConsoleLocked")
-    screen_locked = console[0].get("CGSSessionScreenIsLocked", False)
-    if locked is True or screen_locked is True:
-        return MacConsole.LOCKED
-    if locked is False and screen_locked is False:
-        return MacConsole.UNLOCKED
-    return MacConsole.UNAVAILABLE
+        on_console = session.get("kCGSSessionOnConsoleKey", False)
+        login_done = session.get("kCGSessionLoginDoneKey", False)
+        if not isinstance(on_console, bool):
+            raise MacConsoleReadFailure("kCGSSessionOnConsoleKey must be a boolean")
+        if not isinstance(login_done, bool):
+            raise MacConsoleReadFailure("kCGSessionLoginDoneKey must be a boolean")
+        if on_console and login_done:
+            console_users += 1
+    if console_users == 0:
+        return MacConsole.LOGIN_REQUIRED
+    if console_users > 1:
+        raise MacConsoleReadFailure(f"expected one logged-in console user in IOConsoleUsers, found {console_users}")
+    if "IOConsoleLocked" not in properties:
+        raise MacConsoleReadFailure("IOConsoleLocked is missing")
+    return MacConsole.LOCKED if locked else MacConsole.UNLOCKED
 
 
 def probe_mac_console(remote: str | None, timeout: float) -> MacConsole:
@@ -911,7 +931,11 @@ def probe_mac_console(remote: str | None, timeout: float) -> MacConsole:
 
 
 def mac_lock_cleared(pid: int, start: str, remote: str | None) -> bool:
-    """Check whether the capture process ended or the Mac unlocked."""
+    """Check whether the capture process ended, the Mac console is ready, or the Mac switch is off."""
+    from scripts.mac_test import mac_test
+
+    if mac_test.machine_switched_off("mac"):
+        return True
     identity = process_start.process_start(pid)
     if isinstance(identity, (process_start.Gone, process_start.Zombie)):
         return True
@@ -921,13 +945,29 @@ def mac_lock_cleared(pid: int, start: str, remote: str | None) -> bool:
     return probe_mac_console(remote, timeout) is MacConsole.UNLOCKED
 
 
+def resolve_owner(owner: str) -> str:
+    """Use the given owner or the caller's owner in staff."""
+    if owner := owner.strip():
+        return owner
+    from scripts.production import staff
+
+    try:
+        current = staff.runtime_id()
+        if current and (row := staff.local_snapshot().owner_of(current)) is not None:
+            return row.name
+    except staff.StaffUnreadable:
+        pass
+    return ""
+
+
 class Session:
     """One script run against one Hana: the camera, caches, and run-wide settings."""
 
-    def __init__(self, brp: Brp, remote: str | None = None) -> None:
+    def __init__(self, brp: Brp, remote: str | None = None, *, owner: str = "") -> None:
         self.brp: Brp = brp
         self.settings: conf.ConfigRead = brp.settings
         self.remote: str | None = remote
+        self.owner: str = owner
         self.remote_shots: int = 0
         # For a remote host, start_capture() checks the system.
         self.macos: bool = remote is None and sys.platform == "darwin"
@@ -978,7 +1018,7 @@ class Session:
             time.sleep(self.settings.number("resend_seconds"))
 
     def wait_for_mac(self) -> None:
-        """Wait for the Mac to unlock before using the camera."""
+        """Wait for an unlocked Mac console with a logged-in user."""
         if not self.macos:
             return
         timeout = self.settings.number("call_timeout_seconds")
@@ -986,17 +1026,21 @@ class Session:
         if state is not MacConsole.UNLOCKED:
             print(f"hana_shot: waiting for {self.remote or 'the Mac'} ({state})", file=sys.stderr)
         while state is not MacConsole.UNLOCKED:
-            if state is MacConsole.LOCKED and not self.mac_lock_alert_sent:
+            if state in (MacConsole.LOCKED, MacConsole.LOGIN_REQUIRED) and not self.mac_lock_alert_sent:
                 self.send_mac_lock_alert()
             time.sleep(self.settings.number("resend_seconds"))
             state = probe_mac_console(self.remote, timeout)
         self.retire_mac_lock_alert()
 
     def send_mac_lock_alert(self) -> None:
-        """Send the first confirmed lock alert for this run. A switched-off alert counts as sent and leaves no key to retire."""
+        """Send the first confirmed lock or login alert for this run, or mark it sent without a key if disabled.
+
+        The Alerts switch and the machine switch enabled.mac=off both disable it.
+        """
+        from scripts.mac_test import mac_test
         from scripts.notify import review
 
-        if not switch.allowed(MAC_LOCK_ALERT):
+        if not switch.allowed(MAC_LOCK_ALERT) or mac_test.machine_switched_off("mac"):
             self.mac_lock_alert_sent = True
             return
         pid = os.getpid()
@@ -1010,13 +1054,13 @@ class Session:
         probe = [sys.executable, str(Path(__file__).resolve()), "--mac-lock-cleared", str(pid), identity.start]
         if self.remote is not None:
             probe.append(self.remote)
-        rendered = push_texts.render(MAC_LOCK_TEXT)
+        rendered = push_texts.render(MAC_LOCK_TEXT, owner=resolve_owner(self.owner))
         timeout = review.user_send_seconds() + self.settings.number("call_timeout_seconds")
         _ = push_texts.send_user_push(rendered, sender=rendered.sender, key=key, clears_when=shlex.join(probe),
                                       send_timeout_s=timeout)
 
     def retire_mac_lock_alert(self) -> None:
-        """Retire the alert when the Mac unlocks or the run ends."""
+        """Retire the alert when the Mac console is ready or the run ends."""
         if self.mac_lock_alert_key is None:
             return
         sender = push_texts.render(MAC_LOCK_TEXT).sender
@@ -1154,12 +1198,23 @@ def same_view(first: CameraState, second: CameraState) -> bool:
     return first.transform == second.transform and first.pose == second.pose and first.size == second.size
 
 
-def move(session: Session, shot: Shot, target: Target | None, before: CameraState) -> Settled:
+def move(session: Session, shot: Shot, target: Target | None, before: CameraState, *,
+         selected_fit: bool) -> Settled:
     """Send the shot's camera move and wait for it to settle."""
     hana_shot_settings = session.settings
     extra = shot.settle
     if shot.mode == "fit":
         assert target is not None
+        if selected_fit:
+            angles = {"yaw": shot.yaw, "pitch": shot.pitch}
+            orbit = before.orbit_cam["orbit"]
+            oriented = Settled(before, False, 0)
+            if angles != orbit["current"] or angles != orbit["target"]:
+                session.set_pose(before, Pose(before.pose.focus, shot.yaw, shot.pitch, before.pose.radius))
+                oriented = session.settle(before, 0)
+            session.brp.invoke(FOCUS_TARGET_COMMAND)
+            settled = session.settle(oriented.state, extra)
+            return Settled(settled.state, oriented.moved or settled.moved, oriented.frames + settled.frames)
         session.fit(target.entity, shot, shot.margin)
         settled = session.settle(before, extra)
         if settled.moved:
@@ -1979,14 +2034,20 @@ def take(session: Session, shot: Shot, final: Path) -> Result:
     shot = resolve_face(session, shot, target)
     phases["resolve_ms"] = elapsed_ms(start)
 
-    move_key = (shot.mode, target.entity if target else None, shot.yaw, shot.pitch, shot.margin, shot.focus, shot.radius)
+    selected_fit = shot.mode == "fit" and target is not None and {
+        row["entity"]
+        for row in session.brp.query({"data": {}, "filter": {"with": [SELECTED]}})
+    } == {target.entity}
+    move_key = (shot.mode, target.entity if target else None, shot.yaw, shot.pitch, shot.margin,
+                shot.focus, shot.radius, selected_fit)
     start = time.perf_counter()
-    if move_key == session.last_move and session.last_state is not None and same_view(before, session.last_state):
+    if (not selected_fit and move_key == session.last_move and session.last_state is not None
+            and same_view(before, session.last_state)):
         settled = Settled(before, False, 0)
         phases["move_ms"] = 0.0
         phases["settle_ms"] = 0.0
     else:
-        settled = move(session, shot, target, before)
+        settled = move(session, shot, target, before, selected_fit=selected_fit)
         phases["move_ms"] = 0.0
         phases["settle_ms"] = elapsed_ms(start)
     session.last_move = move_key
@@ -2354,9 +2415,55 @@ def views_path(given: str | None, *,
     return Path(given).expanduser().resolve() if given else default_views_file(hana_shot_settings=hana_shot_settings)
 
 
+@dataclass(frozen=True)
+class RefusedView:
+    raw: object
+    reason: str
+
+
+@dataclass
+class ViewRegistry:
+    entries: dict[str, ViewValue | RefusedView] = field(default_factory=dict)
+
+    def named(self, name: str) -> ViewValue:
+        if name not in self.entries:
+            raise Refused(f"no view named {name}")
+        view = self.entries[name]
+        if isinstance(view, RefusedView):
+            raise Refused(view.reason)
+        return view
+
+    def select(self, requested: list[str], path: Path, failures: list[CaptureFailure]) -> list[str]:
+        if requested and requested != ["all"]:
+            missing: list[str] = []
+            for name in requested:
+                if name in self.entries:
+                    _ = self.named(name)
+                else:
+                    missing.append(name)
+            if missing:
+                raise Refused(f"no view named {', '.join(missing)} in {path}; known: {', '.join(self.entries)}")
+            return requested
+        names: list[str] = []
+        for name, view in self.entries.items():
+            if isinstance(view, RefusedView):
+                label = name if VIEW_NAME.fullmatch(name) else repr(name)
+                reason = view.reason.removeprefix(f"view {name}: ")
+                message = f"FAIL {label}: {reason}"
+                failures.append(CaptureFailure(FailureReason.INVALID_REQUEST, message))
+            else:
+                names.append(name)
+        if not names and failures:
+            reasons = "\n".join(failure.error for failure in failures)
+            raise Refused(f"0 passed, {len(failures)} failed in {path}\n{reasons}")
+        for failure in failures:
+            print(failure.error, file=sys.stderr)
+        return names
+
+
 def load_views(path: Path, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-) -> dict[str, ViewValue]:
+) -> ViewRegistry:
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     if not path.exists():
@@ -2371,9 +2478,15 @@ def load_views(path: Path, *,
     raw = document.get("views", {})
     if not isinstance(raw, dict):
         raise Refused(f"{path}: views must be a table")
-    views: dict[str, ViewValue] = {}
+    views = ViewRegistry()
     for name, value in cast(dict[str, object], raw).items():
-        views[name] = validate_view(name, value, hana_shot_settings=hana_shot_settings)
+        try:
+            views.entries[name] = validate_view(name, value, hana_shot_settings=hana_shot_settings)
+        except Refused as exc:
+            reason = str(exc)
+            if not reason.startswith("view "):
+                reason = f"view {name}: {reason}"
+            views.entries[name] = RefusedView(value, reason)
     return views
 
 
@@ -2388,7 +2501,7 @@ def validate_view(name: str, value: object, *,
     if VIEW_NAME.fullmatch(name) is None:
         raise view_name_refusal(name)
     if not isinstance(value, dict):
-        raise Refused(f"view {name} must be a table")
+        raise Refused(f"view {name} must be a table, got {value!r}")
     table = cast(dict[str, object], value)
     unknown = [key for key in table if key not in VIEW_KEYS]
     if unknown:
@@ -2396,7 +2509,7 @@ def validate_view(name: str, value: object, *,
 
     def expect(key: str, kind: type | tuple[type, ...]) -> None:
         if key in table and (not isinstance(table[key], kind) or isinstance(table[key], bool)):
-            raise Refused(f"view {name}: {key} has the wrong type")
+            raise Refused(f"view {name}: {key} has the wrong type, got {table[key]!r}")
 
     for key in ("target", "mode", "face", "crop", "window", "setup", "note"):
         expect(key, str)
@@ -2410,13 +2523,13 @@ def validate_view(name: str, value: object, *,
         and len(cast(list[object], focus)) == 3
         and all(isinstance(item, (int, float)) for item in cast(list[object], focus))
     ):
-        raise Refused(f"view {name}: focus must be three numbers")
+        raise Refused(f"view {name}: focus must be three numbers, got {focus!r}")
     verified = table.get("verified")
     if verified is not None and not (
         isinstance(verified, dict)
         and all(isinstance(cast(dict[str, object], verified).get(key), str) for key in ("sha", "date"))
     ):
-        raise Refused(f"view {name}: verified must be {{ sha = \"...\", date = \"...\" }}")
+        raise Refused(f"view {name}: verified must be {{ sha = \"...\", date = \"...\" }}, got {verified!r}")
     view = cast(ViewValue, cast(object, table))
     _ = shot_from_view(name, view, hana_shot_settings=hana_shot_settings)
     return view
@@ -2489,48 +2602,58 @@ def validate_shot(shot: Shot, *,
     max_margin = hana_shot_settings.number("max_margin")
     if not 0.0 <= shot.margin <= max_margin:
         raise Refused(
-            f"{where}: --margin must be 0 to {max_margin}; "
+            f"{where}: --margin must be 0 to {max_margin}; got {shot.margin}; "
             + "fraction of the viewport kept clear on each side (0.1 = 10%)"
         )
     if shot.padding < 0 or shot.settle < 0:
-        raise Refused(f"{where}: padding and settle cannot be negative")
+        raise Refused(f"{where}: padding and settle cannot be negative, got padding={shot.padding}, settle={shot.settle}")
     if shot.target is not None:
         _ = parse_selector(shot.target)
     if shot.window is not None and WINDOW_SIZE.fullmatch(shot.window) is None:
-        raise Refused(f"{where}: window must look like 1440x900")
+        raise Refused(f"{where}: window must look like 1440x900, got {shot.window!r}")
 
 
-def toml_value(value: object) -> str:
+def toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else toml_value(key)
+
+
+def toml_value(value: object, *, refused: bool = False) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
+        if not refused and not math.isfinite(value):
             raise Refused("views hold finite numbers only")
         return repr(value)
     if isinstance(value, str):
-        return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False).replace(chr(127), r"\u007f")
+    if isinstance(value, (date, local_time)):
+        return value.isoformat()
     if isinstance(value, list):
-        return "[" + ", ".join(toml_value(item) for item in cast(list[object], value)) + "]"
+        return "[" + ", ".join(toml_value(item, refused=refused) for item in cast(list[object], value)) + "]"
     if isinstance(value, dict):
         items = cast(dict[str, object], value)
-        return "{ " + ", ".join(f"{key} = {toml_value(item)}" for key, item in items.items()) + " }"
+        return "{ " + ", ".join(f"{toml_key(key)} = {toml_value(item, refused=refused)}" for key, item in items.items()) + " }"
     raise Refused(f"cannot write {value!r} to TOML")
 
 
-def format_view(name: str, view: ViewValue) -> str:
-    table = cast(dict[str, object], cast(object, view))
-    lines = [f"[views.{name}]"]
+def format_view(name: str, view: ViewValue | RefusedView) -> str:
+    table = cast(dict[str, object], view.raw if isinstance(view, RefusedView) else cast(object, view))
+    lines = [f"[views.{toml_key(name)}]"]
     width = max((len(key) for key in table), default=0)
-    # Sorted, as taplo's reorder_keys leaves them, so a push's format pass never rewrites the file.
-    for key in sorted(table):
-        lines.append(f"{key.ljust(width)} = {toml_value(table[key])}")
+    # Match taplo for valid views. Keep the original key order for refused views.
+    for key in table if isinstance(view, RefusedView) else sorted(table):
+        lines.append(f"{toml_key(key).ljust(width)} = {toml_value(table[key], refused=isinstance(view, RefusedView))}")
     return "\n".join(lines) + "\n"
 
 
-def write_views(path: Path, views: dict[str, ViewValue]) -> None:
-    text = VIEWS_HEADER + "".join("\n" + format_view(name, view) for name, view in views.items())
+def write_views(path: Path, views: ViewRegistry) -> None:
+    entries = views.entries
+    for name, view in entries.items():
+        if isinstance(view, RefusedView) and not isinstance(view.raw, dict):
+            raise Refused(f"{view.reason}. Repair it with views add {name} --replace.")
+    text = VIEWS_HEADER + "".join("\n" + format_view(name, view) for name, view in entries.items())
     temporary = path.with_name(f".{path.name}.{os.getpid()}")
     _ = temporary.write_text(text)
     _ = temporary.replace(path)
@@ -2682,9 +2805,8 @@ class SavedScene:
 
     @classmethod
     def at(cls, scene: Path) -> SavedScene:
-        if sys.platform == "darwin":
-            raise Refused("--scene needs Linux: macOS ignores XDG_CONFIG_HOME, so Hana would not read the copy")
-        saved = cls(scene, scene.with_name("toolbox.hana.ron"), Path.home() / STRIP_SCENE_TOOL)
+        strip_tool = Path(__file__).resolve().parents[2] / STRIP_SCENE_TOOL
+        saved = cls(scene, scene.with_name("toolbox.hana.ron"), strip_tool)
         for path in (saved.scene, saved.toolbox, saved.strip_tool):
             if not path.is_file():
                 raise Refused(f"--scene needs {path}")
@@ -2718,14 +2840,20 @@ def check_saved_scene_kept(log: Path, port: int) -> None:
 def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    capture_session: Session | Literal["no_capture"] = "no_capture",
 ) -> tuple[LaunchState, subprocess.Popen[bytes]]:
     """Start a Hana build on a test port with scratch config and wait until the scene shows."""
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     if not purpose.strip():
         raise Refused("a test Hana launch needs --purpose <feature under test>")
-    saved = SavedScene.at(scene.expanduser().resolve()) if scene is not None else None
+    if scene is not None and sys.platform == "darwin":
+        raise Refused("--scene needs Linux: macOS ignores XDG_CONFIG_HOME, so Hana would not read the copy")
     check_port(port, hana_shot_settings=hana_shot_settings)
+    if isinstance(capture_session, Session) and capture_session.macos:
+        capture_session.wait_for_mac()
+
+    saved = SavedScene.at(scene.expanduser().resolve()) if scene is not None else None
     if port_answers(port, hana_shot_settings=hana_shot_settings):
         raise Refused(f"something already listens on port {port}; shut it down or pick another port")
     root = Path(worktree).expanduser().resolve() if worktree else git_toplevel(hana_shot_settings=hana_shot_settings)
@@ -2742,18 +2870,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             + f"so this Hana runs that code: {build_paths_label(uncommitted_paths, hana_shot_settings=hana_shot_settings)}",
             file=sys.stderr,
         )
-    owner = owner.strip()
-    if not owner:
-        from scripts.production import staff
-        try:
-            current = staff.runtime_id()
-            if current:
-                record = staff.local_snapshot()
-                row = record.owner_of(current)
-                if row is not None:
-                    owner = row.name
-        except staff.StaffUnreadable:
-            pass
+    owner = resolve_owner(owner)
     with ExitStack() as cleanup:
         # Keep the folder after a successful launch. Hana still reads it.
         launch_folder = scratch.new(word=f"hana-shot-{port}")
@@ -3000,27 +3117,37 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
         )
 
 
+def warn_detached_launch() -> None:
+    if process_stop.DETACHED_SLICE_ENV in os.environ:
+        print("hana_shot: this Hana ends when the detached run ends. To keep Hana open, run launch from your session.",
+              file=sys.stderr)
+
+
 @contextmanager
 def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    capture_session: Session | Literal["no_capture"] = "no_capture",
 ) -> Generator[Brp]:
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     check_port(port, hana_shot_settings=hana_shot_settings)
-    with ExitStack() as cleanup:
+    if launch_first and not shutdown_after:
+        warn_detached_launch()
+    with ExitStack() as shutdown_actions, ExitStack() as capture_cleanup:
+        if isinstance(capture_session, Session):
+            _ = capture_cleanup.callback(capture_session.close)
         process: subprocess.Popen[bytes] | None = None
         owned_folder: Path | Literal["saved_launch"] = "saved_launch"
         if launch_first:
-            state, process = launch(port, worktree, binary, purpose, owner, scene=scene, hana_shot_settings=hana_shot_settings)
+            state, process = launch(port, worktree, binary, purpose, owner, scene=scene,
+                                    hana_shot_settings=hana_shot_settings, capture_session=capture_session)
             if shutdown_after:
                 owned_folder = Path(state["scratch"])
-                _ = cleanup.callback(shutil.rmtree, owned_folder, ignore_errors=True)
-        try:
-            yield Brp(port, settings=hana_shot_settings)
-        finally:
-            if shutdown_after:
-                shutdown(port, process, owned_folder=owned_folder, hana_shot_settings=hana_shot_settings)
+                _ = shutdown_actions.callback(shutil.rmtree, owned_folder, ignore_errors=True)
+        if shutdown_after:
+            _ = shutdown_actions.callback(shutdown, port, process, owned_folder=owned_folder, hana_shot_settings=hana_shot_settings)
+        yield capture_session.brp if isinstance(capture_session, Session) else Brp(port, settings=hana_shot_settings)
 
 
 # ---------------------------------------------------------------------------
@@ -3122,37 +3249,45 @@ def with_overrides(shot: Shot, args: Arguments, *,
     return shot
 
 
+@contextmanager
+def capture_instance(args: Arguments, *, hana_shot_settings: conf.ConfigRead) -> Generator[Session]:
+    """Use one session for the launch check and capture."""
+    session = Session(Brp(args.port, settings=hana_shot_settings), args.remote, owner=args.owner)
+    with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner,
+                  scene=args.scene, hana_shot_settings=hana_shot_settings, capture_session=session):
+        _ = session.start_capture()
+        yield session
+
+
 def run_shots(
-    brp: Brp, shots: list[Shot], out: str | None, remote: str | None, on_result: Callable[[Result], None],
+    session: Session, shots: list[Shot], out: str | None, on_result: Callable[[Result], None],
     invocation: InProgressCaptureInvocation,
 ) -> list[Result]:
-    hana_shot_settings = brp.settings
+    hana_shot_settings = session.settings
     if shots:
         invocation.shot = shots[0]
-    with closing(Session(brp, remote)) as session:
-        _ = session.start_capture()
-        sha = git_sha(Path.cwd(), hana_shot_settings=hana_shot_settings)
-        results: list[Result] = []
-        for shot, path in zip(shots, output_paths(out, [shot.label for shot in shots], hana_shot_settings=hana_shot_settings), strict=True):
-            invocation.shot = shot
-            invocation.orientation = shot.orientation
-            started_ns = time.time_ns()
-            try:
-                result = take(session, shot, path)
-            except (Refused, Failure, CaptureTimeout) as exc:
-                reason = failure_reason(exc)
-                invocation.attempts.append(failed_attempt(shot, path, reason, started_ns, str(exc)))
-                invocation.failures.append(CaptureFailure(reason, str(exc)))
-                raise
-            window = session.last_state.size if session.last_state else (0, 0)
-            timing = timing_record(result, brp.port, sha, session.frame_ms, window, remote)
-            invocation.successful_timings.append(timing)
-            invocation.attempts.append({
-                **timing, "status": "success", "image_paths": [str(result.path)],
-            })
-            on_result(result)
-            results.append(result)
-        return results
+    sha = git_sha(Path.cwd(), hana_shot_settings=hana_shot_settings)
+    results: list[Result] = []
+    for shot, path in zip(shots, output_paths(out, [shot.label for shot in shots], hana_shot_settings=hana_shot_settings), strict=True):
+        invocation.shot = shot
+        invocation.orientation = shot.orientation
+        started_ns = time.time_ns()
+        try:
+            result = take(session, shot, path)
+        except (Refused, Failure, CaptureTimeout) as exc:
+            reason = failure_reason(exc)
+            invocation.attempts.append(failed_attempt(shot, path, reason, started_ns, str(exc)))
+            invocation.failures.append(CaptureFailure(reason, str(exc)))
+            raise
+        window = session.last_state.size if session.last_state else (0, 0)
+        timing = timing_record(result, session.brp.port, sha, session.frame_ms, window, session.remote)
+        invocation.successful_timings.append(timing)
+        invocation.attempts.append({
+            **timing, "status": "success", "image_paths": [str(result.path)],
+        })
+        on_result(result)
+        results.append(result)
+    return results
 
 
 def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
@@ -3162,14 +3297,13 @@ def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
         hana_shot_settings = conf.read("hana_shot")
     if args.view and args.target:
         raise Refused("give --view or --target, not both")
+    refusals: list[CaptureFailure] = []
     if args.view:
         path = views_path(args.views_file, hana_shot_settings=hana_shot_settings)
         views = load_views(path, hana_shot_settings=hana_shot_settings)
-        names = list(views) if args.view == ["all"] else args.view
-        missing = [name for name in names if name not in views]
-        if missing:
-            raise Refused(f"no view named {', '.join(missing)} in {path}; known: {', '.join(views)}")
-        shots = [with_overrides(shot_from_view(name, views[name], hana_shot_settings=hana_shot_settings), args, hana_shot_settings=hana_shot_settings) for name in names]
+        names = views.select(args.view, path, refusals)
+        shots = [with_overrides(shot_from_view(name, views.named(name), hana_shot_settings=hana_shot_settings),
+                                args, hana_shot_settings=hana_shot_settings) for name in names]
         if not shots:
             raise Refused(f"no views to shoot in {path}")
     else:
@@ -3179,9 +3313,10 @@ def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
         shots = [replace(shot, hover=HoverTarget(args.hover)) for shot in shots]
     invocation.orientation = shots[0].orientation
     invocation.shot = shots[0]
-    with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings) as brp:
-        _ = run_shots(brp, shots, args.out, args.remote, report, invocation)
-    return 0
+    with capture_instance(args, hana_shot_settings=hana_shot_settings) as session:
+        _ = run_shots(session, shots, args.out, report, invocation)
+    invocation.failures.extend(refusals)
+    return 2 if refusals else 0
 
 
 def command_pose(args: Arguments, *,
@@ -3340,16 +3475,22 @@ def command_views(args: Arguments, invocation: InProgressCaptureInvocation | Non
         hana_shot_settings = conf.read("hana_shot")
     path = views_path(args.views_file, hana_shot_settings=hana_shot_settings)
     if args.action == "list":
-        for name, view in load_views(path, hana_shot_settings=hana_shot_settings).items():
+        views = load_views(path, hana_shot_settings=hana_shot_settings)
+        status = 0
+        for name, view in views.entries.items():
+            if isinstance(view, RefusedView):
+                status = 2
+                print(f"hana_shot: refused: {view.reason}", file=sys.stderr)
+                continue
             verified = view.get("verified")
             stamp = f"{verified['sha']} {verified['date']}" if verified else "never verified"
             print(f"{name:<24}{view.get('mode', 'fit'):<11}{view.get('target', '-'):<52}{stamp}  {view.get('note', '')}")
-        return 0
+        return status
     if args.action == "show":
         views = load_views(path, hana_shot_settings=hana_shot_settings)
-        if args.name not in views:
-            raise Refused(f"no view named {args.name}")
-        print(format_view(args.name, views[args.name]), end="")
+        if args.name is None:
+            raise Refused("views show needs a view name")
+        print(format_view(args.name, views.named(args.name)), end="")
         return 0
     if args.action == "add":
         return views_add(args, path, hana_shot_settings=hana_shot_settings)
@@ -3368,8 +3509,8 @@ def views_add(args: Arguments, path: Path, *,
     name = args.name or ""
     if VIEW_NAME.fullmatch(name) is None:
         raise view_name_refusal(name)
-    views = load_views(path, hana_shot_settings=hana_shot_settings) if path.exists() else {}
-    if name in views and not args.replace:
+    views = load_views(path, hana_shot_settings=hana_shot_settings) if path.exists() else ViewRegistry()
+    if name in views.entries and not args.replace:
         raise Refused(f"view {name} exists; pass --replace to overwrite it")
     shot = shot_from_arguments(args, hana_shot_settings=hana_shot_settings) if not args.from_current else None
     view: ViewValue = {}
@@ -3407,7 +3548,7 @@ def views_add(args: Arguments, path: Path, *,
     if args.note:
         view["note"] = args.note
     _ = shot_from_view(name, view, hana_shot_settings=hana_shot_settings)
-    views[name] = view
+    views.entries[name] = view
     write_views(path, views)
     print(format_view(name, view), end="")
     return 0
@@ -3465,29 +3606,25 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     views = load_views(path, hana_shot_settings=hana_shot_settings)
-    names = args.view if args.view and args.view != ["all"] else list(views)
+    refusals: list[CaptureFailure] = []
+    names = views.select(args.view or [], path, refusals)
     if not names:
         raise Refused(f"no views to check in {path}")
-    missing = [name for name in names if name not in views]
-    if missing:
-        raise Refused(f"no view named {', '.join(missing)} in {path}")
-    invocation.shot = with_overrides(shot_from_view(names[0], views[names[0]], hana_shot_settings=hana_shot_settings), args, hana_shot_settings=hana_shot_settings)
+    first = shot_from_view(names[0], views.named(names[0]), hana_shot_settings=hana_shot_settings)
+    invocation.shot = with_overrides(first, args, hana_shot_settings=hana_shot_settings)
     invocation.orientation = invocation.shot.orientation
-    failures: list[str] = []
     passed: list[str] = []
     with (
         nullcontext(args.out) if args.out is not None
         else build_folders.tool_folder("hana-shot-check")
     ) as out:
-        with (
-            instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings) as brp,
-            closing(Session(brp, args.remote)) as session,
-        ):
-            _ = session.start_capture()
+        with capture_instance(args, hana_shot_settings=hana_shot_settings) as session:
             sha = git_sha(path.parent, hana_shot_settings=hana_shot_settings)
             today = datetime.now().strftime("%Y-%m-%d")
             for name, final in zip(names, output_paths(str(out), names, hana_shot_settings=hana_shot_settings), strict=True):
-                shot = with_overrides(shot_from_view(name, views[name], hana_shot_settings=hana_shot_settings), args, hana_shot_settings=hana_shot_settings)
+                view = views.named(name)
+                shot = with_overrides(shot_from_view(name, view, hana_shot_settings=hana_shot_settings),
+                                      args, hana_shot_settings=hana_shot_settings)
                 invocation.shot = shot
                 invocation.orientation = shot.orientation
                 started_ns = time.time_ns()
@@ -3497,8 +3634,11 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
                     reason = failure_reason(exc)
                     invocation.attempts.append(failed_attempt(shot, final, reason, started_ns, str(exc)))
                     invocation.failures.append(CaptureFailure(reason, f"{name}: {exc}"))
-                    failures.append(f"FAIL {name}: {exc}")
-                    print(failures[-1], file=sys.stderr)
+                    if isinstance(exc, MacConsoleReadFailure):
+                        if passed:
+                            write_views(path, views)
+                        raise
+                    print(f"FAIL {name}: {exc}", file=sys.stderr)
                     continue
                 window = session.last_state.size if session.last_state else (0, 0)
                 try:
@@ -3507,40 +3647,39 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
                     reason = failure_reason(exc)
                     invocation.attempts.append(failed_attempt(shot, result.path, reason, started_ns, str(exc)))
                     invocation.failures.append(CaptureFailure(reason, f"{name}: {exc}"))
-                    failures.append(f"FAIL {name}: {exc}")
-                    print(failures[-1], file=sys.stderr)
+                    print(f"FAIL {name}: {exc}", file=sys.stderr)
                     continue
                 if peak < hana_shot_settings.number("black_maximum"):
                     error = f"the shot is black (brightest {peak:.3f}) at {result.path}"
                     invocation.attempts.append(failed_attempt(shot, result.path, FailureReason.BLACK_CAPTURE, started_ns, error))
                     invocation.failures.append(CaptureFailure(FailureReason.BLACK_CAPTURE, f"{name}: {error}"))
-                    failures.append(f"FAIL {name}: {error}")
-                    print(failures[-1], file=sys.stderr)
+                    print(f"FAIL {name}: {error}", file=sys.stderr)
                     continue
                 if result.width < 2 or result.height < 2:
                     error = f"the crop is empty ({result.width}x{result.height})"
                     invocation.attempts.append(failed_attempt(shot, result.path, FailureReason.EMPTY_CROP, started_ns, error))
                     invocation.failures.append(CaptureFailure(FailureReason.EMPTY_CROP, f"{name}: {error}"))
-                    failures.append(f"FAIL {name}: {error}")
-                    print(failures[-1], file=sys.stderr)
+                    print(f"FAIL {name}: {error}", file=sys.stderr)
                     continue
-                timing = timing_record(result, brp.port, sha, session.frame_ms, window, args.remote)
+                timing = timing_record(result, session.brp.port, sha, session.frame_ms, window, args.remote)
                 invocation.successful_timings.append(timing)
                 invocation.attempts.append({
                     **timing, "status": "success", "image_paths": [str(result.path)],
                 })
-                views[name]["verified"] = {"sha": sha, "date": today}
+                view["verified"] = {"sha": sha, "date": today}
                 passed.append(name)
                 print(f"PASS {name} {result.width}x{result.height} {result.phases['total_ms']:.0f} ms {result.path}")
         if passed:
             write_views(path, views)
-    print(f"hana_shot: {len(passed)} passed, {len(failures)} failed; stamped {len(passed)} in {path}", file=sys.stderr)
-    return 1 if failures else 0
+    invocation.failures.extend(refusals)
+    print(f"hana_shot: {len(passed)} passed, {len(invocation.failures)} failed; stamped {len(passed)} in {path}", file=sys.stderr)
+    return 1 if invocation.failures else 0
 
 
 def command_launch(args: Arguments, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> int:
+    warn_detached_launch()
     state, _ = launch(args.port, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings)
     print(json.dumps(state))
     return 0
@@ -3563,7 +3702,11 @@ def add_shot_flags(parser: argparse.ArgumentParser, *,
     _ = parser.add_argument("--face", choices=FACES, help="target-local side to face in fit or pose; replaces --yaw/--pitch")
     _ = parser.add_argument("--yaw", type=float)
     _ = parser.add_argument("--pitch", type=float)
-    _ = parser.add_argument("--margin", type=float, help=f"0 to {hana_shot_settings.number('max_margin')}; fraction of the viewport reserved on each side of a fit (0.1 = 10%%)")
+    _ = parser.add_argument(
+        "--margin", type=float,
+        help=(f"0 to {hana_shot_settings.number('max_margin')}; viewport fraction to reserve for a fit. "
+              + "Selected targets use Hana's G margin."),
+    )
     _ = parser.add_argument("--focus", help="x,y,z (pose mode)")
     _ = parser.add_argument("--radius", type=float)
     _ = parser.add_argument("--crop", choices=CROPS)
@@ -3586,7 +3729,7 @@ def add_run_flags(parser: argparse.ArgumentParser, port_required: bool = True) -
     _ = parser.add_argument("--remote", help="ssh host of a Hana whose --port is tunnelled here, such as natemccoy@mac")
     _ = parser.add_argument("--worktree")
     _ = parser.add_argument("--binary")
-    _ = parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
+    _ = parser.add_argument("--scene", type=Path, help=SCENE_HELP)
     _ = parser.add_argument("--purpose", default="", help="feature under test; required when launching Hana")
     _ = parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 
@@ -3653,7 +3796,7 @@ def arguments(argv: list[str], *,
     _ = launch_parser.add_argument("--port", type=int, required=True)
     _ = launch_parser.add_argument("--worktree")
     _ = launch_parser.add_argument("--binary")
-    _ = launch_parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
+    _ = launch_parser.add_argument("--scene", type=Path, help=SCENE_HELP)
     _ = launch_parser.add_argument("--purpose", default="", help="feature under test (required)")
     _ = launch_parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 
@@ -3680,7 +3823,11 @@ def main(argv: list[str]) -> int:
         except ValueError:
             return 2
         remote = argv[3] if len(argv) == 4 else None
-        return int(not mac_lock_cleared(pid, argv[2], remote))
+        try:
+            return int(not mac_lock_cleared(pid, argv[2], remote))
+        except MacConsoleReadFailure as exc:
+            print(f"hana_shot: {exc}", file=sys.stderr)
+            return 1
     hana_shot_settings = conf.read("hana_shot")
     try:
         args = arguments(argv, hana_shot_settings=hana_shot_settings)

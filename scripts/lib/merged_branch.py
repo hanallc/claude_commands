@@ -48,6 +48,13 @@ class BranchTips:
 
 
 def local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
+    result = run("rev-parse", f"{ref}^{{commit}}", "--symbolic-full-name", ref)
+    # Git can resolve a full name to another ref. The second line identifies the ref Git used.
+    commit_line = re.fullmatch(rf"([0-9a-f]{{40}}|[0-9a-f]{{64}})\n{re.escape(ref)}\n?", result.stdout)
+    if result.returncode == 0 and commit_line:
+        return commit_line[1]
+
+    # Check the exact ref separately to distinguish a missing branch from an unreadable commit.
     local = run("show-ref", "--exists", ref)
     if local.returncode == 2:
         return ""
@@ -197,12 +204,16 @@ def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str, heads: Adverti
     return CleanupTips(origin, branches, push_url, push_tip)
 
 
+class NotReached(ValueError):
+    """A branch tip that the target branch does not contain."""
+
+
 def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: str, label: str) -> None:
     unmerged = [(source, tip) for source, tip in tips.commits() if not is_ancestor(run, tip, target)]
     if unmerged:
         sides = ", ".join(source for source, _ in unmerged)
         commits = ", ".join(dict.fromkeys(tip for _, tip in unmerged))
-        raise ValueError(f"work has not reached {label} ({sides}): {commits}")
+        raise NotReached(f"work has not reached {label} ({sides}): {commits}")
 
 
 def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "",

@@ -76,6 +76,15 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertIs(holds.undo(hold_id), UndoResult.ALREADY_SENT)
 
+    def test_replay_keeps_the_requested_delivery_receipt(self) -> None:
+        replays = Replays()
+        holds = Holds(self.folder, replays)
+        headers = {"X-Review-Delivery-Result": "studio-answer"}
+        hold_id = holds.hold("/review", {**headers, "Cookie": "private"}, b"answer", 60)["hold"]
+        self.assertTrue(holds.send_now(hold_id))
+        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(replays.sent, [("/review", headers, b"answer")])
+
     def test_a_pending_file_without_a_timer_waits_before_its_answer(self) -> None:
         holds = Holds(self.folder, Replays())
         hold_id = holds.hold("/review", {}, b"words", 60)["hold"]
@@ -261,6 +270,84 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(result.status, 503)
         self.assertIn(b"The held send failed", result.body)
 
+    def test_a_disconnected_list_replay_stays_active_until_its_handler_exits(self) -> None:
+        started, disconnected, finish = threading.Event(), threading.Event(), threading.Event()
+        bodies: list[bytes] = []
+        handlers: list[threading.Thread] = []
+
+        class ListHolds(Holds):
+            @override
+            def _release(self, hold_id: str) -> None:
+                try:
+                    super()._release(hold_id)
+                finally:
+                    disconnected.set()
+
+        def replay(path: str, headers: Mapping[str, str], body: bytes) -> send_hold.HoldReplayOutcome:
+            def write() -> None:
+                with holds.list_commit_handler(body.decode(), path, headers[send_hold.LIST_COMMIT_HEADER]) as accepted:
+                    if accepted is not None:
+                        bodies.append(accepted)
+                    started.set()
+                    _ = finish.wait(5)
+
+            handler = threading.Thread(target=write)
+            handlers.append(handler)
+            handler.start()
+            self.assertTrue(started.wait(5))
+            raise ConnectionResetError("Replay connection closed.")
+
+        holds = ListHolds(self.folder, replay)
+        hold_id = holds.hold("/list", {}, b"sequence unlink", 60, validate_list=lambda: None)["hold"]
+        try:
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(disconnected.wait(5))
+            self.assertEqual(bodies, [b"sequence unlink"])
+            self.assertEqual(holds.active_bodies("/list"), (b"sequence unlink",))
+            self.assertIs(holds.result(hold_id, wait=0), HoldState.PENDING)
+            self.assertFalse(holds.stop_if_idle())
+        finally:
+            finish.set()
+            for handler in handlers:
+                handler.join(5)
+        self.assertEqual(holds.active_bodies("/list"), ())
+        self.assertEqual(holds.result(hold_id, wait=0), send_hold.failed("The held send failed: Replay connection closed."))
+
+    def test_a_tracked_replay_result_waits_until_its_handler_exits(self) -> None:
+        # List 2628: a page read after the result found the card still hidden by the exiting handler.
+        answered, finish = threading.Event(), threading.Event()
+        handlers: list[threading.Thread] = []
+        accepted: list[bool] = []
+
+        def replay(path: str, headers: Mapping[str, str], _body: bytes) -> HeldResponse:
+            def handle() -> None:
+                with holds.replay_handler(headers[send_hold.REPLAY_PROOF_HEADER]) as claimed:
+                    accepted.append(claimed)
+                    answered.set()
+                    # The handler has answered and exits only when the fixture lets it.
+                    _ = finish.wait(5)
+
+            handler = threading.Thread(target=handle)
+            handlers.append(handler)
+            handler.start()
+            self.assertTrue(answered.wait(5), path)
+            return OK
+
+        holds = Holds(self.folder, replay, tracked_paths=frozenset(("/images",)))
+        hold_id = holds.hold("/images", {}, b"approved", 60)["hold"]
+        try:
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(answered.wait(5))
+            self.assertIs(holds.result(hold_id, wait=0.2), HoldState.PENDING)
+            self.assertEqual(holds.active_bodies("/images"), (b"approved",))
+        finally:
+            finish.set()
+        self.assertEqual(holds.result(hold_id, wait=5), OK)
+        self.assertEqual(holds.active_bodies("/images"), ())
+        self.assertEqual(accepted, [True])
+        for handler in handlers:
+            handler.join(5)
+
     def test_a_restart_sends_each_held_send_and_deletes_old_results(self) -> None:
         before = Holds(self.folder, Replays())
         waiting = before.hold("/review", {}, b"words", 60)["hold"]
@@ -331,13 +418,27 @@ HELD_SEND_PROBE = r"""<script>
   }
   return realFetch(url, init);
  };
- const undone = heldFetch('/send', {method: 'POST', body: 'words'});
+ const card = document.createElement('article');
+ card.textContent = 'Keep my words.';
+ document.body.append(card);
+ const held = holdCard(card);
+ let release;
+ const reply = new Promise(resolve => { release = resolve; });
+ const sendFetch = window.fetch;
+ window.fetch = (url, init) => String(url).endsWith('/undo') ? reply.then(() => sendFetch(url, init)) : sendFetch(url, init);
+ const undone = held.post('/send', {method: 'POST', body: 'words'});
  await wait(100);
  const toast = host.querySelector('[data-send-undo]');
  check(toast?.querySelector('span')?.textContent === 'Sending.' && toast.querySelector('button')?.textContent === 'Undo',
        'An unknown receiver shows Sending and Undo in the top page.');
  check(calls[0]?.[2] === '1', 'The send carries the hold header.');
+ check(card.hasAttribute('data-send-held'), 'The hold hides the card.');
  toast?.querySelector('button')?.click();
+ check(toast.textContent==='Sending.', 'Undo keeps the original text until the reply.');
+ check(!toast.querySelector('button') && !card.hasAttribute('data-send-held') && card.textContent === 'Keep my words.',
+       'Undo returns the card and its words before the reply.');
+ release();
+ window.fetch = sendFetch;
  try {
   await undone;
   check(false, 'Undo rejects the send.');
@@ -412,13 +513,20 @@ HELD_SEND_PROBE = r"""<script>
        'A pagehide on the top window posts the send.');
  check(closingToast && !closingToast.isConnected, 'A pagehide on the top window removes the toast.');
  check((await closingSend).status === 200, 'A send that left on pagehide reads its result.');
- const brokenSend = heldFetch('/broken', {method: 'POST', body: 'words'});
+ let finishBroken;
+ const brokenResult = new Promise(resolve => { finishBroken = resolve; });
+ window.fetch = (url, init) => url === '/send-hold/' + broken ? brokenResult : sendFetch(url, init);
+ const brokenSend = held.post('/broken', {method: 'POST', body: 'words'});
  await wait(100);
  const brokenToast = newestToast();
  brokenToast?.querySelector('button')?.click();
  const failedText = 'Undo failed. The send can still leave.';
  for (let step = 0; step < 100 && brokenToast?.textContent !== failedText; step++) await wait(50);
  check(calls.filter(([, url]) => url === '/send-hold/' + broken + '/undo').length === 2, 'Undo tries two times.');
+ check(card.hasAttribute('data-send-held') && card.textContent === 'Keep my words.',
+       'Failed Undo hides the card again and keeps its words.');
+ finishBroken(Response.json({saved:true}));
+ window.fetch = sendFetch;
  check(brokenToast?.textContent === failedText,
        'An Undo whose two posts fail says the send can still leave.');
  check((await brokenSend).status === 200, 'A failed Undo leaves the send to continue.');
@@ -536,7 +644,7 @@ class HeldSendScriptTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_the_undo_toast_fades_and_undo_stops_the_send(self) -> None:
         # The card scripts and the New item dialog can both load the script on one page.
-        script = f"<script>{page_frame.HELD_SEND_SCRIPT}</script>"
+        script = f"<script>{page_frame.CARD_SUBMIT_SCRIPT}</script>"
         page = f"<!doctype html><html><head></head><body>{script}{script}{HELD_SEND_PROBE}</body></html>"
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 

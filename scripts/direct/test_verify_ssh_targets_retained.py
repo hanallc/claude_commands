@@ -97,11 +97,12 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
 
         self.assertEqual(process.returncode, status, output + errors)
         if status == 2:
-            self.assertIn("the Mac does not answer; stop and submit again", errors)
+            self.assertIn("Mac cleanup is unconfirmed; stop and submit again", errors)
         else:
             # The leftover second plus the trim second.
             self.assertIn("cleanup timed out after 2 s", output)
             self.assertNotIn("the Mac does not answer; stop and submit again", errors)
+            self.assertNotIn("Mac cleanup is unconfirmed; stop and submit again", errors)
         # A Mac run takes no natedev run slot (036f97c797: the slot comes with the first local memory grant).
         self.assertEqual(slots_during_authorization, [])
         self.assertEqual(self.local_runs(), [])
@@ -187,9 +188,10 @@ if output_size:
         self.enable_mac()
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("platform.spare=linux", "platform.spare=macos"))
+        _ = write_config_fixture(registry, f"lanes.spare.{self.root.name.lower()}=1\n")
         settings = self.root / "spare.conf"
         settings.unlink()
-        _ = write_config_fixture(settings, "offload=on\nhost=fake-spare\nlinux_only.case=\nlinux_only.hana=\n",
+        _ = write_config_fixture(settings, "host=fake-spare\nlinux_only.case=\nlinux_only.hana=\n",
                                  template="mac_test")
 
 

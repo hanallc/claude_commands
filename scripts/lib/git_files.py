@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import codecs
 import errno
+import fcntl
 import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterable
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -75,6 +77,112 @@ class Checkout:
     common_dir: Path
     git_dir_status: os.stat_result = field(compare=False, repr=False)
     common_dir_status: os.stat_result = field(compare=False, repr=False)
+
+
+def descriptor_path(descriptor: int) -> Path:
+    """Name a Linux descriptor in the process that uses it."""
+    return Path("/proc/self/fd") / str(descriptor)
+
+
+def _check_directory_path(path: Path, descriptor: int) -> None:
+    try:
+        current = os.open(path, _DIRECTORY_FLAGS)
+    except OSError as error:
+        raise OSError(f"{path}: the open directory has no checked pathname") from error
+    try:
+        if not os.path.samestat(os.fstat(current), os.fstat(descriptor)):
+            raise OSError(f"{path}: the open directory has no checked pathname")
+    finally:
+        os.close(current)
+
+
+def directory_path(descriptor: int) -> Path:
+    """Get the current pathname of an open directory."""
+    if sys.platform == "darwin":
+        raw = fcntl.fcntl(descriptor, 50, bytes(1024))  # F_GETPATH
+        path = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        if not path.is_absolute():
+            raise OSError("the open directory has no checked pathname")
+        _check_directory_path(path, descriptor)
+        return path
+    return descriptor_path(descriptor).resolve(strict=True)
+
+
+def child_directory_path(descriptor: int) -> Path:
+    """Name the held directory on the host that runs the child."""
+    return directory_path(descriptor) if sys.platform == "darwin" else descriptor_path(descriptor)
+
+
+@contextmanager
+def check_child_directory(path: Path, descriptor: int) -> Generator[None]:
+    """Check the Darwin pathname before and after the child uses it."""
+    if sys.platform != "darwin":
+        yield
+        return
+    _check_directory_path(path, descriptor)
+    try:
+        yield
+    finally:
+        _check_directory_path(path, descriptor)
+
+
+@dataclass(frozen=True)
+class HeldGitCheckout:
+    """Bind Git commands to the open worktree and metadata directories."""
+
+    worktree: int
+    registration: int
+    common: int
+
+    @property
+    def descriptors(self) -> tuple[int, ...]:
+        return tuple(dict.fromkeys((self.worktree, self.registration, self.common)))
+
+    def child_paths(self) -> GitChildPaths:
+        return GitChildPaths(self, child_directory_path(self.worktree),
+                             child_directory_path(self.registration), child_directory_path(self.common))
+
+
+@dataclass(frozen=True)
+class GitChildPaths:
+    """Name the same held Git directories for the lifetime of a command."""
+
+    checkout: HeldGitCheckout
+    work_tree: Path
+    git_dir: Path
+    common_dir: Path
+
+    @contextmanager
+    def checked(self) -> Generator[None]:
+        with (check_child_directory(self.work_tree, self.checkout.worktree),
+              check_child_directory(self.git_dir, self.checkout.registration),
+              check_child_directory(self.common_dir, self.checkout.common)):
+            yield
+
+    def environment(self) -> dict[str, str]:
+        return {"GIT_DIR": str(self.git_dir), "GIT_COMMON_DIR": str(self.common_dir), "GIT_WORK_TREE": "."}
+
+
+@contextmanager
+def hold_checkout(work_tree: Path) -> Generator[HeldGitCheckout]:
+    """Hold the checkout that supplied the metadata paths, or refuse a changed directory."""
+    with ExitStack() as opened:
+        def hold(path: Path) -> int:
+            descriptor = os.open(path, _DIRECTORY_FLAGS)
+            _ = opened.callback(os.close, descriptor)
+            return descriptor
+
+        # Resolve the descriptor in this process before opening the checked name.
+        tree = hold(work_tree.resolve(strict=True))
+        checkout = at(work_tree.resolve(strict=True))
+        if not os.path.samestat(os.fstat(tree), checkout.toplevel.stat()):
+            raise UnreadableGitFiles(work_tree, "the worktree changed during acquisition")
+        metadata = hold(checkout.git_dir)
+        common = metadata if checkout.git_dir == checkout.common_dir else hold(checkout.common_dir)
+        if (not os.path.samestat(os.fstat(metadata), checkout.git_dir_status)
+                or not os.path.samestat(os.fstat(common), checkout.common_dir_status)):
+            raise UnreadableGitFiles(work_tree, "the Git directories changed during acquisition")
+        yield HeldGitCheckout(tree, metadata, common)
 
 
 @dataclass(frozen=True)
@@ -202,6 +310,11 @@ def _git_file_location(path: Path, entry: str) -> str:
     return location.strip()
 
 
+def linked_registration_path(worktree: Path, entry: str) -> Path:
+    """Read the registration path from the held worktree's Git file."""
+    return Path(os.path.normpath(worktree / _git_file_location(worktree / ".git", entry)))
+
+
 def worktree_back_pointer(registration: Path, *, parent: int) -> Path:
     """Read the checkout that a worktree registration names."""
     pointer = registration / "gitdir"
@@ -265,6 +378,76 @@ def head(checkout: Checkout) -> OnBranch | DetachedHead:
     return OnBranch(text.removeprefix(_BRANCH_PREFIX)) if text.startswith(_BRANCH_PREFIX) else DetachedHead(text)
 
 
+def _invalid_ref_path(name: str) -> bool:
+    return (name.endswith(".") or ".." in name
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in name.split("/")))
+
+
+def standard_checkout(folder: Path) -> tuple[Checkout, OnBranch]:
+    """Read a standard checkout. Let Git handle other layouts and report its own errors.
+
+    Malformed global or repository settings can give a value here; the next Git command reports the error.
+    """
+    try:
+        if any(key in os.environ for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_REFERENCE_BACKEND",
+                                             "GIT_CEILING_DIRECTORIES", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_PARAMETERS")):
+            raise GitFilesError("Git environment overrides")
+        if os.environ.get("GIT_CONFIG_COUNT", "0") != "0" and not (
+                os.environ["GIT_CONFIG_COUNT"] == "1" and os.environ.get("GIT_CONFIG_KEY_0") == "maintenance.auto"
+                and "GIT_CONFIG_VALUE_0" in os.environ):
+            raise GitFilesError("Git settings in the environment")
+        start = folder.resolve(strict=True)
+        checkout = locate(start)
+        common = checkout.common_dir
+        entry = checkout.toplevel / ".git"
+        if (common.name != ".git" or entry.is_symlink() or ".git" in start.parts
+                or not (common / "objects").is_dir() or not (common / "refs").is_dir()):
+            raise GitFilesError("nonstandard Git storage")
+        device = checkout.toplevel.stat().st_dev
+        for parent in (start, *start.parents):
+            if parent == checkout.toplevel:
+                break
+            if (parent / "HEAD").is_file() or parent.stat().st_dev != device:
+                raise GitFilesError("Git must discover the repository")
+        if checkout.git_dir == common:
+            if entry != common or not entry.is_dir():
+                raise GitFilesError("separate Git directory")
+        elif (checkout.git_dir.parent != common / "worktrees"
+              or _read_entry(entry).rstrip("\r\n") != f"gitdir: {checkout.git_dir}"
+              or _read_entry(checkout.git_dir / "commondir").rstrip("\r\n") != "../.."):
+            raise GitFilesError("nonstandard worktree registration")
+        if any(path.stat().st_uid != os.geteuid() for path in (entry, checkout.toplevel, checkout.git_dir)):
+            raise GitFilesError("Git must check the repository owner")
+        config = _read_entry(common / "config").lower()
+        config, worktree_config = re.subn(
+            r"(?m)^\s*\[extensions\]\s*\n\s*worktreeconfig[ \t]*=[ \t]*true\s*(?=^\[|\Z)", "", config, count=1)
+        if worktree_config:
+            try:
+                config += "\n" + _read_entry(checkout.git_dir / "config.worktree").lower()
+            except FileNotFoundError:
+                pass
+        if re.search(r"(?m)^\s*(?:\ufeff|\[.*\][ \t]*[^\s#;]|bare\b(?![ \t]*=[ \t]*false[ \t]*$)"
+                     + r"|repositoryformatversion\b(?![ \t]*=[ \t]*[01][ \t]*$)"
+                     + r"|worktree\b|\[extensions|\[include)", config):
+            raise GitFilesError("Git must read the repository settings")
+        text = _read_entry(checkout.git_dir / "HEAD").rstrip()
+        match = re.fullmatch(re.escape(_BRANCH_PREFIX) + r"([A-Za-z0-9_-][A-Za-z0-9_./-]*)", text)
+        if not match or _invalid_ref_path(match[1]):
+            raise GitFilesError("Git must resolve HEAD")
+        branch = OnBranch(match[1])
+        ref = common / "refs/heads" / branch.name
+        if ref.is_symlink():
+            raise GitFilesError("Git must resolve the branch")
+        try:
+            if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\n?", _read_entry(ref)):
+                raise GitFilesError("Git must resolve the branch")
+        except FileNotFoundError:
+            pass
+        return checkout, branch
+    except (OSError, RuntimeError) as error:
+        raise GitFilesError(str(error)) from error
+
+
 def check_internal_head(checkout: Checkout) -> None:
     """Check HEAD if an interrupted removal left its entry."""
     if not isinstance(_entry_status(checkout.git_dir / "HEAD"), _AbsentGitEntry):
@@ -315,8 +498,7 @@ def _check_symbolic_ref(path: Path, parent: int, inspected: os.stat_result) -> N
         present = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
     except OSError as error:
         raise UnreadableGitFiles(path, f"cannot read symbolic ref: {error}") from error
-    if (not target.startswith("refs/") or target.endswith(".") or ".." in target or "@{" in target
-            or any(not part or part.startswith(".") or part.endswith(".lock") for part in target.split("/"))
+    if (not target.startswith("refs/") or _invalid_ref_path(target) or "@{" in target
             or any(ord(char) <= 32 or ord(char) == 127 or char in "~^:?*[\\" for char in target)):
         raise UnreadableGitFiles(path, "expected a symbolic ref target under refs/")
     if not os.path.samestat(inspected, present) or inspected.st_ctime_ns != present.st_ctime_ns:

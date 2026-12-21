@@ -1,7 +1,7 @@
 """List 950: AWS is off by default, so each AWS call of the scaler code must be in a scaler policy.
 
 A new call fails this test until it is in SCALER_CALLS and a stack template allows it.
-deploy.py, teardown.py, retained.py, box.py, spot_end.py and hana_replacement.py run with the administrator
+deploy.py, teardown.py and box.py run with the administrator
 profile, and plan_run.py runs with the plan identity; this test does not cover them.
 """
 from __future__ import annotations
@@ -14,31 +14,49 @@ from typing import cast
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'scripts/aws_target'
-TEMPLATES = (ROOT / 'docs/plans/builds-aws/cloudformation.json', ROOT / 'docs/plans/builds-aws/hana-cloudformation.json')
+TEMPLATE = ROOT / 'docs/plans/builds-aws/cloudformation.json'
 CALL_METHODS = frozenset(('call', '_run', 'ec2_dry_run'))
 
 # Each AWS CLI operation of each module that runs with the scaler credentials (credentials_profile).
 SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
-    'aws_cli.py': frozenset({('ec2', 'describe-instances')}),
-    'aws_target.py': frozenset({('ce', 'get-cost-and-usage'), ('ec2', 'describe-spot-price-history'), ('ec2', 'describe-volumes'),
-                                ('ec2', 'get-spot-placement-scores'), ('service-quotas', 'get-service-quota')}),
+    'aws_cli.py': frozenset(),
+    'aws_target.py': frozenset({('ce', 'get-cost-and-usage'), ('ec2', 'describe-images'),
+                                ('ec2', 'describe-spot-price-history'), ('ec2', 'get-spot-placement-scores'),
+                                ('service-quotas', 'get-service-quota')}),
     'cloud_gate.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instances'),
                                 ('ec2', 'describe-spot-price-history'), ('ec2', 'run-instances'),
                                 ('ec2', 'terminate-instances'), ('s3api', 'get-object'),
                                 ('s3api', 'list-objects-v2'), ('s3api', 'put-object')}),
-    'gpu_size_trial.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instance-type-offerings'),
-                                    ('ec2', 'describe-instances'), ('ec2', 'describe-spot-price-history'),
-                                    ('ec2', 'run-instances'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
-                                    ('s3api', 'put-object'), ('service-quotas', 'get-service-quota')}),
-    'hana_provider.py': frozenset({('configure', 'export-credentials')}),
-    'hana_transport.py': frozenset({('configure', 'export-credentials'), ('s3api', 'put-object')}),
+    'gpu_size_trial.py': frozenset({
+        ('configure', 'export-credentials'), ('ec2', 'describe-instance-type-offerings'),
+        ('ec2', 'describe-instance-types'), ('ec2', 'describe-instances'), ('ec2', 'describe-spot-price-history'),
+        ('ec2', 'run-instances'), ('s3', 'cp'), ('s3api', 'abort-multipart-upload'), ('s3api', 'complete-multipart-upload'),
+        ('s3api', 'create-bucket'), ('s3api', 'create-multipart-upload'), ('s3api', 'get-bucket-tagging'),
+        ('s3api', 'get-object'), ('s3api', 'head-bucket'), ('s3api', 'head-object'), ('s3api', 'list-objects-v2'),
+        ('s3api', 'put-bucket-encryption'), ('s3api', 'put-bucket-lifecycle-configuration'),
+        ('s3api', 'put-bucket-policy'), ('s3api', 'put-bucket-tagging'), ('s3api', 'put-object'),
+        ('s3api', 'put-public-access-block'), ('s3api', 'upload-part-copy'),
+        ('sts', 'get-caller-identity'),
+    }),
     'quota_requests.py': frozenset({('service-quotas', 'list-requested-service-quota-change-history-by-quota')}),
 }
 
-# Operations that make no AWS request, so no policy needs them.
-LOCAL_OPERATIONS = frozenset({('configure', 'export-credentials')})
 SERVICE_PREFIXES = {'s3api': 's3', 'service-quotas': 'servicequotas'}
-IAM_ACTIONS = {('s3api', 'head-object'): 's3:GetObject', ('s3api', 'list-objects-v2'): 's3:ListBucket'}
+IAM_ACTIONS: dict[tuple[str, str], tuple[str, ...]] = {
+    ('configure', 'export-credentials'): (),
+    ('s3', 'cp'): ('s3:PutObject', 's3:AbortMultipartUpload'),
+    ('s3api', 'complete-multipart-upload'): ('s3:PutObject',),
+    ('s3api', 'create-bucket'): ('s3:CreateBucket', 's3:TagResource'),
+    ('s3api', 'create-multipart-upload'): ('s3:PutObject',),
+    ('s3api', 'head-bucket'): ('s3:ListBucket',),
+    ('s3api', 'head-object'): ('s3:GetObject',),
+    ('s3api', 'list-objects-v2'): ('s3:ListBucket',),
+    ('s3api', 'put-bucket-encryption'): ('s3:PutEncryptionConfiguration',),
+    ('s3api', 'put-bucket-lifecycle-configuration'): ('s3:PutLifecycleConfiguration',),
+    ('s3api', 'put-public-access-block'): ('s3:PutBucketPublicAccessBlock',),
+    ('s3api', 'upload-part-copy'): ('s3:GetObject', 's3:PutObject'),
+    ('sts', 'get-caller-identity'): (),
+}
 
 
 def aws_calls(path: Path) -> frozenset[tuple[str, str]]:
@@ -50,21 +68,20 @@ def aws_calls(path: Path) -> frozenset[tuple[str, str]]:
         if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
             continue
         operation = node.args[0].value
-        if '-' not in operation:
-            continue
         service = 'ec2'
         for keyword in node.keywords:
             if keyword.arg == 'service' and isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str):
                 service = keyword.value.value
-        found.add((service, operation))
+        if '-' in operation or service == 's3':
+            found.add((service, operation))
     return frozenset(found)
 
 
-def iam_action(service: str, operation: str) -> str:
-    """The IAM action of one AWS CLI operation."""
+def iam_actions(service: str, operation: str) -> tuple[str, ...]:
+    """Return the IAM actions that the scaler needs for the operation."""
     if (service, operation) in IAM_ACTIONS:
         return IAM_ACTIONS[service, operation]
-    return SERVICE_PREFIXES.get(service, service) + ':' + ''.join(part.capitalize() for part in operation.split('-'))
+    return (SERVICE_PREFIXES.get(service, service) + ':' + ''.join(part.capitalize() for part in operation.split('-')),)
 
 
 def _statements(node: object) -> list[dict[str, object]]:
@@ -79,19 +96,18 @@ def _statements(node: object) -> list[dict[str, object]]:
 
 
 def scaler_allowed_actions() -> frozenset[str]:
-    """Each action that an Allow statement of a scaler user policy names in the stack templates."""
+    """Return the actions that the stack template grants to the scaler."""
     allowed: set[str] = set()
-    for template in TEMPLATES:
-        resources = cast(dict[str, dict[str, object]], json.loads(template.read_text())['Resources'])
-        for resource in resources.values():
-            properties = cast(dict[str, object], resource.get('Properties', {}))
-            if resource.get('Type') != 'AWS::IAM::ManagedPolicy' or {'Ref': 'ScalerUser'} not in cast(list[object], properties.get('Users', [])):
+    resources = cast(dict[str, dict[str, object]], json.loads(TEMPLATE.read_text())['Resources'])
+    for resource in resources.values():
+        properties = cast(dict[str, object], resource.get('Properties', {}))
+        if resource.get('Type') != 'AWS::IAM::ManagedPolicy' or {'Ref': 'ScalerUser'} not in cast(list[object], properties.get('Users', [])):
+            continue
+        for statement in _statements(properties.get('PolicyDocument')):
+            if statement.get('Effect') != 'Allow':
                 continue
-            for statement in _statements(properties.get('PolicyDocument')):
-                if statement.get('Effect') != 'Allow':
-                    continue
-                actions = statement['Action']
-                allowed.update(cast(list[str], actions) if isinstance(actions, list) else (cast(str, actions),))
+            actions = statement['Action']
+            allowed.update(cast(list[str], actions) if isinstance(actions, list) else (cast(str, actions),))
     return frozenset(allowed)
 
 
@@ -104,9 +120,10 @@ class ScalerPermissionTests(unittest.TestCase):
     def test_each_listed_scaler_call_is_allowed_by_a_scaler_policy(self) -> None:
         allowed = scaler_allowed_actions()
         for name, calls in SCALER_CALLS.items():
-            for service, operation in sorted(calls - LOCAL_OPERATIONS):
+            for service, operation in sorted(calls):
                 with self.subTest(module=name, operation=operation):
-                    self.assertIn(iam_action(service, operation), allowed)
+                    for action in iam_actions(service, operation):
+                        self.assertIn(action, allowed)
 
 
 if __name__ == '__main__':

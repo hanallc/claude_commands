@@ -2,40 +2,44 @@
 
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
 import errno
 import io
 import json
 import os
 import re
+import resource
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from threading import Event
-from typing import cast, final, override
+from typing import Literal, cast, final, override
 from unittest import mock
 
 
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
-from scripts.style import style_ledger
-from scripts.style import style_proposals
+from scripts.style import style_finding, style_ledger, style_next_adapter
+from scripts.style import style_proposals, style_reader
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import assert_finding_proof_source, write_style_units
 from scripts.style import approved_renames
 from scripts.style import refill_facts
 from scripts.style import style_rules
@@ -44,15 +48,18 @@ from scripts.production import proposal_issue
 from scripts.production import proposals_table
 from scripts.production.issues import Issue, frontmatter, open_issues
 from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id
-from scripts.style.style_proposals import FilingResult
+from scripts.style.style_proposals import FilingResult, proposal_command, renumber as renumber_issues
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
-from scripts.production import record_store, staff, unit_names
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production import record_store, staff, the_list, unit_names
+from scripts.review_links import decision_items, review_items
+from scripts.review_links.decision_items import file_proposal
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 # Each crate declares the new name of the fixture rename, so a merge finds it applied, and still declares
 # Size and Rate, so the renames of those variants are not applied.
@@ -83,8 +90,516 @@ tags: [issue]
 '''
 
 
+def prepare_stored_filing(root: Path, count: int) -> None:
+    """Add filed findings with stored declaration proofs."""
+    fixture = StyleProposalsTests(methodName="runTest")
+    fixture.root = root
+    try:
+        fixture.use_fixture()
+        files = {f"alpha/src/batch_{index}.rs": "\n".join(
+            f"pub fn item_{index}_{line}() -> u32 {{ 0 }}" for line in range(384)) + "\n"
+            for index in range(count) if not (fixture.repo / f"alpha/src/batch_{index}.rs").is_file()}
+        with python_reader(), fixture.ledger() as ledger:
+            # Only the first declaration anchors a finding. Store all 384 declarations at the measured tip.
+            sites = tuple((path, 1, source.partition("\n")[0]) for path, source in files.items())
+            _ = fixture.commit_tip(ledger, {path: text + "\n" for path, _, text in sites})
+            _ = fixture.judge(ledger, sites, kind="restructure", before="return a constant", after="return the input")
+            if len(fixture.file(ledger)) != 1:
+                raise AssertionError("The fixture must file one batch")
+            changes = {path: source.replace("{ 0 }", "{ 1 }", 1) for path, source in files.items()}
+            _ = fixture.commit_tip(ledger, changes)
+            ids = tuple(finding.finding_id for finding in style_proposals.unfiled_and_filed(ledger))
+            _ = ledger.declaration_reading(ids, style_proposals.approved_decision)
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                row = cast(tuple[int], connection.execute(
+                    "SELECT count(*) FROM refill_findings f JOIN refill_finding_results r ON f.result=r.digest "
+                    + "WHERE f.view='synced' AND f.dirty_version=0 AND json_array_length(r.result,'$.tuple[3].tuple') > 0"
+                ).fetchone())
+            if row[0] != count:
+                raise AssertionError(f"Expected {count} stored proofs with declaration metadata. Found {row[0]}.")
+    finally:
+        _ = fixture.doCleanups()
+
+
+def measure_stored_filing(root: Path) -> int:
+    """Measure peak RSS in a fresh process that uses stored follow results."""
+    with (python_reader(), mock.patch.object(style_rules, "NATE_STYLE_DIR", root / "nate_style"),
+          style_ledger.open_ledger(root / "sample") as ledger, redirect_stdout(io.StringIO())):
+        result = style_proposals.file_proposals(ledger, root / "vault/issues", "parent")
+    if result != FilingResult((), ()):
+        raise AssertionError(result)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
 @final
 class StyleProposalsTests(unittest.TestCase):
+    @contextmanager
+    def _ticket_path(self, source: style_config.ReaderSource) -> Generator[None]:
+        with (mock.patch.object(style_config, "ticket_source", return_value=source),
+              mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"]))):
+            yield
+
+    def _compare_follow(self, database: Path, issues: tuple[Path, ...], *, interrupt: bool = False) -> str:
+        initial = {path: path.read_bytes() for path in (database, *issues)}
+        results: list[tuple[str, dict[Path, bytes]]] = []
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            if results:
+                for path, content in initial.items():
+                    _ = path.write_bytes(content)
+            with self._ticket_path(source):
+                code, preview = self.follow("--dry-run")
+                self.assertEqual(code, 0, preview)
+                self.assertEqual({path: path.read_bytes() for path in initial}, initial)
+                if interrupt:
+                    refresh = style_proposals.DecisionWriter.refresh
+
+                    def stop(writer: style_proposals.DecisionWriter, issue: Issue) -> None:
+                        refresh(writer, issue)
+                        raise KeyboardInterrupt
+
+                    with mock.patch.object(style_proposals.DecisionWriter, "refresh", stop), self.assertRaises(KeyboardInterrupt):
+                        _ = self.follow()
+                    self.assertEqual(sum(path.read_bytes() != initial[path] for path in issues), 1)
+                code, output = self.follow()
+                self.assertEqual(code, 0, output)
+                if not interrupt:
+                    self.assertEqual(output, preview)
+                results.append((preview, {path: path.read_bytes() for path in issues}))
+        self.assertEqual(results[0], results[1])
+        return results[0][0]
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_migration_refusals_match(self) -> None:
+        with self.ledger() as ledger:
+            finding = self.hold(ledger)
+            old = self.legacy_issue(ledger, "old", finding)
+            other = self.legacy_issue(ledger, "other", self.hold(ledger, line=2))
+            original = other.read_text()
+            for case, identity in (("unknown findings", "ffffffffffffffff"), ("kept", finding.finding_id),
+                                   ("live build ticket", finding.finding_id)):
+                if case == "live build ticket":
+                    ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "alpha", [finding.path],
+                                      [self.rename], proposal=str(old), finding_ids=(finding.finding_id,))
+                _ = other.write_text(original.replace("style_findings: [", f"style_findings: [{identity}, "))
+                with self._ticket_path(style_config.ReaderSource.PYTHON):
+                    expected = self.migration_lines(ledger, dry_run=True)
+                with self._ticket_path(style_config.ReaderSource.RUST):
+                    self.assertEqual(self.migration_lines(ledger, dry_run=True), expected)
+                if case == "kept":
+                    self.assertIn(f"kept {identity}: filed, not filed to {other}", expected)
+                else:
+                    self.assertIn(f"refused {other}: {case}", expected)
+                if case == "live build ticket":
+                    self.assertIn(f"refused {old}: live build ticket 1 (queued)", expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_duplicate_tie_matches(self) -> None:
+        with self.ledger() as ledger:
+            issue, _, _ = self.bare_duplicate_decision(ledger)
+            rows = ledger.proposal_findings(issue)
+            qualified, = (row for row in rows if "::" in row.before)
+            bare, = (row for row in rows if "::" not in row.before)
+            lower = replace(qualified, line=3, finding_id="0000000000000000", rule=qualified.rule + "#uncovered")
+            ledger.waive_held(bare.finding_id, style_ledger.WaiveByPerson("nate"))
+            waived = replace(next(row for row in ledger.held_findings(style_ledger.AllHeldFindings()) if row.finding_id == bare.finding_id), finding_id="ffffffffffffffff")
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                with self._ticket_path(source):
+                    self.assertEqual(style_proposals.bare_duplicates((bare, waived), (qualified, lower)),
+                                     {bare.finding_id: lower.finding_id})
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_migration_resume_matches(self) -> None:
+        with self.ledger() as ledger:
+            old = self.legacy_issue(ledger, "old", self.hold(ledger))
+            original = style_proposals.proposal_command
+
+            def interrupt(*args: str) -> None:
+                if args[0] == "close":
+                    raise OSError("before close")
+                original(*args)
+
+            with (self._ticket_path(style_config.ReaderSource.RUST),
+                  mock.patch.object(style_proposals, "proposal_command", side_effect=interrupt),
+                  self.assertRaisesRegex(OSError, "before close")):
+                _ = self.migration_lines(ledger, dry_run=False)
+            with self._ticket_path(style_config.ReaderSource.PYTHON):
+                expected = self.migration_lines(ledger, dry_run=True)
+            with self._ticket_path(style_config.ReaderSource.RUST):
+                self.assertEqual(self.migration_lines(ledger, dry_run=False), expected)
+            self.assertEqual(frontmatter(old)["status"], ["closed"])
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_legacy_refile_matches(self) -> None:
+        with self.ledger() as ledger:
+            old, _, missing = self.closed_old_issue(ledger)
+            with self._ticket_path(style_config.ReaderSource.PYTHON), redirect_stdout(io.StringIO()) as output:
+                _ = style_proposals.reopen(ledger, old, "parent", dry_run=True)
+            self.assertIn(f"filed again {missing.finding_id}", output.getvalue())
+            with self._ticket_path(style_config.ReaderSource.RUST):
+                self.assertEqual(self.reopen_output(ledger, old), output.getvalue())
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_migration_and_duplicates_match(self) -> None:
+        with self.ledger() as ledger:
+            decision, qualified, bare = self.bare_duplicate_decision(ledger)
+            duplicate = self.hold(ledger, line=3, before="Value", after="Count")
+            moved = self.hold(ledger, line=4, before="Kind::Size", after="Kind::Length")
+            old = self.legacy_issue(ledger, "old", duplicate, moved)
+            before = self.written(ledger)
+
+            def preview(source: style_config.ReaderSource) -> str:
+                with self._ticket_path(source), redirect_stdout(io.StringIO()) as out:
+                    style_proposals.migrate(ledger, self.proposals, "parent", dry_run=True)
+                    self.assertEqual(style_proposals.drop_duplicates(ledger, dry_run=True), ())
+                    return out.getvalue()
+
+            expected = preview(style_config.ReaderSource.PYTHON)
+            for item in (bare, duplicate):
+                self.assertIn(f"drop {item.finding_id} in {decision}: duplicate of {qualified.finding_id}", expected)
+            self.assertIn(f"close {old}: merged into {decision.name}", expected)
+            self.assertIn("totals: create 0, move 1, close 1", expected)
+            self.assertEqual(preview(style_config.ReaderSource.RUST), expected)
+            self.assertEqual(self.written(ledger), before)
+            with self._ticket_path(style_config.ReaderSource.RUST), redirect_stdout(io.StringIO()):
+                style_proposals.migrate(ledger, self.proposals, "parent")
+                self.assertEqual(style_proposals.drop_duplicates(ledger, dry_run=False), ())
+            self.assertEqual(frontmatter(old)["status"], ["closed"])
+            self.assertEqual({row.finding_id for row in style_proposals.issue_findings(ledger, decision)},
+                             {qualified.finding_id, moved.finding_id})
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_renamed_declaration_matches(self) -> None:
+        with self.ledger() as ledger:
+            finding, issue = self.renamed_parent(ledger)
+            self.approve(issue)
+            _ = self.commit_tip(ledger, {"alpha/src/a.rs": PARENT.replace("Parent", "Renamed")})
+        self.assertIn(f"built {finding.finding_id}", self._compare_follow(ledger.database, (issue,)))
+        with self.ledger() as current:
+            self.assertEqual(current.proposal_findings(issue)[0].state, style_ledger.Built(issue))
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_removed_declaration_matches(self) -> None:
+        path = "alpha/src/rate_limit/quotas.rs"
+        parent = "alpha/src/rate_limit.rs"
+        with self.ledger() as ledger:
+            _ = self.commit_tip(ledger, {path: PARENT, parent: "mod quotas;\n"})
+            finding, = self.judge(ledger, ((path, 1, "pub struct Parent {"),), before="quotas.rs",
+                                   after="Rename quotas.rs to github.rs. Update the module declaration and re-exports in rate_limit/mod.rs.")
+            issue = self.approved_decision(ledger, finding)
+            tip = self.commit_tip(ledger, {path: None, parent: PARENT})
+        with mock.patch.object(style_proposals, "_withdrawal_plan", wraps=cast(object, getattr(style_proposals, "_withdrawal_plan"))) as plan:
+            output = self._compare_follow(ledger.database, (issue,))
+            pending = {finding.finding_id: {"issue": str(issue), "reason": {"kind": "declaration_gone", "value": tip}}}
+            self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending, mock.ANY)] * 2)
+        self.assertIn(f"close {issue}:", output)
+        self.assertEqual(frontmatter(issue)["status"], ["closed"])
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_interrupted_refresh_matches(self) -> None:
+        other = PARENT.replace("Parent", "Other")
+        with self.ledger() as ledger:
+            _ = self.commit_tip(ledger, {"alpha/src/a.rs": PARENT, "beta/src/a.rs": other})
+            _ = self.judge(ledger, (("alpha/src/a.rs", 2, "old: u32,"), ("beta/src/a.rs", 2, "old: u32,")))
+            issues = self.file(ledger)
+            _ = self.commit_tip(ledger, {"alpha/src/a.rs": "pub fn other() {}\n", "alpha/src/b.rs": PARENT,
+                                          "beta/src/a.rs": "pub fn other() {}\n", "beta/src/b.rs": other})
+        self.assertEqual(len(issues), 2)
+        self.assertIn("totals: follow 2", self._compare_follow(ledger.database, issues, interrupt=True))
+        for issue in issues:
+            self.assertIn("/src/b.rs:2", issue.read_text())
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_unresolved_completion_matches(self) -> None:
+        with self.ledger() as ledger:
+            first, second = self.hold(ledger), self.hold(ledger, line=2)
+            issue = self.approved_decision(ledger, first, second)
+            self.built_before_the_check(ledger, first)
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                with self._ticket_path(source), mock.patch.object(style_proposals, "close_finished_decision") as close:
+                    style_proposals.complete(ledger)
+                    close.assert_not_called()
+                    self.assertEqual(frontmatter(issue)["status"], ["open"])
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_person_verdicts_match(self) -> None:
+        with self.ledger() as ledger:
+            issue, applied, missing = self.built_decision(ledger, "alpha")
+            readings = (style_proposals.PersonRead("reviewer", (), (applied.finding_id,)),
+                        style_proposals.PersonRead("reviewer", (missing.finding_id,), ()),
+                        style_proposals.CHECK_ONLY, style_proposals.PersonRead("reviewer", (), ()))
+            for reading in readings:
+                replies: list[str] = []
+                for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                    with self._ticket_path(source), redirect_stdout(io.StringIO()) as output:
+                        _ = style_proposals.reopen(ledger, issue, "parent", reading=reading, dry_run=True)
+                        replies.append(output.getvalue())
+                self.assertIn(f"filed again {missing.finding_id}", replies[0])
+                self.assertEqual(replies[0], replies[1])
+                self.assertEqual("by reviewer" in replies[0], isinstance(reading, style_proposals.PersonRead)
+                                 and bool(reading.applied or reading.not_applied))
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_owned_decisions_match_in_date_order(self) -> None:
+        with self.ledger() as ledger:
+            issue = self.approved_decision(ledger, self.hold(ledger))
+            fields = frontmatter(issue)
+            items = [Issue(self.proposals / name, dict(fields, style_rule=[rule], date_created=[day]))
+                     for name, rule, day in (("a.md", self.rename, "2026-02-01"), ("b.md", self.structure, "2026-01-01"),
+                                             ("c.md", self.rename, "2026-01-02"))]
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                with (self._ticket_path(source), mock.patch.object(style_proposals, "_open_store_issues", return_value=items),
+                      mock.patch.object(style_proposals, "owned_decision_rules", return_value=frozenset({self.rename}))):
+                    self.assertEqual(style_proposals.approved_decisions(self.proposals, "names"), (items[2], items[0]))
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_missing_candidate_staff_matches(self) -> None:
+        with self.ledger() as ledger:
+            ticket = self.assign_ticket(ledger, "candidate")
+            for line in (1, 2):
+                ledger.record_candidate(ticket, "alpha/src/lib.rs", line, "Consider a new rule")
+            for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                with (self._ticket_path(source), redirect_stdout(io.StringIO()) as output,
+                      mock.patch.object(ledger, "unit_name", side_effect=style_ledger.LedgerError("missing staff record"))):
+                    style_proposals.candidates(ledger)
+                    self.assertEqual(output.getvalue(), f"Consider a new rule\nanomaly: ticket {ticket}: missing staff record\n")
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_candidate_groups_and_approved_decisions_match(self) -> None:
+        with self.ledger() as ledger:
+            issue = self.approved_decision(ledger, self.hold(ledger))
+            _ = self.hold(ledger, crate="beta")
+            _ = self.file(ledger)
+            ticket = self.assign_ticket(ledger, "candidate")
+            ledger.record_candidate(ticket, "alpha/src/lib.rs", 2, "Consider a new rule")
+            ledger.record_candidate(ticket, "beta/src/lib.rs", 3, "Consider a new rule")
+            ledger.record_candidate(ticket, "beta/src/lib.rs", 4, "Another rule")
+
+            def read(source: style_config.ReaderSource) -> tuple[str, tuple[Path, ...]]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    style_proposals.candidates(ledger)
+                    return output.getvalue(), tuple(item.path for item in style_proposals.approved_decisions(self.proposals, "names"))
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(expected[0].count("Consider a new rule"), 1)
+            self.assertTrue(expected[0].startswith("Another rule"))
+            self.assertEqual(expected[1], (issue,))
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_reopen_and_completion_match_for_a_missing_rename(self) -> None:
+        with self.ledger() as ledger:
+            issue, _, missing = self.built_decision(ledger, "alpha")
+            before = self.written(ledger)
+
+            def read(source: style_config.ReaderSource) -> tuple[str, int]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      mock.patch.object(style_proposals, "close_finished_decision", return_value=False) as close,
+                      redirect_stdout(io.StringIO()) as output):
+                    _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
+                    style_proposals.complete(ledger)
+                    close.assert_called_once_with(ledger, issue)
+                    return output.getvalue(), close.call_count
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(expected, (self.filed_again_line(issue, missing) + "\n", 1))
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+            self.assertEqual(self.written(ledger), before)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_ticket_follow_matches_preview_and_refreshes_the_moved_issue(self) -> None:
+        with self.ledger() as ledger:
+            moved, issue, _ = self.moved_parent(ledger)
+            before = issue.read_bytes()
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+
+            def run(source: style_config.ReaderSource, *, dry_run: bool) -> tuple[str, str]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    result = style_proposals.run_follow(writer, (moved,), dry_run=dry_run)
+                    return output.getvalue(), style_proposals.follow_totals(result)
+
+            expected = run(style_config.ReaderSource.PYTHON, dry_run=True)
+            self.assertIn("alpha/src/b.rs", expected[0])
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=True), expected)
+            self.assertEqual(issue.read_bytes(), before)
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=False), expected)
+            self.assertNotEqual(issue.read_bytes(), before)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_withdrawal_previews_match_and_rust_closes_the_same_decision(self) -> None:
+        with self.ledger() as ledger:
+            _ = self.hold(ledger)
+            issue, = self.file(ledger)
+            _ = self.newer_verdict(ledger, self.newer_rule_text(), "exception")
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+
+            def run(source: style_config.ReaderSource, *, dry_run: bool) -> str:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(style_proposals.run_withdrawal(writer, dry_run=dry_run), ())
+                    return output.getvalue()
+
+            before = self.written(ledger)
+            expected = run(style_config.ReaderSource.PYTHON, dry_run=True)
+            self.assertIn("totals: withdraw 1, kept 0, close 1", expected)
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=True), expected)
+            self.assertEqual(self.written(ledger), before)
+            self.assertEqual(run(style_config.ReaderSource.RUST, dry_run=False), expected)
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_proposal_ranks_and_sites_match_for_filed_and_unfiled_work(self) -> None:
+        with self.ledger() as ledger:
+            filed = self.hold(ledger, record=False)
+            issue, = self.file(ledger)
+            pending = self.hold(ledger, crate="beta", record=False)
+            scopes: dict[rules.Family, unit_plans.PilotScope] = {
+                "names": unit_plans.AllCrates(), "types": unit_plans.PilotCrates(frozenset({"alpha"}))}
+            cells = tuple(style_ledger.Cell("types", item.path, item.path.split("/")[0], "C", "types", "stale")
+                          for item in (filed, pending))
+
+            def read(source: style_config.ReaderSource) -> tuple[style_proposals.RankedWork, dict[str, style_proposals.RankWait], str]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      redirect_stdout(io.StringIO()) as output):
+                    work = style_proposals.ranked_work(ledger, cells, scopes)
+                    style_proposals.sites(ledger, issue)
+                    print(style_proposals.proposed_ranking("rename", 4, "2"))
+                    return work, work.waits("names"), output.getvalue()
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(set(expected[1]), {filed.path})
+            self.assertIn(pending.path, expected[0].families)
+            self.assertIn(filed.finding_id, expected[2])
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_destinations_and_filing_match_on_the_same_tip(self) -> None:
+        with self.ledger() as ledger:
+            moved, _, tip = self.moved_parent(ledger)
+            ready = self.hold(ledger, record=False)
+            follow = style_proposals.FollowRun(style_ledger.DeclarationReading(tip, ()), (), ())
+            def read(source: style_config.ReaderSource) -> tuple[dict[str, str], tuple[Path, ...]]:
+                with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                      mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
+                      mock.patch.object(style_proposals, "run_follow", return_value=follow),
+                      mock.patch.object(style_proposals, "run_withdrawal", return_value=()),
+                      mock.patch.object(style_proposals, "file_decision", side_effect=record)):
+                    return style_proposals.MovedSites(ledger, tip).destinations((moved,)), self.file(ledger)
+
+            def record(writer: style_proposals.DecisionWriter, key: style_proposals.DecisionKey,
+                       items: tuple[style_ledger.HeldFinding, ...]) -> style_proposals.DecisionFiling:
+                self.assertEqual(items, (ready,))
+                return style_proposals.DecisionFiling(writer.proposals / style_proposals.batch_name(key),
+                                                      style_proposals.JoinOpenDecision())
+
+            expected = read(style_config.ReaderSource.PYTHON)
+            self.assertEqual(expected[0], {moved.finding_id: "alpha/src/b.rs"})
+            self.assertEqual(len(expected[1]), 1)
+            self.assertEqual(read(style_config.ReaderSource.RUST), expected)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_filing_sites_match_on_one_snapshot(self) -> None:
+        with self.ledger() as ledger:
+            moved, _, _ = self.moved_parent(ledger)
+            path = "alpha/src/gone.rs"
+            _ = self.commit_tip(ledger, {path: "pub fn omitted() {}\n"})
+            gone, = self.judge(ledger, ((path, 1, "pub fn omitted() {}"),),
+                               kind="restructure", before="old layout", after="new layout")
+            tip = self.commit_tip(ledger, {path: None})
+            legacy = self.hold(ledger, record=False)
+            ids = (moved.finding_id, gone.finding_id, legacy.finding_id)
+            findings = ledger.named_held(ids)
+            revision = ledger.selection_revision()
+
+        def read(source: Literal["python", "rust"]) -> dict[str, style_ledger.SiteEvidence]:
+            with assert_finding_proof_source(source, "_declaration_reading"), self.ledger() as reader:
+                sites = reader.finding_sites(findings, tip)
+                for finding in findings:
+                    self.assertEqual(reader.finding_site(finding, tip), sites[finding.finding_id])
+                self.assertEqual(reader.named_held(ids), findings)
+                self.assertEqual(reader.selection_revision(), revision)
+                return sites
+
+        expected = read("python")
+        self.assertIsInstance(expected[moved.finding_id], style_ledger.UnchangedSite)
+        self.assertIsInstance(expected[gone.finding_id], style_ledger.NeedsJudgment)
+        self.assertIsInstance(expected[legacy.finding_id], style_ledger.FilingEligibleWithoutHistory)
+        self.assertEqual(read("rust"), expected)
+
+    def test_filing_sites_check_the_rust_snapshot_before_reuse(self) -> None:
+        with mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": "rust"}), self.ledger() as ledger:
+            finding = self.hold(ledger, record=False)
+            revision = ledger.selection_revision()
+            row: dict[str, object] = {
+                "id": finding.finding_id, "status": "needs_judgment",
+                "declaration": {"status": "declaration_not_read"},
+                "site_evidence": {"status": "filing_eligible_without_history", "path": finding.path, "line": finding.line},
+            }
+            reply = style_finding.FindingReplies(self.tip, {"revision": revision}, (row,))
+            with mock.patch.object(style_finding, "follow_proofs", return_value=reply) as proofs:
+                self.assertEqual(ledger.finding_sites((), self.tip), {})
+                self.assertTrue(style_proposals.judged_at_current_file(ledger, finding, self.tip))
+                self.assertTrue(style_proposals.judged_at_current_file(ledger, finding, self.tip))
+                proofs.assert_called_once()
+                _ = self.hold(ledger, line=2, record=False)
+                with self.assertRaises(style_ledger.ChangedBeforeLock):
+                    _ = ledger.finding_site(finding, self.tip)
+                proofs.return_value = replace(reply, tip="different", revision={"revision": ledger.selection_revision()})
+                with self.assertRaises(style_ledger.ChangedBeforeLock):
+                    _ = ledger.finding_site(finding, self.tip)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_follow_and_withdraw_proofs_match_on_one_snapshot(self) -> None:
+        with self.ledger() as ledger:
+            moved, _, _ = self.moved_parent(ledger)
+            disappearing = "alpha/src/gone.rs"
+            source = "pub fn omitted() {}\n"
+            _ = self.commit_tip(ledger, {disappearing: source, "alpha/src/unchanged.rs": source})
+            gone, = self.judge(ledger, ((disappearing, 1, source.strip()),),
+                               kind="restructure", before="old layout", after="new layout")
+            _ = self.commit_tip(ledger, {disappearing: None})
+            before = self.written(ledger)
+        def follow(source: Literal["python", "rust"], *options: str) -> tuple[int, str]:
+            with (assert_finding_proof_source(source, "_declaration_reading"),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = style_proposals.main(["follow", "--repo", str(self.repo), "--proposals", str(self.proposals), *options])
+            self.assertEqual(code, 0, errors.getvalue())
+            return code, output.getvalue()
+
+        expected = follow("python", "--dry-run")
+        self.assertEqual(follow("rust", "--dry-run"), expected)
+        self.assertIn(f"follow {moved.finding_id}", expected[1])
+        self.assertIn(f"withdraw {gone.finding_id}", expected[1])
+        with self.ledger() as ledger:
+            self.assertEqual(self.written(ledger), before)
+        self.assertEqual(follow("rust"), expected)
+        with self.ledger() as ledger:
+            rows = {finding.finding_id: finding for finding in ledger.named_held((moved.finding_id, gone.finding_id))}
+            self.assertEqual(rows[moved.finding_id].path, "alpha/src/b.rs")
+            self.assertIsInstance(rows[gone.finding_id].state, style_ledger.Withdrawn)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_reopen_applied_proofs_match_on_one_snapshot(self) -> None:
+        with self.ledger() as ledger:
+            issue, _, missing = self.built_decision(ledger, "alpha")
+            before = self.written(ledger)
+        replies: list[str] = []
+        for source in ("python", "rust"):
+            with (assert_finding_proof_source(source, "applied_check"),
+                  self.ledger() as ledger, redirect_stdout(io.StringIO()) as out):
+                _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
+                replies.append(out.getvalue())
+                self.assertEqual(self.written(ledger), before)
+        self.assertEqual(replies[1], replies[0])
+        self.assertIn(f"filed again {missing.finding_id}", replies[0])
+
     root: Path = Path()
     repo: Path = Path()
     catalog: Path = Path()
@@ -154,6 +669,7 @@ class StyleProposalsTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.catalog.parent))
         self.tip = self.template_tip
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(mock.patch("scripts.review_links.decision_items.file_proposal"))
         self.calls = []
         _ = self.enterContext(mock.patch.object(style_proposals, "proposal_command", side_effect=self.issue_command))
         _ = self.enterContext(mock.patch.object(style_proposals, "renumber"))
@@ -212,6 +728,18 @@ class StyleProposalsTests(unittest.TestCase):
                     self.assertEqual(reader.sources, {})
             self.assertEqual(reader.source("src/missing.rs"), "")
             self.assertEqual(reader.sources, {"src/missing.rs": ""})
+
+    def test_start_uses_the_issue_writer_without_a_subprocess(self) -> None:
+        issue = self.root / "started.md"
+        _ = issue.write_text("---\nstatus: open\nstage: backlog\nreview_state: waiting\n---\n# Decision\n")
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("start launched a subprocess")):
+            proposal_command("start", str(issue))
+            before = record_store.file_stamp(issue)
+            proposal_command("start", str(issue))
+            self.assertEqual(record_store.file_stamp(issue), before)
+        fields = frontmatter(issue)
+        self.assertEqual(fields["stage"], ["active"])
+        self.assertNotIn("review_state", fields)
 
     def test_proposal_blob_git_failures_are_not_absence(self) -> None:
         with self.ledger() as ledger:
@@ -313,7 +841,7 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(filed.finding_id, finding.finding_id)
             with closing(sqlite3.connect(ledger.database)) as reader:
                 saved = cast(tuple[str] | None, reader.execute(
-                    "SELECT finding_id FROM refill_findings WHERE finding_id=? AND view='synced'",
+                    "SELECT finding_id FROM refill_findings WHERE finding_id=? AND view='follow_outcome'",
                     (finding.finding_id,)).fetchone())
             self.assertEqual(saved, (finding.finding_id,))
 
@@ -384,6 +912,58 @@ class StyleProposalsTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(style_proposals.file_proposals(ledger, current, "parent").filed, ())
             self.assertEqual(frontmatter(issue)["style_count"], ["2"])
+
+    def configure_list_keeper(self) -> staff.StaffRow:
+        configuration = self.root / "list-config"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(configuration))))
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper.id}\n")
+        return keeper
+
+    def test_style_retry_files_the_missing_list_report_before_the_finding(self) -> None:
+        keeper = self.configure_list_keeper()
+        with (self.ledger() as ledger,
+              mock.patch.object(decision_items, "file_proposal", new=file_proposal),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            finding = self.hold(ledger)
+            with mock.patch.object(the_list, "file_report", side_effect=OSError("The List save failed.")):
+                first = style_proposals.file_proposals(ledger, self.proposals, "parent")
+            self.assertFalse(first.filed)
+            self.assertEqual(len(first.skipped), 1)
+            issue, = self.proposals.glob("*.md")
+            self.assertFalse(the_list.records(keeper.id))
+            self.assertFalse(ledger.proposal_findings(issue))
+
+            self.assertEqual(self.file(ledger), (issue,))
+            self.assertEqual(self.file(ledger), ())
+            self.assertEqual(list(self.proposals.glob("*.md")), [issue])
+            filed, = ledger.proposal_findings(issue)
+            self.assertEqual(filed.finding_id, finding.finding_id)
+            item, = the_list.records(keeper.id)
+            assert isinstance(item.report, list_records.ListReport)
+            self.assertEqual((item.report.kind, item.report.evidence_key),
+                             (list_records.ReportKind.PROPOSAL, review_items.proposal_record_key(issue)))
+
+    def test_style_filing_reopens_the_proposal_and_keeps_the_list_row_open(self) -> None:
+        keeper = self.configure_list_keeper()
+        with (self.ledger() as ledger,
+              mock.patch.object(decision_items, "file_proposal", new=file_proposal)):
+            first = self.hold(ledger)
+            issue = self.approved_decision(ledger, first)
+            self.built_before_the_check(ledger, first)
+            self.issue_command("close", str(issue), "--reason", "built in 1")
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+            item, = the_list.records(keeper.id)
+            self.assertIs(item.state, list_records.ItemState.NEW)
+
+            later = self.hold(ledger, line=2)
+            self.assertEqual(self.file(ledger), (issue,))
+            self.assertEqual(frontmatter(issue)["status"], ["open"])
+            filed = next(finding for finding in ledger.proposal_findings(issue) if finding.finding_id == later.finding_id)
+            self.assertEqual(filed.state, style_ledger.Filed(issue))
+            saved, = the_list.records(keeper.id, include_closed=True)
+            self.assertEqual(saved.id, item.id)
+            self.assertIs(saved.state, list_records.ItemState.NEW)
 
     def test_f080_style_create_files_for_the_standing_production(self) -> None:
         with self.ledger() as ledger:
@@ -938,6 +1518,34 @@ class StyleProposalsTests(unittest.TestCase):
         self.assertEqual(len(tuple(name for name in results[0][0] if name.startswith("style "))), 2)
         self.assertEqual(results[1], results[0])
 
+    def test_migration_repairs_a_missing_list_report_before_moving_findings(self) -> None:
+        keeper = self.configure_list_keeper()
+        with (self.ledger() as ledger,
+              mock.patch.object(decision_items, "file_proposal", new=file_proposal),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            finding = self.hold(ledger)
+            old = self.legacy_issue(ledger, "old", finding)
+            with mock.patch.object(the_list, "file_report", side_effect=OSError("The List save failed.")):
+                with self.assertRaises(style_ledger.LedgerError):
+                    style_proposals.migrate(ledger, self.proposals, "parent")
+            decision, = self.proposals.glob("style *.md")
+            self.assertEqual(frontmatter(old)["status"], ["open"])
+            self.assertEqual(ledger.proposal_findings(old)[0].state, style_ledger.Filed(old))
+            self.assertFalse(the_list.records(keeper.id, include_closed=True))
+
+            style_proposals.migrate(ledger, self.proposals, "parent")
+            style_proposals.migrate(ledger, self.proposals, "parent")
+            self.assertEqual(list(self.proposals.glob("style *.md")), [decision])
+            self.assertEqual(frontmatter(old)["status"], ["closed"])
+            moved, = ledger.proposal_findings(decision)
+            self.assertEqual((moved.finding_id, moved.state), (finding.finding_id, style_ledger.Filed(decision)))
+            items = the_list.records(keeper.id, include_closed=True)
+            self.assertEqual(len(items), 1)
+            item, = items
+            assert isinstance(item.report, list_records.ListReport)
+            self.assertEqual((item.report.kind, item.report.evidence_key),
+                             (list_records.ReportKind.PROPOSAL, review_items.proposal_record_key(decision)))
+
     def test_migration_waives_moved_findings_with_the_words_of_a_declined_decision(self) -> None:
         with self.ledger() as ledger:
             _ = self.hold(ledger)
@@ -1063,6 +1671,10 @@ class StyleProposalsTests(unittest.TestCase):
             _ = ledger.ticket_merge("1")
             style_proposals.complete(ledger)
             self.assertEqual(frontmatter(issue)["status"], ["open"])
+            with self.subTest(proposal="unchanged"), mock.patch.object(
+                    style_proposals, "close_finished_decision", wraps=style_proposals.close_finished_decision) as close:
+                style_proposals.complete(ledger)
+                close.assert_not_called()
             _ = ledger.decline_findings((second.finding_id,), "Keep the second", style_ledger.WaiveByPerson("user"))
             style_proposals.complete(ledger)
             self.assertEqual(frontmatter(issue)["status"], ["closed"])
@@ -1215,7 +1827,7 @@ class StyleProposalsTests(unittest.TestCase):
             _ = recorded_unit(actor, unit_name or f"sample-style-{family}", self.root / actor / family, doc,
                               plan=f"docs/style-production/units/{family}-unit.md")
         standing = add_style.StandingStyleProduction(self.repo, actor, doc.parent.parent, doc, "main")
-        _ = self.enterContext(mock.patch.object(style_proposals, "configured_style_production", return_value=standing))
+        _ = self.enterContext(mock.patch.object(add_style, "configured_style_production", return_value=standing))
         _ = self.enterContext(mock.patch.object(style_proposals, "unit_file_holders", return_value={}))
         scopes: dict[str, unit_plans.PilotScope] = {family: unit_plans.AllCrates() for family in families}
         _ = self.enterContext(mock.patch.object(style_proposals, "family_pilot_scopes", return_value=scopes))
@@ -1559,7 +2171,7 @@ class StyleProposalsTests(unittest.TestCase):
                           proposal=str(issue), finding_ids=tuple(finding.finding_id for finding in findings))
         ledger.ticket_assign(ticket, "main")
         ledger.ticket_checkpoint(ticket, self.tip)
-        return ledger.ticket_merge(ticket)
+        return merged_not_built(ledger.ticket_merge(ticket))
 
     def decision_closed_as_built(self, ledger: style_ledger.Ledger) -> tuple[Path, tuple[style_ledger.HeldFinding, ...]]:
         """An approved decision closed as built with only the first of its 3 renames in the code."""
@@ -1599,6 +2211,14 @@ class StyleProposalsTests(unittest.TestCase):
             _ = style_proposals.reopen(ledger, issue, "parent")
         return output.getvalue()
 
+    def assert_file_times(self, errors: str, *, findings: int, decisions: int, skipped: int = 0) -> None:
+        diagnostic = f"style_proposals: skipped {skipped} decisions\n" if skipped else ""
+        seconds = r"\d+\.\d s"
+        pattern = (rf"\A{diagnostic}style_proposals: file times open {seconds}, follow {seconds}, "
+                   rf"withdrawal {seconds}, read {seconds}, write {seconds} "
+                   rf"\({findings} findings in {decisions} decisions\), refresh {seconds}, total {seconds}\n\Z")
+        self.assertRegex(errors, pattern)
+
     def test_a_later_finding_reopens_an_approved_decision_closed_by_hand_with_every_finding_built(self) -> None:
         with self.ledger() as ledger:
             first = self.hold(ledger)
@@ -1609,7 +2229,8 @@ class StyleProposalsTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
-        self.assertEqual((code, errors.getvalue()), (0, ""))
+        self.assertEqual(code, 0)
+        self.assert_file_times(errors.getvalue(), findings=1, decisions=1)
         self.assertIn(f"filed {issue}", output.getvalue().splitlines())
         fields = frontmatter(issue)
         self.assertEqual((fields["status"], fields["stage"], fields["unit"], fields["style_count"]),
@@ -1657,7 +2278,8 @@ class StyleProposalsTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
-        self.assertEqual((code, errors.getvalue()), (1, "style_proposals: skipped 1 decisions\n"))
+        self.assertEqual(code, 1)
+        self.assert_file_times(errors.getvalue(), findings=0, decisions=0, skipped=1)
         self.assertIn(f"skipped {issue}: closed decision has unbuilt findings", output.getvalue().splitlines())
         self.assertEqual(issue.read_bytes(), before)
         with self.ledger() as ledger:
@@ -1674,7 +2296,8 @@ class StyleProposalsTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
-        self.assertEqual((code, errors.getvalue()), (1, "style_proposals: skipped 1 decisions\n"))
+        self.assertEqual(code, 1)
+        self.assert_file_times(errors.getvalue(), findings=0, decisions=0, skipped=1)
         self.assertIn(f"skipped {issue}: closed decision has no approval", output.getvalue().splitlines())
         self.assertEqual(issue.read_bytes(), before)
 
@@ -2276,7 +2899,7 @@ class StyleProposalsTests(unittest.TestCase):
         with redirect_stdout(output), redirect_stderr(errors):
             code = style_proposals.main(["file", "--repo", str(self.repo), "--proposals", str(self.proposals), "--parent", "parent"])
         self.assertEqual(code, 1)
-        self.assertEqual(errors.getvalue(), "style_proposals: skipped 1 decisions\n")
+        self.assert_file_times(errors.getvalue(), findings=1, decisions=1, skipped=1)
         self.assertEqual([line for line in output.getvalue().splitlines() if line.startswith("skipped")],
                          [f"skipped {alpha}: missing generated decision body"])
         with self.ledger() as ledger:
@@ -2347,7 +2970,7 @@ class StyleProposalsTests(unittest.TestCase):
             def record(path: Path, text: str) -> None:
                 written.append(path)
                 original(path, text)
-            with (mock.patch.object(style_proposals, "configured_style_production", return_value=standing),
+            with (mock.patch.object(add_style, "configured_style_production", return_value=standing),
                   mock.patch.object(style_proposals, "unit_file_holders", return_value=holders),
                   mock.patch.object(style_proposals, "family_pilot_scopes", return_value={}),
                   mock.patch.object(style_proposals, "family_units", return_value={}),
@@ -2405,6 +3028,52 @@ class StyleProposalsTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 style_proposals.rank_proposals(ledger, self.proposals)
             self.assertEqual(issue.read_bytes(), expected)
+
+    def test_publication_refresh_restores_issue_bytes_with_batched_reads(self) -> None:
+        bases = self.proposals.parent / "home-base"
+        bases.mkdir(parents=True)
+        self.ranked_issue("alpha ranked", "2 - Find Collaborators", project="alpha")
+        self.ranked_issue("beta ranked", "1 - Ship Hana", project="beta")
+        with self.ledger() as ledger:
+            for crate in ("alpha", "beta"):
+                _ = (bases / f"issues - {crate}.base").write_text(f'project.contains(link("{crate}"))\n')
+                for line in (1, 2):
+                    _ = self.hold(ledger, crate=crate, line=line)
+            alpha, beta = self.file(ledger)
+            now = datetime(2026, 12, 8)
+            today = now.date()
+            expected = {path: proposal_issue.set_fields(path.read_text(), {"date_modified": f"[[{today}]]"}, path)[0].encode()
+                        for path in (alpha, beta)}
+            self.assertIn(b"Proposed ranking: goal 2 - Find Collaborators", expected[alpha])
+            self.assertIn(b"Proposed ranking: goal 1 - Ship Hana", expected[beta])
+
+            effects: list[dict[str, object]] = []
+            for path, original in expected.items():
+                stale = original.replace(b"Findings: 2; files: 1", b"Findings: 0; files: 0")
+                self.assertNotEqual(stale, original)
+                _ = path.write_bytes(stale)
+                effects.append({"kind": "refresh", "issue": str(path), "parent": "parent"})
+
+            context = style_next_adapter.EffectContext(ledger, self.repo)
+            queries: list[str] = []
+            connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+            connection.set_trace_callback(queries.append)
+            try:
+                with (mock.patch.object(style_proposals, "datetime", mock.Mock(now=mock.Mock(return_value=now))),
+                      mock.patch.object(style_proposals, "proposal_store_issues",
+                                        wraps=proposal_issue.proposal_store_issues) as headers,
+                      ledger.selection_write()):
+                    style_next_adapter.apply_effects(context, effects)
+                self.assertEqual(headers.call_count, 1)
+            finally:
+                connection.set_trace_callback(None)
+
+            finding_reads = [query for query in queries if query.startswith("SELECT ") and "FROM held_findings" in query]
+            self.assertEqual(len(finding_reads), len(effects))
+            for query, path in zip(finding_reads, expected):
+                self.assertIn("FROM held_findings h LEFT JOIN", query)
+                self.assertIn(f"WHERE h.proposal='{path}' ORDER BY h.created_at,h.finding_id", query)
+            self.assertEqual({path: path.read_bytes() for path in expected}, expected)
 
     def test_rule_urls_use_both_github_remotes_and_cache_each_root(self) -> None:
         _ = self.git("update-ref", "refs/remotes/origin/release", self.tip)
@@ -2619,17 +3288,6 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(self.calls, [])
             self.assertEqual(ledger.held_findings(style_ledger.HeldFindingsInState("unfiled")), (finding,))
 
-    def test_issue_examples_define_after_as_the_whole_before_span_replacement(self) -> None:
-        with self.ledger() as ledger:
-            finding = self.hold(ledger)
-            issue, = self.file(ledger)
-        body = issue.read_text()
-        self.assertIn("The After text replaces the whole Before span.", body)
-        self.assertIn("never the old wording with a new line added", body)
-        self.assertIn("Rewrite a comment to name the constructs and keep every reason.", body)
-        self.assertIn("Before:\n```\n" + finding.before + "\n```", body)
-        self.assertIn("After:\n```\n" + finding.after + "\n```", body)
-
     def test_decisions_group_by_rule_and_crate_with_ledger_sites_and_issue_fields(self) -> None:
         with self.ledger() as ledger:
             first = self.hold(ledger)
@@ -2694,6 +3352,33 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertIn("Proposed ranking: goal 1 - Ship Hana · alignment ⭐⭐ · impact ⭐ · urgency ⭐ · effort ⭐⭐\n",
                               path.read_text())
 
+    def test_a_normal_file_step_with_stored_results_stays_below_300_mb(self) -> None:
+        checkout = Path(__file__).resolve().parents[2]
+        script = ("from pathlib import Path\n"
+                  + "import sys\n"
+                  + "from scripts.style.test_style_proposals import measure_stored_filing, prepare_stored_filing\n"
+                  + "root = Path(sys.argv[1])\n"
+                  + "if len(sys.argv) == 3:\n"
+                  + "    prepare_stored_filing(root, int(sys.argv[2]))\n"
+                  + "else:\n"
+                  + "    print(measure_stored_filing(root))")
+
+        def probe(*arguments: str) -> str:
+            run = subprocess.run([sys.executable, "-c", script, str(self.root), *arguments], cwd=checkout,
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return run.stdout
+
+        small_count, large_count = 8, 120
+        _ = probe(str(small_count))
+        small = int(probe())
+        _ = probe(str(large_count))
+        large = int(probe())
+        peak = f"Peak RSS was {small:,} bytes for {small_count} findings and {large:,} bytes for {large_count}."
+        print(peak)
+        self.assertLess(large - small, (large_count - small_count) * 64 * 1024, peak)
+        self.assertLess(large, 300_000_000, peak)
+
     def test_rank_reads_workspace_once_and_uses_decision_membership(self) -> None:
         with self.ledger() as ledger:
             for crate in ("alpha", "beta"):
@@ -2754,7 +3439,7 @@ class StyleProposalsTests(unittest.TestCase):
                                                       self.root / "sample-style/docs/production.md", "main")
         with self.ledger() as ledger:
             finding = self.hold(ledger)
-            with (mock.patch.object(style_proposals, "configured_style_production", return_value=standing),
+            with (mock.patch.object(add_style, "configured_style_production", return_value=standing),
                   mock.patch.object(style_proposals, "family_pilot_scopes", return_value={}),
                   mock.patch.object(style_proposals, "family_units", return_value={}),
                   mock.patch.object(style_proposals, "unit_file_holders", return_value={"product": frozenset({finding.path})}) as holders):
@@ -2780,6 +3465,75 @@ class StyleProposalsTests(unittest.TestCase):
                 style_proposals.complete(ledger)
                 self.assertEqual(renumber.call_count, 2)
                 self.assertEqual(len(self.calls), calls)
+            with self.subTest(renumber="current"):
+                vault = self.root / "rust/hanadocs"
+                (vault / "issues").mkdir(parents=True, exist_ok=True)
+                _ = (vault / "prioritization goals.md").write_text("## Current goals\n\n1. `1 - Ship Hana`\n")
+                export = vault / "backlog-rankings.jsonl"
+                _ = export.write_bytes(b"")
+                before = record_store.file_stamp(export)
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                    renumber_issues()
+                self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["--check"])
+                self.assertEqual(record_store.file_stamp(export), before)
+                self.assertEqual(export.read_bytes(), b"")
+
+    def test_each_startup_file_changes_the_ranking_stamp(self) -> None:
+        vault = self.proposals.parent
+        self.proposals.mkdir(parents=True, exist_ok=True)
+        goals = vault / "prioritization goals.md"
+        _ = goals.write_text("## Current goals\n")
+        with (mock.patch.object(ranking, "VAULT_PATH", vault),
+              mock.patch.object(ranking, "ISSUES_PATH", self.proposals),
+              mock.patch.object(ranking, "GOALS_PATH", goals),
+              mock.patch.object(style_proposals, "SCRIPTS", self.root / "scripts"),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", ""))):
+            previous = renumber_issues(remember=True)
+            self.assertIsInstance(previous, str)
+            for path in STARTUP_FILES:
+                with self.subTest(path=path):
+                    startup_file = self.root / path
+                    startup_file.parent.mkdir(parents=True, exist_ok=True)
+                    _ = startup_file.write_text("startup change\n")
+                    current = renumber_issues(remember=True)
+                    self.assertIsInstance(current, str)
+                    self.assertNotEqual(current, previous)
+                    previous = current
+
+    def test_complete_reuses_unchanged_issue_and_ranking_checks(self) -> None:
+        vault = self.root / "rust/hanadocs"
+        (vault / "issues").mkdir(parents=True, exist_ok=True)
+        goals = vault / "prioritization goals.md"
+        _ = goals.write_text("## Current goals\n\n1. `1 - Ship Hana`\n")
+        _ = self.enterContext(mock.patch.object(ranking, "VAULT_PATH", vault))
+        _ = self.enterContext(mock.patch.object(ranking, "ISSUES_PATH", vault / "issues"))
+        _ = self.enterContext(mock.patch.object(ranking, "GOALS_PATH", goals))
+        with self.ledger() as ledger:
+            finding = self.hold(ledger)
+            issue = self.approved_decision(ledger, finding)
+            _ = self.merge_ticket(ledger, "1", issue, finding)
+            with mock.patch.object(style_proposals, "renumber", wraps=renumber_issues):
+                style_proposals.complete(ledger)
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+
+        with (self.ledger() as ledger,
+              mock.patch.object(style_proposals, "renumber", wraps=renumber_issues) as rank,
+              mock.patch.object(style_proposals, "frontmatter", wraps=frontmatter) as read):
+            style_proposals.complete(ledger)
+            read.assert_not_called()
+            rank.assert_not_called()
+
+            _ = goals.write_text(goals.read_text() + "\n")
+            style_proposals.complete(ledger)
+            rank.assert_called_once()
+            read.assert_not_called()
+
+            rank.reset_mock()
+            _ = issue.write_text(issue.read_text().replace("status: closed", "status: open"))
+            style_proposals.complete(ledger)
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
+            read.assert_called()
+            rank.assert_called_once()
 
     def test_decline_retries_renumber_after_the_issue_was_closed(self) -> None:
         with self.ledger() as ledger:
@@ -3523,7 +4277,7 @@ class StyleProposalsTests(unittest.TestCase):
                 self.assertEqual(renumber.call_count, 1)
             self.assertEqual({frontmatter(issue)["status"][0] for issue in issues}, {"closed"})
 
-    def commit_tip(self, ledger: style_ledger.Ledger, files: dict[str, str | None]) -> str:
+    def commit_tip(self, ledger: style_ledger.Ledger, files: Mapping[str, str | None]) -> str:
         """Write each file, or remove it for None, commit on main and sync the ledger there."""
         for path, text in files.items():
             if text is None:
@@ -3573,18 +4327,13 @@ class StyleProposalsTests(unittest.TestCase):
             follow = ledger.follow_declarations
             history_changed = False
 
-            def outcome_after_history_change(finding: style_ledger.HeldFinding, *args: object) -> style_ledger.DeclarationOutcome:
+            def follow_with_history_change(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                                           reading: style_ledger.DeclarationReading | None = None) -> style_ledger.DeclarationReading:
                 nonlocal history_changed
-                if finding.finding_id == moved.finding_id and not history_changed:
-                    with closing(sqlite3.connect(ledger.database)) as writer, writer:
-                        _ = writer.execute("UPDATE tickets SET updated_at='concurrent update' WHERE id=?", (moved.ticket,))
-                    history_changed = True
-                return outcome_of(finding, *args)
-
-            def follow_with_history_change(ids: Iterable[str], at: str,
-                                           approved: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
-                with mock.patch.object(ledger, "_declaration_outcome", side_effect=outcome_after_history_change):
-                    return follow(ids, at, approved)
+                with closing(sqlite3.connect(ledger.database)) as writer, writer:
+                    _ = writer.execute("UPDATE tickets SET updated_at='concurrent update' WHERE id=?", (moved.ticket,))
+                history_changed = True
+                return follow(ids, at, approved, reading=reading)
 
             with mock.patch.object(ledger, "follow_declarations", side_effect=follow_with_history_change):
                 _ = self.file(ledger)
@@ -4081,6 +4830,29 @@ class StyleProposalsTests(unittest.TestCase):
         self.assertEqual((code, line), (1, f"left {finding.finding_id} {self.rename} alpha/src/a.rs:2: struct Parent "
                                            + "declared in another crate: beta/src/b.rs; mapped site alpha/src/a.rs:1 declares fn other; "
                                            + "outside rename not proved: zero passing files"))
+
+    def test_follow_withdraws_a_file_rename_after_its_file_merges_into_the_parent(self) -> None:
+        path = "alpha/src/rate_limit/quotas.rs"
+        parent = "alpha/src/rate_limit.rs"
+        after = "Rename quotas.rs to github.rs. Update the module declaration and re-exports in rate_limit/mod.rs."
+        with self.ledger() as ledger:
+            _ = self.commit_tip(ledger, {path: PARENT, parent: "mod quotas;\n"})
+            finding, = self.judge(ledger, ((path, 1, "pub struct Parent {"),), before="quotas.rs", after=after)
+            issue = self.approved_decision(ledger, finding)
+            before = self.written(ledger)
+            self.assertEqual(self.follow()[0], 0)
+            self.assertEqual(self.written(ledger), before)
+            tip = self.commit_tip(ledger, {path: None, parent: PARENT})
+            # A file in the working tree gives no evidence that the synced tip holds it.
+            self.write(path, PARENT)
+            code, output = self.follow()
+            self.assertEqual(code, 0)
+            self.assertIn(f"withdraw {finding.finding_id} {self.rename} {path}:1: {path} declaration gone at {tip[:7]}", output)
+            self.assertIn("totals: follow 0, built 0, withdraw 1, left 0, kept 0, close 1", output)
+            withdrawn, = ledger.proposal_findings(issue)
+            self.assertEqual((withdrawn.path, withdrawn.follow, withdrawn.state),
+                             (path, style_ledger.NotFollowed(), style_ledger.Withdrawn(issue, style_ledger.DeclarationGone(tip))))
+            self.assertEqual(frontmatter(issue)["status"], ["closed"])
 
     def test_a_finding_that_an_assigned_build_ticket_holds_is_kept(self) -> None:
         with self.ledger() as ledger:

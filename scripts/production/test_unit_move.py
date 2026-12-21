@@ -1,7 +1,10 @@
 """Move a private unit worktree with native session evidence and row lifecycle calls."""
 from __future__ import annotations
 
-from scripts.agents import remote
+from scripts.production import list_records
+from scripts.berth import work_name
+from scripts.herdr import foreground_test_support
+from scripts.agents import member_launch, remote
 from scripts.herdr import pane_launch, herdr_types
 
 import io
@@ -16,13 +19,16 @@ import unittest
 from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Literal, cast, final, override
+from typing import Literal, Never, cast, final, override
 from unittest import mock
+from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.message import review_hold, send, sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
 from scripts.production.cli_fixture import invoke_cli
@@ -30,23 +36,409 @@ from scripts.production.rename_unit_test_support import FolderRenameFixture, Fol
 from scripts.production.rename_rerun_test_support import file_versions, saved_fixture
 # RenameDisplays keeps the real Herdr.panes. Import it before setUpModule patches that method.
 from scripts.production.rename_test_support import RenameDisplays
-from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
+from scripts.production.staff_test_support import (
+    use_direct_git_locks, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_unit_saved_name, fixture_worker,
+)
+from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.worktree import worktree_links, worktrees
 
 
 def setUpModule() -> None:
+    use_direct_git_locks()
     # Session fixtures have no panes unless a test supplies pane evidence.
-    _ = unittest.enterModuleContext(mock.patch.object(herdr.Herdr, "panes", return_value=[]))
+    _ = unittest.enterModuleContext(mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[]))
+
+
+class BoundDirectorLifecycleTests(unittest.TestCase):
+    def test_parent_operations_keep_the_switched_directors_open_phases(self) -> None:
+        for family in ("claude", "codex"):
+            with self.subTest(family=family), ExitStack() as scope:
+                self.check_parent_operations(family, scope)
+
+    def check_parent_operations(self, family: Literal["claude", "codex"], scope: ExitStack) -> None:
+        from scripts.agents import shutdown, stop_resume
+        from scripts.direct import phase_reservation
+        from scripts.lib import conf_fixture, models_registry
+        from scripts.production import add_showrunner, add_unit, demote_showrunner, promote_showrunner
+        from scripts.production import production_lifecycle, showrunners, transfer_unit, unit_effort, unit_lookup, worker
+        from scripts.production.production_doc import read_production
+        from scripts.production.test_demote_showrunner import DemoteShowrunnerTests
+
+        prefix = f"i1716-{uuid4().hex}-3"
+        case = DemoteShowrunnerTests()
+        case.parent_name = f"{prefix}-parent"
+        case.child_name = f"{prefix}-director"
+        _ = set_up_fixture(scope.callback, case)
+        host = remote.local_machine()
+        name = case.child_name
+        child = case.child
+        location = staff.PresentWorktree(host, case.child_tree)
+        source = staff.change_director(child.id, staff.UnitRole(name, case.parent.id, location, "direct"))
+        profile = "codex:sol:high" if family == "codex" else "claude:opus:high"
+        other_profile = "claude:sonnet:medium"
+        other = fixture_member("test_showrunner", name=f"{prefix}-other")
+        namesake = fixture_member("test_unit", name=name, parent=other.id)
+        model_path = case.root / "models.conf"
+        text = conf_fixture.TEST_CONFIG_DEFAULTS["models.conf"]
+        write_text_atomic(model_path, text + conf_fixture.APPROVED_MODEL_PROFILES
+                          + f"unit.{case.parent.name}/{name}={profile}\nunit.{other.name}/{name}={other_profile}\n")
+        models_cache = case.root / "models_cache.json"
+        write_text_atomic(models_cache, json.dumps({"models": [{"slug": "gpt-6.2-sol", "visibility": "list",
+                                                               "supported_reasoning_levels": [{"effort": "high"}]}]}))
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(model_path),
+                                          "CODEX_MODELS_CACHE_FILE": str(models_cache)}):
+            owner, artifacts = self.bind_phase_run(source, family)
+            self.assertEqual(phase_reservation.retained_phase_home(owner), case.child_tree)
+
+            def assert_state(role: str, key: str) -> staff.StaffRow:
+                record = staff.snapshot()
+                current = record.by_id(owner.id)
+                assert current is not None
+                self.assertEqual((current.kind, current.current_session, current.ownership, current.run),
+                                 (f"test_{role}", owner.current_session, owner.ownership, owner.run))
+                assert isinstance(current.run, staff.OpenRun)
+                for phase in ("1", "2"):
+                    directory = phase_reservation.phase_directory(current.run.path, phase)
+                    self.assertEqual(phase_reservation.phase_worktree(directory).root, case.child_tree)
+                    self.assertEqual(phase_reservation.phase_session_for_owner(current, current.run.path, phase),
+                                     work_name.legacy_work_name(source.current_session, phase))
+                configuration = models_registry.launch_snapshot()
+                for kind, identity, expected in ((role, current.id, (key, profile)),
+                                                 ("unit", namesake.id, (f"unit.{other.name}/{name}.model", other_profile))):
+                    selected = models_registry.resolve_profile_owner(kind, identity, record)
+                    chosen = models_registry.resolve_owned_profile(selected, configuration)
+                    self.assertEqual((chosen.key, chosen.triple.value()), expected)
+                self.assertEqual(staff.by_id(case.worker.id), case.worker)
+                self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts}, artifacts)
+                return current
+
+            claude = case.claude._replace(session_id=owner.current_session)
+            pane = replace(case.marked, claude=claude, identity=unit_lookup.LiveSession(owner.current_session))
+            if family == "codex":
+                pane = replace(pane, claude=unit_lookup.ClaudeNotRunning(),
+                    process=session_staff.ProvedCodexPaneProcess(4242, "codex"),
+                    generation=session_staff.ProvedProcessGeneration(4242, "fixture-start"))
+            _ = scope.enter_context(mock.patch.object(herdr.Herdr, "prompt_input_state",
+                                                      return_value=herdr.PromptInputReady(idle=True)))
+
+            def stop_promotion(promotion: promote_showrunner.Promotion) -> bool:
+                if family == "claude":
+                    path = promote_showrunner.promotion_record(promotion.parent, promotion.unit)
+                    journal = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                    self.assertEqual(list(journal), ["unit", "child_doc", "target", "showrunner_log", "session_id",
+                        "session", "pane", "socket", "pid", "worktree", "unit_type", "launched_at"])
+                return True
+
+            with (mock.patch.object(unit_lookup, "labeled_session", return_value=pane),
+                  mock.patch.object(production_lifecycle, "require_new_document"),
+                  mock.patch.object(add_showrunner, "checked"),
+                  mock.patch.object(promote_showrunner, "stop", side_effect=stop_promotion),
+                  mock.patch.object(promote_showrunner, "showrunner_account_directory", return_value=case.root / "showrunner-account"),
+                  mock.patch.object(add_showrunner, "main", return_value=0) as promote_launch,
+                  mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(promote_showrunner.main([name, "--doc", str(case.child_doc), "--log", "child.log",
+                                                          "--model", "opus", "--effort", "high"]), 0, errors.getvalue())
+            promotion_args = cast(list[str], promote_launch.call_args.args[0])
+            self.assertIn(owner.current_session, promotion_args)
+            if family == "codex":
+                self.assertEqual(promotion_args[promotion_args.index("--account") + 1], "codex1")
+                self.assertNotIn("--config-dir", promotion_args)
+            promoted = assert_state("showrunner", f"showrunner.{name}.model")
+            self.assertEqual(phase_reservation.retained_phase_home(promoted), case.child_tree)
+            assert isinstance(owner.home, staff.SessionHome)
+            selected = (accounts.CodexWorkersAccount("codex1", owner.home.path) if family == "codex"
+                        else accounts.NamedAccount("claude2", owner.home.path))
+            receipt = herdr.PromptSubmitted(datetime.now(UTC))
+            place = herdr.HerdrPlace("fixture", "w1:p2")
+            submitted = herdr.AgentLaunched(place.pane, receipt)
+            terminal = "director-terminal"
+            generation = herdr.AgentProcessIdentity(4242, 123)
+            native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(owner.current_session), "fixture-start", {})
+            entry = pane_launch.launch(place.pane, owner.current_session, str(case.child_tree),
+                                       {"CODEX_HOME": str(owner.home.path)}, ["codex"], kind="codex")
+            entry.update(pid=generation.pid, proc_start=native.started)
+            director_pane = add_unit.VerifiedCodexLaunch(
+                place, herdr.SessionTranscript(owner.home.path, owner.current_session), entry, ["codex"])
+            pane_row = pane_reader.PaneIdentity(pane_id=place.pane, terminal_id=terminal, workspace_id="w1",
+                                          label=name, session_id=owner.current_session)
+            configuration = models_registry.launch_snapshot()
+            resolved_profile = models_registry.resolve_owned_profile(
+                models_registry.resolve_profile_owner("showrunner", promoted.id, staff.snapshot()), configuration)
+            with (mock.patch.object(herdr, "start_server"),
+                  mock.patch.object(herdr, "shared_session", return_value="fixture"),
+                  mock.patch.object(herdr, "launch_agent", return_value=submitted) as launch,
+                  mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[pane_row]),
+                  mock.patch.object(herdr.Herdr, "pane_agent_process", return_value=generation) as process,
+                  mock.patch.object(pane_reader, "native_process", return_value=native),
+                  mock.patch.object(add_unit, "verify_codex_director", return_value=director_pane),
+                  mock.patch.object(add_unit, "submit_codex_director", return_value=receipt) as submit):
+                _ = add_showrunner.launch(read_production(promoted), "", "", promoted.current_session,
+                                          case.child_tree, selected, retained_owner=promoted,
+                                          before_prompt=lambda transcript: self.assertEqual(transcript, director_pane.transcript),
+                                          configuration=configuration, profile=resolved_profile)
+            if family == "codex":
+                process.assert_called_once_with(place.pane, terminal)
+                self.assertEqual(submit.call_args.kwargs["claimed_recipient"], herdr.ClaimedPromptRecipient(
+                    terminal, herdr.PromptRecipientProcess(generation.pid, native.started), generation))
+            self.assertEqual(launch.call_args.kwargs["kind"], family)
+            environment = cast(dict[str, str], launch.call_args.args[4])
+            self.assertEqual(environment[phase_reservation.SESSION_ENVIRONMENT], source.current_session)
+            case.stop.side_effect = None
+            case.stop.return_value = True
+            case.start.side_effect = None
+            case.start.return_value = 2
+            live = unit_lookup.ProvedLiveUnit(pane)
+            with mock.patch.object(demote_showrunner, "live_session", side_effect=[live, unit_lookup.ProvedAbsentUnit()]):
+                status, _, errors = case.run_command()
+            self.assertEqual(status, 1, errors)
+            self.assertIn("unit restart failed", errors)
+            demotion_args = cast(list[str], case.start.call_args.args[0])
+            self.assertIn(owner.current_session, demotion_args)
+            if family == "codex":
+                self.assertEqual(demotion_args[demotion_args.index("--account") + 1], "codex1")
+                self.assertNotIn("--config-dir", demotion_args)
+            demoted = assert_state("unit", f"unit.{case.parent.name}/{name}.model")
+            self.assertEqual(demoted.parent, staff.ReportsTo(case.parent.id))
+            with mock.patch.object(demote_showrunner, "live_session", return_value=unit_lookup.ProvedAbsentUnit()):
+                status, _, errors = case.run_command()
+            self.assertEqual(status, 1, errors)
+            self.assertIn("unit restart failed", errors)
+            case.stop.assert_called_once()
+            proof = [herdr_types.HerdrFailure("fixture identity pending"), source.current_session, owner.current_session]
+            with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(owner.current_session)) as stop,
+                  mock.patch.object(herdr, "shared_session", return_value="fixture"),
+                  mock.patch.object(herdr, "launch_agent", return_value=herdr.AgentLaunched(
+                      "w1:p2", herdr.PromptSubmissionNotRequired())) as launch,
+                  mock.patch.object(pane_reader.HerdrReader, "pane_row", return_value={"pane_id": "w1:p2"}),
+                  mock.patch.object(herdr.Herdr, "native_session", side_effect=proof),
+                  redirect_stderr(io.StringIO()) as restore_errors):
+                if family == "codex":
+                    self.assertEqual(demote_showrunner.restore(case.journal()), 1)
+                    pending = case.journal().read_bytes()
+                    self.assertIn("fixture identity pending", restore_errors.getvalue())
+                    self.assertEqual(demote_showrunner.restore(case.journal()), 1)
+                    self.assertEqual(case.journal().read_bytes(), pending)
+                    self.assertIn("the pane has another session", restore_errors.getvalue())
+                self.assertEqual(demote_showrunner.restore(case.journal()), 0)
+            stop.assert_called_once()
+            launch.assert_called_once()
+            self.assertFalse(case.journal().exists())
+            self.assertEqual(launch.call_args.args[5], family)
+            self.assertIn(owner.current_session, cast(list[str], launch.call_args.args[6]))
+            environment = cast(dict[str, str], launch.call_args.args[4])
+            self.assertEqual(environment[phase_reservation.SESSION_ENVIRONMENT], source.current_session)
+            self.assertNotIn("CLAUDE_CODE_SESSION_ID", environment)
+            self.assertNotIn("CODEX_THREAD_ID", environment)
+            if family == "codex":
+                self.assertEqual(environment["CODEX_HOME"], str(owner.home.path))
+            restored = assert_state("showrunner", f"showrunner.{name}.model")
+            self.assertEqual(restored.parent, staff.ReportsTo(case.parent.id))
+
+            case.start.return_value = 0
+            with mock.patch.object(demote_showrunner, "live_session", side_effect=[live, unit_lookup.ProvedAbsentUnit()]):
+                status, _, errors = case.run_command()
+            self.assertEqual(status, 0, errors)
+            receiving = fixture_member("test_showrunner", name=f"{prefix}-receiving",
+                                       doc=staff.LiveDoc(host, case.checkout / "receiving.md"))
+            assert isinstance(receiving.doc, staff.LiveDoc)
+            write_text_atomic(receiving.doc.path, case.document())
+            production = read_production(receiving)
+            with (mock.patch.object(transfer_unit, "place_unit"),
+                  mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery()) as send_notice,
+                  redirect_stdout(io.StringIO())):
+                _ = transfer_unit.apply(case.parent.name, name, production.name)
+                _ = transfer_unit.apply(case.parent.name, name, production.name)
+            send_notice.assert_called_once()
+            transferred = assert_state("unit", f"unit.{production.name}/{name}.model")
+            self.assertEqual(transferred.parent, staff.ReportsTo(receiving.id))
+            if isinstance(selected, accounts.NamedAccount):
+                request = add_unit.UnitLaunch(production=production, branch=case.child_branch, worktree=case.child_tree,
+                    plan=add_unit.PlanGiven(case.plan_relative), port=add_unit.OmittedCell(),
+                    session=add_unit.ResumedSession(transferred.current_session, case.child_tree), timeout=1,
+                    identity=add_unit.UnitIdentity(name, name))
+                with (mock.patch.object(herdr, "start_server"),
+                      mock.patch.object(herdr, "shared_session", return_value="fixture"),
+                      mock.patch.object(herdr, "launch_agent", return_value=submitted) as launch):
+                    _ = add_unit.launch_session(request, add_unit.DirectorAgent("opus", add_unit.Effort("high")),
+                                                "Resume fixture work.", selected, retained_owner=transferred)
+                environment = cast(dict[str, str], launch.call_args.args[4])
+                self.assertEqual(environment[phase_reservation.SESSION_ENVIRONMENT], source.current_session)
+            current_owner = staff.resolve_owner(staff.snapshot(), transferred.id)
+            stale = replace(pane, claude=claude._replace(session_id=source.current_session),
+                            identity=unit_lookup.LiveSession(source.current_session))
+            staff_owners = {production.name: {name: current_owner}}
+            with (mock.patch.object(unit_effort, "read_place", return_value="fixture pane"),
+                  mock.patch.object(unit_effort, "type_place") as type_command):
+                unproved = unit_lookup.LabeledProductions({production.name: {name: stale}}, staff_owners=staff_owners)
+                self.assertIn("differs from the staff owner", unit_effort.director_lines(unproved, "medium", False)[0])
+                type_command.assert_not_called()
+                proved = replace(unproved, units={production.name: {name: pane}})
+                if family == "codex":
+                    self.assertEqual(unit_effort.director_lines(proved, "medium", False),
+                                     [f"{name}: skipped — Codex owns the pane"])
+                    type_command.assert_not_called()
+                else:
+                    self.assertEqual(unit_effort.director_lines(proved, "medium", False), [f"{claude.name}: sent"])
+                    type_command.assert_called_once_with(pane.place, "/effort medium", target=owner.current_session)
+            with (mock.patch.object(stop_resume, "stop_unit_workers", return_value=[]),
+                  mock.patch.object(shutdown, "_message"), redirect_stdout(io.StringIO())):
+                self.assertEqual(shutdown.main(["pause", transferred.id, "--why", "Fixture hold"]), 0)
+            self.assertIsInstance(assert_state("unit", f"unit.{production.name}/{name}.model").paused, staff.Paused)
+            renamed = f"{prefix}-renamed"
+            with (mock.patch.object(shutdown, "rename_send_notice"),
+                  mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
+                  redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO())):
+                self.assertEqual(shutdown.main(["rename", transferred.id, renamed]), 0, errors.getvalue())
+            renamed_row = assert_state("unit", f"unit.{production.name}/{renamed}.model")
+            self.assertEqual((renamed_row.name, renamed_row.parent), (renamed, staff.ReportsTo(receiving.id)))
+            self.check_reboot_restart(case.root, renamed_row, family, source.current_session)
+            _ = assert_state("unit", f"unit.{production.name}/{renamed}.model")
+
+    def check_reboot_restart(self, root: Path, owner: staff.StaffRow, family: Literal["claude", "codex"],
+                             berth_key: str) -> None:
+        from scripts.agents import reboot
+        from scripts.direct import phase_reservation
+
+        state = root / "shutdown"
+        checkpoint = state / "reboot.json"
+        terminal = io.StringIO()
+        output = io.StringIO()
+        log = reboot.RunLog(output, UTC)
+        assert isinstance(owner.home, staff.SessionHome)
+        assert isinstance(owner.worktree, staff.PresentWorktree)
+        assert isinstance(owner.parent, staff.ReportsTo)
+        checkout = owner.worktree.path
+        arguments = ["resume" if family == "codex" else "--resume", owner.current_session]
+        configured = member_launch.ConfiguredLaunch(note_file.NumberedAccountLabel(family, 1),
+            member_launch.ModelId("gpt-test" if family == "codex" else "opus"),
+            member_launch.Effort("high"), owner.home.path)
+
+        def prepare(identity: str, folder: str, environment: dict[str, str],
+                    unset: frozenset[str]) -> herdr.PreparedAgentEnvironment:
+            self.assertEqual(identity, owner.current_session)
+            self.assertEqual(Path(folder), checkout)
+            self.assertEqual(staff.by_id(owner.id), owner)
+            return herdr.PreparedAgentEnvironment(Path(folder), environment, unset)
+
+        observations = restart.RestartObservations(herdr.CodexConversations({}, ()), {}, frozenset(), {})
+        with (mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(state)}),
+              mock.patch.object(herdr, "shared_session", return_value="fixture"),
+              mock.patch.object(herdr, "restore_server", return_value=herdr.ServerAdopted()),
+              mock.patch.object(herdr.Herdr, "sort_tabs", return_value=herdr.WorkspacesKeptForSplitTabs([])),
+              mock.patch.object(restart, "_observations", return_value=observations),
+              mock.patch.object(restart, "session_launch", return_value=(family, {}, arguments)),
+              mock.patch.object(member_launch, "configured_launch", return_value=configured),
+              mock.patch.object(accounts, "check_claude_launch_credit"),
+              mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              mock.patch.object(herdr, "prepare_session_environment", side_effect=prepare),
+              mock.patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.NewTab("fixture", owner.name)),
+              mock.patch.object(herdr.Herdr, "remember_row_tab") as remember,
+              mock.patch.object(herdr.Herdr, "prompt") as prompt,
+              mock.patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p2", herdr.PromptSubmissionNotRequired())) as launch,
+              mock.patch.object(os, "kill", side_effect=AssertionError("No live process may receive a signal"))):
+            shutdown_record.save([owner.id])
+            reboot.Checkpoint(reboot.Step.START).save(checkpoint)
+            self.assertEqual(reboot.run_steps(checkpoint, state / "reboot.log", terminal, log, 0.01), (False, []),
+                             output.getvalue())
+            self.assertEqual(shutdown_record.read(), [])
+        launch.assert_called_once()
+        remember.assert_called_once_with(str(owner.id), "w1:p2")
+        prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
+        self.assertEqual(prepared.env[phase_reservation.SESSION_ENVIRONMENT], berth_key)
+        self.assertEqual(launch.call_args.args[3], family)
+        launched = cast(list[str], launch.call_args.args[4])
+        self.assertEqual(launched[launched.index(arguments[0]) + 1], owner.current_session)
+        if family == "codex":
+            prompt.assert_called_once()
+            self.assertEqual(prompt.call_args.kwargs["target"], owner.current_session)
+        else:
+            self.assertIsInstance(cast(object, launch.call_args.args[5]), herdr.OpeningPrompt)
+            prompt.assert_not_called()
+
+    def bind_phase_run(self, source: staff.StaffRow, family: Literal["claude", "codex"]
+                       ) -> tuple[staff.StaffRow, dict[Path, tuple[bytes, int]]]:
+        from scripts.direct import phase_reservation
+        from scripts.lib import berth_board, unit_runs
+
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        checkout = source.worktree.path
+        run = checkout.parent / "retained-run"
+        run.mkdir()
+        row = staff.set_run(source.id, staff.OpenRun(run))
+        stamp = datetime.now(UTC)
+        source_family = "claude" if family == "codex" else "codex"
+        row = staff.publish_owner(row, row.current_session, source_family, source.worktree.machine, started_at=stamp)
+        head = phase_reservation.commit_id(checkout, "HEAD")
+        progress = run / unit_runs.STATE_FILE
+        phases = ("1", "2")
+        write_text_atomic(progress, json.dumps({"owner_staff_id": row.id, "open_phases": [
+            {"id": phase, "instance_id": f"fixture-{phase}", "status": "active"} for phase in phases]}))
+        saved_files = [progress]
+        identities: dict[str, dict[str, str]] = {}
+        for phase in phases:
+            directory = phase_reservation.phase_directory(run, phase)
+            _ = phase_reservation.enroll(directory, phase, "board_ready")
+            state = directory / phase_reservation.STATE_FILE
+            baseline = directory / phase_reservation.BASELINE_FILE
+            identity = {"reservation_id": f"reservation-{phase}", "coordination_run_id": f"coordination-{phase}"}
+            key = work_name.legacy_work_name(row.current_session, phase)
+            identities[key] = identity
+            name_file = directory / work_name.WORK_NAME_FILE
+            write_text_atomic(name_file, key)
+            write_text_atomic(state, json.dumps({"kind": "active", "active_phase_reservation": {
+                **identity, "phase": phase, "phase_start_head": head}}))
+            write_text_atomic(baseline, head + "\n")
+            saved_files.extend((state, baseline, name_file))
+        common = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        session_map = Path(common.stdout.strip()) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.SESSION_MAP_FILE
+        session_map.parent.mkdir()
+        write_text_atomic(session_map, json.dumps({"identities": identities}))
+        detached = run / "detached_runs" / "fixture.log"
+        detached.parent.mkdir()
+        write_text_atomic(detached, "The fixture work stays with its run.\n")
+        saved_files.extend((session_map, detached))
+        holders = berth_board.Board(tuple(berth_board.Reservation(
+            f"reservation-{phase}", "fixture", checkout, "fixture", (), "active", "blocking") for phase in phases))
+        with (mock.patch.object(berth_board, "read_board", return_value=holders),
+              mock.patch.object(phase_reservation, "_lifecycle", return_value={"status": "active"})):
+            handoff = phase_reservation.capture_phase_handoff(row)
+            assert handoff is not None
+            fenced = staff.fence_switch_owner(row)
+            destination = staff.native_id(fixture_runtime_id(row.name + "-successor"))
+            phase_reservation.bind_phase_handoff(fenced, destination, uuid4().hex, handoff)
+            owner = staff.publish_switch_owner(
+                fenced, destination, staff.NativeOwnerStart(family, source.worktree.machine, stamp),
+                home=staff.SessionHome(Path.home() / ".codex1" if family == "codex" else checkout.parent / "claude-home"))
+        assert isinstance(owner.home, staff.SessionHome)
+        from scripts.production.staff_test_support import fixture_session
+
+        if family == "codex":
+            write_codex_account(owner.home.path, note_file.notes_dir(), "codex1")
+            fixture_session(destination, staff.CodexBackend(owner.home.path))
+        else:
+            transcript = owner.home.path / "projects" / "fixture" / f"{destination}.jsonl"
+            transcript.parent.mkdir(parents=True)
+            write_text_atomic(transcript, json.dumps({"type": "user", "message": {"content": "Resume the fixture work."}}) + "\n")
+        return owner, {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in saved_files}
 
 
 class AddUnitResumeFolderTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
     def test_resuming_a_stopped_unit_tab_retires_the_old_record_before_a_folder_move(self) -> None:
         from scripts.production import add_unit
         from scripts.production import unit_lookup
@@ -90,14 +482,14 @@ class AddUnitResumeFolderTests(AddUnitTestCase):
                   client.empty_shell(shell_pid, old),
                   mock.patch.object(client, "run", side_effect=close),
                   mock.patch.object(herdr, "Herdr", return_value=client)):
-                resumed = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", owner.current_session,
+                resumed = self.cli("alpha", "docs/plans/given.md", "--resume", owner.current_session,
                                    "--cwd", str(old), "--model", "opus")
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / str(shell_pid))
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / "102")
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             destination = self.root / "moved-alpha"
             arguments = ["move-folder", "--unit", owner.id, "--to", str(destination)]
-            with (mock.patch.object(herdr.Herdr, "panes", return_value=[]),
+            with (mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
                   mock.patch.object(herdr, "herdr_processes", return_value=[]),
                   mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
                 moved = invoke_cli(unit_move, lambda: unit_move.main(arguments), arguments, self.env, self.checkout)
@@ -109,6 +501,83 @@ class AddUnitResumeFolderTests(AddUnitTestCase):
 
 
 class UnitFolderMoveTests(FolderRenameFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        create_staff_launch_claude_account("claude2", "claude2@example.invalid")
+        write_codex_account(self.home / ".codex1", note_file.notes_dir(), "codex1")
+
+    def test_lost_reply_keeps_output_after_restart_with_stale_local_staff(self) -> None:
+        from scripts.lib import finished_output
+
+        root = build_folders.build_root().resolve()
+        destination = root / "project" / self.owner.name / "new-home"
+        destination.mkdir(parents=True)
+        moved = staff.PresentWorktree(remote.local_machine(), destination)
+        old = self.owner.worktree
+        local_replica = staff.local_snapshot()
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+
+        def stop_after_commit(*args: object, **kwargs: object) -> None:
+            store(*args, **kwargs)
+            raise staff.StaffUnreadable("staff owner reply was lost")
+
+        with mock.patch.object(staff, "_store", side_effect=stop_after_commit):
+            with self.assertRaisesRegex(staff.StaffUnreadable, "reply was lost"):
+                _ = staff.set_worktree(self.owner.id, moved, expected=old)
+        name = build_folders.PublicationName(root, destination)
+        with (mock.patch.object(staff, "local_snapshot", return_value=local_replica),
+              build_folders.hold_publication_names((name,))):
+            self.assertIn("remains unresolved", finished_output.staff_home_output_use(destination, root))
+        check = """
+from pathlib import Path
+import sys
+from scripts.lib import finished_output
+path, root = map(Path, sys.argv[1:])
+print(finished_output.staff_home_output_use(path, root))
+"""
+        restarted = subprocess.run([sys.executable, "-c", check, str(destination), str(root)],
+                                   cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=15)
+        self.assertEqual(restarted.returncode, 0, restarted.stderr)
+        self.assertIn("remains unresolved", restarted.stdout)
+        self.assertEqual(staff.set_worktree(self.owner.id, moved, expected=old).worktree, moved)
+        self.assertEqual(build_folders.publication_removal_use((name,)), "")
+        self.assertEqual(finished_output.staff_home_output_use(destination, root), finished_output.STAFF_HOME_OUTPUT)
+
+    def test_moves_recheck_the_source_after_the_row_lock(self) -> None:
+        root = build_folders.build_root()
+        original = staff.snapshot()
+        replaced = replace(self.owner, worktree=staff.PresentWorktree(
+            remote.local_machine(), root / "project" / self.owner.name / "other"))
+        stale = replace(self.owner, worktree=staff.PresentWorktree(
+            remote.local_machine(), root / "project" / self.owner.name / "old"))
+        snapshots = tuple(replace(original, rows=tuple(row if row.id != self.owner.id else member
+                                  for row in original.rows)) for member in (stale, replaced))
+        for move in (unit_move.move_idle_folder, unit_move.move_folder):
+            with self.subTest(move=move.__name__):
+                with (mock.patch.object(staff, "snapshot", side_effect=(snapshots[0], *snapshots)),
+                      self.assertRaisesRegex(unit_move.RenameRefused, "changed during move lock acquisition")):
+                    _ = move(self.owner.id, self.destination, branch=unit_move.KeepBranch.CURRENT)
+                self.assertEqual(staff.by_id(self.owner.id), self.owner)
+                self.assertTrue(self.source.is_dir())
+                self.assertFalse(self.destination.exists())
+
+    def test_managed_set_worktree_requires_proof_on_both_hosts(self) -> None:
+        root = build_folders.build_root().resolve()
+        destination = root / "project" / self.owner.name / "new-home"
+        destination.mkdir(parents=True)
+        peer = "mac" if remote.local_machine() != "mac" else "natedev"
+        with self.assertRaisesRegex(staff.StaffRefused, "each checkout host"):
+            _ = staff.set_worktree(self.owner.id, staff.PresentWorktree(peer, destination), expected=self.owner.worktree)
+        self.assertEqual(staff.by_id(self.owner.id), self.owner)
+
+    def configured_backend(self, family: Literal["claude", "codex"]) -> member_launch.ConfiguredLaunch:
+        # Supply a launch policy to test a Codex folder move.
+        if family == "codex":
+            return member_launch.ConfiguredLaunch(note_file.NumberedAccountLabel("codex", 1),
+                                                  member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+        return member_launch.configured_launch(self.owner.id)
+
     def move_folder(self, destination: Path | None = None) -> subprocess.CompletedProcess[str]:
         arguments = ["move-folder", "--unit", str(self.owner.id), "--to", str(destination or self.destination)]
         return invoke_cli(unit_move, lambda: unit_move.main(arguments), arguments, dict(os.environ), self.checkout)
@@ -176,10 +645,12 @@ class UnitFolderMoveTests(FolderRenameFixture):
         from scripts.direct import phase_reservation
 
         destination = self.managed_destination()
-        main = self.home / "rust" / build_folders.repo_word(self.source)
+        word = build_folders.repo_word(self.source)
+        main = self.home / "rust" / word
         _ = self.checkout.rename(main)
         self.checkout: Path = main
         _ = self.git("worktree", "repair", str(self.source))
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), word, main)
         owner = self.owner
         backend = FolderSessionFixture(owner, live=False)
         with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}), backend.installed():
@@ -216,9 +687,9 @@ class UnitFolderMoveTests(FolderRenameFixture):
                 mock.patch.object(unit_move, "processes_inside", return_value=[shell, wrapper, director, child, above_pane, *extra]),
                 mock.patch.object(pane_record, "process_parent", side_effect=parent),
                 mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (director,))),
-                mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                    herdr.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
-                mock.patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+                mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                    pane_reader.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
                 mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
             ):
                 self.assertEqual(unit_move.move_processes_inside(self.owner, self.source), [above_pane, *extra])
@@ -236,12 +707,39 @@ class UnitFolderMoveTests(FolderRenameFixture):
                 mock.patch.object(unit_move, "processes_inside", return_value=[shell, wrapper, director, child, *extra]),
                 mock.patch.object(pane_record, "process_parent", side_effect=parent),
                 mock.patch.object(herdr, "read_conversation", side_effect=conversation),
-                mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                    herdr.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
-                mock.patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+                mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                    pane_reader.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
                 mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
             ):
                 self.assertEqual(unit_move.move_processes_inside(self.owner, self.source, preserved_workers=[worker]), list(extra))
+
+    def test_move_processes_inside_skips_only_the_idle_shell_of_a_retained_worker_pane(self) -> None:
+        # List 777: the bare zsh of a stopped worker's pane blocked a postmaster rename.
+        shell = 998060
+        cases: tuple[tuple[str, bool, bool, list[int]], ...] = (("idle retained", True, False, []), ("busy retained", True, True, [shell]),
+                 ("idle other pane", False, False, [shell]))
+        for label, retained, children, expected in cases:
+            with (
+                self.subTest(label),
+                mock.patch.object(unit_move, "processes_inside", return_value=[shell]),
+                mock.patch.object(pane_record, "process_parent", return_value=1),
+                mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2:p1")),
+                mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
+                mock.patch.object(unit_move, "_has_children", return_value=children),
+                mock.patch.object(unit_move, "_retained_worker_panes",
+                                  return_value=frozenset({"w2:p1"} if retained else {"w2:p9"})),
+            ):
+                self.assertEqual(unit_move.move_processes_inside(self.owner, self.source), expected)
+
+    def test_running_work_names_the_pane_of_a_blocking_process(self) -> None:
+        runs = unit_move.FolderMoveRuns((), (), (), ())
+        record = staff.StaffSnapshot((self.owner,))
+        places = {998070: herdr.HerdrPlace("agents", "w2:p1"), 998071: pane_reader.NotInHerdr()}
+        with mock.patch.object(pane_reader, "herdr_place_of", side_effect=places.__getitem__):
+            self.assertEqual(unit_move.running_work(self.owner, record, self.source, runs, (998070, 998071)),
+                             ("process 998070 in pane w2:p1", "process 998071"))
 
     def test_managed_move_reuses_the_git_entry_after_a_partial_move(self) -> None:
         root = self.root / "worktrees"
@@ -347,6 +845,22 @@ class UnitFolderMoveTests(FolderRenameFixture):
               mock.patch.object(sys, "platform", "linux")):
             self.assertEqual(unit_move.processes_inside(self.source), [23, 31, 41])
 
+    def test_folder_move_carries_the_pending_branch_rename(self) -> None:
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                if interrupted:
+                    _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
+                    _ = self.git("worktree", "move", "--force", "--force", str(self.source), str(self.destination))
+                backend = FolderSessionFixture(self.owner, live=False)
+                with backend.installed():
+                    result = self.move_folder()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_moved(backend)
+                self.assertEqual(unit_move.pending_rename(self.owner.id),
+                                 pending._replace(source=self.destination, destination=self.destination))
+
     def test_running_unit_stops_moves_and_resumes_current_session(self) -> None:
         from scripts.agents import detached_run_process
         from scripts.lib import unit_runs
@@ -371,8 +885,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
                         _ = scope.enter_context(mock.patch.object(pane_record, "process_parent", side_effect=parent))
                         _ = scope.enter_context(mock.patch.object(herdr, "read_conversation",
                             return_value=herdr.LiveConversation("claude", (998041,))))
-                        _ = scope.enter_context(mock.patch.object(herdr, "native_process",
-                            return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(self.owner.current_session),
+                        _ = scope.enter_context(mock.patch.object(pane_reader, "native_process",
+                            return_value=pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(self.owner.current_session),
                                 "fixture-start", {})))
                     if pending == "wrapped native director":
                         parents = {os.getpid(): 1, 998041: 998042, 998042: 998040, 998040: 1, 998043: 998041}
@@ -384,10 +898,10 @@ class UnitFolderMoveTests(FolderRenameFixture):
                             return_value=[998040, 998041, 998042, 998043]))
                         _ = scope.enter_context(mock.patch.object(pane_record, "process_parent", side_effect=director_parent))
                         _ = scope.enter_context(mock.patch.object(herdr, "read_conversation", side_effect=conversation))
-                        _ = scope.enter_context(mock.patch.object(herdr, "native_process",
-                            return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(self.owner.current_session),
+                        _ = scope.enter_context(mock.patch.object(pane_reader, "native_process",
+                            return_value=pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(self.owner.current_session),
                                 "fixture-start", {})))
-                        _ = scope.enter_context(mock.patch.object(herdr, "herdr_place_of",
+                        _ = scope.enter_context(mock.patch.object(pane_reader, "herdr_place_of",
                             return_value=herdr.HerdrPlace("agents", "w1:p1")))
                         _ = scope.enter_context(mock.patch.object(pane_record, "pane_shell_pid", return_value=998040))
                     workers = [fixture_worker("late-implementation", self.owner.id)] if pending == "late pane worker" else []
@@ -461,14 +975,14 @@ class UnitFolderMoveTests(FolderRenameFixture):
                             self.assert_finished_rerun(backend)
 
     def test_resume_in_a_new_pane_closes_the_old_terminal_and_keeps_a_reused_pane(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         restore = self.enterContext(saved_fixture(self.root))
         for resumed_pane, close_fails in (("w1:p3", False), ("w1:p1", False), ("", False), ("w1:p3", True)):
             restore()
             with self.subTest(resumed_pane=resumed_pane, close_fails=close_fails):
                 backend = FolderSessionFixture(self.owner, live=True)
-                panes: list[herdr.PaneIdentity] = [
+                panes: list[pane_reader.PaneIdentity] = [
                     {"pane_id": "w1:p1", "terminal_id": "old-terminal", "workspace_id": "w1",
                      "session_id": self.owner.current_session},
                     {"pane_id": "w1:p2", "terminal_id": "sibling-terminal", "workspace_id": "w1",
@@ -481,7 +995,7 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     return resumed_pane
 
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=start),
-                      mock.patch.object(herdr.Herdr, "panes", side_effect=lambda: panes.copy()),
+                      mock.patch.object(pane_reader.HerdrReader, "panes", side_effect=lambda: panes.copy()),
                       mock.patch.object(herdr.Herdr, "close_retained_pane",
                                         side_effect=OSError("fixture close failed") if close_fails else None) as close):
                     result = self.move_folder()
@@ -640,10 +1154,9 @@ class UnitFolderMoveTests(FolderRenameFixture):
             self.assert_finished_rerun(backend)
 
     def test_real_restart_resumes_each_family_in_the_destination_and_keeps_the_terminal(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions
         from scripts.accounts import accounts
-        from scripts.agents import stop_resume
 
         kinds: tuple[Literal["claude", "codex"], ...] = ("claude", "codex")
         for kind in kinds:
@@ -652,12 +1165,19 @@ class UnitFolderMoveTests(FolderRenameFixture):
                 backend = FolderSessionFixture(self.owner, live=True)
                 real_start = restart.start_row
                 self.publish_session_process(kind, live=True)
-                panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1",
+                panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1",
                     "terminal_id": "kept-terminal", "label": self.owner.name, "session_id": self.owner.current_session}]
                 resumed: list[tuple[str, list[str]]] = []
                 def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
                     self.assertEqual(identity, self.owner.current_session)
-                    return sessions.LiveSessionProcess(998041) if backend.live else sessions.SessionNotLive()
+                    return sessions.LiveSessionProcess(998041) if backend.live and kind == "claude" else sessions.SessionNotLive()
+                def conversation(identity: str, _family: str = "", *,
+                                 codex: herdr.CodexConversations | None = None,
+                                 kind: Literal["claude", "codex"] = kind,
+                                 ) -> herdr.LiveConversation | herdr.StoppedConversation:
+                    del codex
+                    self.assertEqual(identity, self.owner.current_session)
+                    return herdr.LiveConversation(kind, (998041,)) if backend.live else herdr.StoppedConversation()
                 def stop(row: staff.StaffRow, client: object, *, kind: Literal["claude", "codex"] = kind) -> bool:
                     stopped = backend.stop(row, client)
                     self.publish_session_process(kind, live=False)
@@ -671,8 +1191,11 @@ class UnitFolderMoveTests(FolderRenameFixture):
                            opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
                            reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
                            client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                           configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                           member_launch.LAUNCH_WITHOUT_STAFF,
                            kind: Literal["claude", "codex"] = kind) -> herdr.AgentLaunched:
                     _ = (session, opening, timeout, agent, codex, client)
+                    self.assertIsInstance(configured, member_launch.ConfiguredLaunch)
                     self.assertEqual(reported_unknown, "")
                     self.assertFalse(backend.live)
                     self.assertEqual(target, herdr.ExistingPane("w1:p1", "kept-terminal"))
@@ -691,24 +1214,27 @@ class UnitFolderMoveTests(FolderRenameFixture):
                     argv = [kind, "--resume" if kind == "claude" else "resume", self.owner.current_session] if backend.live else ["zsh"]
                     return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": pid,
                         "foreground_processes": [{"pid": pid, "name": kind if backend.live else "zsh", "argv": argv}]}}
+                configured = self.configured_backend(kind)
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=real_start),
+                      mock.patch.object(member_launch, "configured_launch", return_value=configured),
+                      mock.patch.object(herdr, "read_conversation", side_effect=conversation),
                       mock.patch.object(restart, "stop_row", side_effect=stop),
                       mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
                       mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
-                      mock.patch.object(stop_resume, "heal_account_trust"),
+                      mock.patch.object(herdr, "trust_claude_launch"),
                       mock.patch.object(sessions, "session_liveness", side_effect=liveness),
                       mock.patch.object(herdr, "prepare_session_environment", side_effect=prepare),
                       mock.patch.object(herdr, "launch_prepared_agent", side_effect=launch),
                       mock.patch.object(herdr, "running_codex_threads", return_value=set()),
                       mock.patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.ExistingPane("w1:p1", "kept-terminal")),
-                      mock.patch.object(herdr.Herdr, "result", side_effect=process_info),
-                      mock.patch.object(herdr.Herdr, "panes", return_value=panes),
+                      mock.patch.object(pane_reader.HerdrReader, "result", side_effect=process_info),
+                      mock.patch.object(pane_reader.HerdrReader, "panes", return_value=panes),
                       mock.patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneAtShell()),
                       mock.patch.object(herdr.Herdr, "remember_row_tab")):
                     result = self.move_folder()
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assert_moved(backend)
-                    self.assertEqual(len(resumed), 1)
+                    self.assertEqual(len(resumed), 1, result.stdout + result.stderr)
                     arguments = resumed[0][1]
                     flag = "--resume" if kind == "claude" else "resume"
                     self.assertEqual(arguments[arguments.index(flag) + 1], self.owner.current_session)
@@ -725,7 +1251,7 @@ class UnitFolderMoveTests(FolderRenameFixture):
         from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
-        panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1", "label": "stale",
+        panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1", "label": "stale",
                                           "session_id": self.owner.current_session}]
         with (mock.patch.object(client, "panes", return_value=panes),
               mock.patch.object(client, "native_session", return_value="another-native-session"),
@@ -839,35 +1365,36 @@ class UnitFolderMoveTests(FolderRenameFixture):
                         former_names=(self.owner.name,) if operation == "rename" else (),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
-                                     f"cargo-liner-{expected_name}")
+                                     expected_name if operation == "rename" else f"cargo-liner-{expected_name}")
 
     def test_unsafe_resume_sends_no_keystroke_or_second_session(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions as native_sessions
         from scripts.accounts import accounts
-        from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
-        panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
+        proc = Path(os.environ["HERDR_PROC"])
+        panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
                                           "terminal_id": "kept-terminal", "workspace_id": "w1", "label": self.owner.name}]
         with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
               mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
-              mock.patch.object(stop_resume, "heal_account_trust"),
+              mock.patch.object(herdr, "trust_claude_launch"),
               mock.patch.object(client, "saved_row_tab", return_value=herdr.NewTab("w1", self.owner.name)),
               mock.patch.object(client, "panes", return_value=panes),
               mock.patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("editor",))),
-              mock.patch.object(herdr, "PROGRAM_TIMEOUT_SECONDS", 0),
+              mock.patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", 0),
               mock.patch.object(herdr, "check_target", wraps=herdr.check_target) as target,
               mock.patch.object(client, "result", return_value={"process_info": {"shell_pid": 998040, "foreground_process_group_id": 998099,
                   "foreground_processes": [{"pid": 998099, "name": "claude", "argv": ["claude"]}]}}),
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.EnvironmentThread(self.owner.current_session), "fixture-start", {})),
               mock.patch.object(herdr, "start_agent") as agent_start,
               mock.patch.object(client, "run") as typed,
               mock.patch.object(herdr, "Herdr", return_value=client),
               mock.patch.object(herdr, "open_tab") as second):
             for live in (native_sessions.SessionNotLive(), native_sessions.LiveSessionProcess(998099)):
                 self.publish_session_process("claude", live=isinstance(live, native_sessions.LiveSessionProcess), pid=998099)
+                foreground_test_support.write_argv(proc, 998099, ["claude"], parent=998040, only_missing=True)
                 with self.subTest(live=live), mock.patch.object(native_sessions, "session_liveness", return_value=live):
                     with (mock.patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", self.owner.current_session])),
                           mock.patch.object(herdr, "launch_prepared_agent", wraps=herdr.launch_prepared_agent) as launch,
@@ -1004,8 +1531,8 @@ class UnitFolderMoveTests(FolderRenameFixture):
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         target = herdr.NewTab("w1", self.owner.name)
         prepared = herdr.PreparedAgentEnvironment(self.source, {})
-        with (mock.patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount(
-                  "codex1", self.home / ".codex1")),
+        configured = self.configured_backend("codex")
+        with (mock.patch.object(member_launch, "configured_launch", return_value=configured),
               mock.patch.object(herdr, "read_conversation", return_value=unknown),
               mock.patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", self.owner.current_session])),
               mock.patch.object(client, "saved_row_tab", return_value=target),
@@ -1023,12 +1550,12 @@ class UnitFolderMoveTests(FolderRenameFixture):
 
     def test_unknown_folder_resume_retains_a_pane_without_a_terminal(self) -> None:
         client = herdr.Herdr("agents")
-        panes: list[herdr.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
+        panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "session_id": self.owner.current_session,
                                           "workspace_id": "w1", "label": self.owner.name}]
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         before = file_versions(self.records)
-        with (mock.patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount(
-                  "codex1", self.home / ".codex1")),
+        configured = self.configured_backend("codex")
+        with (mock.patch.object(member_launch, "configured_launch", return_value=configured),
               mock.patch.object(herdr, "read_conversation", return_value=unknown),
               mock.patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", self.owner.current_session])),
               mock.patch.object(client, "saved_row_tab", return_value=herdr.ExistingPane("w1:p1", "")),
@@ -1037,12 +1564,12 @@ class UnitFolderMoveTests(FolderRenameFixture):
               mock.patch.object(client, "result", return_value={"process_info": {"shell_pid": 998040,
                   "foreground_process_group_id": 998041, "foreground_processes": [{"pid": 998041,
                       "name": "codex", "argv": ["codex", "resume", self.owner.current_session]}]}}),
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(self.owner.current_session), "fixture-start", {})),
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(self.owner.current_session), "fixture-start", {})),
               mock.patch.object(client, "run") as typed,
               mock.patch.object(client, "remember_row_tab"),
               mock.patch.object(herdr, "Herdr", return_value=client),
-              mock.patch.object(herdr, "PROGRAM_TIMEOUT_SECONDS", 0),
+              mock.patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", 0),
               mock.patch.object(herdr, "start_agent") as start,
               mock.patch.object(herdr, "open_tab") as second,
               redirect_stderr(io.StringIO()) as output):
@@ -1179,7 +1706,7 @@ class UnitFolderMoveTests(FolderRenameFixture):
               mock.patch.object(restart, "stop_row", side_effect=stop),
               mock.patch.object(restart, "start_row", side_effect=start),
               mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              mock.patch.object(herdr.Herdr, "panes", wraps=world.panes),
+              mock.patch.object(pane_reader.HerdrReader, "panes", wraps=world.panes),
               mock.patch.object(os, "kill", side_effect=world.signal)):
             result = self.move_folder()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
@@ -1535,6 +2062,26 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual(self.events, [])
         self.assertEqual(file_versions(self.root), before)
 
+    def test_showrunner_move_holds_the_checkout_above_its_document(self) -> None:
+        settings = Path(self.env["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(settings, f"roots.workspace={self.old_checkout.parent}\n")
+        sibling = self.old_checkout / "sibling"
+        sibling.mkdir()
+        sibling_names = build_folders.publication_names((sibling,))
+
+        def check_hold(_identity: str) -> Never:
+            self.assertTrue(sibling_names)
+            with self.assertRaises(build_folders.PublicationNameHeld):
+                with build_folders.hold_publication_names(sibling_names, borrow=False):
+                    self.fail("the source checkout must hold its sibling directory")
+            raise unit_move.RenameRefused("fixture ends before the row lock")
+
+        with (mock.patch.object(staff, "row_operation", side_effect=check_hold),
+              self.assertRaisesRegex(unit_move.RenameRefused, "fixture ends before the row lock")):
+            _ = unit_move.move_folder(self.showrunner.id, self.new_checkout)
+        self.assertTrue(self.doc.exists())
+        self.assertFalse(self.new_checkout.exists())
+
     def test_showrunner_move_leaves_no_old_path(self) -> None:
         with self.native_session():
             result = self.move_showrunner()
@@ -1600,7 +2147,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         self.assertEqual(staff.by_id(row.id), replace(row, name="startup", former_names=(*row.former_names, row.name)))
         self.assertTrue(source.is_dir())
         self.assertFalse(destination.exists())
-        self.assertEqual(self.git("branch", "--show-current", cwd=source), "tool-based-ui-startup")
+        self.assertEqual(self.git("branch", "--show-current", cwd=source), "startup")
         self.assertEqual(result.stderr.splitlines(), [])
         self.assertEqual((backend.starts, backend.stops), ([], []))
         self.assertTrue(backend.live)
@@ -1651,7 +2198,8 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 destination = self.source.with_name(f"cargo-liner-{name}")
                 self.assertTrue(destination.is_dir())
                 self.assertFalse(self.destination.exists())
-                self.assertEqual(self.git("branch", "--show-current", cwd=destination), f"cargo-liner-{name}")
+                self.assertEqual(self.git("branch", "--show-current", cwd=destination),
+                                 name if name != self.owner.name else f"cargo-liner-{name}")
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
                     former_names=(self.owner.name,) if name != self.owner.name else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), destination)))
@@ -1726,7 +2274,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
             # Nate: "i don't want links at the old path".
             self.assertFalse(os.path.lexists(self.source))
-            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
+            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "destination")
             self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual((backend.starts, backend.stops), ([], []))
@@ -1762,11 +2310,10 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 backend = FolderSessionFixture(self.owner, live=True)
                 with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
                       mock.patch.object(unit_move, "worktree_busy", side_effect=[True, False, False])):
-                    arguments = ["rename", str(self.owner.id), self.new_name]
+                    arguments = ["rename", str(self.owner.id), self.new_name, "--to-branch", "feature"]
                     result = invoke_cli(shutdown, lambda: shutdown.main(arguments), arguments,
                                         dict(os.environ), self.checkout)
-                    self.assertEqual((result.returncode, result.stderr),
-                                     (0, f"anomaly: branch feature does not end with -{self.old_name}\n"))
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name, former_names=(self.owner.name,)))
                     self.assertEqual(unit_move.pending_rename(self.owner.id), unit_move.PendingRename(
                         self.source, self.destination, "feature", "feature", self.new_name))
@@ -1778,7 +2325,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     fields = unit_move.json_object(unit_move.read_json(shutdown.rename_notice_path(self.owner.id)))
                     self.assertEqual(set(fields), {"key", "pending"})
                     self.assertTrue(self.source.is_dir())
-                    other = ["rename", str(self.owner.id), "omega"]
+                    other = ["rename", str(self.owner.id), "omega", "--to-branch", "feature"]
                     _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
                     before = file_versions(self.root)
                     refused = invoke_cli(shutdown, lambda: shutdown.main(other), other, dict(os.environ), self.checkout)
@@ -1791,8 +2338,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(result.stdout.splitlines()[-1], "done")
                     result = invoke_cli(shutdown, lambda: shutdown.main(other), other, dict(os.environ), self.checkout)
-                    self.assertEqual((result.returncode, result.stderr),
-                                     (0, f"anomaly: branch feature does not end with -{self.new_name}\n"))
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="omega", former_names=(self.owner.name, self.new_name),
                         worktree=staff.PresentWorktree(remote.local_machine(), destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=destination), "feature")
@@ -1890,6 +2436,28 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                            dict(os.environ), self.checkout)
                         self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
                         self.assertEqual(file_versions(self.root), before)
+
+    def test_rename_recovers_the_branch_at_the_current_staff_path(self) -> None:
+        from scripts.agents import shutdown
+
+        for target in ("requested", "replacement", "completed"):
+            with self.subTest(target=target), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                _ = self.git("worktree", "move", str(self.source), str(self.destination))
+                row = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), self.destination),
+                                         expected=self.owner.worktree)
+                if target == "completed":
+                    _ = self.git("branch", "-m", pending.branch, cwd=self.destination)
+                branch = pending.branch if target == "completed" else target
+                plan = shutdown.rename_plan(str(row.id), row.name, to_branch=branch)
+                self.assertEqual(unit_move.pending_rename(row.id), pending)
+                backend = FolderSessionFixture(row, live=False)
+                with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
+                    _ = shutdown.rename_apply_unit(plan)
+                self.assertIsNone(unit_move.pending_rename(row.id))
+                self.assertEqual(unit_move.checked_out_branch(self.destination), branch)
+                self.assertFalse(self.source.exists())
 
     def test_pending_rename_refuses_an_unrecorded_path_or_branch(self) -> None:
         from scripts.agents import shutdown
@@ -1991,7 +2559,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
     def test_failed_push_recovers_after_the_checkout_is_removed(self) -> None:
         from scripts.agents import shutdown
 
-        target_branch = "cargo-liner-destination"
+        target_branch = "destination"
         for removed_location in (False, True):
             with self.subTest(removed=removed_location), saved_fixture(self.root) as restore, ExitStack() as scope:
                 _ = scope.callback(restore)
@@ -2181,7 +2749,6 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         script = run / "detached_runs.py"
         _ = script.write_text("import sys\nsys.stdin.buffer.read()\n")
         backend = FolderSessionFixture(self.owner, live=True)
-        branch = self.git("branch", "--show-current", cwd=self.source)
         tip = self.git("rev-parse", "HEAD", cwd=self.source)
         queue_root = self.root / "admission"
         queue_root.mkdir()
@@ -2222,8 +2789,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                  (self.new_name, staff.PresentWorktree(remote.local_machine(), self.destination),
                                   staff.OpenRun(run)))
                 self.assertFalse(os.path.lexists(self.source))
-                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
-                                 branch.removesuffix(self.old_name) + self.new_name)
+                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), self.new_name)
                 self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.destination), tip)
                 self.assertEqual((backend.starts, backend.stops), ([], []))
                 self.assertEqual({path: path.read_bytes() for path in saved}, saved)
@@ -2282,9 +2848,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             self.assertFalse(backend.live)
             self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
-            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
-            self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "cargo-liner-destination").splitlines(),
-                             [f"{old_tip}\trefs/heads/cargo-liner-destination", f"{old_tip}\trefs/heads/{old_branch}"])
+            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "destination")
+            self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "destination").splitlines(),
+                             [f"{old_tip}\trefs/heads/{old_branch}", f"{old_tip}\trefs/heads/destination"])
             before = file_versions(self.root)
             rerun = self.command()
             self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
@@ -2331,9 +2897,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(renamed.returncode, 0, renamed.stdout + renamed.stderr)
                 for item in (affected, legacy):
                     with self.subTest(item=item.id):
-                        changed = the_list.load(keeper.id, item.id)
+                        changed = list_records.load(keeper.id, item.id)
                         self.assertEqual((changed.owner, changed.unit), (self.owner.id, self.new_name))
-                self.assertEqual(the_list.load(keeper.id, unrelated.id), unrelated)
+                self.assertEqual(list_records.load(keeper.id, unrelated.id), unrelated)
                 messages = send.read_queue(send.queue_for(self.new_name))
                 self.assertEqual([entry["text"] for entry in messages], ["Monitor the run."])
                 self.assertIn(messages[0]["to"], (self.new_name, send.staff_queue_key(self.owner.id)))
@@ -2481,7 +3047,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 if step in ("move", "publish"):
                     _ = self.git("worktree", "move", "--force", "--force", str(self.source), str(self.destination))
                 if step == "publish":
-                    _ = self.git("branch", "-m", "cargo-liner-destination", cwd=self.destination)
+                    _ = self.git("branch", "-m", explicit_branch or "destination", cwd=self.destination)
                     _ = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), self.destination),
                                            expected=self.owner.worktree)
                 backend = FolderSessionFixture(self.owner, live=False)
@@ -2490,7 +3056,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     # Nate: "i don't want links at the old path".
                     self.assertFalse(os.path.lexists(self.source))
-                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), explicit_branch or "cargo-liner-destination")
+                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), explicit_branch or "destination")
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(staff.by_id(worker.id), worker)
@@ -2535,16 +3101,16 @@ class FolderMoveReviewTests(FolderRenameFixture):
                         return parents.get(pid, 0)
                     def conversation(identity: str) -> herdr.LiveConversation:
                         return herdr.LiveConversation("claude", (998051 if workers and identity == workers[0].current_session else 998041,))
-                    def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+                    def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
                         if pid == 998051 and state.endswith("identity unknown"):
                             raise ValueError("fixture worker identity is unknown")
                         identity = workers[0].current_session if workers and pid == 998051 else self.owner.current_session
-                        return herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", {})
+                        return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start", {})
                     _ = scope.enter_context(mock.patch.object(unit_move, "processes_inside",
                         return_value=[caller, 998040, 998041, 998042, 998043, 998044, *([998051] if workers else [])]))
                     _ = scope.enter_context(mock.patch.object(pane_record, "process_parent", side_effect=parent))
                     _ = scope.enter_context(mock.patch.object(herdr, "read_conversation", side_effect=conversation))
-                    _ = scope.enter_context(mock.patch.object(herdr, "native_process", side_effect=native))
+                    _ = scope.enter_context(mock.patch.object(pane_reader, "native_process", side_effect=native))
                 with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
                       mock.patch.object(restart, "start_row", side_effect=OSError("fixture launch failure")) as start):
                     result = self.command()
@@ -2567,7 +3133,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     # Nate: "i don't want links at the old path".
                     self.assertFalse(os.path.lexists(self.source))
                     self.assertTrue(self.destination.is_dir())
-                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
+                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "destination")
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
 
@@ -2686,7 +3252,8 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
                     former_names=(self.owner.name,) if operation == "rename" else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
-                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), f"cargo-liner-{name}")
+                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
+                                 name if operation == "rename" else "cargo-liner-source")
                 self.assertEqual((displays.pane, displays.tab), (name, name))
                 self.assertEqual((self.destination / "kept.txt").read_text(), "Keep this work.\n")
                 self.assertEqual((backend.starts, backend.stops), ([], []))

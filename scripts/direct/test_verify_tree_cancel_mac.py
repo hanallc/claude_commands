@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+from scripts.direct.verify_mac_offload_test_support import MAC_GIVE_BACK_STUB
 from scripts.direct.verify_tree_cancel_test_support import VerifyTreeCancelFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -28,7 +29,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         low_memory = Path(self.environment["BUILDLOG_MEMINFO"])
         _ = low_memory.write_text("MemAvailable: 1024 kB\n")
         free_now = self.root / "free-now.py"
-        self.write_tool(free_now, "raise SystemExit(0)\n")
+        self.write_tool(free_now, MAC_GIVE_BACK_STUB + "raise SystemExit(0)\n")
         process = self.start_verify("test", **environment, BUILDLOG_MEMINFO=str(low_memory),
                                     BUILDLOG_MEM_POLL_S="1", VERIFY_MAC_TEST_SCRIPT=str(free_now),
                                     TEST_ROUTING_READY_EVENT=str(free_now))

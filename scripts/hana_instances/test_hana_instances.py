@@ -230,7 +230,7 @@ class HanaInstancesTests(unittest.TestCase):
         self.assertIn("mac:202 port 31004 owner unlabelled purpose unlabelled", output)
 
     def test_assignment_like_arguments_do_not_become_mac_environment(self) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader
 
         arguments = "/Users/test/work/target/debug/hana FOO=bar HANA_TEST_PURPOSE=forged"
         command = f"201 {MAC_STARTED} 00:45 {arguments}\n"
@@ -242,7 +242,7 @@ class HanaInstancesTests(unittest.TestCase):
             suffix = " BRP_EXTRAS_PORT=31000" if "eww" in argv else ""
             return subprocess.CompletedProcess(argv, 0, arguments + suffix + "\n", "")
 
-        with mock.patch.object(herdr, "run_program", side_effect=ps):
+        with mock.patch.object(pane_reader, "run_program", side_effect=ps):
             rows = hana_instances.mac_processes(command, hana_instances.darwin_environment)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].environment, {"BRP_EXTRAS_PORT": "31000"})

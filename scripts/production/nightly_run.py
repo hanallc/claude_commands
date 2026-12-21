@@ -6,15 +6,30 @@ This module imports neither copies.py nor gate.py, so each one can use it.
 import os
 import subprocess
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 
-from scripts.lib import conf
+from scripts.build_queue.scheduled_runs import NIGHTLY
+from scripts.lib import conf, process_stop
 from scripts.lib.build_steps import TYPE_CHECK_BRANCH, read_step_names
 from scripts.production import nightly_schedule, showrunners
 from scripts.production.gate_modules import GateRefused
 
 
-def git(repo: Path, *arguments: str) -> str:
+TYPE_CHECK_REFUSAL = (
+    f"a full type check runs only in the nightly check ({NIGHTLY}). Run basedpyright on your changed files."
+)
+
+
+def started_by_nightly(pid: int) -> bool:
+    """Read the service name from the process cgroup."""
+    try:
+        return pid > 0 and process_stop.cgroup_path(pid).name == NIGHTLY
+    except OSError:
+        return False
+
+
+def git(repo: Path, *arguments: str, strip_output: bool = True) -> str:
     """Run git with no prompt, so a cold credential fails at once."""
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
                    "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND", "ssh") + " -oBatchMode=yes"}
@@ -22,37 +37,53 @@ def git(repo: Path, *arguments: str) -> str:
                             capture_output=True, text=True, timeout=300, check=False)
     if result.returncode:
         raise GateRefused(f"nightly git {' '.join(arguments)}: {result.stderr.strip()}")
-    return result.stdout.strip()
+    return result.stdout.strip() if strip_output else result.stdout
 
 
-def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]]) -> None:
-    """Send one nightly push unless gate.conf turns result pushes off. Print the outcome or the failure.
-
-    Only a run of the nightly branch pushes; a run of another branch is a test run, and only its owner hears.
-    """
+def send_push(branch: str, text_id: str, values: Callable[[], dict[str, str]], *, result_id: str = "") -> bool:
+    """Send a push for the nightly branch when the push switch is on."""
     if branch != TYPE_CHECK_BRANCH:
         print(f"Nightly result push: not sent, because {branch} is not {TYPE_CHECK_BRANCH}", flush=True)
-        return
-    try:
-        from scripts.lib.process_failure import failure_detail
-        from scripts.message import send_budget
-        from scripts.notify import push_texts, review
-        if conf.read("gate").text("nightly_result_push") == "off":
-            return
-        rendered = push_texts.render(text_id, **values())
-        sent = subprocess.run(push_texts.user_send_argv(rendered, key="nightly-result"),
-                              capture_output=True, text=True, check=False,
-                              timeout=send_budget.user_seconds(review.user_send_seconds()))
-        if sent.returncode:
-            raise ValueError(failure_detail(sent))
-        print("Nightly result push: " + next(iter(sent.stdout.splitlines()), ""), flush=True)
-    except Exception as error:
-        print("Nightly result push could not be sent: " + " ".join(str(error).split()), flush=True)
+        return False
+    if conf.read("gate").text("nightly_result_push") == "off":
+        return False
+
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import send_budget, session_send
+    from scripts.notify import push_texts, review
+
+    key = f"nightly-result:{result_id}" if result_id else "nightly-result"
+    command = push_texts.user_send_argv(push_texts.render(text_id, **values()), key=key)
+    if result_id:
+        # Keep the key valid if the sender accepts the push and the gate cannot save the receipt.
+        command.extend(["--repeat-minutes", str(timedelta.max.days * 1440)])
+    sent = subprocess.run(command, capture_output=True, text=True, check=False, env=session_send.notice_environment(),
+                          timeout=send_budget.user_seconds(review.user_send_seconds()))
+    if sent.returncode:
+        raise GateRefused(failure_detail(sent))
+    print("Nightly result push: " + next(iter(sent.stdout.splitlines()), ""), flush=True)
+    return True
 
 
 def not_run_reason(error: BaseException) -> str:
     """Put the error on one line with no final period, or name its class when it has no text."""
     return " ".join(str(error).split()).rstrip(".") or type(error).__name__
+
+
+def unassigned_values(types: str, tests: str, minutes: int) -> dict[str, str]:
+    """Fit a legacy test summary in the phone push."""
+    values = {"types": types, "tests": tests, "minutes": str(minutes)}
+    if not tests.startswith("failed in "):
+        return values
+
+    from scripts.notify import push_texts
+    from scripts.notify.phone_footer import phone_message_limit
+
+    empty = push_texts.render("nightly.unassigned", **(values | {"tests": ""}))
+    room = phone_message_limit(empty.sender, empty.id) - len(empty.phone_message)
+    if len(tests) > room:
+        values["tests"] = "failed"
+    return values
 
 
 def not_run_values(reason: str) -> dict[str, str]:
@@ -85,7 +116,10 @@ def log_place(cgroup: Path = CGROUP_FILE) -> str:
 
 def tell_not_run(branch: str, production: str, reason: str) -> None:
     """Send the not-run push, and tell the production owner the failed job, the error and the log place."""
-    send_push(branch, "nightly.not_run", lambda: not_run_values(reason))
+    try:
+        _ = send_push(branch, "nightly.not_run", lambda: not_run_values(reason))
+    except Exception as error:
+        print("Nightly result push could not be sent: " + " ".join(str(error).split()), flush=True)
     try:
         owner = showrunners.owner_for(production)
         job = read_step_names().shown("test-nightly")

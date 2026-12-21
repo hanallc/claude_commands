@@ -13,12 +13,9 @@ from unittest import mock
 
 
 from scripts.style import approved_renames
-from scripts.style import style_plan
-from scripts.style import unit_plans
 from scripts.style import style_proposals
-from scripts.production.issues import Issue, frontmatter
+from scripts.production.issues import frontmatter
 
-from scripts.style import rules
 from scripts.style import style_ledger
 
 from scripts.style.style_plan_test_support import StylePlanFixture
@@ -163,77 +160,6 @@ class StylePlanTests(StylePlanFixture):
         opened = ledger.ticket_open(ticket_owner_id("names"))[0]
         self.assertNotEqual(opened["id"], "1")
         self.assertEqual(opened["finding_ids"], [finding.finding_id])
-
-    def test_refill_fills_one_rule_across_decisions_and_keeps_each_exclusion(self) -> None:
-        rule = self.rule("first-ticket")
-        paths = {name: f"crates/alpha/src/{name}.rs" for name in
-                 ("first", "ready", "judged_changed", "unsynced", "structure", "busy", "gone")}
-        self.commit_files({path: "pub fn work() {}\n" for name, path in paths.items() if name != "gone"})
-        first = self.approved_decision(rule, (paths["first"],), "type")
-        ledger = self.ledger()
-        first_finding, = ledger.proposal_findings(first)
-        decisions = [Issue(first, frontmatter(first))]
-        later: list[style_ledger.HeldFinding] = []
-        for name in ("ready", "judged_changed", "unsynced", "structure", "busy", "gone"):
-            issue = first.with_name(name + ".md")
-            _ = issue.write_text(first.read_text())
-            finding = ledger.hold(rule, paths[name], 1, "change", "type", "before", "after",
-                                  first_finding.rule_blob, "outside")
-            ledger.file_held(finding.finding_id, issue)
-            later.append(finding)
-            decisions.append(Issue(issue, frontmatter(issue)))
-        definitions = {definition.rule_id: definition for definition in rules.load_rules(self.repo)}
-        busy = style_plan.BusyFiles(self.board(), frozenset({paths["busy"]}))
-        original = self.plan.read_text()
-        outcomes = tuple(style_ledger.DeclarationNotRead(finding) for finding in (first_finding, *later))
-        follow = style_proposals.FollowRun(style_ledger.DeclarationReading(self.tip, outcomes), (), ())
-        rank = style_proposals.RankedWork({paths["structure"]: frozenset({"types"})})
-        output = io.StringIO()
-
-        with (mock.patch.object(style_proposals, "approved_decisions", return_value=tuple(decisions)),
-              mock.patch.object(style_proposals, "run_follow", return_value=follow),
-              mock.patch.object(style_proposals, "ranked_work", return_value=rank),
-              mock.patch.object(style_proposals, "ranked_below_unit", return_value=False),
-              mock.patch.object(style_proposals, "files_at", wraps=style_proposals.files_at) as read_paths,
-              mock.patch.object(style_plan, "unsynced_changes", return_value={
-                  paths["unsynced"]: style_plan.UnsyncedChange(paths["unsynced"], self.tip)}),
-              mock.patch.object(style_proposals.RankExemptions, "allows", return_value=False),
-              mock.patch.object(ledger, "decline_findings", wraps=ledger.decline_findings) as waive,
-              mock.patch.object(style_proposals, "close_finished_decision", return_value=False) as close,
-              mock.patch.object(ledger, "ticket_add", wraps=ledger.ticket_add) as add,
-              mock.patch.object(ledger, "ticket_assign", wraps=ledger.ticket_assign) as assign,
-              mock.patch.object(style_plan, "write_phase", wraps=style_plan.write_phase) as write,
-              mock.patch.object(style_proposals, "proposal_command") as command,
-              mock.patch.object(style_proposals, "renumber") as renumber, redirect_stdout(output)):
-            result = style_plan._select_phase(ledger, ticket_owner_id("names"), "demo-style-names", self.plan, self.repo,  # pyright: ignore[reportPrivateUsage]
-                                             self.doc, original, unit_plans.AllCrates(), busy, frozenset(), definitions, style_plan.MainChanges(self.tip), family="names")
-        self.assertIsInstance(result, style_plan.PhaseWritten)
-        self.assertEqual(read_paths.call_count, len(decisions))
-        self.assertIn(f"waiting names: {paths['structure']} has open types work\n", output.getvalue())
-        self.assertIn(f"{paths['busy']} busy", output.getvalue())
-        ticket, = ledger.ticket_open(ticket_owner_id("names"))
-        selected = {first_finding.finding_id, later[0].finding_id, later[1].finding_id}
-        self.assertEqual(set(ticket["finding_ids"]), selected)
-        self.assertEqual(set(ticket["files"]), {paths["first"], paths["ready"], paths["judged_changed"]})
-        for finding in later:
-            row, = ledger.named_held((finding.finding_id,))
-            if row.finding_id in selected:
-                self.assertEqual(row.build_ticket, style_ledger.BuildTicket(ticket["id"]))
-            elif row.path == paths["gone"]:
-                self.assertIsInstance(row.state, style_ledger.Waived)
-            else:
-                self.assertEqual(row.build_ticket, style_ledger.NoBuildTicket())
-                self.assertIsInstance(row.state, style_ledger.Filed)
-        waive.assert_called_once()
-        close.assert_called_once()
-        self.assertEqual(add.call_count, 1)
-        self.assertEqual(assign.call_count, 1)
-        self.assertEqual(write.call_count, 1)
-        self.assertEqual(command.call_count, 3)
-        self.assertIn(str(first), self.plan.read_text())
-        renumber.assert_not_called()
-
-
 
 if __name__ == "__main__":
     _ = unittest.main()

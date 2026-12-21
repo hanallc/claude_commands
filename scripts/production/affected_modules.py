@@ -4,6 +4,7 @@ No source is imported or evaluated. Callers own certification and execution.
 """
 from __future__ import annotations
 
+import ast
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
@@ -31,9 +32,10 @@ import subprocess
 import sys
 import tempfile
 from time import monotonic
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
-from scripts.lib import cancellation, conf
+from scripts.lib import cancellation, conf, conf_reads
+from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -47,7 +49,10 @@ from scripts.production.source_facts import (
     ScanScope, SourceBindings, SourceFacts, SourceFileRoot, SourceGraph, UnrootedPath,
     ValidPython, extract_facts, extract_slice, path_tokens,
 )
-from scripts.style.git_process import GitBlob, parse_status_z, parse_tree_listing, read_batch_blob
+from scripts.style.git_process import GitBlob, TreeEntry, parse_status_z, read_batch_blob
+
+if TYPE_CHECKING:
+    from scripts.test_times.module_run import ModuleToolProfile, NoLiveConfig, UnknownModuleInput
 
 
 @dataclass(frozen=True)
@@ -175,7 +180,7 @@ class RecordsFresh:
 
 @dataclass(frozen=True)
 class RecordsTooOld:
-    """The newest full run is past the age limit; a tree with an unresolved folder scan runs the full suite."""
+    """The newest full run is past the age limit; the gate runs the full suite."""
 
     newest: datetime
     limit_hours: int
@@ -189,12 +194,12 @@ class RecordsTooOld:
 
 @dataclass(frozen=True)
 class NoFullRunRecord:
-    """No full run has read records; a tree with an unresolved folder scan runs the full suite."""
+    """No full run has read records; the gate runs the full suite."""
 
     limit_hours: int
 
     def reason(self) -> str:
-        return "no full run has read records"
+        return "no full run has read records for an ancestor of HEAD"
 
 
 @dataclass(frozen=True)
@@ -526,9 +531,25 @@ def module_dependencies(module: str, tracked: set[str]) -> set[str]:
     return candidates & tracked
 
 
+def revision_entries(repo: Path, revision: str, *, directories: bool = False,
+                     env: Mapping[str, str] | None = None) -> dict[str, TreeEntry]:
+    options = ("-rzt", "--full-tree") if directories else ("-rz",)
+    result = subprocess.run(["git", "-C", str(repo), "ls-tree", *options, revision],
+                            capture_output=True, check=False, env=env)
+    if result.returncode:
+        raise GraphError(os.fsdecode(result.stderr).strip() or "git ls-tree failed")
+    entries: dict[str, TreeEntry] = {}
+    for row in result.stdout.split(b"\0"):
+        if row:
+            metadata, path = row.split(b"\t", 1)
+            mode, kind, object_id = metadata.decode("ascii").split()
+            entries[os.fsdecode(path)] = TreeEntry(mode, kind, object_id)
+    return entries
+
+
 def revision_files(repo: Path, revision: str, *, env: Mapping[str, str] | None = None) -> dict[str, str]:
-    listing = git_output(repo, "ls-tree", "-rz", revision, env=env)
-    return {path: entry.object for path, entry in parse_tree_listing(listing).items() if entry.kind == "blob"}
+    return {path: entry.object for path, entry in revision_entries(repo, revision, env=env).items()
+            if entry.kind == "blob"}
 
 
 def blob_texts(repo: Path, blobs: set[str], *, env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -970,6 +991,89 @@ def pooled_fact_reader(paths: list[str], read_source: Callable[[str], str], proc
     return read_facts
 
 
+CHECKOUT_HELPER = "scripts/lib/checkout_test_support.py"
+GATE_SOURCE = "scripts/production/gate.py"
+
+
+def local_gate_import(text: str) -> bool:
+    """Require one local gate import and no reference to the function elsewhere in the helper."""
+    if text.count("run_gate_test_fixture") != 1:
+        return False
+    tree = ast.parse(text)
+    imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+               and any(alias.name.split(".")[-1] == "gate" for alias in node.names)]
+    return (len(imports) == 1 and isinstance(imports[0], ast.ImportFrom)
+            and imports[0].module == "scripts.production"
+            and any(isinstance(node, ast.FunctionDef) and node.name == "run_gate_test_fixture"
+                    and imports[0] in node.body and not node.decorator_list for node in tree.body))
+
+
+def imports_other_helpers(facts: SourceFacts) -> bool:
+    """Keep module imports, wildcard imports and aliases of the gate function."""
+    if any("run_gate_test_fixture" in token for token in facts.tokens):
+        return False
+    direct = False
+    for level, module, names in facts.imports:
+        if not level and module == "scripts.lib.checkout_test_support" and names:
+            if "*" in names or "run_gate_test_fixture" in names:
+                return False
+            direct = True
+        elif "checkout_test_support" in module.split(".") or "checkout_test_support" in names:
+            return False
+    return direct
+
+
+def fixture_text(text: str, source: str) -> str:
+    """Exclude sample imports and sender doubles. Keep other occurrences in the same file."""
+    data = bytearray(text, "utf-8")
+    offsets = [0]
+    for line in data.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+
+    def omit(node: ast.expr) -> None:
+        if node.end_lineno is not None and node.end_col_offset is not None:
+            start = offsets[node.lineno - 1] + node.col_offset
+            end = offsets[node.end_lineno - 1] + node.end_col_offset
+            data[start:end] = b" " * (end - start)
+
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Call) and node.args:
+            function = ast.unparse(node.func)
+            first = node.args[0]
+            if function == "self.write" and source.endswith("/test_affected_modules.py") and len(node.args) == 2:
+                content = node.args[1]
+                values = (content.body, content.orelse) if isinstance(content, ast.IfExp) else (content,)
+                for value in values:
+                    if (isinstance(value, ast.Constant) and isinstance(value.value, str)
+                            and value.value.startswith(("from scripts.", "import scripts."))):
+                        omit(value)
+            elif function == "subprocess.CompletedProcess" and ast.unparse(first) == "['send.py']":
+                omit(first)
+            elif function == "subprocess.TimeoutExpired" and ast.unparse(first) == "'send.py'":
+                omit(first)
+            elif function in ("patch", "mock.patch") and ast.unparse(first).endswith(".session_send_argv'"):
+                for keyword in node.keywords:
+                    if keyword.arg == "return_value" and ast.unparse(keyword.value) == "['send.py']":
+                        omit(keyword.value)
+            elif function == "self.executable" and ast.unparse(first) == "self.bin / 'send.py'":
+                omit(first)
+            elif function == "mock.patch.object" and len(node.args) == 3 and ast.unparse(node.args[1]) == "'SEND_SCRIPT'":
+                if ast.unparse(node.args[2]) == "self.bin / 'send.py'":
+                    omit(node.args[2])
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if (ast.unparse(node.targets[0]) == "self.env['MERGE_CHECKPOINT_SEND']"
+                    and ast.unparse(node.value) == "str(self.bin / 'send.py')"):
+                omit(node.value)
+        elif (isinstance(node, ast.For) and isinstance(node.iter, ast.Tuple)
+              and any("self.write(self.bin / name, PY_TOOL_STUB" in ast.unparse(stmt) for stmt in node.body)):
+            for item in node.iter.elts:
+                if isinstance(item, ast.Constant) and item.value == "send.py":
+                    omit(item)
+    if source.endswith("/gate_test_support.py"):
+        data = data.replace(b'if name == "send.py":', b'if name == "":')
+    return data.decode()
+
+
 def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: set[str],
                     cached: dict[str, SourceFacts], *, worktree: bool, run: SelectionRun | None = None,
                     processes: int = 1, input_mode: LiveSelection | SelectionReplay = LIVE_SELECTION,
@@ -1030,6 +1134,9 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
             raise SyntaxError(f"{facts.syntax.message} ({path})")
         if worktree:
             tokens[path] = facts.tokens
+            if ("send.py" in facts.tokens and isinstance(facts.syntax, ValidPython)
+                    and (is_test_module(path) or path.endswith("_test_support.py"))):
+                tokens[path] = path_tokens(fixture_text(read_source(path), path))
             config_reads[path] = facts.config_reads
         scan_facts[path] = facts
         dependencies: set[str] = set()
@@ -1047,11 +1154,20 @@ def graph_for_files(repo: Path, paths: set[str], blobs: dict[str, str], dirty: s
 
         dependencies.discard(path)
         graph[path] = dependencies
+    if (worktree and GATE_SOURCE in graph.get(CHECKOUT_HELPER, set())
+            and isinstance(scan_facts[CHECKOUT_HELPER].syntax, ValidPython)
+            and local_gate_import(read_source(CHECKOUT_HELPER))):
+        # Put the local dependency on each possible caller, including intermediate fixtures.
+        graph[CHECKOUT_HELPER].remove(GATE_SOURCE)
+        for source, dependencies in graph.items():
+            if CHECKOUT_HELPER in dependencies and not imports_other_helpers(scan_facts[source]):
+                dependencies.add(GATE_SOURCE)
     scan_repo = input_mode.original_repo if isinstance(input_mode, SelectionReplay) else repo
     scans = repository_scan_graph(scan_repo, scan_facts, bare_modules) if worktree or unresolved_scan_paths(scan_facts) else {}
     return SourceGraph(graph, tokens, config_reads, scans)
 
 
+# Replay indexes can predate the commit and read fields. Keep their historical query.
 MODULE_HISTORY_SQL = (
     "WITH eligible AS NOT MATERIALIZED (SELECT id, started_at FROM gate_runs "
     + "WHERE selection = 'full' AND aborted = 0 AND host IS NOT ?), latest AS (SELECT "
@@ -1073,26 +1189,12 @@ MODULE_HISTORY_SQL = (
 )
 
 
-NEWEST_FULL_RUN_SQL = (
-    "SELECT MAX(epoch_microseconds(started_at)) FROM gate_runs AS eligible "
-    + "WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND EXISTS (SELECT 1 FROM gate_modules AS recorded "
-    + "WHERE recorded.run_id = eligible.id AND recorded.content_reads_set IS NOT NULL)"
-)
-
-
-def record_age(connection: sqlite3.Connection, limit_hours: int, now: datetime
-               ) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
-    """Judge the newest full gate with file reads against affected.record_max_age_hours."""
-    from scripts.buildlog.index import epoch_microseconds
-
-    connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
-    row = cast(tuple[int | None], connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
-    if row[0] is None:
-        return NoFullRunRecord(limit_hours)
-    newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[0])
-    if now - newest > timedelta(hours=limit_hours):
-        return RecordsTooOld(newest, limit_hours)
-    return RecordsFresh(newest, limit_hours)
+NEWEST_FULL_RUN_SQL = """
+    SELECT id, epoch_microseconds(started_at) AS started FROM gate_runs AS eligible
+    WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND is_ancestor(sha)
+      AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = eligible.id AND content_reads_set IS NOT NULL)
+    ORDER BY started DESC, id DESC LIMIT 1
+"""
 
 
 @dataclass(frozen=True)
@@ -1103,13 +1205,23 @@ class LatestReads:
     records: RecordsFresh | RecordsTooOld | NoFullRunRecord
 
 
-def latest_module_reads(limit_hours: int, now: datetime) -> LatestReads:
-    """Read each field from its newest eligible full gate, with one index read."""
+def latest_module_reads(repo: Path, limit_hours: int, now: datetime) -> LatestReads:
+    """Use one ancestor gate for all read fields, the age check and the start of later observations."""
     from scripts.buildlog import index
 
-    _ = index.update()
-    with closing(index.read_only()) as connection:
-        return LatestReads(full_run_reads(connection), record_age(connection, limit_hours, now))
+    ancestors = set(git_output(repo, "rev-list", "HEAD").splitlines())
+    with index.gate_history_reader() as connection:
+        connection.create_function("is_ancestor", 1, ancestors.__contains__, deterministic=True)
+        connection.create_function("epoch_microseconds", 1, index.epoch_microseconds, deterministic=True)
+        _ = connection.execute("BEGIN")
+        row = cast(tuple[str, int | None] | None,
+                   connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
+        if row is None or row[1] is None:
+            return LatestReads({}, NoFullRunRecord(limit_hours))
+        newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[1])
+        if now - newest > timedelta(hours=limit_hours):
+            return LatestReads({}, RecordsTooOld(newest, limit_hours))
+        return LatestReads(full_run_reads(connection, baseline=row[0]), RecordsFresh(newest, limit_hours))
 
 
 @dataclass(frozen=True)
@@ -1125,12 +1237,55 @@ class CompletedBefore:
 NO_COMPLETION_CUTOFF: Final = NoCompletionCutoff()
 
 
-def full_run_reads(connection: sqlite3.Connection, *,
+def affected_read_rows(connection: sqlite3.Connection, cutoff: NoCompletionCutoff | CompletedBefore,
+                       baseline: str | None
+                       ) -> list[tuple[str, str, str, str, str]]:
+    """Use complete, successful module runs after the last full gate with file reads."""
+    # Older replay indexes cannot distinguish successful runs from incomplete ones.
+    if connection.execute("SELECT 1 FROM pragma_table_info('gate_runs') WHERE name = 'dirty'").fetchone() is None:
+        return []
+    before = ""
+    parameters: tuple[str, ...] = (MAC_LINUX_TARGET,)
+    if baseline is not None:
+        before = "AND (r.id = ? OR (r.selection = 'affected' AND is_ancestor(r.sha)))"
+        parameters += (baseline,)
+    elif isinstance(cutoff, CompletedBefore):
+        before = "AND epoch_microseconds(r.ended_at) < epoch_microseconds(?)"
+        parameters += (cutoff.instant.isoformat(),)
+    query = f"""
+        WITH eligible AS NOT MATERIALIZED (
+            SELECT r.id, r.started_at, r.ended_at, r.selection, r.status, r.dirty FROM gate_runs r
+            WHERE r.aborted = 0 AND r.host IS NOT ? {before}
+        ), baseline AS (
+            SELECT ended_at FROM eligible AS f WHERE selection = 'full'
+            AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = f.id AND content_reads_set IS NOT NULL)
+            ORDER BY started_at DESC, id DESC LIMIT 1
+        )
+        SELECT m.suite, m.module, m.config_reads, folders.value, contents.value
+        FROM baseline CROSS JOIN eligible AS a CROSS JOIN gate_modules AS m
+        JOIN gate_read_sets AS folders ON folders.id = m.folder_scans_set
+        JOIN gate_read_sets AS contents ON contents.id = m.content_reads_set
+        WHERE a.selection = 'affected' AND a.status = 0 AND a.dirty = 0
+          AND a.started_at >= baseline.ended_at AND m.run_id = a.id
+          AND m.status = 0 AND m.config_reads IS NOT NULL
+    """
+    return cast(list[tuple[str, str, str, str, str]], connection.execute(query, parameters).fetchall())
+
+
+def full_run_reads(connection: sqlite3.Connection, *, baseline: str | None = None,
                    completed_before: NoCompletionCutoff | CompletedBefore = NO_COMPLETION_CUTOFF
                    ) -> dict[str, ModuleReadRecord]:
     query = MODULE_HISTORY_SQL
     parameters = (MAC_LINUX_TARGET,)
-    if isinstance(completed_before, CompletedBefore):
+    if baseline is not None:
+        query = """
+            SELECT suite, module, config_reads, folders.value, contents.value FROM gate_modules
+            LEFT JOIN gate_read_sets AS folders ON folders.id = folder_scans_set
+            LEFT JOIN gate_read_sets AS contents ON contents.id = content_reads_set
+            WHERE run_id = ? ORDER BY suite, module, attempt
+        """
+        parameters = (baseline,)
+    elif isinstance(completed_before, CompletedBefore):
         from scripts.buildlog.index import epoch_microseconds
 
         connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
@@ -1140,12 +1295,13 @@ def full_run_reads(connection: sqlite3.Connection, *,
     rows = cast(list[tuple[str, str, str | None, str | None, str | None]],
                 connection.execute(query, parameters).fetchall())
     recorded: dict[str, ModuleReadRecord] = {}
-    for suite, module, config_json, folder_json, content_json in rows:
-        path = f"scripts/{suite}/{module}"
+    empty = ModuleReadRecord(NoConfigReadRecord(), NoFolderScanRecord(), NoContentReadRecord())
+
+    def merge(path: str, config_json: str | None, folder_json: str | None, content_json: str | None) -> None:
         reads = module_read_record(json.loads(config_json) if config_json is not None else None,
                                    json.loads(folder_json) if folder_json is not None else None,
                                    json.loads(content_json) if content_json is not None else None)
-        previous = recorded.get(path, ModuleReadRecord(NoConfigReadRecord(), NoFolderScanRecord(), NoContentReadRecord()))
+        previous = recorded.get(path, empty)
         configs = previous.config_reads
         if isinstance(reads.config_reads, RecordedConfigReads):
             stems = reads.config_reads.stems
@@ -1165,6 +1321,20 @@ def full_run_reads(connection: sqlite3.Connection, *,
                 paths |= contents.paths
             contents = RecordedContentReads(paths)
         recorded[path] = ModuleReadRecord(configs, folders, contents)
+
+    for suite, module, config_json, folder_json, content_json in rows:
+        merge(f"scripts/{suite}/{module}", config_json, folder_json, content_json)
+
+    # Preserve known full-gate fields. Combine later observations only for gaps.
+    full = recorded.copy()
+    for suite, module, config_text, folder_text, content_text in affected_read_rows(connection, completed_before, baseline):
+        path = f"scripts/{suite}/{module}"
+        known = full.get(path, empty)
+        if (isinstance(known.config_reads, NoConfigReadRecord) or isinstance(known.folder_scans, NoFolderScanRecord)
+                or isinstance(known.content_reads, NoContentReadRecord)):
+            merge(path, config_text if isinstance(known.config_reads, NoConfigReadRecord) else None,
+                  folder_text if isinstance(known.folder_scans, NoFolderScanRecord) else None,
+                  content_text if isinstance(known.content_reads, NoContentReadRecord) else None)
     return recorded
 
 
@@ -1188,8 +1358,8 @@ def changed_path_parents(repo: Path, changed: set[str], base_paths: set[str]) ->
     return parents
 
 
-def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository, changed: set[str],
-                 parents: dict[str, set[str]]) -> Iterable[str]:
+def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository, changed: Iterable[str],
+                 parents: Mapping[str, set[str]]) -> Iterable[str]:
     match folder:
         case WholeRepository():
             return changed
@@ -1197,6 +1367,186 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
             return parents.get(directory, ())
         case RecursiveDirectory(prefix):
             return (path for path in changed if path == prefix or path.startswith(prefix + "/"))
+
+
+MODULE_INPUT_VERSION: Final = 4
+MODULE_RUNNER_FILES: Final = (
+    "scripts/aws_target/gate_box.py",
+    *STARTUP_FILES,
+    "scripts/production/gate.py",
+    "scripts/test_times/module_run.py",
+)
+
+
+@dataclass(frozen=True)
+class ModuleInputKey:
+    version: int
+    digest: str
+
+
+def _used_read_path(path: str) -> bool:
+    return not any(part in {"", ".", ".."} for part in path.split("/")) and not any(
+        char in path for char in ("\0", "\r", "\n"))
+
+
+@dataclass(frozen=True)
+class ModuleInputTree:
+    """Share the tree, folder digests and live config digests across modules."""
+
+    entries: Mapping[str, TreeEntry]
+    parents: Mapping[str, set[str]]
+    repository: Path
+    config_directory: Path
+    repository_config: Path
+    _folder_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _config_hashes: dict[Path, tuple[conf.ConfigurationStamp, str | UnknownModuleInput]] = field(
+        default_factory=dict, init=False, repr=False, compare=False)
+    _config_blob_hashes: dict[str, str | UnknownModuleInput] = field(
+        default_factory=dict, init=False, repr=False, compare=False)
+
+    @classmethod
+    def read(cls, repo: Path, revision: str, config_directory: Path) -> ModuleInputTree | UnknownModuleInput:
+        from scripts.test_times.module_run import UnknownModuleInput
+
+        if not revision or revision.startswith("-"):
+            return UnknownModuleInput.UNKNOWN
+        try:
+            entries = revision_entries(repo, revision, directories=True)
+            repository = repo.resolve()
+            live = config_directory.resolve()
+            fallback = (repo / "config").resolve()
+        except (GraphError, OSError, RuntimeError, ValueError):
+            return UnknownModuleInput.UNKNOWN
+        parents: dict[str, set[str]] = defaultdict(set)
+        for path in entries:
+            parents[path.rpartition("/")[0] or "."].add(path)
+        return cls(entries, parents, repository, live, fallback)
+
+    def folder_hash(self, marker: str) -> str | UnknownModuleInput:
+        from scripts.test_times.module_run import UnknownModuleInput
+
+        if marker in self._folder_hashes:
+            return self._folder_hashes[marker]
+        if marker == "/**":
+            folder = WholeRepository()
+        elif marker == "/":
+            folder = ListedDirectory(".")
+        else:
+            path = marker.removesuffix("/**") if marker.endswith("/**") else marker[:-1]
+            entry = self.entries.get(path)
+            if not _used_read_path(path) or entry is None or entry.kind != "tree":
+                return UnknownModuleInput.UNKNOWN
+            folder = RecursiveDirectory(path) if marker.endswith("/**") else ListedDirectory(path)
+        members = folder_paths(folder, self.entries.keys(), self.parents)
+        # A listing uses entry names and modes. File bodies have their own read entries.
+        listing = [(name, self.entries[name].mode) for name in sorted(members)]
+        digest = sha256(json.dumps(listing).encode()).hexdigest()
+        self._folder_hashes[marker] = digest
+        return digest
+
+    def config_hash(self, filename: str) -> str | NoLiveConfig | UnknownModuleInput:
+        from scripts.test_times.module_run import NoLiveConfig, live_config_hash
+
+        if self.config_directory == self.repository_config:
+            return NoLiveConfig.MISSING
+        return live_config_hash(self.config_directory / filename, self._config_hashes)
+
+    def config_source_hash(self, source: conf_reads.ConfigInput) -> str | NoLiveConfig | UnknownModuleInput:
+        from scripts.test_times.module_run import UnknownModuleInput
+
+        path = source.path
+        if not _used_read_path(path):
+            return UnknownModuleInput.UNKNOWN
+        if source.location == "live":
+            if path != f"{source.stem}.conf":
+                return UnknownModuleInput.UNKNOWN
+            path = f"config/{path}"
+        entry = self.entries.get(path)
+        if entry is None or entry.mode not in {"100644", "100755"}:
+            return UnknownModuleInput.UNKNOWN
+        if source.location == "live" and self.config_directory != self.repository_config:
+            return self.config_hash(source.path)
+        if (digest := self._config_blob_hashes.get(entry.object)) is not None:
+            return digest
+        try:
+            blob = subprocess.run(["git", "-C", str(self.repository), "cat-file", "blob", entry.object],
+                                  capture_output=True, check=True)
+            has_override = conf.may_have_host_override(blob.stdout.decode("utf-8"))
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return UnknownModuleInput.UNKNOWN
+        digest = UnknownModuleInput.UNKNOWN if has_override else sha256(blob.stdout).hexdigest()
+        self._config_blob_hashes[entry.object] = digest
+        return digest
+
+
+def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: str,
+                     used_reads: object, config_reads: object, profile: ModuleToolProfile | UnknownModuleInput
+                     ) -> ModuleInputKey | UnknownModuleInput:
+    """Hash a module's recorded inputs on the candidate tree."""
+    from scripts.test_times.module_run import UnknownModuleInput
+
+    unknown = UnknownModuleInput.UNKNOWN
+    if (isinstance(candidate, UnknownModuleInput) or isinstance(profile, UnknownModuleInput)
+            or not profile.complete() or not _used_read_path(module) or not is_test_module(module)):
+        return unknown
+    try:
+        reads = module_read_record(config_reads, None, used_reads)
+    except ValueError:
+        return unknown
+    if not isinstance(reads.content_reads, RecordedContentReads) or not isinstance(reads.config_reads, RecordedConfigReads):
+        return unknown
+
+    policy = conf_reads.lookup_policy()
+    sources: list[conf_reads.ConfigInput] = []
+    stems: set[str] = set()
+    for row in sorted(reads.config_reads.stems):
+        if row.startswith(conf_reads.INPUT_PREFIX):
+            try:
+                source = conf_reads.parse_input(row)
+            except (ValueError, RecursionError):
+                return unknown
+            if source.policy != policy or candidate.config_source_hash(source) != source.digest:
+                return unknown
+            sources.append(source)
+        elif row.startswith("@"):
+            return unknown
+        else:
+            stems.add(row)
+    if {source.stem for source in sources} != stems:
+        return unknown
+
+    files: list[tuple[str, str, str]] = []
+    folders: list[tuple[str, str]] = []
+    for path in sorted(reads.content_reads.paths | {module, *MODULE_RUNNER_FILES}):
+        if path.endswith(("/", "/**")):
+            digest = candidate.folder_hash(path)
+            if isinstance(digest, UnknownModuleInput):
+                return unknown
+            folders.append((path, digest))
+        else:
+            entry = candidate.entries.get(path)
+            if not _used_read_path(path) or entry is None or entry.mode not in {"100644", "100755"}:
+                return unknown
+            files.append((path, entry.mode, entry.object))
+
+    configs: list[tuple[str, str, str]] = []
+    for stem in sorted(stems):
+        if (not _used_read_path(stem) or "/" in stem or stem.endswith(".conf")
+                or f"{stem.upper().replace('-', '_')}_CONFIG_FILE" in os.environ):
+            return unknown
+        filename = f"{stem}.conf"
+        fallback = candidate.entries.get(f"config/{filename}")
+        if fallback is not None and fallback.mode not in {"100644", "100755"}:
+            return unknown
+        live = candidate.config_hash(filename)
+        if isinstance(live, UnknownModuleInput):
+            return unknown
+        configs.append((stem, live if isinstance(live, str) else "", fallback.object if fallback is not None else ""))
+
+    inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, profile.versions,
+              profile.python_launcher, profile.python_interpreter, profile.nix_profile,
+              profile.controller)
+    return ModuleInputKey(MODULE_INPUT_VERSION, sha256(json.dumps(inputs).encode()).hexdigest())
 
 
 def source_blobs(paths: set[str], blobs: dict[str, str]) -> set[str]:
@@ -1484,6 +1834,8 @@ class AffectedEvidence:
 
 def sibling_matches(module: Path, patterns_by_path: Mapping[str, re.Pattern[str]]) -> Iterator[str]:
     text = module.read_text(encoding="utf-8")
+    if module.name == "test_affected_modules.py" or "send.py" in text:
+        text = fixture_text(text, module.as_posix())
     for path, pattern in patterns_by_path.items():
         if pattern.search(text):
             yield path
@@ -1524,20 +1876,22 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             differences.append((candidate, set(changes.split("\0")) - {""}))
         base, committed_changes = min(differences, key=lambda item: len(item[1]))
         changed = committed_changes | dirty
+        recorded: Mapping[str, ModuleReadRecord] = {}
+        records: RecordAge = RECORD_AGE_NOT_READ
+        if changed and isinstance(input_mode, SelectionReplay):
+            recorded = input_mode.reads
+        elif changed:
+            limit = settings.value("affected_tests.record_max_age_hours", conf.positive_whole)
+            latest = latest_module_reads(repo, limit, datetime.now(UTC))
+            recorded, records = latest.reads, latest.records
+            if isinstance(records, (RecordsTooOld, NoFullRunRecord)):
+                return FullSuite(records.reason(), run)
         paths, blobs = files(repo, dirty)
-        processes = settings.value("affected.extract.processes", conf.positive_whole)
+        processes = settings.value("affected_tests.extract.processes", conf.positive_whole)
         with fact_cache(state_dir, run) as cached:
             with run.graph_build():
                 graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
-            recorded: Mapping[str, ModuleReadRecord] = {}
-            records: RecordAge = RECORD_AGE_NOT_READ
-            if changed and isinstance(input_mode, SelectionReplay):
-                recorded = input_mode.reads
-            elif changed:
-                latest = latest_module_reads(settings.value("affected.record_max_age_hours", conf.positive_whole),
-                                             datetime.now(UTC))
-                recorded, records = latest.reads, latest.records
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())
             has_content_records = any(isinstance(reads.content_reads, RecordedContentReads) for reads in recorded.values())
             content_changes = {path for path in changed if not path.startswith("config/")}
@@ -1559,9 +1913,6 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                     old_graph = build_graph(repo, base_paths, base_blobs, set(), cached.facts,
                                                 worktree=False, run=run, processes=processes).imports
             cached.retain(source_blobs(paths | dirty, blobs) | source_blobs(base_paths, base_blobs))
-        if isinstance(records, (RecordsTooOld, NoFullRunRecord)) and any(
-                isinstance(scan, UnresolvedRepositoryScan) for scans in graph.repository_scans.values() for scan in scans):
-            return FullSuite(records.reason(), run)
         siblings: dict[str, dict[str, re.Pattern[str]]] = defaultdict(dict)
         for source in python:
             if not is_test_module(source):

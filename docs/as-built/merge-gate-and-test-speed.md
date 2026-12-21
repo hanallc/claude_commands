@@ -63,7 +63,7 @@ buildlog query "SELECT module, module_started_at, module_ended_at FROM gate_modu
 
 `show.py top` ranks live gate modules by median CPU time.
 It keeps passed, unrestarted attempts from the selected host, checkout and time window.
-It reads the checkout from the staff showrunner named by `slowest.claude_commands.showrunner`.
+It reads the checkout from the showrunner that `slowest.claude_commands.showrunner` selects by staff ID or by name.
 For `--host aws`, it uses the checkout in `slowest.claude_commands.aws_checkout`.
 The age limit comes from `slowest.nextest.max_age_days`.
 Each module uses one attempt per run, up to `slowest.claude_commands.runs`.
@@ -84,22 +84,37 @@ The gate reads the target from the bounded assignment file at `BUILDLOG_PLACEMEN
 The assignment must match the gate's placement episode and submitting process.
 The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
-For `--tests-only` and `--affected`, the assignment source key must match the resolved `--repo` checkout.
-Without a supplied assignment, a direct gate asks `first_step.admitted_run` to place the test checkout.
-The queue offers natedev and the Mac Linux guest for eligible direct gates.
-A direct integrate job asks after it creates the merge tree.
-The nightly gate asks after it prepares the fetched checkout.
+The assignment source key must match the checkout for `--tests-only`, `--affected`, `--types-only`, and the nightly.
+Hand tests and type checks submit their commit through the prepared copy wrapper.
+If a prepared gate lacks an assignment, it requests placement and confirms the grant before it runs.
+A checkpoint gate requests placement after it creates the merge tree.
+An unprepared checkpoint sends the `no-handoff` fact.
+The queue reads the registry to keep only the local target and Mac Linux guests.
+The gate checks the grant against that request before it accepts the handoff.
+The nightly requests placement for the fetched checkout before it starts the prepared child.
+The nightly uses the registry and ignores caller target lists and AWS pins.
+The queue checks each configured gate target's switch and lane on each pass.
+An automatic gate that can use AWS waits for AWS while it is on.
+A request with caller-chosen targets skips the AWS-first hold after the queue confirms producer authority.
+An automatic gate can use a ready target while another target needs a reading.
 The gate keeps merge writes, validation, push, promotion and nightly publication on natedev.
 The local runner keeps the queue grant until the suites end.
 The suites publish progress to the sidecar from the granted request.
 Standalone named module tests use the same default targets as full gates.
-A nested named gate reuses its live parent reservation on natedev.
-Copy wrappers apply this rule before target overrides.
+A nested gate runs one job at a time under its parent placement.
+On natedev, the queue must confirm the parent reservation and its current placement.
+In an AWS or Mac Linux guest, `GATE_GUEST_PARENT_PID` names the parent gate.
+The nested gate requires the existing module launch proof for that exact parent process.
+An independent gate in a copy requests its own placement.
+A `gate.run_named_modules` call with no queue place and no parent reservation runs `copies.py gate-step` (List 2754).
+The queue then picks the machine, so a natedev lane of 0 does not hold the run.
+A gate that puts its named modules on natedev itself runs them there and does not ask again.
 `--promote-only` runs on natedev.
 Named module results supply no pass certificate.
 If the gate cannot verify a supplied assignment, it reports the reason and starts no runner.
 An assignment to `natedev` runs the gate on natedev.
-A prepared gate with an AWS assignment runs the tests in AWS.
+A gate that receives a verified AWS assignment runs the tests on AWS.
+`copies.py run` passes the assignment to the copy's gate script or an installed production gate script.
 The AWS route reports the result or refusal to the queue.
 An assignment to `mac-linux` runs the whole test selection in the Mac Linux guest when `enabled.mac-linux=on`.
 The guest streams the suite report while the gate runs.
@@ -112,7 +127,7 @@ The report includes the time-limit details when the gate reaches its time limit.
 On success, the report includes the pass summary.
 The structured result determines the verdict, and its report can repeat streamed lines.
 The nightly gate uses the guest for type checks when it finds `basedpyright` and `uv` there.
-If the guest lacks either tool, the nightly gate runs its type checks on natedev.
+If the guest lacks either tool, the nightly gate queues a type check for the same checkout.
 For a targeted run, natedev selects the affected modules once, prints the `affected:` line, and sends that module list to the guest.
 The guest runs only the listed modules and does no selection. natedev refuses a guest result with a different module list.
 If natedev cannot select the modules (`GraphError`), it refuses the gate and the guest does not start.
@@ -155,11 +170,15 @@ In merge mode, it undoes the merge and reports the rollback.
 Status 79 identifies a refusal before tests started.
 Status 80 identifies a run with no verdict or a launch that still needs settlement.
 A completed AWS run with open settlement keeps its verdict and prints one warning on standard error.
-A direct gate or `copies.py gate-step` uses one placement.
+A direct gate uses the same placement retry as `copies.py run`.
+When the queue permits a retry, it keeps the original queue request and can assign another target.
+`copies.py gate-step` uses one placement.
 `copies.py run` and `copies.py gate-step` preserve status 79 or 80 if cleanup fails.
 They report the cleanup error on standard error.
 Checkpoint and bump treat these statuses as blocked.
 A nightly gate reports the refusal to its production owner and records no red test result.
+The nightly uses the same prepared handoff and queue retry as `copies.py run`.
+It reports a placement refusal if the queue ends the run.
 When `copies.py run` owns placement, it reports the claim failure to the queue on status 79.
 The queue checks that the gate process ended before accepting a no-run report after launch permission was used.
 An attempt can still require guest proof before the queue releases it.
@@ -167,9 +186,9 @@ On status 80, `copies.py run` requests settlement.
 For Mac Linux, the wrapper needs a no-run report before it requests a replacement.
 The wrapper writes the replacement assignment to the same file and runs the gate on the assigned machine.
 After a prelaunch refusal, another attempt on the same guest requires a fresh availability reading.
-When the queue needs a guest reading, it waits before it considers later machines in registry order.
-The first eligible machine in that order takes the run.
-A busy, blocked, off, or unreachable guest lets placement consider the next machine immediately.
+When the queue needs a guest reading, it waits before it considers later targets in the request.
+The first eligible target in registry order takes the run.
+If the guest is busy, blocked, off, or unreachable, the queue considers the next target in the request immediately.
 An eligible named machine can take the run while the guest is in backoff.
 The queue waits at most 30 seconds for the reading.
 The next queue pass uses the result or treats the guest as unreachable.
@@ -181,9 +200,7 @@ A base check uses the prepared base commit.
 A copy setup failure blocks the checkpoint and reports the test log path.
 The checkpoint skips the rerun and the base check after a copy setup failure.
 Bump gates use `copies.py gate-step` when they have placement targets.
-The checkpoint passes no target names to `gate-step`; `gate-step` selects the configured targets (List 845).
-A claude gate uses the configured targets that its placement rules permit when the caller gives no targets.
-See [Gate placement](build-targets.md#gate-placement).
+The checkpoint lets `gate-step` use the default placement rule.
 If the guest cannot return a result after a test started, the gate reports status 80 and gives the reason.
 Each failure with a stream status names that status and the last 1200 characters of the stream standard error (`stream_report`).
 If the guest returns a failure, the gate reports the guest and the failed jobs.
@@ -263,9 +280,19 @@ The boot script downloads the guest program before Python starts.
 Production also downloads the request that contains the module list.
 User data contains the download links instead of the program or module paths.
 Production and trial use curl with signed HTTPS links for every box transfer.
-The guest performs no type check and installs no basedpyright package.
-The gate runs requested AWS type checks on natedev after the cloud result returns.
-A cloud result that reports a time limit ends the gate before those checks.
+The box installs basedpyright for a nightly or types-only request that names `type_dirs`.
+If a remote result lacks the nightly type check, the gate queues a types-only run under the default placement rule.
+A resumed nightly uses the follow-up placement only for that type check.
+The gate saves the completed test result before the AWS wait and combines it with the type result after resume.
+A cloud result that reports a time limit ends the gate before it queues a type check.
+
+The AWS controller wait uses `wait.sh` under the original gate PID.
+`wait.sh --pid` treats Linux process states `Z` and `X` as ended.
+If it cannot read `/proc/<pid>/stat`, it uses the result of `kill -0`.
+The gate records its operation and checkout lock descriptors so they stay open during the wait.
+When a gate owns an AWS placement, it saves the original queue request beside the assignment.
+After resume, an AWS decline can use that request to obtain a replacement assignment.
+Fast Track keeps its import list in the gate environment across the wait.
 
 The route tries all public zones at `m7a.8xlarge`, then all zones at `m7a.4xlarge`.
 Both sizes use one-time Spot with termination on interruption and shutdown.
@@ -290,6 +317,15 @@ The history counts an older file of cloud gate runs under a box name as `aws` to
 Git's `cloud-gates/<attempt>` directory retains each request, bundle, launch, result, log, and import marker.
 The AWS state folder retains `cloud-gate-launches.jsonl`.
 Each launch call records its time, attempt, instance type, vCPUs, zone, result, error code, and reason.
+The `cost_ledger_locks` field records each measured lock acquisition with `step`, `wait_s`, and `hold_s`.
+`prepare_gate_booking` uses one hold for saved charges, reservation, worker ownership, and the initial cap check when these steps apply.
+`prepare_gate_launch` reads the ledger once and saves the launch region and any cap check updates in one write.
+The cap check applies to assigned runs.
+The launch row records the elapsed time of `prepare_gate_launch` in `local_steps`.
+The worker checks whether the booking can launch before it calls `run-instances`.
+The worker releases the cost ledger lock before each AWS call in the launch path.
+The fallback row includes pending lock samples from the worker.
+Run `scripts/lib/py scripts/aws_target/aws_target.py gate-lock-timings --hours 24` to see median and p90 seconds per step.
 Launch, refusal, fallback, and finish rows record the queue's tagged job record in `gate_job`.
 The field contains `{"kind":"GateJobNotRecorded"}` when the job is unknown.
 Older rows can omit the field.
@@ -339,16 +375,17 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `instance_types.default` | `c7a.8xlarge m7a.8xlarge c7a.4xlarge m7a.4xlarge` | List the types for a run without `--box-type`. Use this order to break an exact price tie. |
-| `instance_types.allowed_for_testing` | `c7a.4xlarge m7a.4xlarge` | Supply more types that only a `--box-type` run can name. |
-| `slots` | `9` | Supply the later queue limit. |
+| `machines` | Four CPU types | Read each type's kind and vCPUs. Use list order to break a price tie. |
+| `test_machines` | Two enabled GPU types and one off | List the trial types and their vCPUs. Add `off` as the fourth word to disable a type. |
+| `cap.trial` | `1.00` | Limit each test machine trial's Spot price in USD per hour. |
+| `trial_module_limit` | `9` | Limit the module count of one paired trial. |
 | `lifetime_minutes` | `20` | Bound preparation, tests, and result delivery. |
 | `root_gib` | `40` | Hold the disposable system and checkout. |
-| `spot_max_usd_per_hour` | `0.8` | Bound the Spot price and cost reservation. |
+| `cap.claude-aws.claude_commands` (`build_targets.conf`) | `0.80` | Limit the Spot price and cost reservation. |
 | `attempt_allowance_usd` | `0.02` | Reserve storage, IPv4, and transfer charges. |
 | `log_push_s` | `5` | Send progress logs. |
 | `result_poll_s` | `2` | Check remote results. |
-| `unreachable_wait_seconds` (`build_targets.conf`) | `600` | End a run whose box sends no new log for this long, counted from launch. The box ends. An assigned run fails with `unreachable`; a run with no assignment runs again on natedev. Paired trials are not checked. |
+| `unreachable_wait_seconds` (`build_targets.conf`) | `600` | Mark an assigned run as `unreachable` and stop its box after this many seconds without a new log. Paired trials check the EC2 state. |
 | `observe_outage_s` | `180` | Keep polling a running box through a short AWS outage. |
 | `launch_reply_tries` | `2` | Recover an uncertain launch reply. |
 | `api_timeout_s` | `30` | Bound each scaler API command. |
@@ -429,11 +466,11 @@ The launcher fixture replaces non-Git commands; the formatter still runs real ta
 It tests all modules before it pushes the merge.
 It discovers every `scripts/**/test_*.py` module outside `__pycache__`.
 In a Claude session, start a unit's affected gate as a [detached run](#targeted-tests).
-A direct `--affected` call prints the `copies.py run` command on standard error and exits with status 1.
-The command uses the Git worktree root and its current `HEAD` commit.
-The inner gate command always has one `--repo '{tree}'` option for the prepared checkout.
-This option replaces any `--repo` or `--checkout` options from the direct call.
-The gate requires a handoff from `copies.py run` or `copies.py gate-step` before it starts placement or tests.
+Start `--tests-only`, `--module`, `--types-only` or `--affected` from a clean worktree.
+The gate submits the worktree's `HEAD` through `copies.run_copy` and returns the run's exit status.
+The gate asks you to commit first if the worktree has uncommitted changes.
+The submitted command uses `--repo '{tree}'` for the prepared checkout.
+`copies.py run` uses the prepared checkout's gate when the command names an installed gate script.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, nightly tests, all tests, affected tests, or selected modules from the arguments.
@@ -495,7 +532,7 @@ Other platforms retain the single-process runner.
 A SIGKILL of the parent prevents this cleanup.
 The module time limit sends SIGTERM first, so the cleanup runs.
 On success, the gate pushes the merge branch.
-With `--promote`, it also advances `~/.claude` main and the Mac.
+With `--promote`, it also advances main in `~/.claude`.
 On failure, it undoes the merge and prints the failed suites' output.
 
 **Managed test processes.** `scripts/lib/process_supervisor.py` gives each managed test process a guardian. It starts cleanup when the owner's pipe closes, including after SIGKILL.
@@ -525,7 +562,16 @@ The AST test checks isolated launches in test files and their support files. Eac
 
 **Offload cleanup tests.** `test_offload_cleanup.py` keeps the real sh/zsh cleanup and selector protocols; the results, leftovers and takeover modules cover the command outcomes. `offload_cleanup_test_support.py` copies a private Git and tool seed at the original paths for each case and creates fresh FIFO descriptors. Ordinary calls reuse the existing in-process CLI helper; claim-owner exit, streaming and timeout cases retain real subprocesses and the two-second timeout assertion.
 
-**Gate suite tests.** `test_gate_suites.py` covers discovery, isolation and reporting; the resources, tripwires, reruns, types, signals and admission modules keep each subject independently runnable. `gate_suites_test_support.py` reuses the committed class seed and private copies, launches Python directly for real module jobs, and uses directory events and process descriptors for fixture barriers and cleanup. Admission arithmetic needs no Git fixture. Signal, process-group, memory-growth and timeout contracts retain real children; the controlled timeout clock and memory-growth pacing are unchanged.
+**Gate suite tests.** `test_gate_suites.py` checks discovery, isolation, deadlines and reporting.
+`test_gate_suites_cloud.py` checks cloud selection and pass publication.
+`test_gate_suites_jobs.py` checks whole-machine, named and nested jobs.
+`merge_gate_suites_test_support.py` gives these three modules a shared tool runtime per class.
+The resources, tripwires, reruns, types, signals and admission modules each run independently.
+`gate_suites_test_support.py` reuses the committed class seed and gives each test a private copy.
+It starts Python directly for module jobs and uses directory events and process descriptors for synchronization and cleanup.
+Admission calculations need no Git fixture.
+Signal, process group, memory growth and timeout tests use real children.
+The tests control the timeout clock and the rate of memory growth.
 
 `discover_test_modules` finds every `scripts/**/test_*.py` file outside `__pycache__`, in path order. The first folder under `scripts/` is its suite; a test file directly under `scripts/` is refused. `test_module_name` keeps the path within the suite in timing keys, results and log lines. Retries keep the original job path, so a nested failure reruns the same file. Job kind is independent of suite name: a test suite named `types` still runs unittests, and the type check has its own job kind. Discovery tests check real regression paths and nested retries.
 
@@ -545,20 +591,19 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
-The next start in that folder deletes each delivered run's record and log.
-When the result arrives, copy the log to keep it as evidence.
+Pass close and the next start in that folder delete each delivered run's record and log.
+The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
 A worker's run always uses its own run folder, so `--session-dir` has no effect for it.
-A terminal caller runs the inner `copies.py run` command directly.
+A terminal caller can run `./scripts/lib/py scripts/production/gate.py --affected` directly.
 Run this command from the `claude_commands` worktree root.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start \
   --session-dir "${RUN_FOLDER}" --kind python-tests --label "Affected gate" -- \
-  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
-  --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected
+  ./scripts/lib/py scripts/production/gate.py --affected
 ```
 
 `SuiteMode.TARGETED` enables selection and takes the `test-affected` admission step.
@@ -567,8 +612,8 @@ Both modes accept `--full` because existing repository callers use it.
 AWS and Mac Linux requests send the mode value, `gate` or `test-affected`.
 The live AWS worker checks the mode before any AWS call, including for named modules.
 The worker refuses any value that `SuiteMode` does not accept and tells the caller to merge main first.
-Before a launch, `cloud_gate.accepts_suite_mode` reads the candidate's `SuiteMode` source.
-A candidate without the value gets a final refusal from `cloud_gate.old_candidate_reason`, which ends "Merge main first."
+Before a launch, `cloud_gate_run.accepts_suite_mode` reads the candidate's `SuiteMode` source.
+A candidate without the value gets a final refusal from `cloud_gate_run.old_candidate_reason`, which ends "Merge main first."
 The queue treats both AWS refusals as final and gives the caller no replacement assignment.
 The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
 The worker prints the refusal to the caller's log before the controller stops.
@@ -600,7 +645,16 @@ The limit still uses the greater of the largest module median and the sum of mod
 The first module without a sample ends the history read and disables the limit.
 
 The full gate limit uses passing full gates at the same vCPU count and job count.
-Its partial index includes only runs that ran test modules and recorded a positive wall time.
+Its partial index requires a positive module count and a positive wall time.
+The limit excludes runs that contain only the `types` suite.
+The trend report lists these runs under `type check alone runs` for each place.
+It counts runs with both tests and type checks under `full suite runs`.
+
+The trend report calculates AWS costs from run IDs when it prints each table.
+If the first booking is absent or missing, the report reads the part bookings from `boxes` in the saved result.
+For a split run, it adds each box’s applied hourly rate times its lifetime in hours and its gate allowance.
+If any part lacks a price or confirmed termination, the report counts the entire run as missing a cost record.
+
 Both limits multiply the calculation by `gate_time_limit_factor`.
 The gate writes one line to the shared limit record when this deadline stops work.
 A CPU-slot wait that reaches the deadline uses the same stop.
@@ -610,7 +664,7 @@ The build queue client writes one line when its configured `unreachable_limit_se
 
 ### The gate script
 
-**Invocation.** `gate.py --merge-branch B --unit-branch U --checkpoint C --previous-checkpoint P --unit NAME --phase LABEL [--production <showrunner name>] [--change-review LIST] [--repo/--checkout DIR] [--body TEXT] [--promote] [--promote-only] [--main-repo ~/.claude] [--ssh ssh] [--mac-host mac] [--mac-repo ~/.claude] [--full] [--nightly]`.
+**Invocation.** `gate.py --merge-branch B --unit-branch U --checkpoint C --previous-checkpoint P --unit NAME --phase LABEL [--production <showrunner name>] [--change-review LIST] [--repo/--checkout DIR] [--body TEXT] [--promote] [--promote-only] [--main-repo ~/.claude] [--full] [--nightly]`.
 The six merge flags are required for a checkpoint merge.
 Use `--tests-only` for a merge-line test run and `--affected` for a unit test run.
 Use one `--module <suite>/<module>` for each module with `--tests-only` or `--affected`.
@@ -626,12 +680,14 @@ Omit the inner `--repo` option or use `--repo .` or `--repo '{tree}'` to select 
 `gate-step` replaces `{tree}` with the prepared checkout path before validation and launch.
 The early check resolves only the named module paths in the snapshot.
 A standalone named run on natedev waits for the build hold to clear and takes one local admission reservation.
-A named run on natedev uses the build hold exemption for the unit in `max_runs.exempt_unit`.
+The queue names a verified pre-merge test `pre-merge test`.
+The direct checkpoint command can still merge and push its branch.
+A named run on natedev uses the build hold exemption for the unit in `lanes.exempt_unit`.
 A named run on natedev uses a live ancestor's reservation when they share the admission queue or CPU pool.
 It reads the reservation from the state folder in the grant and checks that release has not started.
 The child runs one module at a time and takes no additional CPU slot.
 The Builds page shows the run while it holds the reservation.
-The reservation counts as one run under `max_runs.natedev.claude_commands`.
+The reservation counts as one run under `lanes.natedev.claude_commands`.
 Modules share the CPU slots and use the memory governor.
 A failed module can run once more alone.
 A named run on natedev has no time limit.
@@ -645,7 +701,7 @@ The guest record omits the vCPU count, so the shared time-limit history skips it
 The controller imports a `gate_run` record for a completed prepared named gate on AWS.
 Named runs create no pass certificate or passed-tree entry.
 The merge checkpoint uses this form to verify a failed module on its base. See [showrunner automation](showrunner-automation.md).
-`--promote-only --merge-branch B` promotes the pushed branch to main and the Mac without merging or testing.
+`--promote-only --merge-branch B` promotes the pushed branch to main without merging or testing.
 `--production` defaults to the calling showrunner's production, read from its update timer.
 The gate refuses a merge when it cannot find a production.
 After the last promotion step, it adds rows only for merges on `origin/main`.
@@ -686,7 +742,12 @@ If tracked changes block the tree update, it restores the affected files to the 
 If rollback still fails, it reports `merge NOT undone; merge commit <hash>; blocking files: ...`.
 After SIGTERM or `KeyboardInterrupt`, the gate keeps the pending rollback in the recovery record.
 
-**Showrunner checkpoint checkout.** `merge_checkpoint.py` uses a private worktree per production under the merge lock.
+**Showrunner checkpoint checkout.** `merge_checkpoint.py` keeps one private gate worktree per repository and serving merge unit.
+The gate path is `<worktree root>/<repo word>/<merge unit>/gate`.
+Productions served by the same merge unit reuse the gate when their checkouts share a Git repository.
+The gate records the Git common directory and merge unit name as its owner.
+A production without a serving merge unit keeps its own gate under the production name.
+Each production keeps its own green records in a shared gate.
 The gate starts from the showrunner's committed merge branch tip and fast-forwards if origin is ahead.
 The command fetches the merge branch, then resolves checkpoint revisions in the invocation checkout.
 The command saves a creation intent before the shared checkout service registers the detached gate with a Git worktree lock.
@@ -694,13 +755,14 @@ If creation stops before it saves the owner record, the intent and the matching 
 The command refuses an unowned worktree and preserves its files.
 The gate checks checkpoint ancestry and runs merges and tests in the private worktree.
 Validation can test a formatter commit in a private copy and fast-forward the gate to that commit.
-Fixtures set `MERGE_CHECKPOINT_GATE_ROOT` to keep the gate inside the fixture.
+`MERGE_CHECKPOINT_GATE_ROOT` sets the gate path to `<root>/<owner name>`.
 A failed or stopped run before publication leaves the showrunner checkout and origin unchanged.
 A rerun starts from the showrunner tip unless the retained gate has a matching exact green record.
 The push names the tested commit, with the approved exception for a settings-only main move.
 After a push, the showrunner checkout fast-forwards only if it is clean and its tip is an ancestor of the pushed commit.
 The update checks HEAD and the old branch tip before it updates the named branch.
 If the checkout cannot fast-forward, it stays in place and the gate reports the reason.
+After it releases the main push lock, the gate sends the showrunner one message for each reason per merge run.
 
 **Build holds.** SharedMachine waits before jobs, merging, and promotion while another session's natedev hold applies.
 The gate uses `build_targets.caller_holds_only_own`, so the sole holder runs at once.
@@ -766,7 +828,7 @@ The current and base graphs share one cache read and one cache update.
 The selector extracts missing base facts only when it builds the base graph for a removed Python file.
 The parent reads the missing source text and sorts it by length, longest first.
 The parent assigns each path to the slice with the lowest total text length.
-`affected.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
+`affected_tests.extract.processes` sets the worker count. `config/gate.conf` sets this value to eight.
 The parent starts all workers before it sends any source text.
 Each worker receives its slice and sends one list of indexed results through its own pipe.
 The worker code and the fact extractor are in `scripts/production/source_facts.py`, so a spawn worker imports only that module.
@@ -791,7 +853,7 @@ The selection skips records from `mac-linux`.
 A changed config file selects each module that reads it in its source or in its config read record. A module with no record is selected.
 A folder scan that the source facts cannot resolve, such as an `os.walk` over a computed folder, matches every changed file.
 A module with both a folder scan record and a content read record uses those records in place of its unresolved scans.
-The newest full run with records must be inside `affected.record_max_age_hours` (`config/gate.conf`, 48 hours).
+The newest full run with records must be inside `affected_tests.record_max_age_hours` (`config/gate.conf`, 48 hours).
 With older records or no such full run, a tree with an unresolved scan runs the full suite.
 The reason is `read records are <h> h old; limit 48 h` or `no full run has read records`.
 A replay supplies its own records and always uses them.
@@ -812,32 +874,32 @@ A live selection that read the record age prints `read records: newest full run 
 It prints module names when ten or fewer modules are selected.
 A full run prints `full suite: <reason>` and repeats the reason in the final `Gate tests:` summary.
 An untouched suite prints `skipped (not affected)`.
-A selection of zero modules passes.
+A certified selection of zero modules exits with status 0 and shows `NO TESTS`.
+The gate records `no-tests` and writes no pass for the tree.
 Affected passes record `kind: affected` and never replace the full base.
 Types, admission, isolated reruns, and later checks on the merge keep their existing behavior.
 
 **Nightly.** `gate.py --nightly --merge-branch B [--production <showrunner name>] [--checkout DIR]` fetches `origin/B`.
 It uses the production's standing checkout through `copies.standing(owner, repo, copies.CommittedSource(commit))`.
+It requests placement for the fetched checkout under the default placement rule.
+The nightly ignores caller target lists.
+`copies.py run` and `copies.py gate-step` launch the nightly without reserving a gate target.
+`copies.py run --replace` forwards the waiting run IDs to the fetched checkout's queue request.
+The nightly stays in the queue when no eligible target can start it.
 It runs all test modules and basedpyright over `NIGHTLY_TYPE_DIRS`, which names `scripts` and includes hooks.
-The 03:00 timer calls this path.
-Each green exit sends `nightly.result`.
-An exit before the checks end sends `nightly.not_run` and tells the production owner.
+When a run ends without a result, the gate tells the production owner.
+For `main`, the gate can also send `nightly.not_run`.
 This covers a failed fetch, a refused copy, a guest that took no run, and an interrupt.
-The result names the branch, finish time, type result and full test result.
-The failure push shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
+`nightly.not_run` shows `Nightly check did not run`, the reason, and the next run time in the user's time zone.
 The gate reads the schedule from `claude-nightly.timer`.
 The gate limits the reason so the next run time and footer fit in the push.
-Both pushes use need `note` and the key `nightly-result`.
-The gate sends the failure push without an action line.
-The timer keeps the `github-warmup` action line when GitHub credentials are cold.
-Silence keeps only the newest push on that key and delivers it when silence ends.
-The gate reads `nightly_result_push` and `nightly_result_modules` from `config/gate.conf` at use.
-`nightly_result_push=off` disables all nightly result pushes. The default is `on`.
-Only a run of `main` sends these pushes, for `--nightly` and for the daily type check.
-A run of another branch is a test run: the gate prints that it sent no push, and the production owner still gets each notice.
-`nightly_result_modules=8` limits the failed test modules named before `and N more`.
-A push failure does not change the gate result, marker or showrunner notice.
-The timer script handles notifications for failures before `gate.py` starts.
+`nightly.not_run` uses need `note` and the key `nightly-result`.
+Silence keeps the newest push on that key and delivers it when silence ends.
+The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
+The gate reads `nightly_result_push` from `config/gate.conf` before it sends `nightly.not_run` or `nightly.unassigned`.
+The default is `on`. Use `off` to disable both pushes.
+A failed push leaves the gate result, marker, and owner notice unchanged.
+The timer script handles failures before `gate.py` starts.
 The checkout retains its ignored build files and holds the copies busy lock during the run.
 The caller's local branches, HEAD and edits stay unchanged.
 Git disables terminal credential prompts and uses SSH batch mode.
@@ -848,10 +910,10 @@ The marker records the tree, UTC time and failed modules.
 While the marker exists, every full gate run uses all modules until one passes.
 An unreadable marker also requires all modules in full gate runs.
 A failure of only the type check removes an existing marker and does not require full test runs.
-Every red nightly waits for the result lock before it saves its result.
-It then notifies the production owner through the existing messaging path.
+The gate sends the production owner a notice when the nightly run fails.
 `nightly_owner` selects the owner for both the standing checkout and the notice.
 The gate sends each author unit its own type diagnostics.
+The gate maps absolute AWS checkout paths to the local test checkout before it runs Git blame.
 Git blame identifies the commit for each diagnostic on the tested tree.
 The gate checks for a `fast-track(<unit>)` subject first.
 For other commits, it uses the earliest checkpoint receipt whose merge added the commit.
@@ -859,70 +921,78 @@ The gate skips main integration receipts and commits already present in the merg
 The gate reads the receipt file without a lock and skips incomplete rows.
 The gate uses the producer ID saved for the merge.
 When the merge has no producer record, the gate matches the receipt's plan to a unit under the production owner.
-When every diagnostic reaches its author and the tests pass, the gate assigns the result to the unit with the most diagnostics.
 Each unit notice shows up to 20 diagnostic lines and counts any omitted lines.
 The gate caps each diagnostic line at 512 bytes.
 
 **Daily type check.** `copies.py basedpyright --repo DIR --production <showrunner> [--branch B]` type checks `origin/B` through the queue. The default branch is `main`.
+The `claude-nightly.service` job runs this command on `main` at 03:00.
 It fetches `origin/B` with no credential prompt.
-It runs `./scripts/lib/py scripts/production/gate.py --types-only --merge-branch B --production <showrunner>` in a copy of that commit.
-The copy's own gate script lets the queue place the run on AWS.
+It runs `gate.py --types-only --nightly-report --merge-branch B --production <showrunner>` in a copy of that commit.
+The copy's gate script requests placement under the default placement rule.
 The copy owner is the configured `owner.nightly`.
-`gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
+`gate.py --types-only` checks `NIGHTLY_TYPE_DIRS` in folder groups and starts no test module.
+Only `--nightly-report` enables nightly reporting for a types-only run.
 The job name is the test nightly job.
 The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.
-On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
+An AWS nightly or types-only request names `type_dirs` and `type_checker`.
+The checker requirement comes from natedev's `basedpyright --version`.
 The box installs that version with `uv pip install --no-deps` into `type-checker` under the gate state folder and logs the install seconds.
 The wheel's own `node` cannot start on the NixOS box, so a launcher in that folder runs basedpyright with the box `node`.
 The launcher gives `node` the `type_checker_heap_mib` heap limit from `gate.conf`.
 A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
-Other AWS gate runs check types on natedev, as before.
-When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
+If a remote runner returns no nightly type check, the gate queues a types-only run for the same checkout.
+The type check uses the default placement rule and keeps the completed test results.
+The nightly records completed test failures before it queues the type check.
+An interrupt during that wait reports the completed test failures when it has them.
+An unavailable type check gives no verdict when the nightly has no known test failures.
 The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
-A green run sends `nightly.result`, with the tests shown as `not part of this check`.
-A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
-The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
-A run with no result sends `nightly.not_run` and tells the production owner.
+A successful type check sends no result push.
+With `--nightly-report`, the gate sends type diagnostics to the author units and a failure notice to the production owner.
+A type-only failure leaves the full-required marker as it is.
+A run with `--nightly-report` that gives no result follows the `nightly.not_run` rules above.
 The owner notice names the job, the error line and the log place.
 The log place is `journalctl [--user] -u <service>` from `/proc/self/cgroup`, or the process id outside a service.
-These runs have no result: a failed fetch, a refused or failed copy, a refused placement, a gate failure before the check ends, and a placement exit.
+`copies.py basedpyright` uses `git ls-remote` to read one full commit ID for the requested branch.
+It fetches that commit without writing refs or `FETCH_HEAD` in the source repository.
+The type check uses that commit if a concurrent fetch changes the remote-tracking ref.
+An invalid branch reply or a failed fetch gives no result.
+A refused or failed copy also gives no result.
+A refused placement, a placement exit, or a gate failure before the check ends gives no result.
 The gate checks the types-only placement inside the type check, so a refused placement sends the notice once.
 The queue reads the gate job of the `copies.py basedpyright` owner as its gate command, `gate.py --types-only`.
 The notice names the files and gives a `basedpyright` command.
-When the file list exceeds 512 bytes, the notice shows part of the list and gives the command for all of `scripts`.
+When the file list exceeds 512 bytes, the notice shows part of the list and gives the queued command for the local commit.
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
-`${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json` stores each red result.
-The record holds the branch, tree, finish time, failure lines, receipt time, assignment, push acceptance, and last owner alert.
-The receipt time records successful delivery to the production owner.
-An unconfirmed notice keeps its receipt state empty.
-When a result needs manual assignment, the notice names the failed test files and includes the result ID.
-After assignment, run `gate.py nightly-assigned --result ID --unit UNIT`.
-The command accepts a unit director of any production.
-`UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of an sdlc unit.
-The command confirms receipt if the original notice has no delivery confirmation.
-It saves the assignment before it sends `nightly.assigned`.
-The push shows the title `Nightly check failed` and one body line that names the assigned unit.
-A rerun prints `unchanged` after the sender accepts the push.
-Both automatic and manual assignment send a user push.
-The push names the assignee when the receipt is confirmed.
-If automatic assignment has no confirmed receipt, the push shows the nightly result without a receipt time.
-An unassigned red result never sends a user push.
-`gate.py nightly-check` alerts the production owner when an unassigned result reaches its deadline.
-The alert repeats once in each later deadline window until the fix is assigned.
-`nightly_assign_minutes=30` sets that window in `config/gate.conf`.
-The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
-A failed alert stays due, and the next check sends it again.
-The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
-It checks results before it restores terminal sessions.
-Assignment and the check use the same file lock.
-A failed push keeps the result pending.
-The next `nightly-check` retries the push for each assigned result with pending delivery.
-Each red result uses the key `nightly-result:<id>`.
-The sender suppresses a second accepted push for the complete `datetime` range.
-This also prevents another push when the gate cannot save its acceptance state.
-Silence retains each red result separately.
-Green and not-run pushes keep the existing `nightly-result` key.
+The gate saves a nightly red row for a failed type check on `main` with `--nightly-report` in `claude-nightly.service`.
+It saves the row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
+The record stores the branch, tree, finish time, failure lines, assignment and notice status.
+The gate assigns the fix to the unit with the most diagnostics before it sends notices.
+If no diagnostic has a known author, the gate uses the verify unit from `config/copies.conf`.
+This rule also covers time limits and runner failures.
+The assigned unit receives the result ID, its diagnostics and the diagnostics without an author.
+Other author units receive their own diagnostics.
+The production owner receives the name of the assigned unit.
+The gate saves the assignment notice until the unit accepts it. It then records the receipt time.
+The gate saves the deadline for assignment before it reads staff data.
+The deadline is `nightly_assign_minutes` after the check ends.
+
+Herdr upkeep runs `gate.py nightly-check` every 120 seconds, even if a Herdr step fails.
+If staff data or the verify unit is unavailable, the gate saves the result without an assignment.
+The next check assigns the verify unit to scheduled results without an assignment.
+It retries pending notices for scheduled checks.
+If the assigned unit left staff before delivery, the check assigns the fix to the verify unit.
+If assignment or delivery fails, the check reports the error and returns 1.
+The next check tries again.
+At or after the deadline, the check sends `nightly.unassigned` only if the assignment attempt leaves the result without a unit.
+It retries a failed push with the same result ID until the sender accepts it or a unit takes the fix.
+A pending notice to an assigned unit never triggers a push.
+The check skips other branches, manual type checks and old full runs.
+The separate `main-red` alerts use the `nightly_assign_minutes` interval.
+
+Use `gate.py nightly-assigned --result ID --unit UNIT` to move a fix to another unit.
+The command accepts a staff ID, a `<production>/<unit>` path or a unit name in the caller's production.
+The command and the check use the same lock.
 The type-failure notice includes the first 20 diagnostic lines, the count of omitted lines, and the checker summary.
 Without a calling session, the gate finds the registered production for the merge branch to select its standing checkout.
 `--production <showrunner name>` can name the production explicitly.
@@ -932,8 +1002,18 @@ A failed delivery prints its cause. A test failure keeps its marker after a fail
 
 `SharedMachine` is the default and keeps the existing shared scheduling behavior.
 `HoldExemptNamedModuleMachine` uses shared scheduling and skips the build hold.
-`WholeMachine` uses one job per CPU and runs every discovered module without reruns.
-It uses no admission service, hold check, queue reservation, memory governor, CPU pool, systemd scope, or test ledger.
+`WholeMachine` multiplies the CPU count by `whole_machine_jobs_per_cpu` in `config/gate.conf`.
+The gate rounds the result down to a minimum of one job.
+The default factor of 1.0 permits one job per CPU.
+The full run uses every discovered module without reruns.
+It uses no admission service, hold check, queue reservation, CPU pool, systemd scope, or test ledger.
+At 1.0, the gate uses no aggregate memory limit.
+Above 1.0, the gate reads `MemAvailable` before each additional job.
+It subtracts the part of each reservation that the latest memory sample does not cover.
+A job that started after the sample keeps its full reservation.
+It adds 20% to the recorded peak or to the 640 MiB estimate when no module has history.
+If the next job cannot fit, it waits until enough memory is available or it can run alone.
+AWS records the job limit separately from the CPU count. Mac Linux records only the job limit.
 All three modes use the same launch loop, commands, test environments, module timeouts, tripwires, and process cleanup.
 `WholeMachine` prints each completed job's name, exit status, and seconds.
 `WholeMachine.module_seconds` supplies recorded times to `module_order`, which places unknown modules first, then measured modules from slowest to fastest.
@@ -942,10 +1022,8 @@ The AWS trial sends the host's module times as a separate S3 object.
 The trial host reads its root `nixpkgs` input revision from `/etc/nixos/flake.lock` before creating resources.
 The guest uses that revision for Python, SQLite, Chromium, and the other Nix packages.
 The guest links `google-chrome` to Chromium before the system profile bind mount for headless chart tests.
-The cloud gate runs tests only, like natedev's `--tests-only` run.
-It supplies no `type_dirs` and prepares no full type environment.
-The nightly run does the full type check.
-The guest installs no basedpyright package. The two real-tool tests have left this branch.
+The paired AWS trial runs tests only.
+It sends no `type_dirs` and installs no basedpyright package.
 Root prepares the shell links and a temporary system profile bind mount with Python at `/run/current-system/sw/bin/python3`.
 Before the bind mount, `cp -a` copies the system profile links and preserves their targets in `/nix/store`.
 The guest runs as the unprivileged `gate-trial` user with its own home and runtime directory.
@@ -993,8 +1071,35 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Launch and cleanup registration defer cancellation together. The child restores its signal mask before exec.
   The per-gate job limit still applies. Admission and token waits retain the checkout's shared busy lock.
   Memory waits print when the need or hold reason changes, with a reminder at most once a minute otherwise.
-- **CPU scope.** Once per run, the gate probes `systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -- true` with a 10 s timeout. On success it puts the same prefix before each test module's argv, including reruns. The `types` job has no prefix. The scope replaces itself with the command, so the module keeps the `Popen` PID, process group and memory sampling. `builds.slice` has CPUWeight=20; the gate adds no nice value. It skips the prefix when `BUILDLOG_SCOPE=0`, `/proc/self/cgroup` contains `/builds.slice/`, or the probe fails. One line reports the scope or the skip reason.
+- **CPU scope.** Each natedev container module and rerun starts in its own systemd scope.
+  The container scope applies with `BUILDLOG_SCOPE=0` and inside `builds.slice`.
+  For other shared runs, the gate probes `systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -- true` once.
+  If the probe passes within 10 seconds, the gate uses the prefix for each module and rerun.
+  The `types` job has no prefix.
+  The scope replaces itself with the command and keeps the process group.
+  The gate includes the container's descendants in memory sampling.
+  `builds.slice` has CPUWeight=20. The gate adds no nice value.
+  The gate skips the optional prefix when `BUILDLOG_SCOPE=0`, the cgroup is in `builds.slice`, or the probe fails.
+  The gate reports the scope or the reason it skipped the prefix.
 - Each attempt has its own `TMPDIR` in a numbered folder such as `m0001`.
+  On natedev, the queue gate starts each test module in Bubblewrap.
+  Bubblewrap mounts the host root read-only.
+  It mounts a private home with private XDG cache, config and data folders.
+  It hides the host account, credential, checkout and session folders in the home.
+  It mounts the run checkout read-only at its original path and at `~/.claude`.
+  It mounts the attempt's empty state folder at `~/.local/state`.
+  It accepts linked worktrees and mounts their shared Git directory read-only.
+  Bubblewrap mounts borrowed repository object folders read-only.
+  It requires each mounted alternate to name a repository's `objects` folder.
+  The Cargo cache is private. Cargo binaries, Rust toolchains and the Nix profile are read-only.
+  Bubblewrap hides the contents of `/build` and restores the run checkout and the writable attempt folder.
+  It hides `/session`, `/run/fcp-server` and `/run/nvidia-xdriver` when present.
+  It provides private `/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue` and an IPC namespace.
+  It creates a private `/run/user/<uid>` and clears the inherited user bus address.
+  It mounts the live `systemd/private` and `bus` sockets read-only when present.
+  It hides all other entries in the live runtime folder.
+  The gate starts and stops the module scope outside Bubblewrap.
+  The gate removes these folders with the existing test run cleanup.
   The parent holds the gate lease and uses a `g-*` name for a gate or a `t-*` name for affected tests.
   The gate reads the owner identity before it masks signals for allocation.
   The gate checks the new directory identity before it records the owner and directory in the lease.
@@ -1037,8 +1142,9 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   For a matching direct test scope, one systemd query checks for a finite runtime limit and SIGKILL.
   A process with an existing limit keeps its current folder and reads no test limit configuration.
   A Linux process with a user systemd manager moves into a `claude-direct-test-*` scope under its nearest slice, with the runtime limit and SIGKILL.
-  The scope takes the lowest `memory.max`, `memory.high` and `memory.swap.max` of the cgroups between the process and that slice.
-  Thus a memory limit of the caller, such as `systemd-run --scope -p MemoryMax=2G`, still holds for the test.
+  The test and its browser share the memory limit in `config/test_times.conf` (`direct_test.memory_limit_mib`, default 2048 MiB).
+  The scope uses a lower `memory.max` if any cgroup between the process and that slice sets one.
+  It also takes the lowest `memory.high` and `memory.swap.max` from those cgroups.
 
   The direct test limit covers loading and running tests. Unittest checks each direct selection before it runs.
   If a direct selection contains more than one case from gate discovery, it exits before the first case.
@@ -1083,18 +1189,21 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
 - Each test module gets a fresh `BUILDLOG_DIR` inside its temp root, so its log rows cannot reach the real build log.
 - Each test module starts with tripwires for `cargo`, `rustc`, `rustdoc`, `rustup` and `cargo-nextest` first on PATH: any call, including lookup commands, exits 99 and fails the module with the tool and arguments; a module can put its own stubs first. Each module also gets a private `BUILDLOG_LIVE_MEMORY_TRIPWIRE` record path: a recorded read of `/proc/meminfo` or `/proc/pressure/memory` fails the module with `a test read live memory`, the path and the arguments, even if its tests pass. Neither kind of tripwire failure runs again, including after a signal during a natedev hold. An incomplete or invalid memory record also fails the module and prints `a test read live memory (unreadable record):` with the raw line. The types job gets no live memory tripwire.
 - Exit 5 with `Ran 0 tests` and `NO TESTS RAN` counts as a pass: Python 3.13's exit for a helper module with no tests.
-- In the nightly run, the basedpyright job (`types`) starts first.
+- In the nightly run, the basedpyright jobs (`types`) start first.
+  Each top-level folder under `scripts` with Python files has one job.
+  Requested paths in the same top-level folder share one job.
   `--pythonpath` selects `typecheck-venv` in the state directory.
   The venv uses the pinned `fake-bpy-module==20260822` to resolve `bpy`.
   The gate builds the venv with uv under a lock when it is absent or its pins change.
   A failed build makes the types job red and prints the cause and build command.
   Basedpyright then does not run.
-  The job passes on exit 0 with the line `0 errors, 0 warnings, 0 notes`.
+  Each job passes on exit 0 with the line `0 errors, 0 warnings, 0 notes`.
+  The type check fails if one group fails. The result prints each exact diagnostic line once.
   The gate creates no `.venv` in the repository.
 - `GATE_PYTHON` and `GATE_BASEDPYRIGHT` override the interpreter and the type checker; tests use these.
 - **Ordering cache.** `${GATE_STATE_DIR:-~/.local/state/gate}/module_seconds.json` maps `suite/path/to/module.py` to the first pass's seconds. Nested paths also remain in retry and report identities, so same-named modules in one suite stay separate. Modules with no recorded time start first, then the rest longest first. The cache is rewritten atomically after every run, red ones included. `module_history.json` also records only the first pass; reruns do not change either file's module times.
 - **CPU records.** `module_cpu_seconds.json` maps each module path to the last completed attempt's CPU seconds.
-  The type-check job uses the `types/basedpyright` key.
+  Type-check group records use `types/basedpyright/<folder>` keys.
   The runner reads user and system CPU time with `os.wait4` when it reaps each leader.
   Signal deferral protects the reap and its stored status and CPU value.
   This includes children that the leader waited for.
@@ -1120,14 +1229,24 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A second failure prints both outputs in attempt order.
   Suite verdicts and `GateRun` use the final status.
   Suite wall times and total time include reruns.
+- **Fail fast** (`--fail-fast`, List 2714). A merge group run passes this flag to each gate step.
+  When a test module fails in the parallel pass, the gate starts no new module.
+  When the running jobs end, the failed modules run again alone.
+  A module that fails again alone stops the run. The gate prints `Fail fast: <modules> failed; N modules did not start`.
+  A stopped run is a complete red verdict. The modules that did not start have no result.
+  When every rerun passes, the held modules start and the run continues.
+  The local and cloud routes pass the flag. The cloud request carries `fail_fast`.
+  natedev accepts a cloud result without the modules that did not start only when a module failed in a fail-fast run.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
   `run_suites` reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
   It measures the full job tree and each job's tree separately.
   Each job reserves its last recorded peak multiplied by `MEMORY_PEAK_MARGIN` (1.2), using records loaded before this run.
-  `module_peak_mib.json` stores module peaks; `types_peak_mib.json` stores type-job peaks under the type directories.
+  `module_peak_mib.json` stores module peaks. `types_peak_mib.json` stores each group's peak under its directory list.
   An unrecorded module reserves the largest recorded module peak multiplied by 1.2, or 640 MiB without module records.
-  An unrecorded types job reserves 3072 MiB.
+  Each type group reserves the larger of the configured heap plus overhead and its recorded peak times 1.2.
+  Concurrent type groups fit within the reservation for the original directory list. One type group can always run on its own.
+  The gate admission still uses the original directory list and its recorded peak.
   Each running job retains `max(0, reservation − sampled memory)` as its remaining reservation.
   A new job starts when a CPU slot is free and `latest aggregate + remaining reservations + expected memory ≤ governor_mib`.
   With no job running, the governor always permits one job.
@@ -1139,7 +1258,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   `memory_stop_reruns` in `config/gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.
   Another memory stop after the last allowed rerun fails the gate and retains the reason.
-  Each stop sends sdlc a peer message with the gate, module, peak, limit, and next action.
+  Each stop sends the `gate-alerts` duty holder a message with the gate, module, peak, limit, and next action.
   A failed send prints one line and does not change the gate result.
   The gate record retains the key `cap_mib` for the governor value in MiB.
 - **Running job limit.** A module starts only when memory admits it and fewer than `max(1, (os.cpu_count() or 2) // 2)` jobs run: half the cores, with a minimum of one. The basedpyright job counts as one. `run_suites` accepts `max_running_jobs` for tests; there is no environment variable or command-line flag. The `Gate tests:` line names the limit once. On 2026-10-28, starting nearly all modules at once raised one-minute load from 71.6 to 339.7 and made every module 3–5 times slower.
@@ -1161,7 +1280,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   CPU totals include all attempts, retries, hold restarts, and timeout kills.
   An empty run shows `(none)` and zero.
   `GateRun.passed` requires successful job exits and real, reused, or certified work.
-  A certified empty selection can pass.
+  An affected run with a certified empty selection records `no-tests` and writes no pass for the tree.
 
 **`--tests-only`** runs all modules through `run_suites` on `--repo`, with pass recording and reuse.
 It changes no Git refs or files.
@@ -1183,12 +1302,16 @@ The daily rule removes these jobs from default gates.
 5. Check live stored state with the target code through `check_promotion(repo, target)`.
 6. Record the exact source commit and base for push recovery.
 7. Fast-forward local main and push it.
-8. Fast-forward the Mac through SSH and inspect its printed `ff_rc=` result.
+
+The Dec 11 rule requires merges and promotions to do nothing for the Mac.
+The Mac runs its own `claude-sync` job every 15 minutes to pull main from GitHub.
+Only `/tune` outside a merge and `zone` can request a pull on the Mac.
+`new-account` sets up natedev only.
 
 `promotion_edit_conflict` refuses only edited paths that the promotion also changes.
 A private index exposes edits hidden by `assume-unchanged` or `skip-worktree`.
 The live index and edits stay unchanged; untracked files do not count.
-Local, Mac, and checkpoint promotion use this function.
+Local and checkpoint promotion use this function.
 
 `check_promotion` exports the target tree with `export_tree`.
 An export failure raises `PromotionExportFailed`. The checkpoint then stops with "check that the tip exists in the source repository, then rerun this checkpoint".
@@ -1196,12 +1319,10 @@ An export failure raises `PromotionExportFailed`. The checkpoint then stops with
 It runs each listed module from that tree as `python3 -m <module> state-check`, within `live_state_check_seconds`.
 A listed module that the tree does not have refuses the promotion, so a rename or deletion cannot stop a check without notice. A tree without `config/gate.conf` or without the `live_state_checks` key has no checks.
 A nonzero exit refuses the promotion before main moves, and names the module and its last error line.
-The checks only read live state. Local and checkpoint promotion run them; the Mac promotion does not.
+Local and checkpoint promotion run these checks. The checks only read live state.
 
 A retry can push its recorded local commit when origin/main remains its ancestor and the source still contains it.
 Tree equality alone does not authorize that push.
-The Mac command has a 25-second limit and must print exactly one successful `ff_rc=0` result.
-A failed Mac advance names the published local commit and leaves retry to main synchronization.
 
 - **Main synchronization.** `scripts/lib/main_sync.py` fetches main and fast-forwards an eligible checkout.
   The `claude-sync` job runs every 15 minutes on both machines.
@@ -1224,11 +1345,12 @@ A failed Mac advance names the published local commit and leaves retry to main s
 Tests use independent scratch repositories.
 The modules in `scripts/production/` cover these subjects:
 
-1. `test_gate.py`: checkpoints and change review.
+1. `test_gate.py` checks folders, module ownership, processes, bytecode and placement.
+   The `_checkout`, `_modules`, `_push` and `_recovery` parts check checkpoints, change review and recovery.
 2. `test_gate_ledger.py`: certified passes.
 3. `test_gate_targeted.py`: affected selection.
-4. `test_gate_suites.py`: jobs, resources, reruns and types.
-5. `test_gate_promotion.py`: local and Mac promotion.
+4. `test_gate_suites.py` and its parts check discovery, cloud selection, jobs, resources, reruns and types.
+5. `test_gate_promotion.py` checks main publication and retries after a failed push.
 6. `test_gate_holds.py`: holds and interruptions.
  `gate_test_support.py` caches one repository seed per class and fixture folder set, then restores a private copy at its original path for each test. Cases declare the folders needed for their contract. The fixture writes test modules in those folders; it does not replace discovery or copy the checkout's suite names. CLI calls run in-process except where signals, child ownership or the executable entry point are under test. The gate discovers all parts through `test_*.py`; the affected-module graph follows their shared-helper imports.
 
@@ -1239,99 +1361,229 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 
 ### Land line
 
-`land_queue.py` keeps the order in which the land runner takes items: `add`, `move`, `remove`, `list`, `next`.
-The runner takes each item with `next` under the line lock, so an item lands once and an edit never loses an item.
-The units board reads the line to show `<Nth> in line` for a checkpoint that waits to land.
+The land line claims, tests and merges a row with no producer go.
+`add --approved-by` and `approve --by` still record a go for an exact commit; a group member keeps it only for that commit.
+`add` and `migrate` refuse an invalid review trial line before they save the request.
+`claim-group` returns an eligible saved request with an invalid review trial line. It prints the `send` notice to stderr and continues with the other requests.
+`list` shows why a row cannot enter a group. It shows no `waits for approve` reason.
+`migrate` converts a free old row into one request per commit under the queue lock.
+Each request gets a stable ID when it enters the line.
+Migration gives each resulting request a new ID.
+The showrunner supplies the target and any missing invocation.
+`next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
+A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
+`take-bump` saves the approved single checkpoint claim before it removes the row.
+Run `take-bump` again to recover the arguments if dispatch stops.
+The queue stores pending claims by ID in `bump-claim.json`. It also reads the older single claim.
+Each merge unit recovers only claims for productions it serves or productions without a merge unit.
+A pending claim for another unit does not block a new claim.
+Bump recovery checks running commits only for the same destination.
+One worker holds the production's bump execution lock from input validation through completion.
+Workers also share `bump-execution.lock` during claims and execution.
+An older worker holds this lock exclusively, which prevents duplicate execution.
+A refusal releases that worker's claim and returns the same request ID without approval.
+A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
+A machine fault, or a stop after the push, keeps the claim for a retry.
+A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
+The next promotion carries that merge to main.
+The queue refuses approval or migration for a checkpoint with a live bump claim.
+A group skips checkpoints with live bump claims, explicit bumps, and fixes for open `merge blocking` items.
+Only `take-bump` takes these fixes.
+A merge unit uses `claim-group` and `take-bump` only for productions it serves or productions without a merge unit.
+The same rule applies to recovery. Other callers can claim any production.
+An absent staff record permits all productions. A failed staff read stops the claim and reports the error once.
+If a production lookup fails, the merge unit skips that production and reports the error once per command.
+`claim-group` selects compatible approved rows in line order by destination, branch, and policy.
+A merge run for one destination claims the first eligible rows of its own destination and branch.
+A row of another destination ahead of them holds none of them.
+A claim waits only for an unfinished group of its own destination and branch.
+A claim with no destination skips each destination with an unfinished group and takes the next one.
+When every destination has an unfinished group, the claim refuses with the group to run first.
+`add` sends an urgent "merge line" notice to the line owner and the merge unit that serves the destination.
+When a group ends, the line owner and each unit with free rows get one notice each.
+The unit of the ended group gets none.
+When a group publishes to the merge branch of a production, the merge unit of that production gets an urgent notice to run the CI and land of that branch.
+This notice has its own key, so it does not replace an unread notice about waiting rows.
+The calling merge unit gets no notice. A failed notice prints one line and does not stop the change.
+Before it takes the queue lock, the queue fetches each unit branch whose commit the merge checkout lacks.
+Each fetch has the configured git step deadline. A failed fetch refuses only that row.
+`add` resolves the List items of a checkpoint row once, the way the merge does, and saves them on the row as `items`.
+The sources are `--item`, the `--list-item` of the invocation, the phase item, the trailers and the subjects.
+`add` refuses a row whose items are not clear or conflict, and a shrink or as-built row outside its scope.
+A queue `--item` that differs from `--list-item`, or that the commit items do not contain, refuses the row.
+The claim, the group record and the row publication read only the saved items.
+A row saved before this rule gets its items at its next claim, from the same resolution, and keeps them.
+A row whose items are not clear stays out of every group, and `list` shows its reason. The other rows still claim.
+A direct batch that requests such a row claims its other requested rows. The batch reports the reason of the refused row.
+The group record saves the items of each member.
+Under the queue lock, it writes the batch file and group record before it marks each row as claimed.
+The group record saves the request ID for each member.
+Each group record saves a claim sequence number. Recovery takes active groups in claim order, not in group ID order.
+`recover-group` finds interrupted work, failed filings, and requested search resumes before the next claim.
+`recover-group` also finds groups held by a merge record refusal that identifies one checkpoint.
+A merge unit that runs `recover-group` gets only groups of the productions that it serves.
+In `list`, a row waits only for the recovery of a group of its own destination and branch.
+The runner returns that checkpoint with the refusal and plans the remaining rows again.
+If published main contains a checkpoint, the group records it as merged and continues with the remaining checkpoints.
+A saved refusal does not return a row whose batch line changed; the group gates the new line.
+A List that reads as empty is a read fault: the group stays held and returns no row.
+Recovery restores each claim by request ID.
+`recover-group` and `run-group` rebuild a missing batch from the saved members, including for Phase 5 groups.
+`run-group` uses the saved batch and releases the rows when the group ends.
+A Git command that fails because ssh opens no connection to the remote sent nothing (List 2831).
+Its group stays open with no hold, records no failed result and sends the units no notice.
+The run saves a rerun request, so the next `claim-group` returns that group with no hand step. The next run clears the request.
+A refused key or a rejected push still stops as before.
+The queue saves final failure receipts before it closes a held group.
+The group keeps its record if the line lacks the original request for a pending or held checkpoint.
+The queue removes merged and returned requests by the member's saved request ID.
+The queue keeps rows when the old group record lacks their request IDs.
+Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
+Builds reads a preview of the group claims and queue.
+`resume-group` schedules the same group for rows that reach a search limit.
+The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 
 ### Queued checkpoint batches
 
-`merge_checkpoint.py --production <name> --batch <file>` lands queued checkpoints in file order.
-Each nonempty line holds the single command's item arguments as shell words.
-The shared parser requires each item's unit, phase, hash, start time, and applicable flags.
-Batch lines refuse `--bump`, `--from-child`, and `--checkpoint` before any merge.
-The outer command refuses positional item arguments.
-A batch can contain one item.
+`merge_checkpoint.py --production <name> --batch <file>` lands a group of checkpoints.
+Each nonempty line contains the arguments for one checkpoint.
+Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
+A batch can contain one checkpoint.
 
-1. Take the production merge lock once. While it holds the lock, `land_runs.landing` records every item's commit, so the units board says `waiting on running checkpoint`; a single land records its one commit the same way.
-   Each item that lands or stops adds a row to `land_results.jsonl` (`land_runs.record_result`); the board shows the newest row of a checkpoint that has not landed.
-2. Fetch the merge branch and the unit branches from origin.
-   If the merge branch fetch fails, ask each requester to send the checkpoint again when origin is available.
-   Leave existing results unchanged when this fetch fails.
-   Fetch all origin heads only if an item still needs a commit or a fresh tracking ref.
-3. Resolve every item to a commit in the invocation checkout, then open the retained gate worktree.
-   Refuse the batch and name the item if it cannot resolve to a commit.
-   Record each item's argument line and resolved commit in Git's internal directory, in batch order.
-   Normalize shell quoting and keep the argument order.
-   Refuse a resend unless it matches the full saved row list in order.
-4. Resume a push only when the batch record names `green\t<tested commit>` and the clean gate holds that commit.
-   Identify unpublished checkpoint merges by their subjects and second parents.
-   Otherwise, start the gate at the showrunner's current merge branch tip and merge and test the pending rows again.
-   Resume previously published rows through the single checkpoint completion path, in file order.
-5. Test the combined changed paths from the published merge branch tip through the gate tip.
-   Record the exact green commit before publication. A new merge clears that record and requires a new test.
-6. Use one `tested_main_push` hold, one push and one local promotion.
-   Retest if main changes the push tip, except for settings-only main moves.
-   Fast-forward the showrunner checkout only after a push and only when the checkout is clean and its tip is an ancestor.
-7. Complete each item's branch cleanup, receipt, review record, scratch cleanup and director result.
-   Retire the batch record after completion, or after a stop with no green tip or saved drop.
-   Keep a green record after a failed push so the same gate can resume it.
-   If record removal fails, report a warning and continue.
+A merge uses the phase item first, then the commit trailers and subjects.
+An item-named phase refuses a delivered commit whose own trailer names another item, also when that commit is a merge.
+The trailers of carried ancestors do not count for that check.
+A merge of a group row uses the saved items of the row.
+A group start resolves only a member that has no saved items, against the real base.
+A member whose items are not clear stays pending. Its merge refuses it, and the group returns that row alone.
+The other rows continue.
+A row with a commit that has no Change-Review line, or a closing row outside its scope, also returns alone.
+A row with review lines on a merge commit also returns alone.
+Each held stop for one row, `ancestry()` included, returns that row alone.
+A failed stop, or a held stop of the merge checkout or the record store, holds the group.
+A machine or tool failure holds the group.
+It writes one `Change-Review-Item:` trailer for each item, also for an item-named phase.
+The gate jobs of a row use its request item, else the first item that the queue row saved.
+The delivery writer records these items and does not resolve again.
+A commit of another item that comes in through a row gets its change from the merge run scan, in the same run.
+A `checkpoint(...)` commit replaces only the review lines of ancestors on its own items.
+A carried ancestor that names another item, in a trailer or an item cell, keeps its line, and the line goes on the entry of that item.
+A checkpoint line with the same change title replaces the ancestor line.
+The scan checks each (commit, item) pair of a merge. Trailers, item cells and saved row items name the items.
+A pair with no ready entry gets a text entry in the same run. A line that waits for a step does not count.
+The text entry uses the line of the commit, or "No visible change: <why>", or the delivery record words.
+The scan reads the merges of its own run first, then the older merges.
+The scan starts no new older merge after half the publication deadline.
+It reports the number of older merges that it left for the next merge run.
+After the merges of its own run, the scan commits the lists and saves its record, then tells the merge run so.
+A deadline after that point is a warning, not a failure: the merge run finishes, and the next merge run reads the older merges.
+A review list that was not written, a failed fetch of main or an item link that was not saved fails the publication. The merge run does not finish.
+Before the push, the group stops when a saved item has no delivery record.
+A row that main got through another delivery completes only after each of its saved items has a delivery record and an entry.
+The completion writes the missing records and entries.
+A started group refuses a resend that changes the List item or the merge message of a row.
+The check compares each resent row that the group holds, in any order and in a part of the group.
+The refusal names the group. Send the change again after the row returns.
+If the row merges first, the merge run scan adds the change of each of its commits.
+A group that has not started takes the change and resolves the items of that row again.
+Use `--list-item` when the merge metadata names no item.
+The merge refuses a flag that conflicts with its metadata.
+A resume reads the saved merge trailer and refuses a conflicting flag.
+A child hand-off with `--list-item` saves delivery records before the push.
 
-A stop during test preparation, a red test or a main conflict returns every pending item.
-A published merge with a promotion marker keeps its completed result.
+1. Take the production merge lock. Record all running checkpoint commits in `land_runs`.
+2. Fetch the merge branch, main and the unit branches. Resolve each checkpoint to its exact commit.
+3. Open the private gate checkout. Load the saved group or create a `CLAIMED` record with the resolved commits.
+4. Record the run before preparing the checkout. Select the full merge gate on its exact tree with the saved group scope.
+5. Save the gate result and file any retry failures before the next action.
 
-Shrink and as-built items add no test paths of their own.
-A batch skips tests only when its unpublished paths belong entirely to its shrink and as-built items.
-The published tip is `origin/<merge branch>`.
-Main integration retains the existing retest rule before publication.
-A retained batch uses the batch test rules when main moves, even if the first row is a shrink or as-built item.
-Any item's `--cancel-prior` applies to the shared push.
-Review-list publication, style notification, checkout announcement, and Mac promotion run once for the batch.
-Each merge retains its own review ownership and completion record.
+A green initial run goes directly to publication.
+A gate whose red modules all passed when they ran again alone counts as green, and the group merges whole.
+Each such module goes to a blocking List item at once, with its log.
+A module that fails again alone makes the run red.
+A red initial run starts the bisect planner.
+The planner checks pinned main with the same scope before it selects a part.
+It tests each part on the latest published tip.
+A test that needs confirmation uses the same tree.
+When main moves, the group first runs `git merge-tree` for each pending row on the new base.
+A row that does not merge by itself goes back at once, before any gate.
+A main check has no rows, so it cannot find such a conflict.
+Then the planner checks the new main.
+The split parts of the pending rows stay, so the bisect does not start again.
+The planner uses the saved ledger when it already has the necessary test evidence.
 
-A hold, unresolved failure, or cancellation returns each pending row to its requester.
-When a row holds during its checks, each later notice names the held row and says that the later row did not run.
-Before each gate run, record the tested tip and each row's selected commands in memory.
-For attribution, compare a merged row with its merge's first parent.
-Compare an unmerged row with the destination tip before preparation.
-A red report names the failed test step and says whether the row selects it.
-If command selection failed for a row, report unknown changed paths and include the error.
-The batch stops at the first failed test command.
+The planner finds a red row one level at a time (List 2714):
 
-If a fresh batch gate names red modules, the batch runs those modules on pinned main in a numbered copy.
-It probes main first. When main passes, it starts one probe for each unpublished checkpoint at one time, each in its own numbered copy of the same base.
-It reads the row probes in order: the rows with the most changed module paths first.
-Each probe requests the gate targets that a checkpoint gate step selects, so AWS can run it.
-The batch drops a row only if the base passes and that row alone reproduces every red module.
-If a main probe fails a red module with an ordinary test failure, main is red.
-The batch stops and tells each requester to send the checkpoint again after the main repair.
-Before it drops a row, the batch probes main again, because main can turn red while the probes run.
-The batch stops if the base, a survivor, or the starting tip contains the dropped checkpoint.
-A batch gate or probe treats a module that passes on rerun alone as red.
-The batch keeps the test log in buildlog and rebuilds the survivors in the private gate.
-It keeps the full batch resume record while it rebuilds the survivors.
-It saves the dropped commit and the reason in the batch record before it reports the drop or writes the land result.
-It prints the drop notice before it accepts SIGTERM again.
-On a matching resend, keep the dropped row out of the batch and check that each new tip excludes its commit.
-The resend restores a missing drop result and does not print the notice again.
-It rebuilds survivors in order and runs every configured merge command.
-A red survivor gate stops the batch. The existing main advance policy also applies to survivors.
-If a survivor rebuild stops before publication, resend the same full batch.
-A retained green batch or a batch with a recorded drop cannot drop another row.
-A matching resend with an exact green tip can resume the push.
-If a resumed gate reports red, the batch returns every pending row for retry.
-Exit 0 includes a batch that publishes its survivors. Read its `send <unit>:` lines for each row's result.
-Exit 1 reports a failed batch. Exit 77 reports a tree change.
+1. After the red group run, main and both halves run at the same time.
+2. Each part of a level runs on the same tip. The level ends when its last part ends.
+3. One green part of a level ran on the present tip, so it publishes at once. The next level starts on the new tip.
+4. A red part splits. Its halves make the next level, on the new tip.
+5. Two or more green parts are carried. Their joint run runs beside the next level, and each run of the next level holds them.
+6. A green joint run publishes the carried parts at the end of that level. A red joint run ends the level search: the pending rows publish one part at a time, each on the tip before it.
+7. A red row alone goes back at once when its gate ran the failed module again alone and it failed again (way B). Its failure is stable.
+8. Another red row alone (a Rust failure, or a module with no rerun alone) runs again on the same tree beside the next level. Two failures send it back with its stable failures.
 
-The next queued item can proceed after the batch exits.
-A batch reports `batch: stopped` after SIGTERM and returns each pending row, including during a survivor rebuild.
-The batch reads MERGE_HEAD after every merge command.
-A successful command with an open merge stops the batch.
-The stop sends every notice before it writes result records.
-Result-record errors appear after the notices.
-Each run starts a fresh shared test log. A retest after main moves appends to the same log.
-Validation runs in a private copy, so a failed validation leaves no formatter commit in the gate checkout.
-Once the validation push confirms publication, SIGTERM does not interrupt the checkout update or the receipts.
+A group run stops at its first red command (fail fast). Its result holds only the commands that ran.
+Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
+
+The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
+A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`), one run at a time.
+When its first command is a verify command, the run then waits in the build queue for that first step.
+Only after the queue admits the step does the run take a numbered retained checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
+So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant and runs its step under it. A local grant stays held until the verify step adopts it: verify reads the shell grant, uses the sidecar of the held request and sends no new request. If no verify step adopts the grant, the run ends it at close. When the first command returns and its attempt is still current (the verify process died before its finish), the run ends the grant with status 1. When the queue service does not answer for the whole run, the reservation stays until the search process ends. So no other run takes the memory in the gap, and the numbered checkouts are not more than the steps that run at one time.
+A run whose first command is not a verify command takes its numbered checkout at once.
+A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
+At a publication, only second runs of red rows can be live. The longest wait is one gate run.
+
+Publish each green part before continuing the bisect:
+
+1. Hold the main push lock. Fetch main and the merge branch again.
+2. If an upstream tip moved past the tested base, save the new base and check main again.
+3. Validate the exact tip when the production uses `validate_and_push`.
+4. If validation changes the tree, run the full gate on the validated commit before publishing it.
+5. Use `change_review.add_changes` to add each change to its List item before the push.
+6. Record and push the accepted tip. Fast-forward the showrunner checkout when it is safe.
+7. Promote the part. Complete each checkpoint and save its receipts, including any ancestor carried by the part.
+
+A stable failure in a checkpoint returns that checkpoint with its failed tests and log.
+A checkpoint that passes on main but fails with published changes goes back for a rebase.
+The group checks that published history does not contain a checkpoint before it returns it.
+A checkpoint with a returned ancestor stays held on that ancestor.
+A red main, a missing verdict or a search limit holds the undecided checkpoints.
+`land_queue.py return-member "<label>"` asks the claiming group to return one claimed checkpoint.
+The group returns it after its current step and tests the other rows again.
+A group with no plan returns it before any test run. During the first test run, the group checks the line
+every `return_poll_seconds` (merge_groups config, default 15), stops that run and returns the row (List 5821).
+That run tests every row, so its result cannot serve the other rows. A later run finishes first.
+A group stopped at `adding_entries` also returns it; the run removes the unpublished entries first.
+When the push validation fails and every file it names is an own file of one row, the group returns that row.
+The other rows are tested again. Any other push validation failure stops the group (group 52, Dec 13).
+A filing failure holds the undecided checkpoints before publication.
+The group records a return separately from a delivery.
+
+Resend the same batch to resume its saved group.
+After each group gate or publication attempt, the runner loads the installed code and resumes the saved group.
+The runner reuses the saved gate result unless the base or gate policy changed.
+It retains the merge lock across this reload.
+A resumed publication checks origin before it retries a push.
+An accepted push resumes at promotion or completion.
+After successful promotion, the queue sends one urgent notice to each owner showrunner for a group part or a claimed bump.
+The notice says `On main at <tip>.` and lists each unit, phase, row label, and merge hash.
+Without a configured promotion, the notice says `Published to <branch> at <tip>.`
+A failed or held promotion sends no notice.
+The queue reserves each notice before delivery so a resumed run skips it. A send failure prints a warning and the run continues.
+A direct push to main reports `merged and pushed as <hash>` and tells the unit to continue.
+When main lacks an integration merge, the notice gives the branch and merge hash.
+The notice tells the unit to wait for the on-main notice.
+Promotion prints one `on main <hash>` line for each saved row that origin main contains.
+If origin main already contains the merge at completion, the command prints the on-main line alone.
+These rules apply to groups and single checkpoints.
+A change review scan failure leaves completed checkpoints done and lets the next group claim proceed.
+The next scan for that branch adds the remaining review rows from merged history.
+A search limit resumes from the saved position when main and the base are the same.
+The group files its remaining intermittent and unexplained failures before it archives the completed record.
+The gate logs stay with the group evidence.
+Exit 0 reports a fully merged group. Exit 1 reports a hold, a return or a failure. Exit 77 reports a tree change.
 
 Shrink and as-built items use their commit subject's plan slug within the configured plan folder.
 Subjects without the closing-item format retain the configured plan.
@@ -1341,8 +1593,13 @@ Ancestry holds on a root commit, a tree change, a conflict, or a configured cust
 The hold names the first such commit by its short hash and subject.
 A row that repeats a checkpoint in the batch receives instructions to resume it alone.
 
-`test_merge_checkpoint_batch.py` checks fresh and resumed red batches, operator commits during validation, and the next queued item.
-`test_merge_checkpoint_rerun.py` covers shared publication and recovery after interruption.
+`test_merge_checkpoint_batch.py` checks shared publication and scans the production files.
+The `_resume`, `_interrupt`, `_publish` and `_stop` parts check batch recovery.
+The `_claims`, `_validation`, `_conflicts` and `_carried` parts check groups.
+`test_merge_checkpoint_rerun.py` checks publisher records and review recovery.
+The `_interrupt`, `_handoff`, `_groups`, `_publication` and `_return` parts check recovery after interruption.
+`checkpoint_run_test_support.py` supplies shared fixtures for these tests and the fast-track tests.
+The fast-track `check-gate` process imports the queue and recovery fixtures from `fast_track_check_test_support.py`.
 
 Findings-ledger tests remain in `scripts/direct/test_findings.py`, with `findings_test_support.py` restoring one private fixture seed at the same path for each case. Commands execute the real CLI in-process with a fresh module namespace, so every invocation rereads configuration and all ledger, event, parser and locking code stays active. Stable-ID persistence across invocations and unusable-configuration cases retain real Python subprocesses. All original test bodies and assertions are retained.
 
@@ -1378,7 +1635,34 @@ Synchronous CLI and formatter fixtures run their actual code in-process; a gate 
 Concurrent refill tests release on observed lock contention and check committed tickets and disjoint files.
 
 The gate's main promotion takes the [shared main push lock](repair-rounds.md#shared-main-push-lock) after its hold and release waits.
-It releases the lock after the local main push and before the Mac pull.
+The gate releases the lock after the local push to main.
+
+#### Blocking List items
+
+`file_blocking` files a Bug for an intermittent failure or a red test on main.
+It records the failed test, the group, and the gate log.
+It reuses an open Bug for the same test and cause and adds the new log.
+It assigns the Bug to the unit that last changed the module file when the merge record identifies an active unit.
+The merge showrunner owns the Bug when the module has no known owner.
+The title uses `under load` when the test passes its only internal retry and the measured load exceeds the runner's CPU count.
+The `merge blocking` List tag identifies these Bugs.
+
+The merge group rules require a Bug for every intermittent failure, even when the rerun passes and the change can merge.
+Keep the test in the gate.
+A failure that does not reproduce by itself leaves other merges eligible.
+A test that fails on main holds every pending row in the group.
+Release a held row only after every blocking item closes, or after a green bump gate of the red fix for that item.
+A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
+`take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
+`land_queue.py list` shows it as `red fix: next for take-bump`.
+`take-bump` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
+The bump gate records the merge destination separately from the staff parent.
+A green gate uses the destination and commit to remove the matching item from the holds of every row.
+For older gate records without a destination, the gate uses the staff parent's name.
+The gate also reads older entries that use only the commit as the key.
+The item stays open for its producer. A red or blocked gate keeps the holds (linus, Dec 13).
+If filing fails, hold the row and notify the merge unit.
+Retry filing on the next claim.
 
 ### Small fixes on main
 
@@ -1387,21 +1671,26 @@ It releases the lock after the local main push and before the Mac pull.
 New files can be selected.
 `copies.standing` supplies an isolated checkout of `origin/main`.
 The command applies the patch with `git apply --3way`.
-It sends the selected test modules to the queue in one `gate.py --tests-only` call.
-The gate runs the tests in the patch checkout and checks its tripwire markers.
-At the fast-track deadline, the gate gets 10 seconds to stop its jobs.
-Fast-track then uses gate recovery to stop any recorded groups that remain.
-An empty helper module can pass discovery. A failed package import stops the check.
-The fast check imports each changed Python module after the tests pass.
-`config/fast_track.conf` supplies the size, file, time, push-attempt, and refused-path limits.
-Imports of refused repository modules also refuse the fix, including indirect imports.
+It sends the selected test modules and changed Python imports to the queue in one `gate.py --tests-only` call.
+The gate runs the tests and imports from the candidate commit.
+Each attempt uses `check_time_limit_seconds` for the gate run only. The limit starts when the gate starts, so the wait in the build line does not count.
+At the limit, Fast Track sends SIGTERM to the gate and waits up to `GATE_CLEANUP_SECONDS`.
+If the gate stays active, Fast Track sends SIGKILL to its process group.
+The copy stays reserved until gate recovery finishes.
+The gate uses the assigned target's limits and checks the tripwire markers.
+An empty test helper can pass discovery.
+A failed package import fails the gate.
+`config/fast_track.conf` supplies the patch size, file count, push attempt, fetch retry, and refused path limits.
+Fast-track refuses matches against `refused_paths` in the paths named on the command line or changed by the patch.
 
 `GitRunner` is the only place in `fast_track.py` that starts Git.
 It keeps successful reads of objects addressed by full hash for one `reconcile` pass.
 Reads of refs and ancestry stay fresh, because another process can move them.
 Snapshot ref writes and recovery ref deletes use one `update-ref --stdin` batch.
 `copies.refresh_remotes` fetches both mappings in one fetch.
-The change took `test_fast_track` from 7,158 to 6,433 Git processes and the copies tests from 497 to 319 fetches.
+Before the split, the change reduced Git processes from 7,158 to 6,433 in `test_fast_track.py`.
+It reduced fetches from 497 to 319 in the copies tests.
+Fast-track tests now also use the `_restore`, `_recovery`, `_checks`, `_queue`, `_stall`, `_limits` and `_push` parts.
 
 A successful check creates a `fast-track(<unit>): <why>` commit with `Fast-Track: <unit>`.
 The shared `scripts.lib.main_push_lock` helper protects the final fetch and fast-forward push.
@@ -1441,7 +1730,7 @@ Temporary checkouts use their own fetches and refs.
     The registry paths are `CONFIG`, `NOTIFIER_STATE_DIR`, `SHOWRUNNER_STATE_DIR`, `SESSIONS`, and `SEND`.
 - `ImmutableGitSeed.create(root, branch, author, email, files)` builds one checkout plus a bare origin per test class, with `GIT_CONFIG_GLOBAL=/dev/null`. `copy_to(checkout, origin)` copies both trees and repoints the remote, so each case has private refs, config, index and origin without re-running git setup.
 - Converted modules retain a `subprocess_cli=True` case for parsing, exit status, and executable behavior.
-  `scripts.mac_test.test_offload` imports `scripts.production.cli_fixture` by package name.
+  `scripts.mac_test.test_offload_claims` and `scripts.mac_test.test_offload_commands` import `scripts.production.cli_fixture` by package name.
 
 **Session host fakes.** Production, message, and shutdown tests use `scripts/herdr/fake_herdr.py` through `HERDR_BIN`.
 They also use `scripts/production/fake_unit_host.py`.
@@ -1559,7 +1848,7 @@ The status line reads assignments from staff rows instead of these environment n
 
 - **Selection requires certification.** Unaffected modules may be omitted only by the dependency selector against a full certified ancestor. Full runs still cover every module; no test is disabled, no assertion weakened and no tier removed from the full gate. A red under load is fixed at its source: an event-driven wait, a drained pipe, an injected `TimeoutExpired`, a hang guard.
 
-- **The gate finds test modules recursively.** Every `scripts/**/test_*.py` file outside `__pycache__` is part of discovery. Checks that require an installed system use a different file name. After an install, run the installed-hook check with `cd ~/.claude/scripts && ~/.claude/scripts/lib/py -m unittest berth.tests.check_installed_hooks`.
+- **The gate finds test modules recursively.** Every `scripts/**/test_*.py` file outside `__pycache__` is part of discovery. Checks that require an installed system use a different file name. `scripts/berth/install/install.sh` runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` from the checkout root, as its last step; a failed check fails the install.
 
 - **Override defaults stay as they are.** Each default is pinned by a test that runs the real script or module with the override unset and observes the default through behavior: the sleep argument, the attempt count, the clock source, the fsync/PRAGMA call, the computed module value. No test reads a literal from source. A new override needs the same pin.
 
@@ -1585,11 +1874,10 @@ The status line reads assignments from staff rows instead of these environment n
 | Runner governor | `gate_memory_limit_gib=4`, read when the gate starts |
 | Recorded job reservation | Last sampled peak × 1.2 (`MEMORY_PEAK_MARGIN`) |
 | Unrecorded module reservation | Largest recorded module peak × 1.2, or 640 MiB without module records |
-| Unrecorded types reservation | 3072 MiB |
+| Unrecorded type group reservation | `type_checker_heap_mib` plus `TYPE_CHECK_OVERHEAD_MIB` |
 | Memory sampling interval | 0.25 s or more; scheduler loop sleeps 0.05 s |
 | Fixture hang guards | The one 600-second hang guard in `scripts/lib/test_hang_guard.py` (`wait_until`, `communicate_launcher`, script launches, follow tests) |
 | Agents quota-handoff start timeout | 30 s, so socket round trips under load never race the five-second task deadline |
-| Mac fast-forward | ssh, 25 s limit |
 
 Representative gate runs on natedev (32 cores):
 
@@ -1605,6 +1893,9 @@ The largest module peaks near 0.5 GiB. The gate's wall time is its slowest modul
 Token ownership tests use `verify_token_ownership_test_support.py` on the unchanged shared token fixture. Each class restores its private seed at the same path. Subjects run in `test_verify_token_ownership.py` (live expired holder), `test_verify_token_same_copy.py` (overlapping generations), `test_verify_token_reclaim.py` (dead holders and old builds), `test_verify_token_signals.py` (step interruption), and `test_verify_token_cancellation.py` (waiting-call cancellation and portable cleanup). Real Bash, board acquisition, Cargo stand-ins, process groups and signals remain exercised. Linux test observations read live group/session metadata directly instead of spawning machine-wide `ps` scans. The existing sleep stand-in publishes a failed board acquisition then execs the same real sleep; acquisition and child-exit events replace the cancellation test's fixed polling. Waits use the one 600-second hang guard in `scripts/lib/test_hang_guard.py` under load.
 
 Hold waits run by subject in `test_verify_hold_wait.py` (admission and command counts), `test_verify_hold_history.py` (phase attribution), `test_verify_hold_workers.py`, `test_verify_hold_director.py`, `test_verify_hold_mac.py` (remote bypass), `test_verify_hold_lint.py` (lint admission and width), `test_verify_hold_steps.py` (between-step accounting), `test_verify_hold_signals.py`, `test_verify_hold_events.py` (notification and fallback contracts), and `test_verify_hold_memory.py` (memory/hold ordering). They share `verify_hold_wait_test_support.py`, which reuses the Mac tool contract and builds one seed per class, restoring a private copy at the same path for every test. The complete fake toolchain and private memory budget avoid host discovery and unrelated admission delays. Real Bash verification, board ownership, admission, history writers and signals remain exercised; synchronous recorder and hold operations run in process. Their private Python shim directly execs the selected interpreter or recorder observer, omitting repeated version probes while preserving real script processes. Completed calls drain without repeated process scans; the original final marker scan still checks detached children before fixture cleanup. The release helper subscribes to nested waiter publication and cancellation events instead of polling.
+
+The immediate Mac bypass test supplies ready evidence from its private provider on the first placement pass.
+When the Mac evidence is pending, Verify can announce the natedev hold before the Mac passes.
 
 Lint scope runs in `test_verify_lint_scope.py` (workspace and package fix/judgment commands), `test_verify_lint_selection.py` (check-only, feature refusal and examples), and `test_verify_lint_output.py` (shell output, tee failures and skipped commands). They retain every original assertion and the real Bash verification and invocation libraries. `verify_lint_scope_test_support.py`, also used by the lint cache, edits, fixes and formatter suites, builds one private tool seed per class and restores files and environment at the original paths for each test. Standalone fixture users retain their own temporary lifecycle. The fixture supplies Cargo metadata, fake Cargo/Taplo/Git tools and private memory readings, and marks that toolchain ready rather than rediscovering the host Nix environment. Interpreter selection still uses the real cached Python shim. There are no fixture sleeps, poll intervals or unrelated admission waits to advance; the 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs. The tests prove shell process boundaries, so those commands remain subprocesses.
 
@@ -1643,8 +1934,6 @@ Example verification runs in `test_verify_untested_examples.py` (clean package) 
 - **Shell override defaults.** Launcher and token tests remove test overrides when they check configured defaults.
   Claude launch checks use the current `test_assign_claude*.py` fixtures.
 
-- **Mac ssh status.** The Mac ssh command always exits 0; read `ff_rc=`.
-
 - **Red-suite reruns.** The gate retries eligible failed modules once, alone, as described above. A later full-suite rerun is the showrunner's rule.
 
 - **fsync on tmpfs is already cheap.** `UNIT_SYNC_WRITES=0` matters on disk-backed TMPDIRs; `test_progress_history`'s remaining cost is process launches.
@@ -1677,7 +1966,9 @@ The tests also retain staff-keyed stall files across the transfer.
 
 Lint cache checks run by subject in `test_verify_lint_cache.py` (fixed and formatted trees), `test_verify_lint_cache_fix_limit.py` (a passing judgment at the repair limit), and `test_verify_lint_cache_mend.py` (mend rewrites). `verify_lint_cache_test_support.py` reuses the committed lint-scope fixture, including its one seed per class and private copies at the same paths. It enables pass records through `UNIT_RUN_DIR` with no team role, so cache checks do not also open a director Cargo token or progress window. The real Bash verification, cache keys, invocation policy and existing fake tools still run as processes. Every original assertion remains; waits use the one 600-second hang guard in `scripts/lib/test_hang_guard.py`.
 
-Usage collector tests use `collect_test_support.py`, which builds one source fixture per class and restores private copies at the same paths per test. `test_collect.py` covers local collection; the Mac reader, role evidence, stream recovery and process lifetime checks run in `test_collect_mac.py`, `test_collect_mac_roles.py`, `test_collect_mac_recovery.py` and `test_collect_processes.py`. Ordinary CLI calls and their empty watcher fixture run in-process; explicit watcher handoff, durability tracing, pass-lock children, fake SSH and the real remote reader retain their process boundaries. Socket readiness and release events replace the Mac lock test’s marker polling. A pipe signals when the local record iterator resumes after processing attribution; the fake SSH then checks the committed role snapshot through its own SQLite connection. Existing assertions and timing bounds remain; the one 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs.
+`collect_test_support.py` builds one source fixture per class and restores private copies for each test.
+`test_collect.py` checks local collection, the pass lock and the SSH guard.
+`test_usage_report.py` checks historical Mac reports against a local ledger.
 
 `test_verify_tree_cancel.py` keeps source and external-document coverage; lint,
 progress-history, token reacquisition and Mac cancellation live in
@@ -1692,7 +1983,11 @@ the token ownership fixture's process metadata observer.
 
 Lint repair ordering runs in `test_verify_lint_fixes.py` (successive fixes before judgment, with cache off and on) and `test_verify_lint_fix_failures.py` (formatting after failed repair and preservation of the final judgment status). Both reuse the committed lint-scope fixture, which builds once per class and restores private copies at the same paths. The convergence test inherits `VerifyLintCacheFixture`, enabling pass records through `UNIT_RUN_DIR` without an unrelated director token or progress window. Real Bash verification, source hashing, fake Cargo/Taplo/Git processes and every original assertion remain. There are no fixture sleeps or polling intervals; the existing 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs.
 
-Tree watcher scope coverage remains in `scripts/direct/test_tree_watch.py`, with `tree_watch_test_support.py` owning one Git fixture seed per class, including the two nested Cargo workspace layouts, and private copies restored at the same paths per test. Key CLI calls run in-process; scope tests run the real watcher loop with an event-controlled sleep, completing explicit snapshot iterations instead of waiting through fixed intervals. All Git snapshots and file publication stay real, and the parent-exit test keeps a real watcher process. Negative checks require two completed observations and a live watcher, followed by the original positive-change proof; the original 2.5-second change and parent-exit bounds remain. Only non-speed setup and cleanup waits use the named 600-second hang guard in `scripts/lib/test_hang_guard.py`.
+Tree watcher scope tests use the Git workspace fixtures in `scripts/direct/tree_watch_test_support.py`.
+The tests run the shell watcher and advance its clock after each file check.
+Git snapshots and file writes use production code.
+The tests require two checks without a change before they check a change that must fire.
+The change and parent-exit tests keep their 2.5-second bounds.
 
 2026-11-11: Dailies input, rendering, and their dedicated test fixtures were retired.
 Use [/showrunner:units](../../commands/showrunner/units.md) to read current unit status.
@@ -1704,8 +1999,7 @@ The live migration ran on 2026-12-02 at 09:54 EST.
 The post-migration count was zero in the AWS launch journal and the other checked stores.
 Tip 2 removes the old aliases from the AWS cost report, the AWS prices page, and the queue.
 New gate test fixtures use `gate-tests` as their parent.
-Nightly notices use the `gate-nightly:`, `gate-nightly-unassigned:`, and `gate-nightly-not-run:` keys.
-A notice can repeat once at deployment.
+Nightly notices use the `gate-nightly:` and `gate-nightly-not-run:` keys.
 
 The AWS writer takes `cloud-gate-launches.lock` before it opens the journal.
 Buildlog appenders compare the locked inode with the current path.
@@ -1755,7 +2049,7 @@ The migration keeps records whose profile hashes it cannot identify.
 
 ## Cloud gate resource names
 
-The feature uses `scripts/aws_target/cloud_gate.py` and `config/cloud_gate.conf`.
+The feature uses `scripts/aws_target/cloud_gate_run.py`, `scripts/aws_target/cloud_gate.py`, `scripts/aws_target/gate_availability.py` and `config/cloud_gate.conf`.
 The machines use the name `cloud-claude-gate`.
 The instance `Name` tag and the resource `Workload` tags use `cloud-claude-gate`.
 The instance profile has no CloudFormation tag property.

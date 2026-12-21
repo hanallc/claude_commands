@@ -17,6 +17,8 @@ from scripts.lib import conf, live_settings, main_publish
 from scripts.build_hold.override_guard import refuse_overrides
 
 SUBJECT = "tune("
+AT_A_TERMINAL = "nate at a terminal"
+ON_THE_CONSOLE = "nate on the console"
 
 
 class RequestedValueChange(argparse.Namespace):
@@ -26,6 +28,35 @@ class RequestedValueChange(argparse.Namespace):
     why: str = ""
     user_words: str = ""
     credit_use_for: str | None = None
+    changed_by: str = ""
+
+
+def changed_by() -> str:
+    """Name who runs this change: an agent by its staff name and session, or nate at a terminal."""
+    from scripts.production import staff
+
+    session = staff.caller_identity()
+    if not session:
+        return AT_A_TERMINAL
+    try:
+        row = staff.by_current_session(session)
+    except (staff.StaffUnreadable, conf.Unusable, OSError):
+        # A name the staff record cannot give does not stop the change: the session still names the agent.
+        row = None
+    return f"{row.name} (agent session {session})" if row is not None else f"an agent with session {session}"
+
+
+def add_changed_by(parser: argparse.ArgumentParser) -> None:
+    """Accept the change author from a Mac forward or a console Save; a direct run names its own caller."""
+    _ = parser.add_argument("--changed-by", default="", help=argparse.SUPPRESS)
+
+
+def with_changed_by(args: RequestedValueChange, argv: list[str]) -> list[str]:
+    """Fill in the change author and return the arguments that carry it to natedev."""
+    if args.changed_by:
+        return argv
+    args.changed_by = changed_by()
+    return [*argv, "--changed-by", args.changed_by]
 
 
 def _one_line(name: str, value: str) -> None:
@@ -40,7 +71,7 @@ def change(args: RequestedValueChange) -> int:
 
     def describe(old: str, value: str) -> str:
         return (f"{SUBJECT}{args.file}): {args.key} {old} -> {value}\n\n"
-                + f"{args.why}\n\nUser-Approved: {args.user_words}")
+                + f"{args.why}\n\nUser-Approved: {args.user_words}\nChanged-By: {args.changed_by}")
 
     value = args.value
     display_key = args.key
@@ -57,11 +88,6 @@ def change(args: RequestedValueChange) -> int:
         print(f"already {display_key}={value}")
     else:
         print(f"live now: {args.key}={value}")
-        if args.file in ("hana_aws", "build_targets", "build_folders"):
-            from scripts.aws_target import hana_render
-
-            if hana_render.affects_guest_config(args.key, source):
-                print("The Hana image is now stale. Build and register a current Hana image.")
         for line in live_settings.start_readers(args.file):
             print(line)
         print(live_settings.write_mac(args.file, args.key, value, order=saved.order))
@@ -74,15 +100,19 @@ def main(arguments: list[str] | None = None) -> int:
     refuse_overrides(Path(__file__), "lib/tune.py")
     argv = sys.argv[1:] if arguments is None else arguments
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("file", "key", "value"):
-        _ = parser.add_argument(name)
+    _ = parser.add_argument("file", help="Config file stem, for example accounts.")
+    _ = parser.add_argument("key", help="Exact key in the file, for example move.next_percent.")
+    _ = parser.add_argument("value")
     _ = parser.add_argument("--why", required=True)
     _ = parser.add_argument("--user-words", required=True)
     _ = parser.add_argument("--credit-use-for", metavar="CODEX_LABEL", help="Set credit use on or off for this account.")
+    add_changed_by(parser)
     try:
         args = parser.parse_args(argv, namespace=RequestedValueChange())
         _one_line("--why", args.why)
         _one_line("--user-words", args.user_words)
+        argv = with_changed_by(args, argv)
+        _one_line("--changed-by", args.changed_by)
         _one_line("file", args.file)
         _one_line("key", args.key)
         live_settings.check_value_line(args.file, args.key, args.value)
