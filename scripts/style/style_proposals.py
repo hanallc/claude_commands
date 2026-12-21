@@ -57,7 +57,8 @@ if TYPE_CHECKING:
 
 def _proposal_request(payload: object, *arguments: str) -> dict[str, object]:
     try:
-        result = subprocess.run([str(style_reader.reader_binary()), *arguments], input=json.dumps(payload),
+        binary = style_reader.reader_binary(use="ticket" if arguments[0] == "ticket-work" else "reader")
+        result = subprocess.run([str(binary), *arguments], input=json.dumps(payload),
                                 text=True, capture_output=True, check=False)
         if result.returncode:
             raise style_reader.ReaderError(result.stderr.strip() or f"{arguments[0]} exited {result.returncode}")

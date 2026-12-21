@@ -4962,7 +4962,7 @@ class Ledger:
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
-            result = subprocess.run([style_reader.reader_binary(), "ticket", action, "--repo", self.repo,
+            result = subprocess.run([style_reader.reader_binary(use="ticket"), "ticket", action, "--repo", self.repo,
                                      "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
                                     text=True, capture_output=True, check=False)
             if result.returncode:
@@ -5817,7 +5817,7 @@ class Ledger:
         request = {"operation": "pipeline", "repo": str(self.repo), **inputs}
         command = ("cargo-style", "ticket-work")
         try:
-            command = (str(style_reader.reader_binary()), "ticket-work")
+            command = (str(style_reader.reader_binary(use="ticket")), "ticket-work")
             result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
         except (OSError, style_reader.ReaderError) as error:
             raise GitReadFailed(command, -1, str(error)) from error
