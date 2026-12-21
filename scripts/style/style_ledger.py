@@ -8834,10 +8834,14 @@ class Ledger:
                     raise LedgerError("unknown withdrawal reason")
                 return SupersedingJudgment(number(evidence["judgment_id"]), cast(Verdict, text(evidence["verdict"])), blob)
 
-            withdrawn = tuple(WithdrawnFinding(self._held(text(row["finding_id"])), reason(row))
-                              for row in map(json_object, json_list(reply["withdrawn"])))
-            kept = tuple(KeptForBuild(self._held(text(row["finding_id"])), reason(row), text(row["ticket"]))
-                         for row in map(json_object, json_list(reply["kept"])))
+            removed = tuple(map(json_object, json_list(reply["withdrawn"])))
+            protected = tuple(map(json_object, json_list(reply["kept"])))
+            ids = tuple(text(row["finding_id"]) for row in (*removed, *protected))
+            findings = self._requested_findings(ids) if ids else ()
+            withdrawn = tuple(WithdrawnFinding(item, reason(row))
+                              for item, row in zip(findings[:len(removed)], removed, strict=True))
+            kept = tuple(KeptForBuild(item, reason(row), text(row["ticket"]))
+                         for item, row in zip(findings[len(removed):], protected, strict=True))
             cancelled = tuple(self._ticket(text(identity)) for identity in json_list(reply["cancelled"]))
             changes: list[RuleGenerationChange] = []
             previous = json_object(reply["previous_blobs"])
