@@ -1,0 +1,118 @@
+"""Check the store manifest, the copy of a store and the walls of the box."""
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path, PurePosixPath
+from typing import override
+from unittest.mock import patch
+
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_copy import list_copy, manifest
+from scripts.list_copy.box import HOME, INSTALLED, OUTBOX, REAL_CODE, SealedCopy, copy_store
+from scripts.list_copy.manifest import Store
+
+ROWS = """library_address=https://library.example/three.js
+library_timeout_seconds=5
+server_start_seconds=5
+"""
+
+
+class ManifestTests(unittest.TestCase):
+    def read(self, rows: str) -> manifest.CopySettings:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(folder / "list_copy.conf", ROWS + rows)
+        with patch.dict("os.environ", {"CONF_DIR": str(folder)}):
+            return manifest.read()
+
+    def test_a_row_names_the_store_its_patterns_and_the_checkouts(self) -> None:
+        settings = self.read("store.list=~/state/list\nleave_out.list=*.lock\ncheckout.main=~/main one:~/work/one\n")
+        self.assertEqual(settings.stores, (Store("list", HOME / "state/list", ("*.lock",)),))
+        self.assertEqual(settings.checkouts, (manifest.EmptyCheckout(HOME / "main", (("one", HOME / "work/one"),)),))
+
+    def test_a_store_inside_another_store_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "store list holds store orders"):
+            _ = self.read("store.list=~/state\nstore.orders=~/state/orders\n")
+
+    def test_the_committed_file_holds_no_credential(self) -> None:
+        settings = manifest.read()
+        keys = next(store for store in settings.stores if store.name == "review-state")
+        self.assertTrue(keys.leaves_out(PurePosixPath("reply-token.key")))
+        for secret in (".config/pushover/env", ".cargo/credentials.toml", ".claude/.credentials.json"):
+            self.assertFalse([store.name for store in settings.stores if (HOME / secret).is_relative_to(store.path)])
+
+
+class CopyTests(unittest.TestCase):
+    def test_a_copy_keeps_modes_and_links_and_leaves_out_the_patterns(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = folder / "store"
+        (source / "private").mkdir(parents=True)
+        (source / "private").chmod(0o700)
+        _ = (source / "private/L1.md").write_text("one", encoding="utf-8")
+        _ = (source / "a.lock").write_text("", encoding="utf-8")
+        (source / "linked").symlink_to("private")
+        copy_store(Store("list", source, ("*.lock",)), folder / "copy")
+        self.assertEqual(sorted(path.name for path in (folder / "copy").iterdir()), ["linked", "private"])
+        self.assertTrue((folder / "copy/linked").is_symlink())
+        self.assertEqual((folder / "copy/private").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((folder / "copy/private/L1.md").read_text(encoding="utf-8"), "one")
+
+    def test_a_missing_store_is_an_error(self) -> None:
+        with self.assertRaisesRegex(FileNotFoundError, "store list is missing"):
+            copy_store(Store("list", Path("/no/such/store")), Path("/no/such/copy"))
+
+
+class SealTests(unittest.TestCase):
+    def test_a_writable_place_outside_the_copy_is_a_leak(self) -> None:
+        copy = SealedCopy(Path("/copies/list-copy-1"))
+        inside = "/copies/list-copy-1/root/home/one at /home/one"
+        self.assertTrue(list_copy.mount_checks(copy, [inside])[0]["passed"])
+        self.assertFalse(list_copy.mount_checks(copy, [inside, "/home/one at /home/one"])[0]["passed"])
+        self.assertFalse(list_copy.mount_checks(copy, [])[0]["passed"])
+
+
+@unittest.skipUnless(shutil.which("bwrap"), "this machine has no bwrap")
+class BoxTests(unittest.TestCase):
+    copy: SealedCopy = SealedCopy(Path())
+
+    @override
+    def setUp(self) -> None:
+        self.copy = SealedCopy(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        for folder in (self.copy.path(INSTALLED / "docs"), self.copy.work, self.copy.folder / "tmp"):
+            folder.mkdir(parents=True)
+        _ = (self.copy.folder / "outside-home").write_text("", encoding="utf-8")
+        (self.copy.work / OUTBOX.name).touch()
+
+    def shell(self, script: str) -> str:
+        result = self.copy.run(["/bin/sh", "-c", script], timeout=60)
+        return f"{result.returncode} {result.stdout.strip()}"
+
+    def test_a_write_stays_in_the_copy_and_the_programs_are_read_only(self) -> None:
+        self.assertEqual(self.shell("echo one > ~/note && cat ~/note"), "0 one")
+        self.assertEqual(self.copy.path(HOME / "note").read_text(encoding="utf-8"), "one\n")
+        self.assertFalse((HOME / "note").exists())
+        self.assertTrue(self.shell(f"echo one >> {INSTALLED}/CLAUDE.md").startswith("2"))
+        self.assertTrue(self.shell("echo one > /note").startswith("2"))
+
+    def test_the_box_has_no_network_and_no_runtime_folder(self) -> None:
+        self.assertEqual(self.shell("cat /proc/net/route | wc -l; ls /run"), "0 1\ncurrent-system")
+
+    def test_a_send_and_a_model_call_go_to_the_outbox(self) -> None:
+        shown = self.shell(f"{INSTALLED}/scripts/lib/py {INSTALLED}/scripts/message/send.py --to one --text two")
+        self.assertEqual(shown, "0 SENT: outbox of the sealed copy")
+        schema = json.dumps({"type": "object", "properties": {"failed": {"type": "array"}}})
+        shown = self.shell(f"claude -p --json-schema '{schema}' text")
+        self.assertEqual(shown, '0 {"is_error": false, "structured_output": {"failed": []}}')
+        self.assertTrue(self.shell("codex exec").startswith("1"))
+        lines = [json.loads(line)["program"] for line in (self.copy.work / OUTBOX.name).read_text().splitlines()]
+        self.assertEqual(lines, ["send", "claude", "codex"])
+
+    def test_the_driver_code_sees_the_real_send_module(self) -> None:
+        shown = self.shell(f"cat {REAL_CODE}/scripts/message/send.py | wc -l")
+        self.assertGreater(int(shown.split()[1]), 1000)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()
