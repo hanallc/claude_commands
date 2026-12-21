@@ -864,7 +864,9 @@ The caller uses a fixed 750 ms deadline for checks and events.
 The caller reads no configuration file.
 The check and event workers use Python `-I -S` to skip site hooks.
 They load local modules from the checkout that contains the worker.
-The worker reads policy and state, takes nonblocking locks, and publishes state.
+The worker reads policy and state, takes nonblocking state locks, and publishes state.
+All message log writers retry a busy file lock for up to 100 ms per row.
+If the lock stays busy, the caller handles the write error.
 Errors, busy locks, corrupt state, and timeouts admit the message and print a diagnostic.
 Person and phone exemptions precede worker launch.
 Lock identity is independent of reloadable capacity.

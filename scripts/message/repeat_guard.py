@@ -37,6 +37,8 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import write_locked_atomic
 
 NOTICE_SENDER = "send-repeat-guard"
+LOG_LOCK_WAIT_SECONDS = 0.1
+LOG_LOCK_RETRY_SECONDS = 0.001
 
 
 @dataclass(frozen=True)
@@ -565,10 +567,19 @@ def record_event(root: Path, attempt: Attempt, outcome: str) -> None:
 
 
 def append_jsonl(path: Path, entry: object, *, durable: bool = False) -> None:
-    """One append owner and one nonblocking file lock for every message event."""
+    """Give concurrent writers time to finish without letting a stalled writer stop delivery."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.perf_counter() + LOG_LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(LOG_LOCK_RETRY_SECONDS, remaining))
         _ = handle.write(json.dumps(entry) + "\n")
         if durable:
             handle.flush()

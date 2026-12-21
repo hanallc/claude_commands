@@ -4918,11 +4918,40 @@ class SendTests(SendFixture):
             ("Batch timer failure", "pending"),
         ])
 
-    def test_release_wait_retries_a_busy_log_once(self) -> None:
-        with mock.patch.object(repeat_guard, "append_jsonl", side_effect=[BlockingIOError(), None]) as append:
-            send.log_release_wait("recipient", "producer-batch:example", "busy", send.now().timestamp())
-        self.assertEqual(append.call_count, 2)
-        self.assertEqual(append.call_args_list[0], append.call_args_list[1])
+    def test_busy_log_keeps_both_writers_rows(self) -> None:
+        writer = """
+import fcntl, json, sys
+with open(sys.argv[1], "a") as log:
+    fcntl.flock(log, fcntl.LOCK_EX)
+    print(json.dumps({"to": sys.argv[2]}), file=log)
+    print("locked", flush=True)
+    sys.stdin.read()
+"""
+        path = self.root / "log.jsonl"
+        flock = fcntl.flock
+        expected: list[str] = []
+        for recipient in ("message", "release"):
+            first = f"before {recipient}"
+            with subprocess.Popen([sys.executable, "-I", "-S", "-c", writer, str(path), first],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+                assert child.stdout is not None
+                self.assertEqual(child.stdout.readline(), "locked\n")
+
+                def release_on_contention(handle: int | TextIO, operation: int) -> None:
+                    try:
+                        flock(handle, operation)
+                    except BlockingIOError:
+                        _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+                        raise
+
+                with mock.patch.object(fcntl, "flock", new=release_on_contention):
+                    if recipient == "release":
+                        send.log_release_wait(recipient, "producer-batch:example", "busy", send.now().timestamp())
+                    else:
+                        message = send.Message(recipient, "fixture", "Preview", "body", None)
+                        send.log(message, send.Result("sent", "Delivered."), send.now())
+            expected.extend((first, recipient))
+            self.assertEqual([row["to"] for row in self.log()], expected)
 
     def test_unreadable_request_has_one_log_row_and_one_reader_notice_across_workers(self) -> None:
         folder = review_hold.release_inbox()
