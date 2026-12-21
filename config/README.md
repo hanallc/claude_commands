@@ -32,7 +32,7 @@
    - Approved examples include `machines.window_days`, `enabled.mac`, and `cleanup.dead.<machine>`.
 
 5. **Groups.** Use dots in keys and a plain comment to name a group of keys.
-   Omit `[section]` lines except in `workflow.conf`.
+   Omit `[section]` lines.
    `conf.py` ignores `[section]` lines, so sections can cause a read to return the wrong value.
 6. **Comments and limits.** Put a comment above each key to describe what it controls.
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
@@ -130,10 +130,8 @@ It refuses a branch that removes a key that the same source on main still reads.
 
 ## workflow.conf
 
-Use `scripts.production.workflow.read()` for this file.
-The reader keeps the sections separate because different sections use the same keys.
-It reads the shown words in `[states]`, `[marks]` and `[types]`.
-No page or tool uses these words yet.
+`scripts/production/workflow.py` reads the shown words for List states, marks and types.
+No page or tool uses the reader yet.
 
 ## accounts.conf
 

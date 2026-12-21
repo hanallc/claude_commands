@@ -19,7 +19,9 @@ def repository_text() -> str:
 class WorkflowTests(unittest.TestCase):
     def test_saved_words(self) -> None:
         with patch.dict(os.environ, CONF_DIR=str(conf.repository_root() / "config")):
-            definition = workflow.read()
+            with redirect_stderr(io.StringIO()) as warnings:
+                definition = workflow.read()
+        self.assertEqual(warnings.getvalue(), "")
         for state in list_records.ItemState:
             self.assertEqual(definition.shown("states", state.name.lower()), state.value)
         for mark in list_records.ItemMark:
@@ -32,25 +34,26 @@ class WorkflowTests(unittest.TestCase):
             path = conf.path("workflow")
             text = repository_text()
             _ = path.write_text(text, encoding="utf-8")
-            self.assertEqual(workflow.read().shown("states", "scheduled"), "Scheduled")
-            _ = path.write_text(text.replace("scheduled.shown=Scheduled", "scheduled.shown=Later", 1), encoding="utf-8")
-            self.assertEqual(workflow.read().shown("states", "scheduled"), "Later")
-            self.assertEqual(workflow.read().shown("types", "scheduled"), "Scheduled")
+            first = workflow.read()
+            _ = path.write_text(text.replace("states.scheduled.shown=Scheduled", "states.scheduled.shown=Later"), encoding="utf-8")
+            second = workflow.read()
+            self.assertEqual(first.shown("states", "scheduled"), "Scheduled")
+            self.assertEqual(second.shown("states", "scheduled"), "Later")
+            self.assertEqual(second.shown("types", "scheduled"), "Scheduled")
 
-    def test_invalid_file_warns_once_and_uses_repository_words(self) -> None:
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CONF_DIR=folder):
-            text = repository_text().replace("new.shown=New", "new.shown=Fresh").replace("bug.shown=Bug", "bug.shown=")
-            _ = conf.path("workflow").write_text(text, encoding="utf-8")
-            with redirect_stderr(io.StringIO()) as warnings:
-                self.assertEqual(workflow.read().shown("states", "new"), "New")
-                self.assertEqual(workflow.read().shown("types", "bug"), "Bug")
-            self.assertEqual(warnings.getvalue().count("warning:"), 1)
-            self.assertIn("bug.shown", warnings.getvalue())
-
-    def test_missing_word(self) -> None:
-        with self.assertRaisesRegex(ValueError, r"needs new\.shown"):
-            _ = workflow.parse(repository_text().replace("new.shown=New", ""))
-
-    def test_duplicate_word(self) -> None:
-        with self.assertRaisesRegex(ValueError, "repeats the word 'Queued'"):
-            _ = workflow.parse(repository_text().replace("new.shown=New", "new.shown=Queued"))
+    def test_recovery(self) -> None:
+        text = repository_text().replace("states.new.shown=New", "states.new.shown=Fresh")
+        for case, contents in (
+            ("missing file", ""),
+            ("blank word", text.replace("types.bug.shown=Bug", "types.bug.shown=")),
+            ("missing key", text.replace("types.bug.shown=Bug", "")),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CONF_DIR=folder):
+                if contents:
+                    _ = conf.path("workflow").write_text(contents, encoding="utf-8")
+                with redirect_stderr(io.StringIO()) as warnings:
+                    definition = workflow.read()
+                self.assertEqual(warnings.getvalue().count("warning:"), 1)
+                self.assertIn("types.bug.shown" if contents else "workflow.conf", warnings.getvalue())
+                self.assertEqual(definition.shown("types", "bug"), "Bug")
+                self.assertEqual(definition.shown("states", "new"), "Fresh" if contents else "New")
