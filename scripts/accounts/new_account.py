@@ -301,7 +301,7 @@ def add_aliases(text: str, account: NewAccount) -> str | None:
 
 def alias_live(name: str) -> bool:
     """Whether a new interactive zsh on this machine knows the command."""
-    limit = conf.read("accounts").whole("new_account.command_check_seconds")
+    limit = conf.read("accounts").whole("new_account.alias_check_timeout_seconds")
     try:
         found = subprocess.run(["zsh", "-ic", f"whence -w {shlex.quote(name)}"], capture_output=True,
                                text=True, timeout=limit, check=False, stdin=subprocess.DEVNULL)

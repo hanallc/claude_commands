@@ -5,17 +5,18 @@ import hashlib
 import html
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 from pathlib import Path
+from typing import NamedTuple
 
 from scripts.for_you.action import REVIEW_PATH, ActionListItem
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
-from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
-from scripts.review_links.for_you_rows import ForYouRow, Requesters, machine_location
+from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, page_frame, staff_names
+from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
 PAGE_PATH = "/console/for-you.html"
@@ -98,11 +99,19 @@ def _refusal_body(text: str) -> str:
     return '<div class="for-you-question">' + "".join(content) + '</div>'
 
 
-def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
-                    receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
-                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-                    link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
-    """Render the shared refusal card in For you and Studio."""
+class RefusalParts(NamedTuple):
+    """Hold the three parts of a refusal card, so a Needs me row can place them in its own cells."""
+
+    introduction: str
+    answers: str
+    footer: str
+
+
+def refusal_parts(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
+                  receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
+                  targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                  link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> RefusalParts:
+    """Render the title and context, the answer buttons, and the command detail of one refusal."""
     def link_prose(markup: str) -> str:
         return item_links.link_html(markup, targets.get, link_location) if targets else markup
 
@@ -125,52 +134,140 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
     # The permission check reason is raw check text, so it stays in the closed detail with the command.
     detail = page_frame.refused_command_detail(refusal.command, tool=refusal.tool,
                                                reason=change_page.inline_html(refusal.reason))
-    return ('<div class="refusal-card">' + introduction
-            + '<div class="refusal-answers">' + ''.join(choices) + '</div>'
-            + '<div class="refusal-footer">' + detail + cut + tools + '</div></div>')
+    return RefusalParts(introduction, '<div class="refusal-answers">' + ''.join(choices) + '</div>',
+                        '<div class="refusal-footer">' + detail + cut + tools + '</div>')
 
 
-def _requested_time(row: ForYouRow, zone: tzinfo | None) -> str:
-    if not row.created_at:
-        return "Not recorded"
-    asked = for_you.requested_at(row, zone or user_zone())
-    if asked is None:
-        return "Not recorded"
-    stamp = f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
-    if time.time() - asked.moment.timestamp() >= for_you.OLD_REQUEST_AGE.total_seconds():
-        return f'<span class="old-request">{stamp}</span>'
-    return stamp
+def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
+                    receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
+                    targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                    link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
+    """Render the shared refusal card in Review."""
+    parts = refusal_parts(title, refusal, tools=tools, receiver=receiver, answerable=answerable, targets=targets,
+                          link_location=link_location)
+    return '<div class="refusal-card">' + ''.join(parts) + '</div>'
 
 
-def _metadata(row: ForYouRow, names: staff_names.StaffNames, targets: Mapping[int, item_links.ItemLinkTarget],
-              zone: tzinfo | None) -> str:
-    """Keep the same sender, item and time lines on every card."""
-    fields = requester_fields(row, names, targets)
-    fields.append(("Requested", _requested_time(row, zone)))
-    return '<dl class="for-you-requesters">' + "".join(
-        f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+def waits_text(opened: datetime, today: datetime) -> str:
+    """Say how long a request waits: minutes, then hours, then days."""
+    minutes = max(0, int((today - opened).total_seconds() // 60))
+    if minutes < 60:
+        return f"waits {minutes} min"
+    hours = minutes // 60
+    return f"waits {hours} h" if hours < 48 else f"waits {hours // 24} days"
+
+
+class StopKind(NamedTuple):
+    """Name one kind of row that stops work, with the tone of its pill."""
+
+    label: str
+    tone: str
+
+
+GO_KIND = StopKind("Waiting for your Go", "go")
+REFUSED_KIND = StopKind("Refused action", "refused")
+COMMAND_KIND = StopKind("Command for you", "command")
+REBUILD_KIND = StopKind("Rebuild", "rebuild")
+NO_ITEM = '<span class="stop-no-item" aria-label="No List item">—</span>'
+
+
+def stop_kind(row: ForYouRow) -> StopKind:
+    if row.key.startswith("list-go/"):
+        return GO_KIND
+    if row.refusal is not None or row.key.startswith("question/"):
+        return REFUSED_KIND
+    return REBUILD_KIND if row.kind == "rebuild" else COMMAND_KIND
+
+
+class StopSenders(NamedTuple):
+    """Show the sender of a row: its owner, its producer and the whole chain (List 2403)."""
+
+    owner: str
+    producer: str
+    chain: str
+
+
+def stop_senders(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames, *,
+                 no_item: bool = False) -> StopSenders:
+    parts = [html.escape(member) if isinstance(member, str)
+             else f'{html.escape(member.kind.capitalize())} {names.html(member.id, member.name)}' for member in chain]
+    if no_item:
+        parts.append('no List item')
+    owner = next(iter(chain), "")
+    producer = next((member for member in chain if not isinstance(member, str) and member.kind == "producer"), None)
+    return StopSenders(html.escape(owner) if isinstance(owner, str) else names.html(owner.id, owner.name),
+                       names.html(producer.id, producer.name) if producer is not None else '',
+                       '<p class="stop-chain">' + ' · '.join(parts) + '</p>')
+
+
+def stop_state(kind: StopKind, stops: str, moment: datetime | None, today: datetime) -> str:
+    """Show the kind, what stops until nate acts, and how long the row waits."""
+    old = ' old-request' if moment is not None and today - moment >= for_you.OLD_REQUEST_AGE else ''
+    waits = f'<span class="stop-waits{old}">{waits_text(moment, today)}</span>' if moment is not None else ''
+    stops_line = f'<span class="stop-stops">Stops: {html.escape(stops)}</span>' if stops and stops != "Not recorded" else ''
+    return f'<span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span>' + stops_line + waits
+
+
+def stop_row(attributes: str, *, number: str, senders: StopSenders, item: str, state: str, next_step: str,
+             moment: datetime | None) -> str:
+    """Lay out one row that stops work in the six Studio columns."""
+    order = f' data-stop-at="{moment.timestamp()}"' if moment is not None else ''
+    return (f'<article class="stop-row"{attributes}{order}>'
+            + f'<div class="stop-number">{number}</div><div class="stop-owner">{senders.owner}</div>'
+            + f'<div class="stop-producer">{senders.producer}</div><div class="stop-item">{item}</div>'
+            + f'<div class="stop-state">{state}</div><div class="stop-next">{next_step}</div></article>')
+
+
+def _number(row: ForYouRow, targets: Mapping[int, item_links.ItemLinkTarget]) -> str:
+    if not isinstance(row.item, ActionListItem):
+        return NO_ITEM
+    label = str(row.item.number)
+    target = row.question_target or targets.get(row.item.number)
+    if target is None:
+        return label
+    href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
+    return item_links.studio_dialog_link(href, label, style=' class="list-number-reference"', review_overlay=True)
+
+
+class GoRow(NamedTuple):
+    """Hold one open Go request as a Needs me row: its shared row and the signed fields of its Go and No forms."""
+
+    row: ForYouRow
+    fields: str
+
+
+def go_controls(row: ForYouRow, fields: str) -> str:
+    """Show the Go and No buttons of one Go request, and the link to ask about it in its item."""
+    return (f'<div class="stop-go-controls"><form method="post" action="{go_ledger.GO_PATH}" data-go-box-form="go">{fields}'
+            + '<button type="submit" class="primary">Go</button></form>'
+            + f'<form method="post" action="{go_ledger.GO_NO_PATH}" data-go-box-form="no">{fields}'
+            + '<button type="submit" class="stop-refuse">No</button></form>'
+            + question_link(row, label="Ask a question") + '</div>')
 
 
 def card(row: ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-         requesters: Requesters | None = None, zone: tzinfo | None = None) -> str:
-    """Show the action details and the command in two columns."""
+         requesters: Requesters | None = None, zone: tzinfo | None = None, today: datetime | None = None,
+         go_fields: str = "") -> str:
+    """Show one thing that stops work as a Needs me row: sender, item, kind, what stops, and its controls."""
     close_id = row.refusal_close_id
     card_id = close_id or row.clear_id
     clear_attr, close = "", ""
     if close_id:
         clear_attr = f' data-clear-id="{html.escape(close_id, quote=True)}"'
-        close = ('<div class="for-you-close"><button type="button" class="button-outline" '
-                 'data-for-you-clear data-for-you-close>Close item</button></div>')
+        close = ('<button type="button" class="button-outline" data-for-you-clear data-for-you-close>Close item</button>')
     names = staff_names.for_page(names, staff.StaffSnapshot(()))
     if not row.requester_chain:
         row = replace(row, requesters=requesters or Requesters(names.members))
+    zone = zone or user_zone()
+    moment = row.request_time(zone)
+    today = today or datetime.now(zone)
     delivery_attr = ''
     delivery_status = ''
     delivery = row.refusal_delivery
     if isinstance(delivery, (RefusalAnswerSending, RefusalAnswerFailed)):
-        # A card with a sending answer stays hidden. A failed delivery shows on the card.
+        # A row with a sending answer stays hidden. A failed delivery shows on the row.
         state = "failed" if isinstance(delivery, RefusalAnswerFailed) else "sending"
         delivery_attr = f' data-refusal-delivery="{state}"'
         if isinstance(delivery, RefusalAnswerFailed):
@@ -179,91 +276,91 @@ def card(row: ForYouRow, *,
                                'Answer saved. Delivery failed.</p>')
         else:
             delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
+    senders = stop_senders(row.requester_chain, names, no_item=not isinstance(row.item, ActionListItem))
+    title = f'<h2>{html.escape(row.title)}</h2>' + senders.chain
     if row.refusal is not None:
         if row.question_href:
             tools = ('<div class="refusal-tools">' + question_link(row, label='Ask question', control='ask')
-                     + question_link(row, label='Later', control='later') + '</div>')
+                     + question_link(row, label='Later', control='later') + close + '</div>')
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
-            tools, status = '', delivery_status or question_link(row)
-        body = (refusal_content(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets)
-                + status)
+            tools, status = ('<div class="refusal-tools">' + close + '</div>' if close else ''), delivery_status or question_link(row)
+        parts = refusal_parts(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets)
+        context = parts.introduction.split('</h2>', 1)[1]
+        item = title + context
+        next_step = '<div class="refusal-card">' + parts.answers + parts.footer + status + '</div>'
+    elif go_fields:
+        item = title + (f'<p>{html.escape(row.reason)}</p>' if row.reason else '')
+        next_step = go_controls(row, go_fields)
+    elif row.is_question_card:
+        item = title + item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        next_step = (delivery_status or question_link(row)) + close
     else:
         if (decision := row.decision) is not None:
             sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
                          ("If you do nothing:", decision.if_nothing))
-            lines = "".join(f'<p><strong>{label}</strong> {html.escape(sentence)}</p>'
-                            for label, sentence in sentences)
-            details = f'<div class="for-you-facts">{lines}</div>'
-        elif row.key.startswith("question/"):
-            details = item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+            details = '<div class="for-you-facts">' + "".join(
+                f'<p><strong>{label}</strong> {html.escape(sentence)}</p>' for label, sentence in sentences) + '</div>'
         else:
             reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
             reason = "\n".join(reasons) or row.reason
-            details = f'<p>{html.escape(reason)}</p>'
-        body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
-        if row.is_question_card:
-            body += f'</div><div>{delivery_status or question_link(row)}'
-        else:
-            where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
-                     or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
-            close_line = html.escape(row.card_kind.close_line(row.machine))
-            body += (f'<div class="for-you-close"><span>{close_line}</span>'
-                     + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
-                     + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
-                     + page_frame.copy_code_block(row.command))
-            clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
-    body += _metadata(row, names, targets, zone) + close
-    if row.refusal is None:
-        body += '</div>'
-    style = "for-you-refusal" if row.refusal is not None else "for-you-card"
+            details = f'<p>{html.escape(reason)}</p>' if reason else ''
+        item = title + details
+        where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
+                 or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
+        close_line = html.escape(row.card_kind.close_line(row.machine))
+        next_step = (f'<div class="for-you-close"><span>{close_line}</span>'
+                     + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div>'
+                     + f'<p class="for-you-instruction">{html.escape(where)}</p>' + page_frame.copy_code_block(row.command))
+        clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
+    state = stop_state(stop_kind(row), row.waits, moment, today)
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.refusal is not None or row.is_question_card or isinstance(row.item, ActionListItem) else "")
-    revision = hashlib.sha256((card_id + "\0" + body).encode()).hexdigest()
-    return (f'<article class="{style}" data-action="{html.escape(row.key, quote=True)}"'
-            + clear_attr + focus_attr + delivery_attr
-            + f' data-card-revision="{revision}">{body}</article>')
+    style = ' data-stop-refusal' if row.refusal is not None else ''
+    # The question has its own List row, so the Studio counts the two rows once.
+    if (question := row.question_target) is not None:
+        style += f' data-list-key="{html.escape(f"{question.keeper}/L{question.number}", quote=True)}"'
+    content = item + state + next_step
+    revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
+    attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
+                  + f' data-card-revision="{revision}"')
+    return stop_row(attributes, number=_number(row, targets), senders=senders, item=item, state=state,
+                    next_step=next_step, moment=moment)
 
 
-def render(*, clear_token: str = "", delivery_status: change_page.DeliveryStatus | None = None) -> bytes:
-    """Render the open cards with the shared page heading and live status."""
+def render(*, clear_token: str = "", delivery_status: change_page.DeliveryStatus | None = None,
+           go_rows: Sequence[GoRow] = ()) -> bytes:
+    """Render the rows that stop work now. The Studio Needs me list reads them from this page."""
     started, read_at = time.perf_counter(), time.time()
     snapshot = for_you.read_for_console(include_running_revision=True, delivery_status=delivery_status)
-    settings = conf.read("review_links")
-    heading = page_frame.title("For you", "review", SCRIPT_VERSION)
-    return _render(snapshot, started, read_at, heading, settings.number("page_refresh_seconds"),
-                   settings.whole("page_request_timeout_seconds"), clear_token)
+    return _render(snapshot, started, read_at, clear_token, go_rows)
 
 
 def unavailable() -> bytes:
-    """Keep live refresh available even if the settings cannot be read."""
+    """Answer with no count, so the Studio shows that the rows could not be read."""
     started, read_at = time.perf_counter(), time.time()
-    heading = page_frame.title("For you", "review", SCRIPT_VERSION, status_options={
-        "roundTripLimit": 1, "renderLimit": 1, "readingDelay": 1, "ageLimit": 45,
-    })
-    return _render(None, started, read_at, heading, 15, 15)
+    return _render(None, started, read_at)
 
 
-def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: float, heading: str,
-            refresh_seconds: float, request_timeout_seconds: int, clear_token: str = "") -> bytes:
-    count_attr, cards = "", ""
-    show_empty = show_partial = False
+def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: float, clear_token: str = "",
+            go_rows: Sequence[GoRow] = ()) -> bytes:
+    count_attr, cards, known = "", "", False
+    show_partial = False
     sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
-    if snapshot is not None and isinstance(count := snapshot.count_with_current_stores(allow_partial=True),
-                                           for_you.KnownOpenCount):
-        count_attr = f' data-count="{count.value}"'
-        open_count = snapshot.open_count
-        if isinstance(open_count, for_you.KnownOpenCount):
-            count_attr += ' data-count-confirmed'
-        elif isinstance(open_count, for_you.PartialOpenCount):
-            count_attr += ' data-count-partial'
-            show_partial = open_count.affected_parts != (for_you.ForYouCountPart.REBUILD_COMPARISON,)
-            if show_partial:
-                count_attr += ' data-count-stale'
-        if (not isinstance(open_count, for_you.PartialOpenCount)
-                or for_you.ForYouCountPart.REFUSAL_QUESTIONS not in open_count.affected_parts):
-            count_attr += ' data-refusal-read-complete'
-        rows = snapshot.open_rows
+    if snapshot is not None:
+        if isinstance(count := snapshot.count_with_current_stores(allow_partial=True), for_you.KnownOpenCount):
+            known = True
+            count_attr = f' data-count="{count.value + len(go_rows)}"'
+            open_count = snapshot.open_count
+            if isinstance(open_count, for_you.PartialOpenCount):
+                show_partial = open_count.affected_parts != (for_you.ForYouCountPart.REBUILD_COMPARISON,)
+            if (not isinstance(open_count, for_you.PartialOpenCount)
+                    or for_you.ForYouCountPart.REFUSAL_QUESTIONS not in open_count.affected_parts):
+                count_attr += ' data-refusal-read-complete'
+        # An unknown count can include saved rebuild rows that are done, so the rebuild rows hide then.
+        go_fields = {go.row.key: go.fields for go in go_rows}
+        open_rows = snapshot.open_rows if known else tuple(row for row in snapshot.open_rows if row.kind != "rebuild")
+        rows = open_rows + tuple(go.row for go in go_rows)
         try:
             names = staff_names.StaffNames(snapshot.members)
         except (OSError, conf.Unusable):
@@ -271,34 +368,38 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
         targets = _item_targets(rows, snapshot.members)
         if rows:
             requesters = Requesters(names.members)
-            zone = user_zone() if any(row.created_at for row in rows) else None
-            cards = ''.join(card(row, names=names, targets=targets, requesters=requesters, zone=zone) for row in rows)
-        show_empty = count.value == 0 and not show_partial
-    else:
-        heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
+            zone = user_zone()
+            today = datetime.now(zone)
+            # The oldest request comes first. A row with no request time comes last.
+            ordered = sorted(rows, key=lambda row: _order(row, zone))
+            cards = ''.join(card(row, names=names, targets=targets, requesters=requesters, zone=zone, today=today,
+                                 go_fields=go_fields.get(row.key, "")) for row in ordered)
     source_notice = f"Unavailable sources · {', '.join(sources)}." if sources else ""
-    empty_hidden = "" if show_empty else " hidden"
-    partial_hidden = "" if show_partial else " hidden"
-    read_error_hidden = " hidden" if count_attr else ""
-    sources_hidden = "" if source_notice else " hidden"
-    unavailable_hidden = " hidden" if count_attr and not (source_notice or show_partial) else ""
-    body = (STYLE + heading
+    body = (f'<div data-for-you-cards data-clear-token="{html.escape(clear_token, quote=True)}"{count_attr}>'
+            + f'<p data-for-you-partial{"" if show_partial else " hidden"}>{PARTIAL_READ}</p>'
+            + f'<p data-for-you-sources{"" if source_notice else " hidden"}>{html.escape(source_notice)}</p>'
+            + cards + '</div>')
+    return page_frame.complete_detail(page_frame.rendered(change_page.document(body, "For you"), started, read_at))
+
+
+def stops_section() -> str:
+    """Place the empty group of rows that stop work now. The Studio script reads the rows from PAGE_PATH."""
+    return (f'<section class="stops-now" data-stops-now data-stops-path="{PAGE_PATH}" data-clear-path="{CLEAR_PATH}" '
+            + f'data-review-path="{REVIEW_PATH}" aria-labelledby="stops-now-heading" hidden>'
+            + '<h2 class="stops-group" id="stops-now-heading">Stops work now · <span data-stops-count>0</span> · oldest first</h2>'
             + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
             + '<p data-for-you-answer-sent role="status" hidden>Answer sent.</p>'
-            + f'<div data-for-you-cards data-refresh-seconds="{refresh_seconds}" '
-            + f'data-clear-token="{html.escape(clear_token, quote=True)}" '
-            + f'data-review-path="{REVIEW_PATH}" '
-            + f'data-request-timeout-seconds="{request_timeout_seconds}"{count_attr}>'
-            + f'<p data-for-you-empty role="status"{empty_hidden}>Nothing needs you now.</p>'
-            + f'<p data-for-you-partial role="status"{partial_hidden}>{PARTIAL_READ}</p>'
-            + f'<div data-for-you-unavailable{unavailable_hidden}>'
-            + f'<p data-for-you-read-error role="status"{read_error_hidden}>{READ_ERROR}</p>'
-            + f'<p data-for-you-sources role="status"{sources_hidden}>{html.escape(source_notice)}</p>'
+            + '<div data-for-you-unavailable hidden>'
+            + f'<p data-for-you-read-error role="status">{READ_ERROR}</p>'
+            + f'<p data-for-you-partial role="status" hidden>{PARTIAL_READ}</p>'
+            + '<p data-for-you-sources role="status" hidden></p>'
             + '<button type="button" class="button-outline" data-for-you-retry>Retry</button></div>'
-            + cards + '</div>' + page_frame.LIST_ITEM_DIALOG
-            + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT
-            + page_frame.LIST_ITEM_DIALOG_SCRIPT + SCRIPT + '</script>')
-    return page_frame.complete_detail(page_frame.rendered(change_page.document(body, "For you"), started, read_at))
+            + '<div data-for-you-cards></div></section>')
+
+
+def _order(row: ForYouRow, zone: tzinfo) -> tuple[bool, float]:
+    moment = row.request_time(zone)
+    return (moment is None, moment.timestamp() if moment is not None else 0.0)
 
 
 REFUSAL_STYLE = '''
@@ -338,44 +439,66 @@ REFUSAL_STYLE = '''
 '''
 
 
-STYLE = '<style>' + item_links.NUMBER_STYLE + REFUSAL_STYLE + '''
-main{max-width:none}
-[data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
-[data-for-you-cards]>[hidden]{display:none}
-[data-for-you-cards]>[data-for-you-partial]{margin-bottom:0}
-[data-for-you-unavailable]>p{margin-top:0}
-.for-you-refusal{padding:24px;border:1px solid var(--line);
- border-radius:12px;background:var(--card)}
-.for-you-refusal [role="status"]{margin:8px 0 0;color:var(--ink-2)}
-.for-you-card{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:24px;
-padding:24px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
-.for-you-card h2{font-size:18px;margin:0 0 6px}
-.for-you-card p{margin:0;color:var(--ink-2)}
-.for-you-card p[role="status"]{overflow-wrap:anywhere}
-.for-you-question{display:grid;gap:8px;min-width:0}
+STOPS_STYLE = REFUSAL_STYLE + '''
+.stops-now{margin:0 0 16px;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
+.stops-now[hidden],.stops-now [hidden]{display:none}
+.stops-group{margin:0;padding:8px 12px;font-size:13px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;color:var(--ink-3)}
+.stops-now .stops-group{color:var(--error)}
+.stops-now>p,.stops-now>[data-for-you-unavailable]{margin:0;padding:8px 12px;color:var(--ink-2)}
+.stops-now .for-you-notice{color:var(--warning,var(--ink))}
+.stop-row{display:grid;grid-template-columns:70px var(--list-owner-width,4.5rem) 80px 103px minmax(0,1fr)
+ var(--list-state-width,14%) var(--list-next-width,21%);border-top:1px solid var(--line);
+ background:color-mix(in srgb,var(--error) 5%,var(--card));box-shadow:inset 4px 0 0 var(--error);font-size:14px}
+.stop-row>div{min-width:0;padding:12px 8px;overflow-wrap:anywhere}
+.stop-row>.stop-number{padding-left:14px;white-space:nowrap;color:var(--ink-2)}
+.stop-row>.stop-owner,.stop-row>.stop-producer{color:var(--ink-2)}
+.stop-row>.stop-item{grid-column:5}
+.stop-item h2{margin:0 0 4px;font-size:15px;line-height:1.35}
+.stop-item p{margin:0;color:var(--ink-2)}
+.stop-item p+p,.stop-item .refusal-context{margin-top:6px}
+.stop-item .stop-chain{font-size:12.5px;color:var(--ink-3)}
+.stop-no-item{color:var(--ink-3)}
+.stop-state{display:flex;flex-direction:column;align-items:flex-start;gap:3px;font-size:12.5px}
+.stop-pill{border-radius:6px;padding:1px 8px;font-size:12px;font-weight:700}
+.stop-pill.stop-go{color:var(--accent);background:color-mix(in srgb,var(--accent) 16%,transparent)}
+.stop-pill.stop-refused{color:var(--error);background:color-mix(in srgb,var(--error) 16%,transparent)}
+.stop-pill.stop-command{color:var(--warning);background:color-mix(in srgb,var(--warning) 16%,transparent)}
+.stop-pill.stop-rebuild{color:var(--done,var(--ink));background:color-mix(in srgb,var(--done,var(--ink)) 16%,transparent)}
+.stop-stops{color:var(--error);font-weight:600}
+.stop-waits{color:var(--ink-3)}
+.stop-waits.old-request{color:var(--warning)}
+.stop-next{display:grid;gap:6px;align-content:start;font-size:13px}
+.stop-next p{margin:0;color:var(--ink-2)}
+.stop-next .refusal-card{font-size:13px}
+.stop-next .refusal-answers{gap:8px;margin:0 0 6px}
+.stop-next .refusal-footer{padding-top:6px;border:0}
+.stop-next .refusal-tools{position:static;flex-wrap:wrap;margin-top:6px}
+.stop-next .refusal-card :is(.refusal-answers button,.refusal-tools>button,.refusal-tools [data-later-toggle],.refusal-link){min-height:32px;padding:3px 10px}
+.stop-go-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.stop-go-controls form{margin:0}
+.stop-next button{min-height:32px;margin:0;padding:3px 12px;border:1px solid color-mix(in srgb,var(--ink) 45%,var(--card));
+ border-radius:7px;background:transparent;color:var(--ink);font:inherit;font-weight:600;cursor:pointer}
+.stop-next button.primary{border-color:var(--accent);background:var(--filled-accent,var(--accent));color:var(--filled-accent-ink,#fff)}
+.stop-next button.stop-refuse{color:var(--error);border-color:color-mix(in srgb,var(--error) 60%,var(--card))}
+.stop-next a{color:var(--accent)}
+.for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--ink-2)}
+.for-you-instruction{color:var(--ink-2)}
+.stop-next .code-block{margin:0}
+.stop-next pre{margin:0;background:var(--bg);border-color:var(--line);padding:5px 42px 5px 10px}
+.stop-next [data-copy-code]{top:50%;transform:translateY(-50%)}
+.for-you-question{display:grid;gap:6px;min-width:0}
 .for-you-question h3{font-size:inherit;margin:4px 0 0}
 .for-you-question ul{margin:0;padding-inline-start:24px;color:var(--ink-2)}
-.for-you-question strong{color:var(--ink)}
-.for-you-facts{display:grid;gap:5px}
-.for-you-facts strong{color:var(--ink)}
-.for-you-requesters{display:grid;grid-template-columns:90px minmax(0,1fr);gap:5px 16px;
- margin:12px 0;color:var(--ink);font-size:13px}
-.for-you-requesters dt{color:var(--ink-3)}
-.for-you-requesters dd{margin:0;overflow-wrap:anywhere}
-.for-you-requesters dd:last-child{color:var(--ink-3);white-space:nowrap}
-.for-you-requesters .old-request{color:var(--warning)}
-.for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
-.for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
-.for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;
- background:transparent;color:var(--ink);cursor:pointer}
-.for-you-card .for-you-instruction{font-weight:600;color:var(--ink);margin:0 0 7px}
-.for-you-card .code-block{margin:0}
-.for-you-card pre{background:var(--bg);border-color:var(--line);padding:9px 42px 9px 12px}
-.for-you-card [data-copy-code]{top:50%;transform:translateY(-50%)}
-@media (max-width:680px){.for-you-card{grid-template-columns:1fr;gap:14px}}
-</style>'''
+.for-you-facts{display:grid;gap:4px}
+.for-you-facts strong,.for-you-question strong{color:var(--ink)}
+@media(max-width:960px){
+ .stop-row{grid-template-columns:72px minmax(0,1fr)}
+ .stop-row>:is(.stop-producer,.stop-item,.stop-state,.stop-next){grid-column:1/-1;padding-block:4px}
+ .stop-row>.stop-owner{text-align:right}
+}
+'''
 
-# The page that stays open owns the request, even when the Studio dialog closes.
+# Studio sends each Go and No answer through this function.
 GO_SCRIPT = r'''
 async function sendGoAnswer(path,data,hide,restore,notice){
  hide();
@@ -393,28 +516,53 @@ async function sendGoAnswer(path,data,hide,restore,notice){
 }
 '''
 
-SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
-''' + GO_SCRIPT + r'''
- const cards=document.querySelector('[data-for-you-cards]');
- const empty=cards.querySelector('[data-for-you-empty]');
- const partial=cards.querySelector('[data-for-you-partial]');
- const unavailable=cards.querySelector('[data-for-you-unavailable]');
+# The Studio runs this script inside its own script, so the rows use the Studio item dialog.
+STOPS_SCRIPT = GO_SCRIPT + r'''
+// List 3193: the things that stop work now show above the Needs me rows, oldest first.
+function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enabled=true}){
+ if(!enabled) return {section,count:()=>0,listKeys:()=>new Set(),show(){}};
+ const cards=section.querySelector('[data-for-you-cards]');
+ const notice=section.querySelector('[data-for-you-notice]');
+ const sent=section.querySelector('[data-for-you-answer-sent]');
+ const unavailable=section.querySelector('[data-for-you-unavailable]');
  const readError=unavailable.querySelector('[data-for-you-read-error]');
+ const partial=unavailable.querySelector('[data-for-you-partial]');
  const sources=unavailable.querySelector('[data-for-you-sources]');
- const notice=document.querySelector('[data-for-you-notice]');
- const sent=document.querySelector('[data-for-you-answer-sent]');
- const pending=new Set(),cleared=new Set();
- let applied=0;
+ const countLabel=section.querySelector('[data-stops-count]');
+ const path=section.dataset.stopsPath,reviewPath=section.dataset.reviewPath;
+ const pending=new Set(),cleared=new Set(),loadingFailures=new WeakSet();
+ let shown=false,count=0,heldCount=0,keys='',reading=null,applied=0;
  function drawUnavailable(){
   unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
  }
- const loadingFailures=new WeakSet();
+ // A row leaves at the press. It comes back only when its action fails.
+ function held(card){
+  const id=card.dataset.clearId;
+  return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
+   (id!==undefined && (pending.has(id) || cleared.has(id)));
+ }
+ function drawCards(){
+  let visible=0,hidden=0;
+  for(const card of cards.querySelectorAll('[data-action]')){
+   card.hidden=held(card);
+   if(card.hidden) hidden++;
+   else visible++;
+  }
+  countLabel.textContent=String(visible);
+  section.hidden=!shown || (!visible && unavailable.hidden && notice.hidden && sent.hidden);
+  // The console count leaves out the held rows, so a row and its count leave at the press.
+  const shownKeys=[...cards.querySelectorAll('[data-list-key]:not([hidden])')].map(card=>card.dataset.listKey).join('\n');
+  if(visible!==count || hidden!==heldCount || shownKeys!==keys){
+   count=visible;heldCount=hidden;keys=shownKeys;
+   changed({held:hidden});
+  }
+ }
  async function readFailure(status){
   if(loadingFailures.has(status)) return;
   loadingFailures.add(status);
   const query=new URLSearchParams({'answer-failure':status.dataset.refusalFailure});
   try{
-   const response=await fetch(location.pathname+'?'+query,{cache:'no-store',signal:pageRequestSignal()});
+   const response=await fetch(path+'?'+query,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
    if(!response.ok) return;
    const {error}=await response.json();
    if(status.isConnected && typeof error==='string'){
@@ -427,31 +575,10 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    loadingFailures.delete(status);
   }
  }
- function readFailures(){
-  for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
- }
- // A card leaves at the press. It comes back only when its action fails.
- function held(card){
-  const id=card.dataset.clearId;
-  return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
-   (id!==undefined && (pending.has(id) || cleared.has(id)));
- }
- function drawCards(){
-  let hidden=0;
-  for(const card of cards.querySelectorAll('[data-action]')){
-   card.hidden=held(card);
-   if(card.hidden) hidden++;
-  }
-  cards.dataset.hiddenCount=String(hidden);
-  empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden;
-  const frame=window.frameElement;
-  frame?.toggleAttribute('data-clear-pending',pending.size>0);
-  frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
- }
  function apply(fresh){
   const refusalsComplete=fresh?.hasAttribute('data-refusal-read-complete');
   const button=document.activeElement;
-  const focused=button?.matches('[data-copy-code]') && button.closest('[data-action]')?.dataset.action;
+  const focused=button?.matches('[data-copy-code]') && cards.contains(button) && button.closest('[data-action]')?.dataset.action;
   const old=new Map([...cards.querySelectorAll('[data-action]')].map(node=>[node.dataset.action,node]));
   const next=[...(fresh?.querySelectorAll('[data-action]') ?? [])].map(node=>{
    const previous=old.get(node.dataset.action);
@@ -464,25 +591,24 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   });
   for(const node of old.values()){
    const hasDelivery=node.hasAttribute('data-refusal-delivery');
-   if(pending.has(node.dataset.action) || (hasDelivery && !refusalsComplete)) next.push(node);
+   // A failed read keeps the rows. A read without them removes them.
+   if(!fresh || pending.has(node.dataset.action) || (hasDelivery && !refusalsComplete)) next.push(node);
    else{
     if(hasDelivery) sent.hidden=false;
     node.remove();
    }
   }
-  let previous=unavailable;
-  for(const node of next){
-   if(previous.nextElementSibling!==node) previous.after(node);
-   previous=node;
+  // Move only the rows that change place. A moved row loses the text selection in it.
+  const keep=new Set(next);
+  for(const child of [...cards.children]) if(!keep.has(child)) child.remove();
+  next.forEach((node,index)=>{if(cards.children[index]!==node) cards.insertBefore(node,cards.children[index] ?? null);});
+  if(fresh){
+   cards.dataset.clearToken=fresh.dataset.clearToken ?? '';
+   if(fresh.hasAttribute('data-count')) cards.dataset.count=fresh.dataset.count;
+   else delete cards.dataset.count;
   }
-  for(const name of ['data-count','data-count-confirmed','data-count-partial','data-count-stale']){
-   const value=fresh?.getAttribute(name);
-   if(value==null) cards.removeAttribute(name);
-   else cards.setAttribute(name,value);
-  }
+  readError.hidden=Boolean(fresh?.hasAttribute('data-count'));
   partial.hidden=fresh?.querySelector('[data-for-you-partial]')?.hidden!==false;
-  cards.dataset.clearToken=fresh?.dataset.clearToken ?? '';
-  readError.hidden=cards.hasAttribute('data-count');
   sources.textContent=fresh?.querySelector('[data-for-you-sources]')?.textContent ?? '';
   sources.hidden=!sources.textContent;
   applied++;
@@ -491,7 +617,24 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
   }
   drawCards();
-  if(fresh) readFailures();
+  if(fresh) for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
+ }
+ function refresh(){
+  reading ??= (async()=>{
+   try{
+    const response=await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
+    if(!response.ok) throw new Error('The actions could not be read.');
+    const page=new DOMParser().parseFromString(await readCompleteDetail(response,'The actions could not be read.'),'text/html');
+    const fresh=page.querySelector('[data-for-you-cards]');
+    if(!fresh) throw new Error('The page has no action list.');
+    apply(fresh);
+   }catch{
+    apply(null);
+   }finally{
+    reading=null;
+   }
+  })();
+  return reading;
  }
  async function clearCard(button){
   const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
@@ -501,8 +644,8 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   notice.hidden=true;notice.textContent='';
   pending.add(id);drawCards();
   try{
-   const response=await heldFetch('/console/for-you-clear',{
-    method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken,card:id}),
+   const response=await heldFetch(section.dataset.clearPath,{
+    method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken ?? '',card:id}),
     requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
@@ -510,7 +653,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
     throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
    cleared.add(id);
-   void live.refresh(true);
+   void refresh();
   }catch(error){
    if(!(error instanceof SendUndone)){
     notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+(error.message || 'Try again.');
@@ -530,7 +673,6 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   if(pending.has(key) || pending.has(card.dataset.clearId)) return;
   const link=card.querySelector('[data-refusal-control]');
   const item=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
-  const path=cards.dataset.reviewPath;
   const query=new URLSearchParams({body:key,view:'studio-inline',item});
   pending.add(key);
   sent.hidden=true;
@@ -538,7 +680,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   drawCards();
   let saved=false;
   try{
-   const response=await fetch(path+'?'+query,{cache:'no-store',signal:pageRequestSignal()});
+   const response=await fetch(reviewPath+'?'+query,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
    if(!response.ok) throw new Error('This question is no longer available.');
    const template=document.createElement('template');
    template.innerHTML=await response.text();
@@ -549,7 +691,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    data.set('outcome','answer');data.set('feedback',choice.dataset.refusalAnswer);
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
-   const answer=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
+   const answer=await heldFetch(reviewPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
     requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
@@ -560,74 +702,44 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
    status.textContent=error.message || 'The answer failed.';status.hidden=false;
   }finally{
    pending.delete(key);drawCards();
-   if(saved) void live.refresh(true);
+   if(saved) void refresh();
    else{
     buttons.forEach(choice=>choice.disabled=false);
     if(document.activeElement===document.body) button.focus({preventScroll:true});
    }
   }
  }
+ // Ask question and Later open the question item, then press the same control in it.
  function openRefusalControl(link){
   const selector=link.dataset.refusalControl==='ask' ? '[data-refusal-ask]' : '[data-later-toggle]';
   const key=link.closest('[data-action]').dataset.action;
-  const card='[data-studio-question-card="'+CSS.escape(key)+'"]';
-  const loaded=()=>{
-   const child=bugFrame.contentDocument;
-   if(!bugDialog.open || !child?.body) return;
-   const observer=new MutationObserver(activate);
-   function activate(){
-    const button=child.querySelector(card+' '+selector);
-    if(!button) return;
-    observer.disconnect();
-    button.click();
-   }
-   observer.observe(child.body,{childList:true,subtree:true});
-   bugDialog.addEventListener('close',()=>observer.disconnect(),{once:true});
-   activate();
-  };
-  bugFrame.addEventListener('load',loaded,{once:true});
-  bugDialog.addEventListener('close',()=>bugFrame.removeEventListener('load',loaded),{once:true});
- }
- async function refresh(_supersede,current){
-  try{
-   const response=await fetch(location.pathname,{cache:'no-store',signal:pageRequestSignal()});
-   if(!response.ok) throw new Error('The actions could not be read.');
-   const page=new DOMParser().parseFromString(await readCompleteDetail(response,'The actions could not be read.'),'text/html');
-   if(!current()) return;
-   const fresh=page.querySelector('[data-for-you-cards]');
-   if(!fresh) throw new Error('The page has no action list.');
-   const facts=pageRefreshFacts(page);
-   live.setStatusLimits(page.querySelector('[data-page-status]')?.dataset.statusOptions);
-   apply(fresh);
-   const restart=cards.dataset.refreshSeconds!==fresh.dataset.refreshSeconds;
-   cards.dataset.refreshSeconds=fresh.dataset.refreshSeconds;
-   cards.dataset.requestTimeoutSeconds=fresh.dataset.requestTimeoutSeconds;
-   if(restart) live.restart();
-   // A selection can defer the reload after the cards and count update.
-   reloadForNewScript(page,()=>pending.size>0);
-   return facts;
-  }catch(error){
-   if(current()) apply(null);
-   throw error;
+  const control='[data-studio-question-card="'+CSS.escape(key)+'"] '+selector;
+  const root=itemRoot();
+  const observer=new MutationObserver(activate);
+  function activate(){
+   const button=root.querySelector(control);
+   if(!button) return;
+   observer.disconnect();
+   button.click();
   }
+  openItem(link);
+  observer.observe(root,{childList:true,subtree:true});
+  dialog().addEventListener('close',()=>observer.disconnect(),{once:true});
+  activate();
  }
- const live=createPageRefresh(refresh,()=>cards.dataset.refreshSeconds);
- bugFrame.addEventListener('studio-go',async event=>{
-  const {path,body}=event.detail,data=new URLSearchParams(body);
-  const key='list-go/'+[data.get('keeper'),data.get('id'),data.get('ask')].join('/');
-  const card=cards.querySelector('[data-action="'+CSS.escape(key)+'"]');
-  if(!bugDialog.open || !card) return;
-  event.preventDefault();
+ async function answerGo(form){
+  const card=form.closest('[data-action]'),key=card.dataset.action;
   if(pending.has(key) || cleared.has(key)) return;
+  const data=new URLSearchParams(new FormData(form));
+  data.set('page',location.href);
   const report=(target,message)=>{
    target.textContent=message+' ('+data.get('id')+')';
    target.hidden=false;
   };
-  const result=await sendGoAnswer(path,data,()=>{
+  const result=await sendGoAnswer(form.action,data,()=>{
    card.querySelector('[data-go-failure]')?.remove();
    pending.add(key);
    drawCards();
-   bugDialog.close();
   },reason=>{
    const failure=document.createElement('p');
    failure.dataset.goFailure='';
@@ -639,33 +751,64 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   pending.delete(key);
   if(result) cleared.add(key);
   drawCards();
-  if(result) void live.refresh(true);
+  if(result) void refresh();
+ }
+ section.addEventListener('submit',event=>{
+  const form=event.target instanceof Element ? event.target.closest('form[data-go-box-form]') : null;
+  if(!form) return;
+  event.preventDefault();
+  event.stopPropagation();
+  void answerGo(form);
  });
- cards.addEventListener('click',event=>{
+ section.addEventListener('click',event=>{
+  if(!(event.target instanceof Element)) return;
   const button=event.target.closest('[data-for-you-clear]');
   if(button) void clearCard(button);
   const answer=event.target.closest('[data-refusal-answer]');
   if(answer) void answerRefusal(answer);
+  const plain=event.button===0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
   const control=event.target.closest('[data-refusal-control]');
-  if(control && !event.defaultPrevented && event.button===0 && !event.metaKey && !event.ctrlKey &&
-     !event.shiftKey && !event.altKey) openRefusalControl(control);
+  if(control && plain && !event.defaultPrevented){
+   event.preventDefault();
+   openRefusalControl(control);
+   return;
+  }
+  const link=event.target.closest('a[data-review-item-link],a[data-list-linked-card]');
+  if(link && plain && !event.defaultPrevented){
+   event.preventDefault();
+   openItem(link);
+  }
  });
  // Retry hides the failure at the press. A refresh that applies nothing shows it again.
- cards.querySelector('[data-for-you-retry]').addEventListener('click',async()=>{
+ section.querySelector('[data-for-you-retry]').addEventListener('click',async()=>{
   const before=applied;
   unavailable.hidden=true;
-  try{await live.refresh(true);}
+  try{await refresh();}
   finally{if(applied===before) drawUnavailable();}
  });
- addEventListener('focus',()=>live.refresh());
+ addEventListener('focus',()=>void refresh());
+ document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible') void refresh();});
  addEventListener('message',event=>{
-  if(event.origin===location.origin && event.data==='for-you-completed' &&
-     (event.source===parent || event.source===bugFrame.contentWindow)) live.refresh(true);
+  if(event.origin===location.origin && event.data==='for-you-completed') void refresh();
  });
- drawCards();
- readFailures();
-})();'''
-
-SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,
-                                             page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT,
-                                             page_frame.LIST_ITEM_DIALOG, page_frame.LIST_ITEM_DIALOG_SCRIPT, SCRIPT)
+ (function schedule(){
+  setTimeout(async()=>{
+   if(document.visibilityState==='visible') await refresh();
+   schedule();
+  },Math.max(1,Number(seconds()) || 15)*1000);
+ })();
+ void refresh();
+ return {
+  section,
+  /** The rows that stop work now and that nate has not answered yet. */
+  count:()=>count,
+  /** The keys of the List rows that a shown row that stops work now repeats. */
+  listKeys:()=>new Set(keys ? keys.split('\n') : []),
+  show(value){
+   if(shown===value) return;
+   shown=value;
+   drawCards();
+  },
+ };
+}
+'''

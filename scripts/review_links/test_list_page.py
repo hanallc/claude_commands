@@ -524,6 +524,7 @@ const created=__KEY__,owner=__OWNER__,fresh=__FRESH__,requests=[];
 let finishRowSave,reads=0;
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
+ if(path==='/console/for-you.html') return new Promise(()=>{});
  if(options.method==='POST' && path===document.querySelector('[data-list]').dataset.listPath)
   return new Promise(resolve=>{finishRowSave=resolve;});
  if(path===location.pathname){
