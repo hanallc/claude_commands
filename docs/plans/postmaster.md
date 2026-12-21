@@ -528,7 +528,7 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase unread — no unread message is lost at a session change (List 5855)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-unread-r1 a3aa2bcde3, main 8ef48ad90c): at a session change, Send reads the old transcript and delivers each queued message that the old session did not read.
-2. Second row (phase unread2, postmaster-unread2-r1 cbfde0410f) is with the merge unit. Third row (phase unread3) is in work: each loss path ends in a recovered message or a notice.
+2. Second row (phase unread2, postmaster-unread2-r1 cbfde0410f) is on main 360b933607. Third row (phase unread3) is in work: each loss path ends in a recovered message or a notice.
 
 ## Phase laterun — a late worker result reaches the worker or the director (List 5860)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-laterun-r1 8aab17f454, main 8ef48ad90c): a pane change during a resume is retried; restore defers worker anomalies; worker.end prints its close reason; one line for each unreadable pane.
