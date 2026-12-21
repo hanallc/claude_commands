@@ -666,7 +666,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
     def list_stop(self) -> Generator[None]:
         """Keep the List stopped until the block ends."""
         folder = state_root()
-        folder.mkdir(parents=True, exist_ok=True)
+        admission.prepare()
         admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
         try:
             yield

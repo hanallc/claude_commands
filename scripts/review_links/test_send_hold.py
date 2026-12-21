@@ -47,7 +47,7 @@ class HoldsTests(unittest.TestCase):
 
     def set_list_stop(self, state: admission.StopState) -> None:
         folder = self.folder.parent / "state"
-        folder.mkdir(exist_ok=True)
+        admission.prepare()
         admission.write(admission.StopRecord("test", state, folder / "backup"))
 
     def held_files(self) -> list[str]:
