@@ -100,6 +100,7 @@ A direct unit stops without a wake when it has no queued work, open worker pass,
 An open phase is at work only when it had an event in the last `work_folder` `keep_days` days and no open wait names it.
 An open wait that names no open phase holds each phase that has no event after the wait started.
 The hook reads the plan in the worktree of the unit's staff row when the recorder state stores no worktree.
+A plan file that does not exist counts as no plan.
 The hook reads the staff unit type, active dispatches, live detached runs, and CLI background tasks.
 It reads queued messages for the fixed staff ID and the current session without consuming them.
 This merge work permits a wake above the threshold when no CLI background task is pending.
