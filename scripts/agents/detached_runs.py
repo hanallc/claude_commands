@@ -1461,6 +1461,10 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
             # A custom completion message can omit the exit status and log path.
             send.queue_run_result(identity, record["run_id"], text, result_pass=link,
                                   result_details=resume_details(record) if record.get("done_message_file") else "")
+        elif record.get("done_message_file"):
+            verdict = result_verdict(record, command_result(record))
+            send.queue_run_result(identity, record["run_id"], text, after_stop=True,
+                                  result_details=f"Result: {verdict}\nLog: {record['log']}")
         else:
             send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
     record["status"] = "finished"
@@ -2619,7 +2623,7 @@ def _last_log_line(log: str) -> str:
     return lines[-1] if lines else ""
 
 
-def result_text(record: CommandRunRecord, result: CommandResult) -> str:
+def result_verdict(record: CommandRunRecord, result: CommandResult) -> str:
     from scripts.lib import run_result
 
     exit_code = result.code if isinstance(result, CompletedCommand) else result
@@ -2640,6 +2644,13 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
         verdict = "CANCELLED (exit 77)"
     else:
         verdict = f"FAIL (exit {exit_code})"
+    return verdict
+
+
+def result_text(record: CommandRunRecord, result: CommandResult) -> str:
+    verdict = result_verdict(record, result)
+    exit_code = result.code if isinstance(result, CompletedCommand) else result
+    stop_reason = record.get("stop_reason", "")
     heading = "Run ended with no result" if isinstance(exit_code, SupervisorLost) else "Run finished"
     lines = [f"{heading}: ", f"Result: {verdict}", f"Log: {record['log']}"]
     if stop_reason:

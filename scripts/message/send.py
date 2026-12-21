@@ -5489,7 +5489,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 else:
                     matches = path in paths
                 # Only the worker release path checks the current pass under its dispatch lock.
-                if matches and (entry.get("after_stop") or "result_pass" in entry
+                if matches and (entry.get("after_stop") and not result_transport(entry) or "result_pass" in entry
                                 or entry["reason"] == RUN_RESULT and (not active_kept(entry) or not worker_result_unread(entry))):
                     matches = False
                 if matches and (entry.get("delivered_unconfirmed") or director_queue_entry_blocked(entry)):
@@ -12010,7 +12010,8 @@ def report_result_staff_error(entry: QueuedMessage, error: staff.StaffUnreadable
         notice = Message(address, "send.py", "Run result", director_text(entry),
                          RESULT_HANDOFF + entry["kept_id"], once_per_key=True)
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
-        enqueue(notice, reason, now(), recipient=StableRecipient(address), membership=membership, kept_after_busy=True)
+        enqueue(notice, reason, now(), recipient=StableRecipient(address), membership=membership,
+                kept_after_busy=True, after_stop=entry.get("after_stop", False))
     if review_hold.request_kept_delivery(director):
         record_once(notice_key)
 
@@ -12159,13 +12160,14 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 key = entry["key"]
                 if key:
                     key_status = kept_key_status(entry, states.get(key, {"last": {}}), addresses)
-                    if isinstance(key_status, RepeatAccepted) and not director_pending(entry):
+                    if isinstance(key_status, RepeatAccepted) and not director_pending(entry) and not entry.get("duty_due"):
                         sent.append(entry)
                         continue
                 if path not in paths:
                     paths.append(path)
                 entries.append(entry)
         entries.sort(key=lambda entry: entry["time"])
+        queued_count = len(entries)
         last_turn = max((states.get(kept_attempt_key(item), {"last": {}}).get("last_staff_check", 0)
                          for item in entries), default=0)
         if len(entries) > 1:
@@ -12179,10 +12181,8 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 count = states.get(key, {"last": {}}).get("delivery_copies", {}).get(owner, 0)
                 return count, key if key.startswith("producer-batch:") or (entry["key"] or "").startswith("kept-handoff:") else ""
 
-            if (isinstance(member, RemovedStaffMailbox) or owner == staff_queue_key(PENDING_READER)
-                    or any(result_message(item) for item in entries)):
-                # Keep the queue order for results that arrived in the same second.
-                entries.sort(key=lambda item: states.get(kept_attempt_key(item), {"last": {}}).get("last_staff_check", 0))
+            # Give each group a turn. Equal times retain the original queue order.
+            entries.sort(key=lambda item: states.get(kept_attempt_key(item), {"last": {}}).get("last_staff_check", 0))
             first = group(entries[0])
             selected = [entry for entry in entries if group(entry) == first]
             if len(selected) != len(entries):
@@ -12211,11 +12211,10 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             sync_folder(folder)
             for item in sent:
                 log_kept_locked(item, "delivered", "recovered receipt")
-        if entries and (result_message(entries[0]) or owner == staff_queue_key(PENDING_READER)):
-            turn = now().timestamp()
-            if result_message(entries[0]):
-                turn = max(turn, last_turn + 0.000001)
-            states.setdefault(kept_attempt_key(entries[0]), {"last": {}})["last_staff_check"] = turn
+        if entries and (len(entries) < queued_count or result_message(entries[0]) or owner == staff_queue_key(PENDING_READER)):
+            turn = max(now().timestamp(), last_turn + 0.000001)
+            for item in entries:
+                states.setdefault(kept_attempt_key(item), {"last": {}})["last_staff_check"] = turn
             write_key_states(states)
         claim = {item["kept_id"]: receipt for item in entries if "kept_id" in item}
         claim.update(other_claims)
@@ -12481,7 +12480,7 @@ def save_result_attempt(entry: QueuedMessage, *, due: bool, attempt: str = "") -
                 entry["duty_due"] = due
             if attempt:
                 if previous := saved.get("handoff_attempt"):
-                    saved.setdefault("handoff_history", []).append(previous)
+                    saved["handoff_history"] = [*saved.get("handoff_history", [])[-2:], previous]
                 saved["handoff_attempt"] = attempt
                 saved["handoff_attempts"] = saved.get("handoff_attempts", 0) + 1
             rows[index] = _new_queue_row(saved)
@@ -12490,14 +12489,22 @@ def save_result_attempt(entry: QueuedMessage, *, due: bool, attempt: str = "") -
 
 
 def result_fallback(entry: QueuedMessage, reason: str) -> None:
-    if (entry.get("after_stop") or entry.get("duty_due") is False
-            or result_transport(entry) and "stopped before this result was ready." in entry["text"].partition("\n")[0]):
+    if entry.get("duty_due") is False:
         return
-    save_result_attempt(entry, due=True)
-    saved = keep_for_reader(entry["to"], entry["from"], entry["text"], reason,
-                            kept_attempt_key(entry), staff.authority_snapshot())
-    if isinstance(saved, ReaderNoticeRequested) or saved.outcome == "sent":
-        save_result_attempt(entry, due=False)
+    if entry.get("after_stop") or (result_transport(entry)
+            and "stopped before this result was ready." in entry["text"].partition("\n")[0]):
+        if entry.get("duty_due"):
+            save_result_attempt(entry, due=False)
+        return
+    if not entry.get("duty_due"):
+        save_result_attempt(entry, due=True)
+    try:
+        saved = keep_for_reader(entry["to"], entry["from"], entry["text"], reason,
+                                kept_attempt_key(entry), staff.authority_snapshot())
+        if isinstance(saved, ReaderNoticeRequested) or saved.outcome == "sent":
+            save_result_attempt(entry, due=False)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        print(f"The duty reader still needs the result. {error}", file=sys.stderr)
 
 
 def director_transport_received(entry: QueuedMessage) -> bool:
@@ -12507,13 +12514,18 @@ def director_transport_received(entry: QueuedMessage) -> bool:
     state = read_key_states(require_readable=True).get(kept_attempt_key(entry), {"last": {}})
     if state.get("director_proof") == proof:
         return True
-    with operation_deadline.within(shared_deadline(math.inf, 3)):
-        for key in (attempt, *reversed(entry.get("handoff_history", []))):
+    # Reserve time for a new submission even when an older sender saved a long history.
+    deadline = min(time.monotonic() + 3, shared_deadline(math.inf, 3))
+    with operation_deadline.within(deadline):
+        for key in (attempt, *reversed(entry.get("handoff_history", [])[-3:])):
             if not key or not key.startswith("director-attempt:" + proof + ":"):
                 continue
             previous = Message(owner, entry["from"], entry["summary"], entry["text"], key)
-            if recover_relay_body(previous, StableRecipient(owner), (owner,), operation_deadline.remaining(3), retry_kept=True):
-                return True
+            try:
+                if recover_relay_body(previous, StableRecipient(owner), (owner,), operation_deadline.remaining(3), retry_kept=True):
+                    return True
+            except TimeoutError:
+                break
     return False
 
 
@@ -12554,9 +12566,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     limit = 1 if handoff else delivery_copy_limit()
     copies = delivery_copies(keys, owner)
     entry: QueuedMessage = entries[0]
+    duty_pending = entry.get("duty_due", copies > 0)
     if result_transport(entry):
-        if entry.get("duty_due") or copies and "duty_due" not in entry:
-            result_fallback(entry, "The director has not confirmed the result.")
         copies = 0
     elif entry.get("duty_due"):
         result_fallback(entry, "The worker could not receive the result.")
@@ -12620,7 +12631,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         result = queue_reader_notice(reader.id, membership, key, target, entry["from"], entry["reason"], entry["text"])
     elif result_transport(entry):
         attempt = "director-attempt:" + result_proof(entry) + ":" + uuid.uuid4().hex
-        save_result_attempt(entry, due=True, attempt=attempt)
+        save_result_attempt(entry, due=not entry.get("after_stop"), attempt=attempt)
         result = send_kept(entry, attempt)
     elif director_pending(entry) and (not active_kept(entry) or not worker_result or worker_expired
                                      or copies >= limit or isinstance(member, RemovedStaffMailbox)):
@@ -12636,8 +12647,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             for item in entries:
                 _ = sustained_absence(item, RecipientPresence.UNRESOLVED)
             return EXIT["failed"]
-        with key_states(require_readable=True) as states:
-            states.setdefault(keys[0], {"last": {}})["last_staff_check"] = now().timestamp()
         result = KeptRecipientOffline("retry", "the staff row no longer exists")
     elif copies < limit and not pending:
         try:
@@ -12673,12 +12682,19 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             result_fallback(entry, result.detail)
             return EXIT["failed"]
         confirm_result_transport(entry)
+        if duty_pending:
+            result_fallback(entry, "The director did not confirm an earlier attempt.")
+            if entry.get("duty_due") and not entry.get("after_stop"):
+                return EXIT["failed"]
         accepted = True
     if worker_result and result.outcome in ("kept", "queued"):
         accepted = False
     worker_consumed = worker_result and accepted
+    director_requested = False
     if worker_consumed and director_pending(entry):
-        # Preserve the worker receipt while the director still needs a copy.
+        # Request delivery before the director queue takes ownership of the source.
+        if queued_result_transport(entry) and (director := entry.get("director_id")):
+            director_requested = review_hold.request_kept_delivery(director)
         park = True
         event = "parked"
     elif worker_result and isinstance(result, CanceledRunResult) and entry.get("result_director_accepted"):
@@ -12686,6 +12702,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         event = "removed"
     elif not accepted and entry["reason"] == RUN_RESULT:
         if isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
+            # A worker can read the queue immediately after the last copy.
+            if copies + 1 >= limit and not save_director_delivery(entry, accepted=False):
+                return EXIT["failed"]
             copies = record_copy(keys, owner)
         if not worker_expired and copies < limit and not isinstance(member, RemovedStaffMailbox):
             if worker_result or not director_pending(entry):
@@ -12696,6 +12715,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if not entry.get("result_director_accepted"):
             try:
                 if queued_result_transport(entry):
+                    director = entry.get("director_id")
+                    if not director or not review_hold.request_kept_delivery(director):
+                        return EXIT["failed"]
                     outcome = DirectorHandoff.QUEUED
                 elif director_attempted:
                     outcome = DirectorHandoff.RETRY
@@ -12864,7 +12886,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     continue
                 if worker_consumed and director_pending(row.message):
                     row.message["worker_delivery"] = "consumed"
-                    if retain_source_with_director_locked(row.message):
+                    if director_requested and retain_source_with_director_locked(row.message):
                         finished.append(row.message.copy())
                         continue
                     park = True

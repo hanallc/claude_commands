@@ -1906,8 +1906,9 @@ class SendTests(SendFixture):
                 result, = send.read_queue(send.queue_path("staff:recipient"))
                 with mock.patch.object(review_hold, "request_kept_delivery", return_value=False):
                     send.report_result_staff_error(result, staff.StaffUnreadable("offline"))
+                requests: list[staff.StaffId] = []
+                duty = ""
                 if not stopped:
-                    requests: list[staff.StaffId] = []
                     with (mock.patch.object(review_hold, "request_kept_delivery", side_effect=requests.append),
                           mock.patch.object(send, "send_worker_result", return_value=send.Result("sent", "read"))):
                         send.deliver_kept(worker.id)
@@ -1965,7 +1966,12 @@ class SendTests(SendFixture):
                     send.deliver_kept(director)
                     self.assertTrue(any(message.text in copy.text for copy in self.relayed))
                 requests: list[staff.StaffId] = []
-                with mock.patch.object(review_hold, "request_kept_delivery", side_effect=requests.append):
+
+                def request(reader: staff.StaffId) -> bool:
+                    requests.append(reader)
+                    return True
+
+                with mock.patch.object(review_hold, "request_kept_delivery", request):
                     send.deliver_kept(director)
                 self.assertIn(owner, requests)
                 self.assertIn(message.text, send.pending("staff:owner"))
@@ -1976,7 +1982,8 @@ class SendTests(SendFixture):
         bodies = [f"Detached run: {i}\n" + "long message " * 40 + f"\nLog: /private/{i}.log" for i in range(count)]
         for index, body in enumerate(bodies):
             message = send.Message("staff:director", "detached-runs", "Result", body,
-                                   f"kept-handoff:kept-attempt:{index}", once_per_key=True)
+                                   f"kept-handoff:kept-attempt:{index}", once_per_key=True,
+                                   stamp=send.ClaudeSender(str(self.staff_rows["detached-runs"].current_session)))
             send.enqueue(message, "relay busy", send.now(), recipient=send.StableRecipient("staff:director"),
                          kept_after_busy=True, attempted=attempted)
         attempts: list[str] = []
@@ -1991,9 +1998,11 @@ class SendTests(SendFixture):
         self.assertEqual(len(attempts), 5 if attempted else 1)
         for body in bodies:
             self.assertIn(body, attempts)
-        for item in send.read_queue(send.queue_path("staff:director")):
-            if not attempted:
-                self.assertEqual(send.delivery_copies([send.kept_attempt_key(item)], "staff:director"), 0)
+        pending = send.read_queue(send.queue_path("staff:director"))
+        self.assertCountEqual([item["text"] for item in pending], bodies)
+        if not attempted:
+            item, = pending
+            self.assertEqual(send.delivery_copies([send.kept_attempt_key(item)], "staff:director"), 0)
         duty = send.pending("staff:owner")
         for body in bodies:
             self.assertIn(body, duty)
