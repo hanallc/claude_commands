@@ -5230,6 +5230,31 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
         self.assertIn(str(path.with_suffix(".log")), body)
 
+    def test_parked_worker_restores_only_for_an_unread_sibling(self) -> None:
+        row, path = self.linked_run()
+        with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
+        with patch.object(send, "_send", return_value=send.Result("retry", "busy")):
+            self.assertFalse(send.report_resume_failure(row.id, path.stem, "pane closed", ""))
+            _ = send.deliver_kept(row.id)
+            self.assertEqual(len(self.inputs), 1)
+            self.fixture.world.remove_pane("w1:p1")
+            dispatch = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+            launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+            self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
+            _ = detached_runs.main(["finish", str(path)])
+            self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+            self.assertEqual(len(self.inputs), 1)
+        sibling = self.record(row, "sibling")
+        sibling.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+        second = Path(sibling["log"]).with_suffix(".json")
+        write_text_atomic(second, json.dumps(sibling))
+        self.assertEqual(finish(second, 0), 0)
+        _ = send.deliver_kept(row.id)
+        self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+        self.assertEqual(len(self.inputs), 2)
+        self.assertIn("sibling", self.inputs[-1][1])
+
     def test_result_for_an_active_pass_reaches_only_the_worker(self) -> None:
         row, path = self.linked_run()
         self.assertEqual(finish(path, 0), 0)
@@ -5317,13 +5342,17 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_run_after_stop_and_phase_change_reaches_the_director(self) -> None:
         self.check_result_after_stop(change_phase=True)
 
+    def test_custom_result_after_stop_reaches_the_director(self) -> None:
+        self.check_result_after_stop(change_phase=True, custom_result=True)
+
     def test_run_after_failed_assignment_still_reaches_the_director(self) -> None:
         self.check_result_after_stop(change_phase=False, fail_start=True)
 
     def test_run_before_assignment_acceptance_still_reaches_the_director(self) -> None:
         self.check_result_after_stop(change_phase=False, pending_start=True)
 
-    def check_result_after_stop(self, *, change_phase: bool, fail_start: bool = False, pending_start: bool = False) -> None:
+    def check_result_after_stop(self, *, change_phase: bool, fail_start: bool = False,
+                                pending_start: bool = False, custom_result: bool = False) -> None:
         row = self.fixture.worker("impl", family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
@@ -5364,6 +5393,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(detached_runs.main(["start", "--kind", "other", "--label", "later check", "--", "true"]), 0)
         later, = stopped.parent.glob(f"*@{row.id}.json")
         self.assertEqual(detached_run_record.read_detached_record(later).get("pane_dispatch_id"), "")
+        if custom_result:
+            custom = later.with_suffix(".done")
+            write_text_atomic(custom, "Custom completion.")
+            record = detached_run_record.read_detached_record(later)
+            record["done_message_file"] = str(custom)
+            write_text_atomic(later, json.dumps(record))
         self.assertEqual(finish(later, 0), 0)
         self.assertFalse(self.inputs)
         owner = send.staff_queue_key(row.id)
@@ -5372,6 +5407,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
         send.release_kept(row.id, {})
         (target, text), = self.notices
         self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
+        if custom_result:
+            self.assertIn("Custom completion.", text)
+            self.assertIn(str(later.with_suffix(".log")), text)
         self.assertIn(later.stem, text)
         self.assertIn("Result: PASS (exit 0)", text)
         self.assertFalse(send.read_queue(send.queue_path(owner)))
