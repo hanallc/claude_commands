@@ -2058,6 +2058,31 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_split_paths(self) -> None:
+        seed, _, held = self.site_fixture(keep_ticket_open=True)
+        finding = replace(held, kind="restructure", after="Move one into a.rs. Move two into new.rs.")
+        base = seed.synced_commit()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("4001")
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(base))
+            copy.tip_done(base)
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    paths = copy.split_destinations(finding, base)
+                    self.assertEqual(paths.new, ("crates/alpha/src/new.rs",))
+                    self.assertEqual(paths.existing, (PARENT_FILE,))
+                    self.assertIn(PARENT_FILE, copy.pipeline_footprint(ticket, frozenset({base})))
+                    self.assertFalse(copy.ticket_changed_paths(ticket, base))
+                    result = self.cli("ticket", "checkpoint", "--id", "4001", "--commit", base)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+        self.compare_ticket_writers(seed, ("tip-done", "checkpoint"), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_paths(self) -> None:
         rule = self.rule("paths")
         seed = self.ledger()

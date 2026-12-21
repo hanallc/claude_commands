@@ -5654,14 +5654,31 @@ class Ledger:
     def pipeline_footprint(self, ticket: TicketRecord, commits: frozenset[str]) -> frozenset[str]:
         """Return the explicit paths in the ticket plan and its references at the requested commits."""
         if ticket["state"] != "queued":
-            return self._reserve_references(self.open_ticket_reservation(ticket), commits).paths
+            saved = self.open_ticket_reservation(ticket)
+            if self._ticket_writer is None:
+                return self._reserve_references(saved, commits).paths
+            if not commits or not (saved.reference_names or saved.scan_path_attributes):
+                return saved.paths
+            reply = self._path_read(references={"commits": sorted(commits), "names": sorted(saved.reference_names),
+                                                "attributes": saved.scan_path_attributes})
+            return saved.paths.union(cast(list[str], reply["paths"]))
         result = self.reservation_plan(ticket, ticket["base"], commits)
         if isinstance(result, RefusedReservation):
             raise LedgerError(result.reason)
         return result.paths
 
+    def _path_read(self, **selection: object) -> dict[str, object]:
+        try:
+            return _rule_request.read("ticket_paths", repo=str(self.repo), selection=selection)
+        except (OSError, ValueError, style_reader.ReaderError) as error:
+            raise LedgerError(str(error)) from error
+
     def split_destinations(self, finding: HeldFinding, base: str) -> DestinationPaths:
         """Classify the split destinations that the finding names."""
+        if self._ticket_writer is not None:
+            reply = self._path_read(split={"base": base or "HEAD", "kind": finding.kind,
+                                           "path": finding.path, "after": finding.after})
+            return DestinationPaths(tuple(cast(list[str], reply["new"])), tuple(cast(list[str], reply["existing"])))
         return self._classify_destinations(
             approved_renames.stated_split_destinations(finding.kind, finding.path, finding.after), base)
 
@@ -5670,6 +5687,9 @@ class Ledger:
         paths = tuple(paths)
         if not paths:
             return DestinationPaths()
+        if self._ticket_writer is not None:
+            reply = self._path_read(classify={"base": base or "HEAD", "paths": paths})
+            return DestinationPaths(tuple(cast(list[str], reply["new"])), tuple(cast(list[str], reply["existing"])))
         tip = self._tip(base or "HEAD")
         new: list[str] = []
         existing: list[str] = []
@@ -5684,15 +5704,18 @@ class Ledger:
         End may be a worktree snapshot, so uncommitted ticket edits count as well. Keep reverted paths:
         they were touched by the ticket even when its endpoint trees happen to match.
         """
+        if self._ticket_writer is not None:
+            return self._ticket_changed_paths(ticket, end, None)
         if not ticket["base"]:
             raise LedgerError(f"{ticket['id']}: changed paths require a ticket base")
         return self._ticket_changed_paths(ticket, end, self._style_branch_tip()[1])
 
-    def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str) -> frozenset[str]:
+    def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str | None) -> frozenset[str]:
         """Read ticket_changed_paths for a ticket with a base, with a style tip the caller already resolved."""
         if self._ticket_writer is not None:
             changed = self._history(self._ticket_writer, {"changed": {
-                "ticket": ticket["id"], "base": ticket["base"], "end": end, "style": style_tip}})
+                "ticket": ticket["id"], "base": ticket["base"], "end": end,
+                "style": "synced" if style_tip is None else {"resolved": style_tip}}})
             return frozenset(os.fsdecode(bytes(raw)) for raw in cast(list[list[int]], changed))
         else:
             peers = cast(list[tuple[str]], self._connection.execute(
