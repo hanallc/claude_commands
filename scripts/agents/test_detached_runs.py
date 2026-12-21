@@ -4310,7 +4310,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
-        for case in ("changing", "interrupted", "parent-absent", "lost-report"):
+        for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal"):
             with self.subTest(case=case):
                 self.check_parked_retry(case)
 
@@ -4325,6 +4325,38 @@ class PaneRunDeliveryTests(unittest.TestCase):
         record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
+        if case in ("lock", "refusal", "repeat"):
+            with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+            queue = send.queue_path(send.staff_queue_key(row.id))
+            if case == "repeat":
+                review_hold.clear_kept_mark(row.id)
+                self.fixture.world.remove_pane("w1:p0")
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                self.assertTrue(review_hold.kept_marker(row.id).is_file())
+                self.fixture.world.add(self.fixture.parent, "w1:p0")
+            else:
+                with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)):
+                    if case == "refusal":
+                        with patch.object(send, "_send", return_value=send.Result("retry", "director unavailable")):
+                            _ = send.deliver_kept(row.id)
+                        refused, = send.read_queue(queue)
+                        self.assertIn("lock", refused.get("resume_failure", ""))
+                        self.assertFalse(refused.get("result_director_accepted"))
+                    _ = send.deliver_kept(row.id)
+                saved, = send.read_queue(queue)
+                self.assertTrue(saved.get("result_director_accepted"))
+                self.assertIn("lock", self.notices[0][1])
+                deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
+                with patch.object(send, "now", return_value=deadline):
+                    _ = send.deliver_kept(row.id)
+                send.resume_run_results(row.id)
+            self.assertEqual(send.deliver_kept(row.id), 0)
+            self.assertEqual(len(self.notices), 1)
+            (target, body), = self.inputs
+            self.assertEqual(target, row.id)
+            self.assertIn(record["run_id"], body)
+            return
         if case == "changing":
             world = self.fixture.world
             pane = "w1:p9"
