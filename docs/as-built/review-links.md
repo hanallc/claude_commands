@@ -693,43 +693,45 @@ It returns Saved with HTTP 200, Refused with HTTP 400, or SaveFailed with HTTP 5
 Each result includes `live_value` from a fresh configuration read.
 An unavailable live value is `null`.
 
-The console shows a **For you** navigation entry when the open count is positive.
-The desktop rail and phone navigation show the count beside the icon.
-The entry opens `/console/?page=for-you`.
-The console loads `/console/for-you.html` in its page frame.
-Each open card shows the title, reason, machine, working directory, and command.
-The **Requested** row shows the original request time or **Not recorded**.
-The time turns gold at 24 hours on the next refresh. The page keeps unchanged cards in place.
+Needs me in the Studio shows the rows that stop work now above its item rows (List 3193).
+The console has no For you page and no For you or Go menu entry.
+The group heading says "Stops work now · <n> · oldest first". The oldest request comes first.
+The group has four row kinds: Go request, refused action, command and rebuild.
+Each row shows the number, owner, producer, item, state and next step in the Studio columns.
+A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
+The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
+An old `?page=for-you` link opens the Studio at `#show=needs-me`.
+The Needs me chip count adds the rows that stop work now.
+Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
 The close line names the check or says the user clears the card when it is done.
+Each row shows how long the request waits. The wait time turns gold at 24 hours.
 A new or updated GitHub access step clears the last attempt time for the other machine if the step names it.
 The notes timer checks that machine on its next pass.
 The card closes when a current check after filing confirms access on that machine.
-The Clear button hides the card and decreases the badge count at once.
-Undo restores the card and count until the hold time in Settings ends.
+The Clear button hides the row and decreases the Studio count at once.
+Undo restores the row and count until the hold time in Settings ends.
 After the hold, Clear records completion for an action or saves a receipt for the rebuild occurrence.
 A Clear checks which version of the action the user saw.
 A rebuild receipt applies to the open requests on a request card.
 For a comparison card, the receipt applies to the expected system path and the observed occurrence.
 A changed expected system path gives the card a new ID.
 Clear leaves the rebuild needs in their native store.
-A failed clear restores the card and shows a notice with its title.
-A confirmed zero hides the entry and removes the cards from an open page.
-The empty page says **Nothing needs you now.**
+A failed clear restores the row and shows a notice with its title.
+With no row, the group does not show.
 
-Each open page response supplies both the cards and the navigation count.
-The shell reads the count from `/console/for-you.json` when another page is open.
-The frame marks a count from an incomplete action or request read as stale until a complete read.
-While For you is open, the shell can request the Accounts and Alerts badges separately.
-The page and shell refresh at `page_refresh_seconds` while visible and on focus.
-The shell also refreshes when a page frame sends `for-you-completed`.
+The Studio menu entry shows one Needs me count. The phone header shows the same count as a **Needs me** link.
+The count is `count` + `go_count` + `needs_me_count` from `/console/for-you.json`.
+`needs_me_count` (`the_list.needs_me_count`) counts the open unparked items with the Needs me mark or an open approval ask.
+A zero count hides the badge and the phone link. The phone link opens the Studio at `#show=needs-me`.
+The Studio sends `for-you-snapshot` with its number of held rows when its rows change. The shell subtracts the held rows and reads the count again.
+A count from an incomplete read is stale until a complete read. A failed read shows the last complete count as stale.
+The shell refreshes at `page_refresh_seconds` while visible, on focus, and when a page frame sends `for-you-completed`.
 A completion message during a shell read schedules a second read.
-Leaving For you releases its frame. Opening it again reads a fresh snapshot.
-A failed read removes the cards and shows **Retry**. The frame also keeps its timed refresh.
-If page settings fail, the error frame uses built-in timing values until the next successful read.
-Refresh keeps the selection and Copy confirmation on each unchanged card.
-If a selection delays a script reload, refresh still applies the new cards and count.
+The Studio rows refresh at the same time, on focus and when the tab becomes visible.
+A failed read keeps the rows and shows **Retry**. An unknown count shows only the Go rows.
+Refresh keeps the selection and Copy confirmation on each unchanged row.
 The JSON response uses `Cache-Control: no-store`.
 Review and For you use the same comparison results for rebuild cards.
 Each count reads the rebuild comparison from disk.
@@ -892,7 +894,7 @@ A refresh, a detail load, or a save result keeps the log's first visible entry a
 The question cards show at the top of the open item, above the fields (List 1087).
 
 The For you Type chip follows All.
-It uses the same action reader as the For you page.
+It uses the same action reader as the Needs me rows that stop work now.
 That reader excludes cleared rebuild cards from the Review chip and status line counts.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
@@ -2326,7 +2328,9 @@ A Blocked row shows **Waits for item N** below the mark in the Blocked color.
 Two dependencies show as **items N and M**.
 With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
-A Closed row shows — as its next step.
+The title line shows the next step once. Its links open in a new tab and keep the row open or closed.
+Two cases show — in the title line and put the next step below Description.
+A Closed item uses **Next step**. A report that waits for nate to check it uses **How to try**.
 The ETA cell shows the date on one line and the time under it (List 1088).
 On desktop, each ETA line shows an ellipsis if the text is too long.
 Hover or focus on the ETA to see the full text.
@@ -2491,7 +2495,7 @@ A selected Show chip that the question rule does not hide falls back to All when
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
 
-The expanded row shows the saved state, status, next step, ETA, and done condition.
+The expanded row keeps the title line visible. The panel shows the status and the done condition.
 It also shows the questions, answers, actions, and log.
 Open Details in a log row to see its evidence.
 The address identifies the open item or the target of its link.
@@ -2675,12 +2679,12 @@ One match function ignores case for every field.
 Parked items also match the word `Parked`.
 The address retains the owner, producer, status chip, search, column, and direction.
 
-A row opens to show one column (List 1084, 1087 and 1088):
-1. the latest status card or the newest question card;
-2. the description, Next step and Done when;
-3. the Sequence, the Links, and the other sections
-4. the words box and the buttons;
-5. the folded log.
+The open panel has one column (List 1084, 1087 and 1088).
+1. The latest status card or the newest question card.
+2. Description, the next step when the title line shows —, and Done when.
+3. Sequence, Links and the other sections.
+4. The words box and the buttons.
+5. The folded log.
 The Log row spans the open item and uses the same chevron as the rows.
 The latest status card is the only accent card. The description has no box border.
 The open item shows its creation time beside **Latest status** (List 2238).
@@ -2699,7 +2703,7 @@ The parking note stands next to **Unpark** and **Park**.
 In the Studio, write `Run this command:` in its own Next step paragraph.
 Leave a blank line and put one command in the final paragraph.
 Use one code fence to include blank lines in the command.
-The row and the open item show the command in a code block with a copy button.
+The command appears once with its Copy button, in the same place as the next step.
 The button copies the command text with LF line endings.
 A long command scrolls inside its block.
 HTTP and HTTPS links in the open row's item text and log open in a new tab.
@@ -2827,7 +2831,11 @@ Send, answer, Close and replacement use the same question lock.
 The server stores question locks in the shared showrunner state folder.
 The lock name uses a hash of the full source path and question ID.
 The sender releases the Review and store locks before it calls `send.py`.
-At startup, the server reports each unsent question once. It sends one alert even if the showrunner is the only recipient.
+The server sends a saved List, Mockups or Review question until the recipient has it. A failed or unconfirmed send goes again each minute.
+At startup, the server sends each question that has no accepted send.
+Each send uses the same message ID or key, so the recipient gets one copy.
+A question that fails again sends no second alert.
+A Review question ends without another send in two conditions: the relay used all its tries, or the saved words do not match the record.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
@@ -2997,8 +3005,8 @@ A missing confirmation leaves the outcome `unknown`.
 Recovery takes the row lock, the saved attempt lock, and the lock named by the saved job ID without waiting.
 Recovery creates missing lock files.
 Recovery skips a busy lock. If a lock fails to open, recovery logs one line.
-Recovery verifies the saved question before it reports an unsent attempt.
-A send marker prevents another send.
+Recovery verifies the saved question before it sends the question again.
+A live sender holds its locks, so recovery starts no second send beside it.
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
@@ -3289,52 +3297,42 @@ The server still controls the Undo period. A second press during the same save s
 
 #### Asks for nate's Go
 
-##### The Studio Go box
+##### Go requests in Needs me
 
-The box “Waiting for your Go <n>” is one closed line at the top of the Studio, above the filters (List 678).
-The filters follow the line, so the list needs no scroll past the requests.
-A click on the line opens the box. The line then says Hide; while closed it says Show.
-A page refresh keeps the box open or closed.
-It shows on every filter. It lists the requests oldest first. With no open request, the Studio shows no box.
-The note “oldest first” follows the heading.
-Each card shows:
+An open Go request shows as a Go row in the Needs me rows that stop work now (List 3193). The Studio has no Go box.
+Each row shows:
 
-1. What, as the card title.
+1. What, as the title.
 2. Who: the target's staff name and role.
 3. Why, and Stops when the request has a Stops line.
 4. “Answer ready” and a “Read it in item <n>” link while the item has an unread answer.
-5. A link to the item: “Item <n> · <title>”.
+5. A link to the item.
 6. The wait time: “waits <n> min”, “waits <n> h” or “waits <n> days”.
-7. The Go and No buttons, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
+7. The Go and No buttons on one line, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
 
 Page actions must update the view immediately. Save and send in the background.
-A Go or No press removes the request and updates the count before the server answers.
-For you opens Studio for a `list-go` row. For you takes the matching request and closes the dialog.
-Both pages use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
-A failed save restores the request and shows “Not sent: <reason>”.
-For you keeps each save failure on its own request card.
+A Go or No press removes the row and updates the count before the server answers.
+The rows use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
+A failed save restores the row and shows “Not sent: <reason>” on it.
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
 For requests without words, the pages ask for the delivery result with `X-Review-Delivery-Result: go`.
 Requests with words keep the separate delivery check.
-The Show line says “Go requests are not counted here and do not show in this list.” while a request is open.
-The List projection keeps What and Why of an open Go request, so the box needs no full read of the record.
-The console menu has a **Go** entry with the open Go count on every console page. It hides at zero.
-`/console/for-you.json` returns the count as `go_count` (`the_list.go_request_count`).
-A click on the entry opens the Studio at the box and opens the box. An open Studio keeps its filters and scrolls to the box.
+The List projection keeps What and Why of an open Go request, so the rows need no full read of the record.
+`/console/for-you.json` returns the open Go count as `go_count` (`the_list.go_request_count`).
 
 ##### Row asks
 
 An ask names one change that waits for nate's go or approval (List item 232).
 A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner-automation.md#the-list-the_listpy)).
 An open approval ask with a staff row puts the item in Needs me, also during an active park.
-An open Go request does not count in Needs me and does not show there. It shows in the Studio Go box (List 678).
+An open Go request shows as a Go row in Needs me (List 3193).
 An unread reply moves the item to Answered.
 An open ask whose target has no staff row shows no box and does not hold the item.
 `the_list.answerable_asks` supplies the asks for Mark read and Go.
-`the_list.needs_me_asks` supplies the approval asks for Needs me and the row boxes. `the_list.go_requests` supplies the Go box.
+`the_list.needs_me_asks` supplies the approval asks for Needs me and the row boxes. `the_list.go_requests` supplies the Go rows.
 Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.
 It sends a message to the producer when the words box contains text.
 The open row shows one box for each open approval ask, above the item fields.
@@ -3680,7 +3678,10 @@ The Studio uses the List status age limit and has no `status.studio` key.
 
 #### Org chart view
 
-The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
+The **List** and **Org** buttons switch between the List and the org chart (Lists 1103 and 1239).
+The buttons have equal widths in a 32 px high switch.
+The switch sits at the right end of the Live status row.
+In a narrow window, the switch has its own row below the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
 The Org chart uses the same sticky header as the List. At phone widths, only the title stays in view.
@@ -3937,8 +3938,9 @@ A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
-Only **Mark read** clears a reply mark.
-The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
+**Mark read** clears a reply mark. An answer from Nate also clears the mark of each earlier reply.
+An answered question leaves the page at once and stays hidden until the next refresh brings its saved state.
+The reply mark stays when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
@@ -4246,7 +4248,14 @@ If delivery fails after the save, Mockups returns HTTP 503 with a receipt for th
 The page clears the submitted draft and shows the saved words with their delivery status.
 Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
 Mockups shows that picture's wait through refresh and reload.
-The wait clears when Send confirms delivery to the recipient.
+Send records delivery and clears the recipient’s pause waits in one write.
+Send keeps the waits until the recipient accepts all late feedback.
+Each retry includes the feedback that arrived after the failed attempt.
+If a late receipt excludes new feedback, Send keeps the file and the waits.
+The next pause and resume deliver the file again. The recipient can receive earlier words twice.
+A new pause before Send seals the file keeps the words and their waits.
+Mockups clears the wait on refresh after recovery confirms delivery.
+The original acceptance prevents a second send.
 A repeat guard hold keeps the feedback pending until Send can retry it after the guard window.
 The message system releases the original words with the resume continuation.
 If a picture returns, the server uses its registration for new feedback and keeps the saved route for earlier feedback.
@@ -4286,7 +4295,17 @@ An image link opens the picture on that card with its saved attempts and draft.
 Older records without a saved title show the picture id.
 The page also shows the pending attempt if the picture folder remains after its record is removed.
 The browser keeps editable drafts separate from saved answer attempts.
-Each edit saves the draft in the tab.
+The tab saves drafts with words or a pending action, including approval without words.
+An empty feedback or question field shows its error on the open card.
+The error alone does not create a draft when the picture disappears.
+The Feedback field uses the shared paste script in `pasted_image.py`.
+A paste shows a thumbnail at once. Each saved image adds an `Image: <path>` line to the draft and the message.
+A refresh keeps pending uploads and failed uploads with the editable draft.
+The paste status shows why the browser refused a file.
+Delete image removes one attachment. Retry starts the failed upload again.
+Approved, Send Feedback and Ask question hide the form at the press and wait for pending uploads.
+A failed upload restores the form and prevents the send.
+A read-only box keeps saved previews and drops failed and pending uploads.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
@@ -4868,10 +4887,11 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-Recovery never sends a question. Recovery and live sends use the same function to alert the team before the result write.
+Recovery sends List, Mockups and Review questions again.
+`resend_questions` sends each failed question again while the server runs. An answered or replaced question does not go again.
+Recovery and live sends use the same function to alert the team before the result write.
 If the result write fails, the server reports the original failure and the write error on one line.
-For an unsent List or Images question, the server saves the failure in the closeout record if the attempt write fails.
-The next startup uses the attempt ID to restore the result without another report or alert.
+If a List or Mockups attempt write fails, the server sends the question again with the same attempt ID.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.
@@ -4989,7 +5009,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.
 - The server renders a published `changes.html` with a private manifest from the review record. A published console page, such as `memory_live.html`, gets HTTP 200 with no validator. For other regular files, it sends `ETag` and `Last-Modified` with HTTP 200 or 304. A matching `If-None-Match` gives HTTP 304. HTTP 200 also includes `Content-Type`, `Content-Length` and `X-Content-Type-Options: nosniff`.
 - Content types: `.html` and `.htm`, in any case, go out as `text/html; charset=utf-8`. A type that Python's `mimetypes` lists under `image/` keeps that type. All other files, `.md`, `.txt`, `.json` and `.pdf` included, go out as `text/plain; charset=utf-8`.
-- `POST /console/list-go-no` takes a No from the Studio Go box. It uses the signed fields of a Go.
+- `POST /console/list-go-no` takes a No from a Needs me Go row. It uses the signed fields of a Go.
 - `POST /console/list-go` takes a List Go. It passes the same host and origin check as the other POST requests.
   It writes the ledger record in `<state folder>/go-ledger/` before it closes the ask; see [Asks for nate's Go](#asks-for-nates-go).
 - `GET /console/go-check?id=<go id>&caller=<staff id>` answers `go_check.py` with JSON `ok` and `text`.

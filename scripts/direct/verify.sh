@@ -1417,25 +1417,25 @@ verify_helper() {
         # shellcheck source=/dev/null
         source "$VERIFY_START_DIR/file_lock.sh" || return 2
         VERIFY_HELPER_STARTED=1
-        local script="$VERIFY_START_DIR/verify_helper.py" input output
-        [[ -f "$script" ]] || return 0
+        local verify_helper_script="$VERIFY_START_DIR/verify_helper.py" verify_helper_input verify_helper_output
+        [[ -f "$verify_helper_script" ]] || return 0
         # A restarted helper keeps the lock file of the stopped helper.
         [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
         coproc VERIFY_CALLS {
             # The copy owner exits when Verify closes its pipe.
             if [[ -n "${DOC_COPY_LEASE_FD:-}" ]]; then eval "exec $DOC_COPY_LEASE_FD>&-"; fi
             if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
-            exec "$VERIFY_START_DIR/../lib/py" "$script" "$VERIFY_HELPER_LOCK"
+            exec "$VERIFY_START_DIR/../lib/py" "$verify_helper_script" "$VERIFY_HELPER_LOCK"
         } 2>/dev/null
         VERIFY_HELPER_PID=${VERIFY_CALLS_PID:-}
-        input=${VERIFY_CALLS[1]:-}
-        output=${VERIFY_CALLS[0]:-}
-        [[ -n "$input" && -n "$output" ]] || return 0
+        verify_helper_input=${VERIFY_CALLS[1]:-}
+        verify_helper_output=${VERIFY_CALLS[0]:-}
+        [[ -n "$verify_helper_input" && -n "$verify_helper_output" ]] || return 0
         # Bash places coprocess and process-substitution descriptors at 63 and below, so the helper uses 70-73.
-        if { exec 70>&"$input" 71<&"$output"; } 2>/dev/null; then
+        if { exec 70>&"$verify_helper_input" 71<&"$verify_helper_output"; } 2>/dev/null; then
             VERIFY_HELPER_INPUT=70
             VERIFY_HELPER_OUTPUT=71
-            eval "exec $input>&- $output<&-"
+            eval "exec $verify_helper_input>&- $verify_helper_output<&-"
         fi
         return 0
     fi
@@ -1456,78 +1456,76 @@ verify_helper() {
         # Plan cleanup has no wait output. The helper can capture its diagnostics.
         if [[ "${3:-}" != end-step-plan ]] &&
                 [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
-            export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/2"
+            # The request write redirects fd 2 while the helper can open this path.
+            exec 73>&2
+            export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/73"
         fi
-        # Bash starts env before the local array can hide a caller value.
-        {
-            local -a verify_helper_environment=()
-            mapfile -d '' -t verify_helper_environment
-        } < <(command env -0 && printf '\0')
     fi
-    local input="" helper_mode=$1 status output errors="" entry sent=0
-    local forwarded=()
+    local verify_helper_input="" verify_helper_mode=$1 verify_helper_status verify_helper_output
+    local verify_helper_errors="" verify_helper_entry verify_helper_sent=0
+    local -a verify_helper_forwarded=()
     shift
-    if [[ "$helper_mode" == --stdin ]]; then
-        input="$(cat; printf '\001')"
-        input="${input%$'\001'}"
+    if [[ "$verify_helper_mode" == --stdin ]]; then
+        verify_helper_input="$(cat; printf '\001')"
+        verify_helper_input="${verify_helper_input%$'\001'}"
     fi
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
         if [[ -n "${VERIFY_RESULT_ENVIRONMENT_FD:-}" ]]; then
             # The empty list's NUL terminator does not represent an environment entry.
-            while IFS= read -r -d '' entry <&"$VERIFY_RESULT_ENVIRONMENT_FD"; do
-                [[ -z "$entry" ]] || forwarded+=("$entry")
+            while IFS= read -r -d '' verify_helper_entry <&"$VERIFY_RESULT_ENVIRONMENT_FD"; do
+                [[ -z "$verify_helper_entry" ]] || verify_helper_forwarded+=("$verify_helper_entry")
             done
         fi
+        # Keep the form and end marker in sync with verify_helper.py.
+        local -r verify_helper_form=verify-request-2 verify_helper_end="=verify-request-end"
         exec 72>"$VERIFY_HELPER_LOCK"
-        # An incomplete environment must not reach the request pipe.
-        if [[ ${#verify_helper_environment[@]} -gt 0 && -z "${verify_helper_environment[-1]}" ]] &&
-                lock_file_descriptor 72 2>/dev/null && (
-            printf '%s\0' "$1" "$PWD" "$(( $# - 1 ))" "${@:2}"
-            for entry in "${verify_helper_environment[@]}"; do
-                # Match Bash's exported variables. Skip function entries and the external command's _.
-                case "${entry%%=*}" in
-                    ''|_|[0-9]*|*[!a-zA-Z0-9_]*) continue ;;
-                esac
-                printf '%s\0' "$entry"
-            done
-            printf '\0%s\0' "$input"
-            if [[ ${#forwarded[@]} -gt 0 ]]; then printf '%s\0' "${forwarded[@]}"; fi
+        # Ignore SIGPIPE only while writing to a helper that can stop at any time.
+        if lock_file_descriptor 72 2>/dev/null && trap '' PIPE && {
+            printf '\0%s\0' "$verify_helper_form"
+            printf '%s\0' "$1" "$PWD" "$(( $# - 1 ))" "${@:2}" "$verify_helper_input"
+            if (( ${#verify_helper_forwarded[@]} )); then printf '%s\0' "${verify_helper_forwarded[@]}"; fi
             printf '\0'
-        ) 1>&"$VERIFY_HELPER_INPUT" 2>/dev/null; then
+            command env -0
+            printf '\0%s %s\0' "$verify_helper_end" "$?"
+        } 2>/dev/null 1>&"$VERIFY_HELPER_INPUT"; then
+            trap - PIPE
             # The helper has the whole request, so the call can have run.
-            sent=1
-            if IFS= read -r -d '' status <&"$VERIFY_HELPER_OUTPUT" \
-                    && IFS= read -r -d '' output <&"$VERIFY_HELPER_OUTPUT" \
-                    && IFS= read -r -d '' errors <&"$VERIFY_HELPER_OUTPUT"; then
-                if [[ "$status" =~ ^[0-9]+$ ]]; then
+            verify_helper_sent=1
+            if IFS= read -r -d '' verify_helper_status <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' verify_helper_output <&"$VERIFY_HELPER_OUTPUT" \
+                    && IFS= read -r -d '' verify_helper_errors <&"$VERIFY_HELPER_OUTPUT"; then
+                if [[ "$verify_helper_status" =~ ^[0-9]+$ ]]; then
                     exec 72>&-
-                    printf '%s' "$output"
-                    printf '%s' "$errors" >&2
-                    return "$status"
+                    printf '%s' "$verify_helper_output"
+                    printf '%s' "$verify_helper_errors" >&2
+                    return "$verify_helper_status"
                 fi
                 # The helper returns fallback only when the program did not start.
-                [[ "$status" != fallback ]] || sent=0
+                [[ "$verify_helper_status" != fallback ]] || verify_helper_sent=0
             fi
+        else
+            trap - PIPE
         fi
         exec 72>&-
     fi
-    if [[ "$sent" == 1 ]]; then
+    if [[ "$verify_helper_sent" == 1 ]]; then
         # A second run can repeat a change, and its error hides the first error.
         printf 'verify.sh: the Python helper stopped during %s %s; the call was not run again\n' \
             "${1##*/}" "${2:-}" >&2
-        printf '%s' "$errors" >&2
+        printf '%s' "$verify_helper_errors" >&2
         return 2
     fi
-    if [[ "$helper_mode" == --require-helper ]]; then
+    if [[ "$verify_helper_mode" == --require-helper ]]; then
         printf 'verify.sh: the Python helper could not run %s %s\n' "${1##*/}" "${2:-}" >&2
         return 2
     fi
-    if [[ -n "${VERIFY_RESULT_ENVIRONMENT_FD:-}" && ${#forwarded[@]} -gt 0 ]]; then
-        exec 73< <(printf '%s\0' "${forwarded[@]}")
+    exec 73>&-
+    if [[ -n "${VERIFY_RESULT_ENVIRONMENT_FD:-}" && ${#verify_helper_forwarded[@]} -gt 0 ]]; then
+        exec 73< <(printf '%s\0' "${verify_helper_forwarded[@]}")
         export VERIFY_RESULT_ENVIRONMENT_FD=73
     fi
-    if [[ "$helper_mode" == --stdin ]]; then
-        printf '%s' "$input" | "$PY" "$@"
+    if [[ "$verify_helper_mode" == --stdin ]]; then
+        printf '%s' "$verify_helper_input" | "$PY" "$@"
     else
         "$PY" "$@"
     fi

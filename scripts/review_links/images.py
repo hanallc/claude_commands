@@ -831,15 +831,15 @@ def page_feedback(directory: Path, token: str) -> tuple[PendingFeedbackIndex, di
 
 
 WAIT_WORDS: Mapping[send_result.HandoffWait, str] = MappingProxyType({
-    send_result.HandoffWait.RESUME: "Waits for the recipient to resume.",
-    send_result.HandoffWait.BATCH: "Waits for the next batch.",
-    send_result.HandoffWait.QUEUED: "Waits for the recipient to come online.",
-    send_result.HandoffWait.HELD: "Send holds the message.",
+    send_result.HandoffWait.RESUME: "is paused. It gets your message when it resumes.",
+    send_result.HandoffWait.BATCH: "gets your message with its next group of messages.",
+    send_result.HandoffWait.QUEUED: "is offline. It gets your message when it is online again.",
+    send_result.HandoffWait.HELD: "does not have your message yet.",
 })
 
 
 def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_result.HandoffWait]]) -> str:
-    return "\n".join(f"{members.page_name(recipient)} · {WAIT_WORDS[wait]}" for recipient, wait in waits)
+    return "\n".join(f"{members.page_name(recipient)} {WAIT_WORDS[wait]}" for recipient, wait in waits)
 
 
 def _saved_attempt_html(identity: str, answer: image_store.MockupsFeedbackAttempt, members: staff.StaffSnapshot) -> str:
@@ -1149,6 +1149,12 @@ def answer_question(root: Path, identity: str, question_id: str, text: str) -> N
     file_exchange(root, identity)
 
 
+def feedback_message(feedback: str) -> str:
+    """Keep a pasted image reference on its own line."""
+    separator = "\n" if feedback.startswith(pasted_image.LINE_PREFIX) else " "
+    return "Feedback:" + separator + feedback
+
+
 def picture_request(answer: str, feedback: str) -> tuple[str, ...]:
     """Send Feedback asks for a new picture; words with Approved ask for one when they imply a change."""
     if answer == "feedback":
@@ -1161,7 +1167,7 @@ def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) 
     origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
     return "\n".join((
         ANSWER_PREFIX + ANSWERS[answer],
-        *((f"Feedback: {feedback}",) if feedback else ()),
+        *((feedback_message(feedback),) if feedback else ()),
         *(f"{label or 'Image'}: {origin}{image_path(record, file)}" for label, file in shown_files(record)),
         f"Title: {record['title']}", *image_store.look_for_message_lines(record), f"For: {record['subject']}",
         *((f"List item: {record['list_item']}",) if "list_item" in record else ()),
@@ -1357,7 +1363,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
             if title := saved.get("heading"):
                 lines.append("Title: " + title["title"])
             if words:
-                lines.append("Feedback: " + words)
+                lines.append(feedback_message(words))
             elif heading.endswith(ANSWERS["approved"]):
                 lines.append(ANSWERS["approved"])
             attempt["message"] = "\n".join(lines)
@@ -1929,7 +1935,7 @@ function feedbackReceipt(result) {
   if (result.state === 'done') return 'Saved.';
 }
 function feedbackWaits(result) {
-  return (result?.waits || []).map(({recipient, wait}) => recipient + ' · ' + waitWords[wait]).join('\n');
+  return (result?.waits || []).map(({recipient, wait}) => recipient + ' ' + waitWords[wait]).join('\n');
 }
 const unconfirmedSend = """ + json.dumps(send_hold.MAY_HAVE_LEFT) + r""";
 const pictureStates = new Map();
@@ -1954,10 +1960,13 @@ function preventDraftLoss(event) {
   event.preventDefault();
   event.returnValue = true;
 }
+function keepDraft(draft) {
+  return draft && (draft.words.trim() || draft.retryAction || draft.questionRequest);
+}
 function saveDrafts() {
   const drafts = [];
   for (const [image, {draft, draftError}] of pictureStates) {
-    if (draft && (draft.words || draft.retryAction || draftError)) drafts.push([image, {...draft, error: draftError}]);
+    if (keepDraft(draft)) drafts.push([image, {...draft, error: draftError}]);
   }
   try {
     if (drafts.length) sessionStorage.setItem(draftStorageKey, JSON.stringify(drafts));
@@ -2045,7 +2054,9 @@ function restoreForms(root, previous = []) {
   let cleared = false;
   for (const [image, state] of pictureStates) {
     if (state.answer) continue;
-    if (state.draft) {
+    const previousForm = previousEdits.get(image);
+    const unresolved = previousForm && document.hasUnresolvedImagePaste?.(previousForm.elements.feedback);
+    if (state.draft && !unresolved) {
       const {words, token, retryAction, retryRound} = state.draft;
       let digest;
       if (confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
@@ -2057,11 +2068,10 @@ function restoreForms(root, previous = []) {
     }
     const draft = state.draft;
     let form = editable.get(image);
-    if (draft && !form && (draft.words || draft.retryAction || state.draftError)) {
+    if (!form && draft && (keepDraft(draft) || unresolved)) {
       const template = document.querySelector('[data-image-draft-template]').content;
       const savedCard = removed.get(image);
       if (suppressed.has(draft.token)) continue;
-      const previousForm = previousEdits.get(image);
       const linkedSequence = root.dataset.linkedImage === image &&
         root.querySelector('[data-linked-picture] [data-image-sequence]');
       const original = linkedSequence || savedCard || previousForm?.closest('[data-image-draft]') ? template.firstElementChild
@@ -2179,8 +2189,9 @@ document.addEventListener('close', event => {
   showSequence(box, Number(shown.dataset.sequenceImage));
   shown.focus({preventScroll: true});
 }, true);
-function bind(root) {
+function bind(root, previous) {
   showSequences(root);
+  document.restorePastedImagePreviews?.(root, previous);
   for (const form of forms(root)) {
     const state = pictureState(imageId(form));
     syncAnswerRoutes(form, state.draft);
@@ -2345,7 +2356,7 @@ async function submit(event) {
     });
   }
 }
-const sending = () => [...pictureStates.values()].some(state => state.active);
+const sending = () => list.querySelector('[data-paste-sending]') || [...pictureStates.values()].some(state => state.active);
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const own = ++refreshRequest;
   const linked = linkedRequest();
@@ -2369,7 +2380,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
         if (form.elements.feedback) readEdit(form, pictureState(imageId(form)));
       }
     }
-    const newer = reloadForNewScript(page, () => sending() || !saveDrafts());
+    const newer = reloadForNewScript(page, () => sending() || document.hasUnresolvedImagePaste?.() || !saveDrafts());
     if (newer) return newer;
     const facts = pageRefreshFacts(page);
     if (!currentImageSnapshot(facts) || sending()) return;
@@ -2396,9 +2407,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const previousTarget = linkedScrollTarget()?.id;
     const restoreFocus = restoreFocusAfterRefresh();
     motion.finish();
-    list.replaceWith(fresh);
+    const replaced = list;
+    replaced.replaceWith(fresh);
     list = fresh;
-    bind(list);
+    bind(list, replaced);
     apply();
     restoreFocus();
     if (previousRate !== refreshSeconds()) pageRefresh.restart();

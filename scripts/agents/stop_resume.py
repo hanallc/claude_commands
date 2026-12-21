@@ -539,7 +539,55 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
     raise ValueError("producer has no proved live native conversation")
 
 
-def _verify_producer_admission_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
+def producer_conversation_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch
+                                  ) -> tuple[models_registry.LaunchSettings, Path]:
+    """Read the current profile of the producer conversation."""
+    from scripts.agents import restart
+
+    pane, identity = entry["pane_id"], entry["session_id"]
+    kind = pane_launch.saved_kind(entry)
+    process = client.foreground_launch(pane, kind)
+    if (process.pid != entry.get("pid") or process.process.current_identity != identity
+            or process.process.started != entry.get("proc_start")):
+        raise ValueError("producer process changed before admission")
+    variable = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
+    home = restart.process_account_home(process.process.environment, variable, kind)
+    if kind == "claude":
+        shown = restart.claude_pane_profile(client, pane, client.command_terminal(pane), identity)
+        model = shown.model
+        effort = shown.effort
+    else:
+        started = accounts.session_started_at(process.pid, process.process.started)
+        if not isinstance(started, datetime):
+            raise ValueError(f"{pane}: cannot read the Codex start time")
+        with accounts.live_codex_profile(home, identity, started, retry_rollout=True) as current:
+            if isinstance(current, accounts.CodexBeforeFirstTurn):
+                model, effort = pane_record.codex_profile_arguments(process.arguments)
+                if not model or not effort:
+                    raise ValueError(f"{pane}: send one message in the session first. Then repeat the command.")
+            elif isinstance(current, accounts.ObservedSessionModel):
+                model, effort = current.model, current.effort
+            else:
+                raise ValueError(f"{pane}: cannot read the Codex model and effort")
+    if not model:
+        raise ValueError(f"{pane}: cannot read the Claude model")
+    return models_registry.LaunchSettings(kind, model, effort, ""), home
+
+
+def verify_producer_conversation(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
+                                 settings: models_registry.LaunchSettings, home: Path) -> None:
+    current, actual_home = producer_conversation_profile(client, entry)
+    if actual_home.resolve() != home.resolve():
+        raise ValueError("the native process uses another account home")
+    from scripts.agents import restart
+
+    wanted = restart.claude_account_version(settings.model, home) if settings.kind == "claude" else settings.model
+    if current.kind != settings.kind or current.model != wanted or (settings.effort and current.effort != settings.effort):
+        raise ValueError(f"the conversation uses {current.kind}:{current.model}:{current.effort}. "
+                         + f"Expected {settings.kind}:{settings.model}:{settings.effort}.")
+
+
+def _verify_producer_launch_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
                                        settings: models_registry.LaunchSettings, home: Path,
                                        configuration: models_registry.LaunchModelConfiguration) -> None:
     """Check the native process against the selected producer profile."""
@@ -551,18 +599,35 @@ def _verify_producer_admission_profile(client: herdr.Herdr, entry: pane_launch.C
                                       configuration.environment(native.process.environment), home)
 
 
+def _producer_adoption_home(entry: pane_launch.CurrentLaunch) -> staff.SessionHome:
+    home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
+    if not isinstance(home, staff.SessionHome):
+        raise ValueError("producer account is unavailable")
+    return home
+
+
+def prove_producer_adoption(identity: str, pane: str, client: herdr.Herdr, settings: models_registry.LaunchSettings,
+                            configured_home: Path) -> tuple[pane_launch.CurrentLaunch, staff.SessionHome]:
+    """Check the live producer before the first cast write."""
+    entry = producer_adoption_launch(identity, pane, client)
+    home = _producer_adoption_home(entry)
+    if not entry["pane_id"] or pane_launch.agent_kind(entry) != settings.kind or home.path.resolve() != configured_home.resolve():
+        raise ValueError("the live producer differs from the selected pane, backend or account")
+    verify_producer_conversation(client, entry, settings, configured_home)
+    return entry, home
+
+
 def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, client: herdr.Herdr, *,
                          settings: models_registry.LaunchSettings, configured_home: Path,
                          configuration: models_registry.LaunchModelConfiguration,
+                         profile_check: pane_launch.ProducerProfileCheck = pane_launch.ProducerProfileCheck.LAUNCH_ARGUMENTS,
                          source_owner: StaffRow | None = None, recover_committed: bool = False,
                          member: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW) -> ClaudeUp:
     """Admit one proved live conversation without a launch."""
     try:
         entry = producer_adoption_launch(identity, pane, client)
         native = staff.native_id(entry["session_id"])
-        home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
-        if not isinstance(home, staff.SessionHome):
-            raise ValueError("producer account is unavailable")
+        home = _producer_adoption_home(entry)
         folder = Path(entry["cwd"])
         kind = pane_launch.agent_kind(entry)
         with build_folders.hold_checkout_publication(folder):
@@ -574,7 +639,10 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             if bound:
                 if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
                     raise ValueError("the live producer differs from the selected pane, backend or account")
-                _verify_producer_admission_profile(client, entry, settings, configured_home, configuration)
+                if profile_check is pane_launch.ProducerProfileCheck.LIVE_ADOPTION:
+                    verify_producer_conversation(client, entry, settings, configured_home)
+                else:
+                    _verify_producer_launch_profile(client, entry, settings, configured_home, configuration)
                 producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
             elif entry["pane_id"]:
                 pane_record.write(client.session, entry)
@@ -587,6 +655,8 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             if entry["pane_id"]:
                 expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
+                if profile_check is pane_launch.ProducerProfileCheck.LIVE_ADOPTION:
+                    expectation = replace(expectation, profile_check=profile_check)
                 with pane_launch.producer_launch_request(expectation):
                     if bound:
                         with pane_launch.producer_publication_configuration(configuration):
@@ -942,7 +1012,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             raise ValueError("producer process differs from its reserved folder or account")
         identity = staff.native_id(entry["session_id"])
         if models_registry.producer_profile_is_bound(request.name, configuration):
-            _verify_producer_admission_profile(client, entry, settings, pending.home, configuration)
+            _verify_producer_launch_profile(client, entry, settings, pending.home, configuration)
         if isinstance(pending.opening, ConfirmedProducerOpening) and identity != pending.opening.identity:
             raise ValueError("the opening prompt was confirmed for another conversation")
         if (isinstance(opening, PendingProducerOpening) and isinstance(member, staff.StaffRow)
@@ -5957,6 +6027,7 @@ class MoveHolderWatch:
             self.checked.update(row.session for row in rows)
             checks = {row.session: self.recoveries[row.session] for row in rows}
         proved: dict[lock_holder.ProvedLockHolder, list[RowHeld]] = {}
+        protected: set[lock_holder.HolderRecord] = set()
 
         def still_waiting(row: RowHeld) -> bool:
             current = self.held.get(row.session)
@@ -5972,7 +6043,12 @@ class MoveHolderWatch:
                 try:
                     with accounts.group_member_admission(intent, self.batch.request_id) if isinstance(
                             intent, moves.SelectedGroupMove) else nullcontext():
-                        send()
+                        holder = proof.record
+                        if self.batch.user_command:
+                            send()
+                        elif not moves.signal_stalled_holder(moves.ClaimOwner(holder.pid, holder.start), stuck_seconds, send):
+                            protected.add(holder)
+                            return False
                 except (moves.GroupAdmissionClosed, OSError, subprocess.SubprocessError):
                     return False
                 self.signaled.update(row.session for other, matched in proved.items() if other.record == proof.record
@@ -5989,19 +6065,27 @@ class MoveHolderWatch:
             if proved:
                 stuck_seconds = self.account_config.number("move.stuck_seconds")
 
+                ended: set[moves.ClaimOwner] = set()
+
                 def publish(proof: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
                     if outcome is lock_holder.HolderEnd.ENDED:
                         holder = proof.record
+                        ended.add(moves.ClaimOwner(holder.pid, holder.start))
                         operation = "restart" if holder.restart else _holder_operation(holder.command)
                         names = ", ".join(row.member.name or row.session for row in proved[proof])
                         limit_stops.record(limit_stops.ConfigLimit("accounts", "move.stuck_seconds"), stuck_seconds,
                                            f"account move ended a hung {operation} (pid {holder.pid}) that held {names}")
                     for row in proved[proof]:
-                        checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
+                        if proof.record in protected:
+                            checks[row.session].set_result(NoProvedHolder())
+                        else:
+                            checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
 
                 proofs = {proof: partial(_hung_row_holder, matched[0]) for proof, matched in proved.items()}
                 lock_holder.end_all(proofs, float(self.settings.text("kill_grace_seconds")),
                                     send_if_waiting=send_if_waiting, publish=publish)
+                for owner in ended:
+                    moves.record_ended_moves(owner, _deliver_move_prompt)
         except BaseException as error:
             for check in checks.values():
                 if not check.done():

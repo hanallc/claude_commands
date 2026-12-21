@@ -667,6 +667,7 @@ class PendingWorkerFolder:
 
     def publish(self, staff_id: str, session_id: str) -> None:
         root = self.folder.parent
+        # The worker runs without this record, so a held name is no failure of its start.
         try:
             with hold_folder_publication(root, (self.folder,)), root_lock(root):
                 if self.folder.is_symlink():
@@ -674,6 +675,8 @@ class PendingWorkerFolder:
                 record = read_record(self.folder)
                 if record is not None and _staff_owned(record) and record["owner"] == self.launch_id:
                     _save_folder(root, self.folder, staff_folder_record(staff_id, session_id))
+        except folder_publication.PublicationNameHeld:
+            pass
         except OSError as error:
             print(f"session folder: {error}", file=sys.stderr)
 
@@ -779,7 +782,10 @@ def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
                    member: Member | FolderOwner = FolderOwner.LOOK_UP_SESSION,
                    deadline: float = math.inf,
                    on_publication_held: Callable[[str], None] | None = None) -> Generator[ClaudeLaunchEnvironment]:
-    """Hold the folder across exec. Pass its descriptor to a subprocess when needed."""
+    """Hold the folder across exec. Pass its descriptor to a subprocess when needed.
+
+    A held publication name does not stop the launch, so its line is told only when the launch fails."""
+    held = ""
     if FOLDER_ENV in environment:
         fallback = {key: value for key, value in environment.items() if key not in ("TMPDIR", FOLDER_ENV)}
     else:
@@ -789,13 +795,19 @@ def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
         root = configured_root(environment)
         if root.exists():
             prepared = _prepare_launch(root, launch, environment, cwd, member, deadline)
-    except (OSError, ValueError) as error:
-        if isinstance(error, folder_publication.PublicationNameHeld) and on_publication_held is not None:
+    except folder_publication.PublicationNameHeld as error:
+        if on_publication_held is not None:
             on_publication_held(str(error))
         else:
-            print(f"session folder: {error}", file=sys.stderr)
+            held = str(error)
+    except (OSError, ValueError) as error:
+        print(f"session folder: {error}", file=sys.stderr)
     try:
         yield prepared
+    except Exception:
+        if held:
+            print(f"session folder: {held}", file=sys.stderr)
+        raise
     finally:
         for fd in prepared.pass_fds:
             os.close(fd)

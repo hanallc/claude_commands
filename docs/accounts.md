@@ -234,6 +234,8 @@ The JSON has no login or folder fields. `--json` cannot be combined with `--deta
 
 The accounts board orders its columns as account, left, role, busy, idle, paused, exited, total, resets, credits, enabled.
 The Models card below the accounts board counts the same sessions by full model ID, effort and role.
+The Models card uses the model and effort from the visible Claude footer first.
+If the footer is hidden, Herdr upkeep uses the last complete answer from the same Claude session and process.
 The `unknown` row counts sessions with missing model or effort evidence.
 Select a Models header to sort its rows.
 Use a model swatch to add or change its `model.<id>` color in `config/statusline.conf`.
@@ -389,7 +391,7 @@ It reuses a reading only while its age is below that limit after subtraction.
 A reused reading never becomes stale before the next normal pass.
 The quota part uses the full age limit.
 The timer reads live usage on every pass if the notes limit is zero or less.
-The setting `usage_reuse.low_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
+The setting `usage.fast_read_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
 
 The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
 For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.
@@ -871,7 +873,7 @@ accounts.py next hold units 1 half-point --expect 1 claude4
 
 The list shows showrunners, units, producers, and workers in that order. Positions start at 1 within each group. Position 1 runs next; an empty log prints “nothing set up”. `move GROUP N M` moves position N to M, `remove GROUP N` removes it, and `add … --at N` inserts at positions 1 through the group’s size plus 1 (omission appends). Edits preserve other groups’ order and internal entry identities; ids are never shown or accepted in these commands. The Mac forwards group positions to natedev, which resolves and edits them under the watch and log locks; install both machines together. A head change immediately clears the displaced head’s hold and notice keys, so the new head starts its own hold on a later pass; an unchanged head keeps its hold.
 
-The console Accounts page has a `next` column after the role color swatch.
+Only the Accounts table has a `next` column after the role color swatch.
 Selected Claude groups show their first target, or `none` when the group has no entry.
 Press the arrow button on a selected Claude group line to choose its next account.
 The menu marks the current target.

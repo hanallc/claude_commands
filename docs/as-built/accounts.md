@@ -553,15 +553,29 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
+The refusal watcher checks for a live local batch of the group while it holds the selection claim.
+This check also covers a weekly refusal that triggers the next rule.
+The watcher logs the running batch and leaves the group to that batch.
+It records the existing selection for refusals on the source account.
+A later pass completes remaining sessions on that account selection without repeating the refusal.
 The completion pass checks for a live local batch with the same group and selection.
 The process ID and start time identify the owner.
 The completion pass logs the live owner once and leaves the members to that batch.
 A later pass can complete remaining members after the owner exits, even without an end mark.
 A manual move keeps priority over an automatic move.
 The row deadline does not limit the total time of the batch.
-An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
-It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
+An automatic move starts free rows first.
+At `move.stuck_seconds` from `config/accounts.conf`, the mover checks the holder of each busy row.
+The mover sends SIGTERM to a confirmed holder.
 It sends SIGKILL if the same job still holds the row after the grace period.
+Only automatic moves check the holder’s group progress before each signal.
+The check matches the process ID and start time.
+The automatic mover skips the signal if the group mover wrote progress within `move.stuck_seconds`.
+It also skips the signal while a stopped member has no saved resume message.
+Other jobs can still lose the row while they make progress.
+After the holder exits, the new mover records each unfinished session as failed, including sessions outside the new batch.
+It keeps the stop status and sends each pending resume message through the local relay once.
+It records the relay result and keeps the command if the relay cannot confirm delivery.
 A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
@@ -808,9 +822,10 @@ A worker gets exit checks only for its captured session.
 New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
 Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
-An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
-Any unread pane on the herdr server keeps the request open, also a pane of another session.
-The notice and the fault alert name such a pane apart from the worker: it is not proved to hold the worker.
+An unread pane keeps the request open only when the worker launched it or it is in a tab of the worker's director.
+An unread pane that the worker launched is named in one notice to the saved director at the first attempt.
+An unread pane in a tab of the director is not named: the worker is not proved stopped.
+An unread pane of another session in another tab is not tied to the worker and does not keep the request open.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
 After the worker check, cleanup queues a report for the saved director. It includes canceled passes and paths for continuing detached runs.
@@ -988,12 +1003,13 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-Herdr upkeep saves confirmed worker model pairs in `worker_models.json` under the Accounts state folder.
+Herdr upkeep saves confirmed model and effort pairs for workers and other Claude sessions in `worker_models.json` under the Accounts state folder.
 Upkeep reads complete transcript records from the end of the file.
 For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
 When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
-Upkeep uses the launch arguments if it has no matching pair.
+For Claude, the account folder, session ID, process ID and process start must match the saved pair.
+Only workers use the launch arguments if upkeep has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
@@ -1190,8 +1206,7 @@ If the role has no selected account, the tooltip lists the count for each observ
 If a role has no selected account, the account cell shows muted `no account` text.
 A test role row shows the saved test route account for each family with sessions of that role.
 If none of those families has a saved route, the cell shows muted `no account` text.
-The next column shows the next move of the selected account as text.
-Only the Accounts table has the control that changes the next move.
+Only the Accounts table has the `next` column and its control for the next move.
 The total row stays last, including when the account list is empty.
 
 The Models table groups session counts by model ID and effort.
@@ -1449,7 +1464,7 @@ The notes timer subtracts two `parts.notes.interval_seconds` intervals from the 
 It reuses a reading only while its age is below that limit after subtraction.
 A reused reading never becomes stale before the next normal pass.
 The quota part uses the full age limit.
-The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
+The notes timer also checks `usage.fast_read_percent` in `config/agent_notes.conf` before reuse.
 A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
 The timer starts one Codex app-server per numbered home on a live read.
 

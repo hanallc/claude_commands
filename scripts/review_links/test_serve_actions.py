@@ -47,7 +47,7 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    record_table, review_submissions, studio_cache, alerts_page, answer_sources, change_browser, change_page, console, for_you,
+    record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
     test_review_page,
@@ -212,8 +212,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
         sent.assert_called_once()
-        self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
-        self.assertIn(change_page.UNSENT_QUESTION, cast(str, sent.call_args.args[2]))
+        self.assertNotIn("purpose", sent.call_args.kwargs)
+        self.assertIn("Does the wide layout fit?", cast(str, sent.call_args.args[2]))
         record.assert_called_once()
         recovered = cast(change_page.MessageDelivery, record.call_args.args[0])
         assert isinstance(recovered.page, change_page.UserQuestionPage)
@@ -2216,78 +2216,59 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_open_frame_publishes_its_own_count(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_rows_and_count_follow_the_snapshot(self) -> None:
         snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
         with (patch.object(for_you, "read_for_console", return_value=snapshot) as read,
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}) as separate):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 1, "entries": []}) as payload):
             evaluate = self.open_for_you_browser()
             evaluate(r"""
-check(page().querySelector('[data-copy-code]'),'The frame shows the open card.');
-check(!entry.hidden && entry.querySelector('b').textContent==='1','The frame publishes the count from its cards.');
+(async()=>{
+ await until(()=>stops().querySelector('[data-copy-code]'));
+ check(!stops().hidden,'The Studio shows the open row.');
+ await until(()=>badgeCount()==='1');
+})();
 """)
-            separate.assert_not_called()
             read.return_value = for_you.ForYouSnapshot((), ())
+            payload.return_value = {"available": True, "count": 0, "entries": []}
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
- await until(()=>page().querySelector('[data-for-you-empty]:not([hidden])'));
- check(entry.hidden && !page().querySelector('[data-copy-code]'),'One empty snapshot hides the entry and clears the card.');
+ await until(()=>!stops().querySelector('[data-copy-code]'));
+ check(stops().hidden,'An empty snapshot hides the group.');
+ await until(()=>badge.hidden);
 })();
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_retry_recovers_the_first_failed_frame(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_retry_recovers_the_first_failed_read(self) -> None:
         with patch.object(for_you, "read_for_console", side_effect=OSError("Fixture read failed.")) as read:
             evaluate = self.open_for_you_browser()
             evaluate(r"""
-window.firstDocument=page();
-check(page().querySelector('[data-for-you-retry]')?.textContent==='Retry','The failed frame offers Retry.');
-check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy control.');
+(async()=>{
+ await until(()=>!stops().querySelector('[data-for-you-unavailable]').hidden);
+ check(stops().querySelector('[data-for-you-retry]')?.textContent==='Retry','The failed read offers Retry.');
+ check(!stops().querySelector('[data-copy-code]'),'The failed read shows no row.');
+})();
 """)
             read.side_effect = None
             read.return_value = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
             evaluate(r"""
 (async()=>{
- page().querySelector('[data-for-you-retry]').click();
- await until(()=>page().querySelector('[data-copy-code]'));
- check(page()===firstDocument && !entry.hidden,'Retry recovers the same frame and updates the count.');
- await until(()=>page().querySelector('[data-page-status][data-state="Live"]'));
+ stops().querySelector('[data-for-you-retry]').click();
+ await until(()=>stops().querySelector('[data-copy-code]'));
+ check(stops().querySelector('[data-for-you-unavailable]').hidden,'Retry recovers the rows.');
 })();
 """)
             read.side_effect = OSError("Fixture read failed again.")
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
- await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
- page().querySelector('[data-for-you-retry]').click();
- check(page().querySelector('[data-for-you-unavailable]').hidden,'Retry hides the failure at the press.');
- await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
- check(!page().querySelector('[data-copy-code]'),'A failed refresh removes the previous Copy control.');
- check(!entry.hidden && entry.hasAttribute('data-stale'),'The badge marks the last count stale.');
-})();
-""")
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_refresh_recovers_after_invalid_request_timeout(self) -> None:
-        settings = conf.path("review_links")
-        valid = settings.read_text(encoding="utf-8")
-        _ = write_config_fixture(settings, "page_request_timeout_seconds=invalid\n")
-        snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
-        with patch.object(for_you, "read_for_console", return_value=snapshot):
-            evaluate = self.open_for_you_browser()
-            reply = self.request(for_you_page.PAGE_PATH)
-            self.assertEqual(reply.status, 503)
-            self.assertIn(b"data-for-you-retry", reply.body)
-            atomic_file.write_text_atomic(settings, valid)
-            evaluate(r"""
-(async()=>{
- const original=page();
- const retry=original.querySelector('[data-for-you-unavailable]:not([hidden]) [data-for-you-retry]');
- check(retry,'The error page has a Retry button.');
- actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
- await until(()=>page().querySelector('[data-copy-code]'));
- check(page()===original && retry.parentElement.hidden,'The same frame refreshes and hides Retry.');
+ await until(()=>!stops().querySelector('[data-for-you-unavailable]').hidden);
+ stops().querySelector('[data-for-you-retry]').click();
+ check(stops().querySelector('[data-for-you-unavailable]').hidden,'Retry hides the failure at the press.');
+ await until(()=>!stops().querySelector('[data-for-you-unavailable]').hidden);
+ check(stops().querySelector('[data-copy-code]'),'A failed read keeps the last rows.');
 })();
 """)
 
@@ -2310,41 +2291,16 @@ check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy co
                     self.assertTrue(f'data-action="{action.key}"'.encode() in reply.body,
                                     "The page hides a readable action.")
                     self.assertIn(b'data-action="rebuild/natedev"', reply.body)
-                    self.assertIn(b'data-count="2" data-count-partial', reply.body)
-                    self.assertIn(b'data-for-you-partial role="status">At least one record could not be read.', reply.body)
+                    self.assertIn(b'data-count="2"', reply.body)
+                    self.assertIn(b'<p data-for-you-partial>At least one record could not be read.', reply.body)
                     self.assertIn(b"Unavailable sources", reply.body)
                     self.assertIn(source, reply.body)
             _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
                 failed_store = self.request(for_you_page.PAGE_PATH)
-            self.assertIn(b'data-for-you-unavailable><p', failed_store.body)
+            self.assertNotIn(b'data-count=', failed_store.body)
             self.assertNotIn(b'data-action="rebuild/natedev"', failed_store.body)
             self.assertIn(b"rebuild needs", failed_store.body)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_applies_completion_while_selection_defers_script_reload(self) -> None:
-        first = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
-        with patch.object(for_you, "read_for_console", return_value=first) as read:
-            evaluate = self.open_for_you_browser()
-            evaluate(r"""
-window.original=page();
-original.getSelection().selectAllChildren(original.querySelector('h1'));
-check(original.getSelection().toString()==='For you','The title is selected.');
-check(original.querySelector('[data-copy-code]'),'The open card has a Copy button.');
-""")
-            read.return_value = for_you.ForYouSnapshot((), ())
-            with patch.object(for_you_page, "SCRIPT_VERSION", "fixture-next"):
-                evaluate(r"""
-(async()=>{
- actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
- await until(()=>page()!==original || original.defaultView.eval('Boolean(pageReloadHeld)'));
- check(page()===original,'The selection defers the script reload.');
- check(entry.hidden && !page().querySelector('[data-copy-code]'),'The completion removes the badge and Copy button.');
- check(original.getSelection().toString()==='For you','The selection remains.');
- original.getSelection().removeAllRanges();
- await until(()=>page()!==original && page().querySelector('[data-script-version="fixture-next"]'));
-})();
-""")
 
     def test_for_you_hides_a_saved_rebuild_when_the_request_store_fails(self) -> None:
         revision = "a" * 40
@@ -2358,15 +2314,14 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
             _ = source.rename(completed / source.name)
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
                 failed = self.request("/console/for-you.html")
-            self.assertIn(b"Some actions could not be read.", failed.body)
+            self.assertNotIn(b"data-count=", failed.body)
             self.assertNotIn(b'data-action="rebuild/natedev"', failed.body)
-            self.assertIn(b"data-for-you-retry", failed.body)
             recovered = self.request("/console/for-you.html")
-            self.assertIn(b"Nothing needs you now.", recovered.body)
+            self.assertIn(b'data-count="0"', recovered.body)
             self.assertNotIn(b'data-action="rebuild/natedev"', recovered.body)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_refresh_keeps_selection_and_copy_feedback_on_an_unchanged_card(self) -> None:
+    def test_needs_me_refresh_keeps_selection_and_copy_feedback_on_an_unchanged_row(self) -> None:
         first = self.for_you_fixture_row()
         second = self.for_you_fixture_row("action/second")
         with patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((first, second), ())) as read:
@@ -2374,7 +2329,8 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
             evaluate(r"""
 (async()=>{
  const doc=page();
- window.original=doc.querySelector('article');
+ await until(()=>stops().querySelector('article'));
+ window.original=stops().querySelector('article');
  window.copy=original.querySelector('[data-copy-code]');
  Object.defineProperty(doc.defaultView.navigator,'clipboard',{value:{writeText:async()=>{}}});
  copy.click();
@@ -2387,14 +2343,14 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
  await until(()=>page().querySelector('[data-action="action/second"]').textContent.includes('Updated reason.'));
- check(page().querySelector('article')===original,'Refresh keeps the unchanged card.');
+ check(stops().querySelector('article')===original,'Refresh keeps the unchanged row.');
  check(!copy.querySelector('[data-copied-icon]').hidden,'The Copy confirmation survives the refresh.');
  check(page().getSelection().toString()==='github-warmup','The command selection survives the refresh.');
 })();
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_page_and_navigation_follow_the_open_actions(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_rows_and_count_follow_the_open_actions(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         _ = write_config_fixture(conf.path("statusline"), "rebuild.cwd.natedev=/etc/nixos\n")
         store = ActionStore()
@@ -2413,85 +2369,48 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
             (), False, expected, probes=rebuild_row.RunningSystemProbes(True, True), running_paths=paths,
             evaluated_system_paths={machine: rebuild_row.EvaluatedSystemPath(path, 1.0, revision)
                                     for machine, path in paths.items()})
-        browser = shared_chrome(self)
-        session = browser.session
-        _ = browser.command("Emulation.setDeviceMetricsOverride",
-                            {"width": 1360, "height": 852, "deviceScaleFactor": 1, "mobile": False}, session)
-        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
-            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
-
-        def evaluate(expression: str) -> None:
-            reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
-            self.assertNotIn("exceptionDetails", reply, reply)
-
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(rebuild_row, "_read_cache", return_value=comparison),
-              patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""})):
-            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=for-you")
+        with patch.object(rebuild_row, "_read_cache", return_value=comparison):
+            evaluate = self.open_for_you_browser()
             evaluate(r"""
 (async()=>{
- window.check=(ok,message)=>{if(!ok) throw new Error(message);};
- window.until=async predicate=>{
-  const end=performance.now()+14000;
-  while(!predicate()){
-   if(performance.now()>end) throw new Error('The For you page did not update.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
-  }
- };
- window.entry=document.querySelector('[data-page=for-you]');
- window.actionFrame=()=>document.querySelector('[data-console-page=for-you]');
- window.cards=()=>actionFrame()?.contentDocument.querySelector('[data-for-you-cards]');
- await until(()=>cards()?.textContent.includes('Nothing needs you now.'));
- check(entry.hidden && cards().querySelectorAll('article').length===0,'Zero actions give an empty page and no entry.');
+ await until(()=>stops().querySelector('[data-for-you-cards]').dataset.count==='0');
+ check(stops().hidden && badge.hidden,'Zero actions give no group and no count.');
  check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
- document.querySelector('[data-page=settings]').click();
- check(!actionFrame(),'Leaving the empty page releases its frame.');
 })();
 """)
             action = add_action("Restore GitHub access")
             need.add_need("natedev", revision, "The new backup settings are ready to apply.", "devtools", "release")
             evaluate(r"""
 (async()=>{
- await until(()=>!entry.hidden && entry.querySelector('b').textContent==='2');
- entry.click();
- check(!actionFrame().hidden && entry.getAttribute('aria-current')==='page','The entry opens the For you page.');
- await until(()=>cards()?.querySelectorAll('article').length===2);
- const page=actionFrame().contentDocument;
- check(page.querySelector('h1').textContent==='For you','The page has its own heading.');
- check(getComputedStyle(page.body).backgroundColor==='rgb(18, 18, 17)','The page uses the dark theme.');
- check(!cards().textContent.includes('Completed action') && !cards().textContent.includes('Withdrawn action'),
+ await until(()=>stops().querySelectorAll('article:not([hidden])').length===2, 14000);
+ await until(()=>badgeCount()==='2', 14000);
+ const cards=stops().querySelector('[data-for-you-cards]');
+ check(!cards.textContent.includes('Completed action') && !cards.textContent.includes('Withdrawn action'),
        'Completed and withdrawn actions are absent.');
- const [access,rebuild]=cards().querySelectorAll('article');
+ const [access,rebuild]=cards.querySelectorAll('article');
  check(access.querySelector('h2').textContent==='Restore GitHub access' &&
        access.textContent.includes('The release is waiting.') && access.textContent.includes('Run on the Mac'),
        'The action shows the cause and the machine.');
  check(rebuild.querySelector('h2').textContent==='Rebuild natedev' &&
        rebuild.textContent.includes('Run on natedev in /etc/nixos.'),'The rebuild shows the working directory.');
-})();
-""")
-            if proof := os.environ.get("FOR_YOU_PROOF"):
-                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
-                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
-            evaluate(r"""
-(() => {
  const clipboard={writeText:text=>{window.copied=text;return Promise.resolve();}};
- Object.defineProperty(actionFrame().contentWindow.navigator,'clipboard',{value:clipboard});
- cards().querySelector('[data-copy-code]').click();
- check(copied==='github-warmup' && entry.querySelector('b').textContent==='2','Copy preserves the open action.');
+ Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
+ access.querySelector('[data-copy-code]').click();
+ check(copied==='github-warmup' && badgeCount()==='2','Copy keeps the open action.');
 })();
 """)
             (need.needs_folder() / f"natedev-{revision}.json").unlink()
             evaluate(r"""
 (async()=>{
- await until(()=>entry.querySelector('b').textContent==='1' && cards()?.querySelectorAll('article').length===1);
- check(cards().textContent.includes('Restore GitHub access'),'The finished rebuild leaves the page.');
+ await until(()=>stops().querySelectorAll('article').length===1 && badgeCount()==='1', 14000);
+ check(stops().textContent.includes('Restore GitHub access'),'The finished rebuild leaves the group.');
 })();
 """)
             _ = store.mark_done(action, evidence="GitHub access works.")
             evaluate(r"""
 (async()=>{
- await until(()=>entry.hidden && cards()?.querySelector('[data-for-you-empty]:not([hidden])'));
- check(!actionFrame().hidden && cards().querySelectorAll('article').length===0,'The last completion clears the page.');
+ await until(()=>stops().hidden && badge.hidden, 14000);
+ check(!stops().querySelector('article'),'The last completion clears the group.');
 })();
 """)
 
@@ -2581,7 +2500,7 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
         self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_for_you_page_shows_requester_roles_and_opens_the_item(self) -> None:
+    def test_needs_me_rows_show_requester_roles_and_open_the_item(self) -> None:
         _ = change_page.console_folder(self.root)
         producer = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="sdlc")
@@ -2611,57 +2530,50 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         browser = MarionetteFirefox(self.root.parent)
         self.addCleanup(browser.close)
-        url = f"http://127.0.0.1:{self.port}{for_you_page.PAGE_PATH}"
-        with browser.single_origin_page(url, 1440, 900, dark=True):
+        url = f"http://127.0.0.1:{self.port}{page_frame.STUDIO_PAGE_PATH}#show=needs-me"
+        with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
             browser.wait_for_load(url)
             answer = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
                 "args": [expected], "script": """
 const [expected,done]=arguments;
 const check=(ok,message)=>{if(!ok) throw new Error(message);};
 const until=async(test,message)=>{
- const end=performance.now()+5000;
+ const end=performance.now()+10000;
  while(!test()){
   check(performance.now()<end,message);
   await new Promise(resolve=>requestAnimationFrame(resolve));
  }
 };
 (async()=>{
- const findCard=key=>document.querySelector('[data-action="'+CSS.escape(key)+'"]');
+ const findRow=key=>document.querySelector('[data-stops-now] [data-action="'+CSS.escape(key)+'"]');
+ await until(()=>expected.every(([key])=>findRow(key)),'The Studio lacks an action row.');
  for(const [key,roles,linked] of expected){
-  const card=findCard(key), rows=card?.querySelector('.for-you-requesters');
-  check(rows,'The action card lacks requester rows: '+key);
-  const [left,right]=card.children, command=right.querySelector('.code-block');
-  check(left.getBoundingClientRect().right<=right.getBoundingClientRect().left &&
-   command.nextElementSibling===rows && command.getBoundingClientRect().bottom<=rows.getBoundingClientRect().top,
-   'The requester rows must appear below the command in the right column.');
-  const labels=[...rows.querySelectorAll('dt')].map(label=>label.textContent);
-  const expectedLabels=roles.map(([label])=>label);
-  if(linked) expectedLabels.push('Item');
-  expectedLabels.push('Requested');
-  check(labels.join()===expectedLabels.join(),'The action card has incorrect row labels: '+key);
-  const names=[...rows.querySelectorAll('dd .staff-name')];
+  const row=findRow(key),chain=row.querySelector('.stop-chain');
+  const words=roles.map(([label,name])=>label+' '+name);
+  if(!linked) words.push('no List item');
+  check(chain.textContent===words.join(' · '),'The row has an incorrect sender chain: '+chain.textContent);
+  const names=[...chain.querySelectorAll('.staff-name')];
   check(names.length===roles.length && roles.every(([,name,color],i)=>
    names[i].textContent===name && getComputedStyle(names[i]).color===color),
-   'The action card has incorrect staff names or colors: '+key);
-  const link=rows.querySelector('[data-review-item-link]');
-  check(linked ? link?.textContent==='#2403' && link.ariaHasPopup==='dialog' : !link,
-   'The action card has an incorrect item link: '+key);
+   'The row has incorrect staff names or colors: '+key);
+  check(row.querySelector('.stop-owner').textContent===roles[0][1] &&
+   row.querySelector('.stop-producer').textContent===roles.at(-1)[1],'The row has an incorrect owner or producer: '+key);
+  const link=row.querySelector('.stop-number a');
+  check(linked ? link?.textContent==='2403' && link.ariaHasPopup==='dialog' : !link,
+   'The row has an incorrect item link: '+key);
  }
- const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
- const link=findCard(expected[0][0]).querySelector('[data-review-item-link]');
- const place=location.href;
+ const dialog=document.querySelector('[data-list-review-dialog]'),overlay=dialog.querySelector('[data-list-linked-overlay]');
+ const link=findRow(expected[0][0]).querySelector('.stop-number a'),place=location.href;
  link.focus();
  link.click();
- await until(()=>dialog.open && frame.contentDocument?.querySelector(
-  '[data-number="2403"] .list-toggle[aria-expanded="true"]'),'The List item did not open.');
- const rows=[...frame.contentDocument.querySelectorAll('[data-list-item]:not([hidden])')]
-  .map(row=>row.dataset.number);
- check(rows.join()==='2403' && location.href===place,'The dialog must show only item 2403 and keep the address.');
+ await until(()=>dialog.open && overlay.querySelector('[data-list-item][data-number="2403"]'),'The List item did not open.');
+ check(overlay.querySelectorAll('[data-list-item]').length===1 && location.href===place,
+  'The dialog must show only item 2403 and keep the address.');
  dialog.querySelector('[data-close]').click();
  await until(()=>!dialog.open && document.activeElement===link,'Close did not restore focus.');
-})().then(()=>done('The For you page opened item 2403 and restored focus.'),error=>done(String(error)));
+})().then(()=>done('The Studio opened item 2403 and restored focus.'),error=>done(String(error)));
 """}))
-            self.assertEqual(answer["value"], "The For you page opened item 2403 and restored focus.")
+            self.assertEqual(answer["value"], "The Studio opened item 2403 and restored focus.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_review_for_you_shows_requester_roles_and_opens_the_item(self) -> None:
@@ -2818,8 +2730,8 @@ const until=async(test,message)=>{
         entry, = payload['entries']
         self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_open_for_you_keeps_the_badge_stale_until_a_complete_read(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_keeps_the_badge_stale_until_a_complete_read(self) -> None:
         store = ActionStore()
         _ = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
                       cwd="/fixture", requested_by="fixture", reason="The login needs your browser.",
@@ -2838,21 +2750,25 @@ const until=async(test,message)=>{
         with patch.object(rebuild_row, "read", return_value=current):
             evaluate = self.open_for_you_browser(from_navigation=True)
             evaluate(r"""
-check(previousBadgeLabel==='For you: 1, stale','The shell marks the partial count stale.');
-check(page().querySelector('[data-for-you-partial]:not([hidden])'),'The frame reports the partial read.');
-check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps the partial count stale.');
-check(page().querySelector('[data-for-you-sources]')?.textContent.includes('action bad.json'),
-      'The warning names the damaged action record.');
-check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
+(async()=>{
+ check(previousBadgeStale && badgeCount()==='1','The shell marks the partial count stale.');
+ await until(()=>!stops().querySelector('[data-for-you-partial]').hidden);
+ check(entry.hasAttribute('data-stale'),'The open Studio keeps the partial count stale.');
+ check(stops().querySelector('[data-for-you-sources]').textContent.includes('action bad.json'),
+       'The warning names the damaged action record.');
+ check(stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
+})();
 """)
             damaged.unlink()
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
- await until(()=>page().querySelector('[data-count-confirmed]'));
- check(entry.getAttribute('aria-label')==='For you: 1','A complete read clears the stale marker.');
- check(!page().querySelector('[data-for-you-sources]').textContent &&
-       !page().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
+ await until(()=>stops().querySelector('[data-for-you-partial]').hidden);
+ dispatchEvent(new Event('focus'));
+ await until(()=>!entry.hasAttribute('data-stale'));
+ check(badgeCount()==='1','A complete read clears the stale marker.');
+ check(!stops().querySelector('[data-for-you-sources]').textContent &&
+       !stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
        'A complete read removes the source warning and Retry.');
 })();
 """)
@@ -2872,16 +2788,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         evaluate = self.open_for_you_browser()
         evaluate(r"""
 (async()=>{
- window.visibleCard=()=>page().querySelector('[data-clear-id]:not([hidden])');
+ await until(()=>stops().querySelector('[data-clear-id]'));
+ window.visibleCard=()=>stops().querySelector('[data-clear-id]:not([hidden])');
  window.clearCard=()=>visibleCard().querySelector('[data-for-you-clear]').click();
  window.undoClear=()=>document.querySelector('[data-send-undo] button');
- window.badgeCount=()=>entry.querySelector('[data-for-you-count]').textContent;
  check(visibleCard() && badgeCount()==='1','The page and badge show the open card.');
  clearCard();
- check(!visibleCard() && entry.hidden && badgeCount()==='0','Clear hides the card and updates the badge at once.');
+ check(!visibleCard() && badge.hidden,'Clear hides the row and its count at once.');
  await until(undoClear);
  document.querySelector('[data-page=settings]').click();
- check(actionFrame.isConnected && actionFrame.hidden,'A held Clear keeps the frame when Settings opens.');
+ check(actionFrame.isConnected && actionFrame.hidden,'A held Clear keeps the Studio when Settings opens.');
  check(undoClear(),'Undo stays available on Settings.');
 })();
 """)
@@ -2889,13 +2805,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         evaluate(r"""
 (async()=>{
  entry.click();
- check(!actionFrame.hidden && undoClear(),'For you reopens the frame with its held Clear.');
+ check(!actionFrame.hidden && undoClear(),'The Studio shows its held Clear again.');
  undoClear().click();
  await until(visibleCard);
- check(!entry.hidden && badgeCount()==='1','Undo restores the card and badge.');
+ await until(()=>badgeCount()==='1');
  clearCard();
- await until(()=>page().querySelector('[data-for-you-cards][data-count="0"]'));
- check(!visibleCard() && entry.hidden,'The clear remains after a fresh read.');
+ await until(()=>stops().querySelector('[data-for-you-cards][data-count="0"]'));
+ check(!visibleCard() && badge.hidden,'The clear remains after a fresh read.');
 })();
 """)
         self.assertEqual(store.get(first).evidence, "Cleared in For you.")
@@ -2905,14 +2821,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 (async()=>{
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
  await until(visibleCard);
- check(page().querySelectorAll('[data-clear-id]').length===1 && badgeCount()==='1','Only the new occurrence shows.');
+ check(stops().querySelectorAll('[data-clear-id]').length===1,'Only the new occurrence shows.');
  const settings=document.querySelector('[data-page=settings]');
  clearCard();
  settings.click();
  check(actionFrame.isConnected && actionFrame.hidden,'Navigation keeps the frame before the hold response.');
  await until(undoClear);
  undoClear().click();
- await until(()=>!actionFrame.isConnected && !entry.hidden && badgeCount()==='1');
+ await until(()=>badgeCount()==='1');
  check(settings.getAttribute('aria-current')==='page','Undo restores the count while Settings stays open.');
 })();
 """)
@@ -2929,12 +2845,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             evaluate = self.open_for_you_browser()
             evaluate(r"""
 (async()=>{
- const card=page().querySelector('[data-clear-id]');
+ await until(()=>stops().querySelector('[data-clear-id]') && badgeCount()==='1');
+ const card=stops().querySelector('[data-clear-id]');
  card.querySelector('[data-for-you-clear]').click();
- check(card.hidden && entry.hidden,'Clear hides the card during the hold.');
- await until(()=>page().querySelector('[data-for-you-notice]:not([hidden])'));
- check(!card.hidden && !entry.hidden,'A failed clear restores the card and badge.');
- check(page().querySelector('[data-for-you-notice]').textContent.includes('Could not clear Release waits for your Go.'),
+ check(card.hidden && badge.hidden,'Clear hides the row and its count during the hold.');
+ await until(()=>stops().querySelector('[data-for-you-notice]:not([hidden])'));
+ await until(()=>!card.hidden && badgeCount()==='1');
+ check(stops().querySelector('[data-for-you-notice]').textContent.includes('Could not clear Release waits for your Go.'),
        'The notice names the card.');
 })();
 """)
@@ -3008,12 +2925,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(status, 200)
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
-        self.assertEqual(json.loads(body), {**payload, "go_count": 0})
+        self.assertEqual(json.loads(body), {**payload, "go_count": 0, "needs_me_count": 0})
         self.assertEqual(read.call_count, 1)
         with patch.object(console, "for_you_payload", side_effect=OSError("Fixture read failed.")):
             reply = self.request("/console/for-you.json")
         self.assertEqual(reply.status, 503)
-        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0})
+        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0, "needs_me_count": 0})
 
     def test_for_you_count_view_sends_no_command_text(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,

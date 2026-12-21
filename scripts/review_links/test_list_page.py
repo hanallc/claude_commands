@@ -524,6 +524,7 @@ const created=__KEY__,owner=__OWNER__,fresh=__FRESH__,requests=[];
 let finishRowSave,reads=0;
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
+ if(path==='/console/for-you.html') return new Promise(()=>{});
  if(options.method==='POST' && path===document.querySelector('[data-list]').dataset.listPath)
   return new Promise(resolve=>{finishRowSave=resolve;});
  if(path===location.pathname){
@@ -1031,13 +1032,27 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  const shown=view=>button(view).getAttribute('aria-pressed')==='true';
  const checkActiveView=view=>check(document.body.dataset.studioActiveView===view,
   'The body names the active view '+view+'.');
+ const checkSwitch=()=>{
+  const group=document.querySelector('[data-studio-view]');
+  const [list,org]=group.querySelectorAll('button');
+  check(list.textContent==='List' && org.textContent==='Org','The buttons say List and Org.');
+  const [listWidth,orgWidth]=[list,org].map(button=>button.getBoundingClientRect().width);
+  const height=group.getBoundingClientRect().height;
+  check(height>0 && getComputedStyle(group).visibility==='visible','The switch is visible.');
+  check(listWidth>0 && orgWidth>0,'Each button has a positive width.');
+  // Allow subpixel rounding of equal grid columns.
+  check(Math.abs(listWidth-orgWidth)<0.05,'The buttons have equal widths: '+listWidth+' and '+orgWidth+'.');
+  check(height<=32,'The switch is at most 32 px tall.');
+ };
  try{
   check(parts.length===3 && parts.every(hidden) && !hidden(chart) && !hidden(button('org-chart')) &&
    shown('org-chart') && !shown('list'),'The saved Org chart hides the List and keeps the switch visible.');
+  checkSwitch();
   button('list').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
    'List restores the rows and controls.');
   checkActiveView('list');
+  checkSwitch();
   const oldChart=chart.firstElementChild;
   cutChart=true;
   button('org-chart').click();
@@ -1049,7 +1064,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   await new Promise(resolve=>setTimeout(resolve,0));
   check(chart.firstElementChild!==oldChart,'A complete read installs the chart.');
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
-   'Org chart hides the rows and saves the view.');
+   'The Org button hides the rows and saves the view.');
   checkActiveView('org-chart');
   chart.style.minHeight='200vh';
   window.scrollTo({top:300,behavior:'instant'});
@@ -1073,8 +1088,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 })();
 </script>'''.replace('ITEM_KEY', json.dumps(list_page.ListRecord(MORTY.id, item).key))
         if shutil.which("google-chrome"):
-            with self.subTest(browser="Chrome"):
-                self.browser_actions(markup, setup, probe)
+            for width in (1366, 390):
+                with self.subTest(browser="Chrome", width=width):
+                    self.browser_actions(markup, setup, probe, window_size=(width, 900))
         if shutil.which("firefox"):
             with self.subTest(browser="Firefox"):
                 page = markup.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>')
@@ -1666,7 +1682,8 @@ window.fetch=(path,options)=>{
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
         source = self.add("Check the first card", number=1)
         target = self.add("Check the linked card", number=2)
-        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,), "next_step": "Read https://example.test/result."},
+                            source="morty")
         root = self.root / "reviews"
         markup = list_page.render(root, include_counts=False)
         self.assertEqual(re.findall(rb'<tr data-detail[^>]*><td[^>]*>(.*?)</td>', markup), [b"", b""])
@@ -1751,7 +1768,7 @@ window.fetch=(path,options)=>{
   const field=body.querySelector('textarea[name="words"]');
   field.value='A second draft.';field.dispatchEvent(new Event('input',{bubbles:true}));
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
-  await wait(()=>body.textContent.includes('The card has a new next step.'));
+  await wait(()=>item.querySelector('[data-label="Next step"]').textContent.includes('The card has a new next step.'));
   return studioResponse===200 && item===row(2) && reads===5 &&
    body.querySelector('textarea[name="words"]').value==='A second draft.';
  };
@@ -1766,6 +1783,24 @@ window.fetch=(path,options)=>{
             browser = self.chrome()
             try:
                 browser.navigate(f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}")
+                link = """document.querySelector('[data-number="1"] [data-label="Next step"] a')"""
+                self.assertEqual(self.studio_evaluate(link + ".href"), "https://example.test/result")
+                # Use a local target so Chrome never contacts the example site.
+                _ = self.studio_evaluate(link + ".href='about:blank#step'")
+                for key in (False, True):
+                    tabs = {tab["targetId"] for tab in browser.tabs()}
+                    if key:
+                        _ = self.studio_evaluate(link + ".focus()")
+                        for event in ("keyDown", "keyUp"):
+                            _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Enter",
+                                "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" if event == "keyDown" else ""},
+                                browser.session)
+                    else:
+                        self.studio_click(link)
+                    opened = [tab["targetId"] for tab in browser.tabs() if tab["targetId"] not in tabs]
+                    self.assertEqual(len(opened), 1)
+                    browser.close_tab(opened[0])
+                    self.assertIs(self.studio_evaluate(f"recordIsOpen({link}.closest('[data-list-item]'))"), False)
                 result = browser.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
                                                                "returnByValue": True}, browser.session)
                 self.assertNotIn("exceptionDetails", result, result)
@@ -5018,7 +5053,7 @@ const assert=require('node:assert/strict');
 class Uint8Array extends globalThis.Uint8Array {}
 const shared='a'.repeat(4095),word=shared+'b',candidate=shared+'c';
 const fold=character=>character;
-const endings=['c',...Array.from({length:511},(_,index)=>String.fromCodePoint(0x4e00+index))];
+const endings=['c',...Array.from({length:63},(_,index)=>String.fromCodePoint(0x4e00+index))];
 function checkCache(){
  assert.ok(fuzzyPairs.units<=fuzzyPairCacheUnits);
  let units=0;

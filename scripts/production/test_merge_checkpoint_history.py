@@ -7,13 +7,15 @@ from scripts.agents import remote
 import json
 import os
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from typing import cast, final
 from unittest import mock
 
 
 from scripts.production.checkpoint_run_test_support import use_forked_publisher
-from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
+from scripts.production.merge_checkpoint_test_support import STARTED, MergeCheckpointFixture, configure_test_environment
 
 from scripts.production import merge_checkpoint
 from scripts.production import staff
@@ -139,6 +141,21 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.log.read_text().splitlines(), lines)
         self.assertEqual(ledger.read_bytes(), both_rows)
 
+    def assert_closing_scope(self, sha: str, kind: str, configured: str, plan: str, companion: str) -> None:
+        args = merge_checkpoint.checkpoint_parser().parse_args([
+            "--production", "example", "alpha", "2", sha, "--started", STARTED, "--" + kind,
+        ])
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request = merge_checkpoint.request_from(args)
+            self.assertEqual(request.unit.plan, Path(configured))
+            self.assertEqual(merge_checkpoint.checkpoint_plan(request), Path(plan))
+            paths = merge_checkpoint.changed_paths(request)
+            output = StringIO()
+            with redirect_stdout(output):
+                owned = merge_checkpoint.scope(request, paths)
+            self.assertCountEqual(owned, (plan, companion))
+            self.assertIn("scope: ok — 2 changed paths", output.getvalue().splitlines())
+
     def test_shrink_merges_only_plan_and_next_items_after_code_checkpoint(self) -> None:
         published: dict[str, Path] = {}
         for configured_plan, closing_kind in (("docs/plans/alpha.md", "shrink"),
@@ -169,9 +186,14 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                     subject = "docs(alpha): as-built"
                 _ = self.git("commit", "-m", subject, cwd=self.unit)
                 sha = self.git("rev-parse", "HEAD", cwd=self.unit)
-                _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 config = self.unit / ".unit.toml"
                 _ = config.write_text(config.read_text().replace("docs/plans/alpha.md", configured_plan))
+                if configured_plan == "docs/plans/new-alpha.md" and closing_kind == "shrink":
+                    self.assert_closing_scope(sha, closing_kind, configured_plan, "docs/plans/alpha.md", "docs/plans/alpha-next.md")
+                    self.assertEqual(len(self.events("review_regime.py")), 1)
+                    self.assertIn("docs/plans/alpha-next.md", self.git("ls-tree", "-r", "--name-only", "HEAD", cwd=self.unit))
+                    continue
+                _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 result = self.run_checkpoint(sha, "--" + closing_kind, review=False)
                 self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
                 self.assertIn("scope: ok —", result.process.stdout)
@@ -191,9 +213,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 _ = self.git("add", "docs/cargo-tile/as-built/alpha.md", cwd=self.unit)
                 _ = self.git("commit", "-m", "docs(alpha): as-built", cwd=self.unit)
                 sha = self.git("rev-parse", "HEAD", cwd=self.unit)
-                _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 config = self.unit / ".unit.toml"
                 _ = config.write_text(config.read_text().replace("docs/plans/alpha.md", configured_plan))
+                if configured_plan == "docs/cargo-tile/other.md":
+                    self.assert_closing_scope(sha, "as-built", configured_plan, "docs/cargo-tile/alpha.md",
+                                              "docs/cargo-tile/as-built/alpha.md")
+                    continue
+                _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
                 result = self.run_checkpoint(sha, "--as-built", review=False)
                 self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
                 self.assertIn("scope: ok — 2 changed paths", result.process.stdout)

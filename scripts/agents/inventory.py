@@ -955,6 +955,7 @@ def add_codex_roles(report: Inventory, membership: staff.StaffSnapshot, *, homes
     seen = {session["session_id"] for session in report["sessions"]}
     found: list[Session] = []
     problems: list[str] = []
+    read_account = roster.codex_account_reader()
     for pane in roster.codex_panes(problems):
         if not isinstance(pane.thread, roster.CodexThread) or pane.home is None:
             continue
@@ -965,7 +966,7 @@ def add_codex_roles(report: Inventory, membership: staff.StaffSnapshot, *, homes
             continue
         display = agent_accounts.codex_home_display(pane.home)
         if not homes_only:
-            account_label = pane.account()
+            account_label = pane.account(read_account)
             if isinstance(account_label, roster.AccountLabel):
                 display = account_label.label
         if label and display != label:

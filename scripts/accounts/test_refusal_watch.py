@@ -366,7 +366,9 @@ class RefusalWatchTests(unittest.TestCase):
         return any((owner["session_id"], owner["pid"], owner["proc_start"])
                    == (row["sessionId"], row["pid"], row.get("procStart")) for owner in self.owners)
 
-    def process_account(self, pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
+    def process_account(self, pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                        read: Callable[[Path], account.Account | None] | None = None) -> account.Account | None:
+        _ = read
         directory = self.process_dir(pid)
         if not isinstance(directory, account.ConfiguredClaudeFolder):
             return None
@@ -1570,6 +1572,27 @@ class RefusalWatchTests(unittest.TestCase):
         launch.assert_called_once()
         batch, = moves.open_group_batches("units")
         return batch
+
+    def test_weekly_refusal_leaves_the_live_percent_move_in_control(self) -> None:
+        batch = self.start_detached_units_move()
+        _ = self.transcript("unit", "You've hit your weekly limit.", at=NOW + timedelta(seconds=32))
+        lines = refusal_watch.run(NOW + timedelta(seconds=44), recover_units=False)
+
+        self.assertEqual(self.moves.batches, [])
+        self.assertEqual(accounts.group_accounts().get("units"), batch.progress.target)
+        self.assertEqual(moves.read_tracked_move(batch.progress.batch_id), batch)
+        self.assertIn(f"units: move {batch.progress.batch_id} (pid {batch.owner.pid}) is completing this selection", lines)
+
+        state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
+        observed = state["sessions"]["unit"]
+        assert "refusal" in observed
+        self.assertEqual(observed["refusal"]["login"], SOURCE_LOGIN)
+        self.assertEqual(state["sessions"]["unit"]["state"], "group selected")
+        moves.finish_move_progress(batch)
+        _ = self.owner("peer", host="unit")
+        _ = refusal_watch.run(NOW + timedelta(minutes=2), recover_units=False)
+        self.assertCountEqual([(item.session_id, item.target) for item in self.moves.calls],
+                              [("unit", "claude2"), ("peer", "claude2")])
 
     def test_completion_leaves_the_selection_to_its_live_automatic_batch(self) -> None:
         batch = self.start_detached_units_move()

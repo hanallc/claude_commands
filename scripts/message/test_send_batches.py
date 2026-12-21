@@ -11,6 +11,8 @@ import json
 import os
 import re
 import runpy
+import selectors
+import socket
 import subprocess
 import shlex
 import sys
@@ -19,6 +21,7 @@ import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -289,27 +292,142 @@ class SendTests(SendFixture):
         self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
 
     def test_review_send_retry_reports_the_saved_pause_handoff(self) -> None:
+        queued_key = "review:queued"
+        address = "session:recipient"
+        queued = local_options(["--to", address, "--text", "Queued feedback.", "--key", queued_key,
+                                "--review-delivery", "--repeat-minutes", "30"])
+        self.assertEqual(send.send(queued).outcome, "queued")
         row = self.pause_recipient()
+        self.assertEqual(send.pending(address), "")
+        with send.key_states() as states:
+            handoffs = states[queued_key].get("handoffs", {})
+            slot, = handoffs
+            self.assertEqual(handoffs[slot]["wait"], send_result.HandoffWait.RESUME)
+            del handoffs[slot]["resume_key"]
+        self.assertIs(send.review_handoff(queued_key, slot, row.id, "recipient"), send_result.HandoffWait.RESUME)
         args = ["--here", "--to", "session:recipient", "--from", "images",
-                "--text", "Use a darker border.", "--key", "review:picture",
                 "--recipient-key", row.id, "--repeat-minutes", "52560000", "--review-delivery", "--urgent"]
 
-        def submit(expected: send_result.Outcome) -> None:
+        def submit(expected: send_result.Outcome, *, key: str = "review:picture", waiting: bool = True,
+                   words: str = "Use a darker border.") -> None:
             output = io.StringIO()
             with redirect_stdout(output):
-                code = send.main(args)
+                code = send.main([*args, "--text", words, "--key", key])
             outcome = send_result.send_outcome(code, output.getvalue())
             assert isinstance(outcome, send_result.ConfirmedSendOutcome)
             self.assertEqual(outcome.header.outcome, expected)
-            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME)
+            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME if waiting else None)
 
         submit("kept")
         submit("skipped")
         self.assertEqual(self.relayed, [])
-        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        resume = self.resume_recipient(row)
+        assert resume.key is not None
         submit("skipped")
+        self.assertEqual(send.send(resume).outcome, "sent")
+        with self.subTest(stage="delivered"), mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Tokyo"}):
+            submit("skipped", waiting=False)
         self.assertEqual(len(self.relayed), 1)
         self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
+
+        with self.subTest(stage="queued without a resume key"):
+            self.assertEqual(self.continuation_file().read_text().count("Queued feedback."), 1)
+            self.assertIsNone(send.review_handoff(queued_key, slot, row.id, "recipient"))
+            self.assertNotIn("handoffs", send.read_key_states()[queued_key])
+        first = review_hold.PauseFiles(row.id, resume.key)
+        first.discard_accepted(directory=send.STATE)
+        assert isinstance(row.paused, staff.Paused)
+        second = replace(row, paused=replace(row.paused, since=(send.now() + timedelta(minutes=1)).isoformat()))
+        self.staff_rows["recipient"] = second
+        submit("kept", key="review:second")
+        with self.subTest(stage="later pause"):
+            send.record_once(first.continuation_key)
+            submit("skipped", key="review:second")
+            submit("skipped", waiting=False)
+        first.sealed_path.unlink()
+        with self.subTest(stage="after cleanup"):
+            submit("skipped", waiting=False)
+        submit("skipped", key="review:second")
+        _ = self.resume_recipient(second)
+        # A new pause before the seal keeps the open file and replaces the key.
+        third = replace(row, paused=replace(row.paused, since=(send.now() + timedelta(minutes=2)).isoformat()))
+        self.staff_rows["recipient"] = third
+        submit("kept", key="review:third")
+        resume = self.resume_recipient(third)
+        hold = review_hold.director_pause(self.staff_rows["recipient"], directory=send.STATE)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        _ = hold.continuation_notice()
+        _ = self.paused_message("impl", "Late report.")
+        submit("kept", key="review:late")
+        with send.key_states() as states:
+            legacy = states["review:late"]
+            legacy["pause_acceptance"] = dict(legacy["last"])
+            del legacy["handoffs"]
+        send.record_once(hold.continuation_key)
+        with self.subTest(stage="stale staff copy"), mock.patch.object(
+                staff, "local_snapshot", return_value=staff.StaffSnapshot((second,))):
+            submit("skipped", key="review:third")
+        submit("skipped", key="review:second")
+        with self.subTest(stage="legacy wait before follow-up"):
+            submit("skipped", key="review:late")
+        self.assertEqual(send.send(resume).outcome, "skipped")
+        self.assertEqual(hold.sealed_path.read_text().count("Use a darker border."), 2)
+        self.assertEqual(self.followup_file().read_text().count("Late report."), 1)
+        self.assertEqual(self.followup_file().read_text().count("Use a darker border."), 1)
+        for key in ("review:second", "review:third", "review:late"):
+            with self.subTest(delivered=key):
+                submit("skipped", key=key, waiting=False)
+                self.assertNotIn("handoffs", send.read_key_states()[key])
+                self.assertNotIn("pause_acceptance", send.read_key_states()[key])
+
+        for minute, delayed in enumerate((False, True), start=3):
+            hold.discard_accepted(directory=send.STATE)
+            pause = replace(row.paused, since=(send.now() + timedelta(minutes=minute)).isoformat())
+            self.staff_rows["recipient"] = replace(row, paused=pause)
+            _ = self.paused_message("impl", "First report.")
+            resume = self.resume_recipient(self.staff_rows["recipient"])
+            resuming = self.staff_rows["recipient"]
+            hold = review_hold.director_pause(resuming, directory=send.STATE)
+            assert isinstance(hold, review_hold.DirectorPauseHold)
+            _ = hold.continuation_notice()
+            _ = self.paused_message("impl", "Late report.")
+            send.record_once(hold.continuation_key)
+            self.outcome = (send.UncertainRelayDelivery("failed", "fixture lost the reply") if delayed
+                            else send.Result("failed", "fixture could not deliver"))
+            self.assertEqual(send.send(resume).outcome, "pending")
+            previous = self.followup_file().read_text()
+            self.assertEqual(previous.count("Late report."), 1)
+            again = replace(pause, since=(send.now() + timedelta(minutes=minute, seconds=30)).isoformat())
+            self.staff_rows["recipient"] = replace(resuming, paused=again)
+            key = f"review:retry-{minute}"
+            words = "Use a wider border."
+            submit("kept", key=key, words=words)
+            if delayed:
+                send.record_once(hold.followup_key)
+            self.staff_rows["recipient"] = resuming
+            with self.subTest(delayed=delayed):
+                submit("skipped", key=key, words=words)
+                self.outcome = send.Result("sent", "accepted")
+                attempts = len(self.relayed)
+                if delayed:
+                    self.assertEqual(send.send(resume).outcome, "skipped")
+                    hold.discard_accepted(directory=send.STATE)
+                    self.assertIn(words, hold.path.read_text())
+                    self.assertEqual(hold.followup_path.read_text(), previous)
+                    submit("skipped", key=key, words=words)
+                    later = replace(pause, since=(send.now() + timedelta(minutes=minute + 1)).isoformat())
+                    self.staff_rows["recipient"] = replace(row, paused=later)
+                    resume = self.resume_recipient(self.staff_rows["recipient"])
+                    self.assertEqual(send.send(resume).outcome, "sent")
+                    delivered = self.continuation_file().read_text()
+                else:
+                    self.assertFalse(hold.delivery_complete(send.STATE))
+                    self.assertEqual(send.send(resume).outcome, "skipped")
+                    delivered = self.followup_file().read_text()
+                    self.assertEqual(delivered.count("Late report."), 1)
+                self.assertEqual(len(self.relayed), attempts + 1)
+                self.assertEqual(delivered.count(words), 1)
+                submit("skipped", key=key, words=words, waiting=False)
 
     def test_normal_messages_wait_in_both_pause_modes(self) -> None:
         for keep_workers in (False, True):
@@ -1751,18 +1869,20 @@ class SendTests(SendFixture):
         shared = send.STATE / ".lock"
         order = send.new_queue_order
         acquire = file_lock.exclusive_within
-        with ExitStack() as holder, mock.patch.object(send, "now", return_value=due) as clock:
+        current = due
+        with ExitStack() as holder, mock.patch.object(send, "now", new=lambda: current):
             def contend() -> send.QueueOrder:
-                if clock.return_value < due + timedelta(seconds=3):
+                if current < due + timedelta(seconds=3):
                     self.assertIs(holder.enter_context(file_lock.exclusive(shared, wait=False)), file_lock.LockResult.ACQUIRED)
                 return order()
 
             def unlock(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
-                if path == shared and seconds > 0 and clock.return_value < due + timedelta(seconds=3):
+                nonlocal current
+                if path == shared and seconds > 0 and current < due + timedelta(seconds=3):
                     with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as available:
                         self.assertTrue(available)
                     self.assertGreaterEqual(seconds, 1.5)
-                    clock.return_value += timedelta(seconds=1.5)
+                    current += timedelta(seconds=1.5)
                     holder.close()
                 return acquire(path, seconds)
 
@@ -1771,7 +1891,7 @@ class SendTests(SendFixture):
                   send.recipient_release_budget()):
                 send.release_inbox_batch(key, timer.callback, timer.unit)
             self.assertEqual(attempts.call_count, 3)
-            self.assertLess(clock.return_value - due, timedelta(minutes=1))
+            self.assertLess(current - due, timedelta(minutes=1))
         delivered, = self.relayed
         self.assertIn("Contended report.", self.batch_text(delivered))
 
@@ -1786,6 +1906,7 @@ class SendTests(SendFixture):
             self.outcome = send.UncertainRelayDelivery("failed", "timeout")
             self.assertEqual(send.deliver_kept(owner), send.KeptBatchRetry(send.EXIT["failed"]))
             entry, = send.read_queue(send.queue_for(owner))
+            assert "kept_receipt" in entry
             receipt = entry["kept_receipt"]
             pending = send.pending_deliveries(send.read_key_states()[receipt])
             self.assertIn(owner, pending)
@@ -1859,23 +1980,25 @@ class SendTests(SendFixture):
         message = send.Message(owner, "send.py", "Group", "Report.", "producer-batch:timeout",
                                review_batch=True, once_per_key=True)
         retries: dict[staff.StaffId, float] = {}
+        current = at
         with (mock.patch.object(review_hold, "request_kept_delivery"),
-              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "now", new=lambda: current),
               mock.patch.object(send, "report_late_kept", return_value=None),
               mock.patch.object(send, "relay_transcript_received", return_value=False) as received):
             send.enqueue(message, "timeout", at, recipient=send.StableRecipient(owner), kept_after_busy=True,
                          attempted=True, initial_receipt=send.relay_body_receipt(message, "recipient", at.isoformat()))
 
             def transport(_entry: send.QueuedMessage, _receipt: str) -> send.Result:
-                if clock.return_value == at:
-                    clock.return_value += timedelta(seconds=10)
+                nonlocal current
+                if current == at:
+                    current += timedelta(seconds=10)
                     return send.UncertainRelayDelivery("failed", "timeout")
                 return send.Result("sent", "accepted")
 
-            with mock.patch.object(send, "_send_kept", side_effect=transport) as submit:
+            with mock.patch.object(send, "send_kept", side_effect=transport) as submit:
                 send.release_kept(owner, retries)
                 self.assertLess(retries[owner] - at.timestamp(), 60)
-                clock.return_value = datetime.fromtimestamp(retries[owner], timezone.utc)
+                current = datetime.fromtimestamp(retries[owner], timezone.utc)
                 received.return_value = late_receipt
                 send.release_kept(owner, retries)
                 send.release_kept(owner, retries)
@@ -2906,6 +3029,7 @@ class SendTests(SendFixture):
         released = at + timedelta(seconds=60)
         self.run_producer_callback(released, rescheduled)
         delivered, = self.relayed
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
         batch = self.batch_text(delivered)
         self.assertEqual(batch.count("First update."), 1)
         self.assertEqual(batch.count("Second update."), 1)
@@ -3300,7 +3424,7 @@ class SendTests(SendFixture):
         key = review_hold.BatchRecipientKey("recipient")
         scanned = Event()
         order: list[str] = []
-        reader, writer = send.socket.socketpair()
+        reader, writer = socket.socketpair()
 
         def slow() -> None:
             write_text_atomic(folder / "invalid.json", "[]")
@@ -3343,7 +3467,7 @@ class SendTests(SendFixture):
 
         with (mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
               mock.patch.object(review_hold, "renew_release_timer"),
-              mock.patch.object(send.selectors.DefaultSelector, "select", return_value=[]),
+              mock.patch.object(selectors.DefaultSelector, "select", return_value=[]),
               mock.patch.object(send, "release_batch_from_timer", side_effect=transport),
               (folder / "lock").open("wb") as lock):
             self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
@@ -3369,8 +3493,11 @@ class SendTests(SendFixture):
             send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
             _ = send.deliver_kept(owner)
             row, = send.read_queue(send.queue_for(owner))
+            assert "kept_receipt" in row
             receipt = row["kept_receipt"]
-            first = send.pending_deliveries(send.read_key_states()[receipt])[owner]["postmaster"]["entry_id"]
+            pending = send.pending_deliveries(send.read_key_states()[receipt])[owner]
+            assert "postmaster" in pending
+            first = pending["postmaster"]["entry_id"]
             _ = send.deliver_kept(owner)
             _ = send.deliver_kept(owner)
             self.assertEqual(len(self.relayed), 3)
@@ -3378,7 +3505,11 @@ class SendTests(SendFixture):
                 with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
                     self.assertIsInstance(send.deliver_kept(owner), send.KeptBatchRetry)
             arrival = at + timedelta(seconds=200 if final_scan else 0)
-            scan.side_effect = lambda item: send.now() >= arrival and item.get("delivery_id") == first
+
+            def arrived(item: send.RelayTranscriptReceipt) -> bool:
+                return send.now() >= arrival and item.get("delivery_id") == first
+
+            scan.side_effect = arrived
             with mock.patch.object(send, "now", return_value=at + timedelta(seconds=360 if final_scan else 1)):
                 self.assertEqual(send.deliver_kept(owner), 0)
         self.assertEqual(len(self.relayed), 3)
@@ -3453,22 +3584,26 @@ class SendTests(SendFixture):
                 args.append("second-timer")
             write_text_atomic(path, json.dumps(args))
             os.utime(path, (100 + index, 100 + index))
-        elapsed = 0.0
+        elapsed = ContextVar[float]("recipient_elapsed", default=0.0)
         next_started = Event()
+        slow_expired = Event()
         budgets: list[tuple[str, float]] = []
 
         def release(key: review_hold.BatchRecipientKey, **_options: object) -> send.Result:
-            nonlocal elapsed
             budgets.append((key.value, operation_deadline.remaining()))
             if key.value == "slow":
-                self.assertTrue(next_started.wait(2))
-                elapsed += limit
+                self.assertTrue(next_started.wait(TEST_HANG_GUARD_SECS))
+                _ = elapsed.set(limit)
+                slow_expired.set()
                 operation_deadline.check()
-            next_started.set()
+            else:
+                next_started.set()
+                self.assertTrue(slow_expired.wait(TEST_HANG_GUARD_SECS))
+                budgets.append(("next after slow timeout", operation_deadline.remaining()))
             return send.Result("sent", "Delivered.")
 
-        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
-              mock.patch.object(time, "time_ns", side_effect=lambda: int((103 + elapsed) * 1e9)),
+        with (mock.patch.object(time, "monotonic", new=elapsed.get),
+              mock.patch.object(time, "time_ns", return_value=103_000_000_000),
               mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
               mock.patch.object(send, "release_batch_from_timer") as second,
               mock.patch.object(send, "release_producer_batch", side_effect=release)):
@@ -3477,7 +3612,7 @@ class SendTests(SendFixture):
             second.assert_not_called()
         self.assertEqual(set(deferred), {folder / "0.json", folder / "1.json"})
         self.assertTrue(all(path.exists() for path in deferred))
-        self.assertCountEqual(budgets, [("slow", limit), ("next", limit)])
+        self.assertCountEqual(budgets, [("slow", limit), ("next", limit), ("next after slow timeout", limit)])
         rows = [(row["to"], row["wait_seconds"]) for row in self.log() if row["summary"] == "Release inbox wait"]
         self.assertCountEqual(rows, [("slow", 3), ("next", 1)])
 
@@ -4441,6 +4576,7 @@ class SendTests(SendFixture):
         temporary = "kept:temporary"
         claim = send.kept_claim_path(owner)
         claim.parent.mkdir(parents=True, exist_ok=True)
+        assert "kept_id" in entry
         write_text_atomic(claim, json.dumps({entry["kept_id"]: temporary}))
         with send.key_states() as states:
             address = "session:recipient" if unreadable else owner
@@ -4565,6 +4701,8 @@ class SendTests(SendFixture):
             review_hold.batch_event(send.STATE, "a", "relay", "recipient", entry_id="second")
             review_hold.batch_event(send.STATE, "b", "relay", "recipient", entry_id="other")
             review_hold.batch_event(send.STATE, "c", "release", "recipient")
+        with journal.open("a") as handle:
+            _ = handle.write('{"event":"relay","key":["invalid"],"time":"1"}\n')
         first = review_hold.first_batch_relays(send.STATE)
         self.assertEqual({key: row["entry_id"] for key, row in first.items()}, {"a": "first", "b": "other"})
 
