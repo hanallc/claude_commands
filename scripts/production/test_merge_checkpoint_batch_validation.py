@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 
 from scripts.build_queue import first_step, placement
@@ -477,6 +478,39 @@ if not changed.exists():
         self.assertTrue(all(call.present == frozenset({"alpha"}) for call in self.gates), self.gates)
         returned, = self.group().returns
         self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+
+    def test_a_return_requested_during_the_first_test_run_stops_it_and_the_rest_gate_again(self) -> None:
+        # List 5821 (Dec 20): the request on group g-20261220T151057-31352310 came 35 min into its first run
+        # and waited 43 min more for the run to end. The first run tests every row, so it stops at once.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        stopped: list[bool] = []
+
+        def gate(_call: GroupGateCall) -> tuple[int, str]:
+            if len(self.gates) == 1:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    _ = land_queue.return_member("beta 2")
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    time.sleep(0.01)
+                stopped.append(False)
+            return self.red()
+
+        with self.gate(gate), patch.object(merge_checkpoint, "_return_poll_seconds", return_value=0.01):
+            result = self.batch(alpha, beta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertEqual(stopped, [])
+        self.assertIn("the line asked for a return, so the first test run stopped", self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta"}))
+        self.assertTrue(self.gates[1:])
+        self.assertTrue(all(call.present == frozenset({"alpha"}) for call in self.gates[1:]), self.gates)
+        group = self.group()
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.failures, returned.requested), (beta.commit, (), True))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_queue.read_items(), [])
 
     def test_a_push_validation_failure_in_one_row_returns_that_row_and_the_rest_merge(self) -> None:
         # Group 52 (Dec 13): a cargo-mend warning in the row's own file stopped the group at adding_entries.
