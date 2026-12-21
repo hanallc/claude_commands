@@ -480,6 +480,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/list_destination.py` | read | `StaffId` identifies the keeper in a List destination. |
 | `scripts/production/list_exchange.py` | read | StaffId and StaffSnapshot identify the participants in a List exchange. |
 | `scripts/production/list_records.py` | read | `StaffId` identifies List producers, owners, producers, and recipients. `PriorityRequestKey` and `PriorityRequestOutcome` describe the saved priority request. |
+| `scripts/production/list_settings.py` | read | `StaffId` names the owner whose work source setting is read or written. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |

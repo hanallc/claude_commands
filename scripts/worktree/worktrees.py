@@ -1021,7 +1021,7 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                        local_only: bool = False) -> str:
     """Check staff and Git for worktrees that use the branch."""
     from scripts.agents import remote
-    from scripts.production import session_staff, staff
+    from scripts.production import development_roles, session_staff, staff
 
     if branch == "main":
         return "main is long-lived"
@@ -1032,7 +1032,8 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
         if row.id == retiring:
             continue
         # A producer's worktree is its launch folder; it holds no branch of this repository.
-        if row.kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+        # A test producer is a producer here too.
+        if development_roles.base_kind(row.kind) != "producer" and isinstance(row.worktree, staff.PresentWorktree):
             if local_only:
                 owner_tree = resolver.unit_worktree(row)
                 if isinstance(owner_tree, staff.PresentWorktree) and owner_tree.machine != local_machine:

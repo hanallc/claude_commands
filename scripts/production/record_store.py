@@ -1748,6 +1748,9 @@ def split_section(body: str, length: int, name: str) -> tuple[str, str]:
     return body[:length], body[length + len(marker):]
 
 
+QUESTION_PUSH_HEADERS = frozenset(("record_type", "status", "registration"))
+
+
 @dataclass(frozen=True)
 class NumberedRecords:
     owner: staff.StaffId
@@ -1959,8 +1962,10 @@ class NumberedRecords:
 
     def write(self, identity: str, fields: Mapping[str, str], body: str, *, path: Path | None = None,
               new_record: bool = False) -> None:
-        header = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items())
-        if self.collection == "list" and "question_registration" in fields:
+        push = self.collection == "list" and "question_registration" in fields
+        header = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items()
+                           if not push or key not in QUESTION_PUSH_HEADERS)
+        if push:
             header += "\n" + "\n".join(issues.question_push_fields(fields["question_registration"], fields["state"]))
         write_text = create_record_text if new_record else write_text_atomic
         write_text(self.path(identity) if path is None else path, f"---\n{header}\n---\n\n{body}")
