@@ -2010,6 +2010,22 @@ function awsUnitNote(day, unitStart) {
   return `<p class="aws-note aws-unit-note">Runs${before} have no unit record.</p>`;
 }
 
+// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
+function durationMinutes(minutes) {
+  const seconds = Math.max(0, Math.round(minutes * 60));
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.round(seconds / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
+  return part ? `${whole} ${part}` : whole;
+}
+
+// Completed runs keep the whole minutes shown before the seconds were removed.
+function completedDuration(seconds) {
+  return durationMinutes(seconds < 60 ? seconds / 60 : Math.floor(seconds / 60));
+}
+
 function awsTable(headers, rows, numeric) {
   const cell = (tag, value, index) => `<${tag}${tag === "th" ? ' scope="col"' : ""}${numeric.includes(index) ? ' class="num"' : ""}>${value}</${tag}>`;
   const body = rows.map(({values, total, group, detail}) => {
@@ -2906,22 +2922,8 @@ function cloudStatus(row, tip) {
 function reserveDescription(description, reserve) {
   return description + (reserve.short ? ` Needs ${reserve.targetAmount.text}; free RAM covers ${reserve.covered.text}.` : "");
 }
-// Completed runs keep the whole minutes shown before the seconds were removed.
-function completedDuration(seconds) {
-  return durationMinutes(seconds < 60 ? seconds / 60 : Math.floor(seconds / 60));
-}
 function ago(then, now) {
   return durationMinutes((now - then) / 60);
-}
-// The user, 11-30 (List 882): durations read 30s, 16m, 1h 10m or 2d 3h; queue_view.duration_text matches.
-function durationMinutes(minutes) {
-  const seconds = Math.max(0, Math.round(minutes * 60));
-  if (seconds < 60) return `${seconds}s`;
-  const m = Math.round(seconds / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  const [whole, part] = h < 24 ? [`${h}h`, m % 60 && `${m % 60}m`] : [`${Math.floor(h / 24)}d`, h % 24 && `${h % 24}h`];
-  return part ? `${whole} ${part}` : whole;
 }
 // Put the tooltip above the pointer, or below it near the top, and keep it inside the window.
 function placeTipAt(tip, x, y, fit, anchor, rows) {
