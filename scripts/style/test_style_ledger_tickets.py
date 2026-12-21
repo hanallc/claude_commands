@@ -1033,6 +1033,33 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("follow",), exercise)
 
+    def _held_output(self, copy: style_ledger.Ledger) -> tuple[int, str, str]:
+        location = style_ledger.LedgerLocation(self.repo, copy.database)
+        with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+            result = self.cli("held", "list")
+        return result.returncode, result.stdout, result.stderr
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_follow_groups(self) -> None:
+        seed = self.ledger()
+        identity = self.renamed_parent(seed)
+        tip = self.commit_tip(seed, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with copy.follow_outcomes():
+                reading = copy.declaration_reading([identity], lambda _: True)
+                self._check_writer_rollback(copy, "UPDATE ON held_findings",
+                                            lambda: copy.follow_declarations([identity], tip, lambda _: True, reading=reading))
+                for _ in range(2):
+                    _ = self.follow_approved(copy, [identity])
+                    replies.append(self._held_output(copy))
+                self.assertTrue(self.built_time(copy, identity))
+
+        self.compare_ticket_writers(seed, ("follow", "follow"), exercise)
+        self.assertEqual(replies[:2], replies[2:])
+        self.assertEqual(replies[0], replies[1])
+
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_hold_fold(self) -> None:
         rule = self.rule("fold", "tier: D\nfamily: modules\ninput_scope: file\n")

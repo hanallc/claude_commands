@@ -10951,6 +10951,36 @@ class Ledger:
             return None
         return DeclarationInPlace(finding) if proof.in_place else DeclarationNotRead(finding)
 
+    def _rust_follow_groups(self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
+                            proofs: dict[str, QuietFollowProof], outcomes: dict[str, DeclarationOutcome],
+                            quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None],
+                            revision: int) -> tuple[tuple[str, ...], ...]:
+        available = [item for item in findings if self._missing_file_rename_source(item, tip) is None]
+        answers: dict[str, dict[str, object]] = {}
+        if available:
+            reply = self._ticket_read("quiet_follow", tip=tip.commit, ids=[item.finding_id for item in available],
+                                      proofs={key: {"witness": proof.witness, "ancestry": proof.ancestry,
+                                                    "in_place": proof.in_place} for key, proof in proofs.items()})
+            if revision != reply["revision"] or revision != self.revision():
+                raise ChangedBeforeLock("the ledger changed during follow")
+            answers = {item.finding_id: json_object(row) for item, row in
+                       zip(available, json_list(reply["answers"]), strict=True)}
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for item in findings:
+            key = item.finding_id
+            answer = answers.get(key, {"group": []})
+            if "reuse" in answer:
+                outcomes[key] = DeclarationInPlace(item) if answer["reuse"] else DeclarationNotRead(item)
+            elif "not_read" in answer:
+                quiet(DeclarationNotRead(item), tuple(map(text, json_list(answer["not_read"]))))
+            elif "in_place" in answer:
+                objects = tuple(map(text, json_list(answer["in_place"])))
+                blob = tip.blobs.get(item.path)
+                quiet(DeclarationInPlace(item), (*objects, blob) if blob else objects)
+            else:
+                groups.setdefault(tuple(map(text, json_list(answer["group"]))), []).append(key)
+        return tuple(tuple(group) for group in groups.values())
+
     def _follow_source_groups(
             self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
             quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None]
@@ -10992,6 +11022,9 @@ class Ledger:
                                        approved: Callable[[Path], bool]) -> DeclarationReading:
         results = self._finding_results()
         versions = results.facts.source_versions()
+        rust_groups = self._follow_outcomes_only and self._ticket_snapshot_available()
+        revision = self.revision() if rust_groups else 0
+        proofs: dict[str, QuietFollowProof] = {}
         findings = self._requested_findings(finding_ids)
         _ = self._built_renames(tip)
         results.prepare(finding_ids, "synced", self._judgment_objects_available)
@@ -11023,6 +11056,18 @@ class Ledger:
                     else:
                         scoped = results.load(finding_id, "follow_quiet", portable_identity,
                                               self._judgment_objects_available, approved)
+                        if rust_groups:
+                            if isinstance(scoped, StoredFindingProof):
+                                proof = cast(QuietFollowProof, self._decode_finding_proof(scoped.result))
+                                try:
+                                    if self._quiet_follow_site_inputs(tip, proof.explicit_paths, proof.scope) == proof.site_inputs:
+                                        proofs[finding_id] = proof
+                                except GitReadFailed:
+                                    raise
+                                except LedgerError:
+                                    pass
+                            pending[finding_id] = None
+                            continue
                         quiet = self._reuse_quiet_follow(scoped, finding, tip)
                         if quiet is None:
                             pending[finding_id] = None
@@ -11121,8 +11166,9 @@ class Ledger:
                                   objects, tuple(approvals.items()), crate=tip.crate(finding.path))
                 approvals.clear()
             if self._follow_outcomes_only:
-                groups = self._follow_source_groups(tuple(finding for finding in findings if finding.finding_id in pending),
-                                                     tip, quick)
+                candidates = tuple(finding for finding in findings if finding.finding_id in pending)
+                groups = (self._rust_follow_groups(candidates, tip, proofs, outcomes, quick, revision)
+                          if rust_groups else self._follow_source_groups(candidates, tip, quick))
                 del findings
                 self._flush_refill_writes()
                 for group in groups:
@@ -11324,7 +11370,7 @@ class Ledger:
             reply = self._ticket_read("follow", locked=changes is not None, ids=ids, tip=at, rules=str(rules),
                                       approvals=str(approvals), outcomes_only=self._follow_outcomes_only)
             if changes is not None:
-                for key in ("moves", "renames", "removals"):
+                for key in ("moves", "renames", "removals", "reservations"):
                     changes[key] = reply[key]
             return reply
 
@@ -11431,10 +11477,13 @@ class Ledger:
                 validate(current)
                 if current.outcomes != changed:
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
-                affected = {finding.build_ticket.ticket
-                            for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
-                            if isinstance(finding.build_ticket, BuildTicket)}
-                reservations = {id: self.open_ticket_reservation(ticket) for id in sorted(affected)
+                if changes:
+                    affected = tuple(map(text, json_list(changes.pop("reservations"))))
+                else:
+                    affected = tuple(sorted({finding.build_ticket.ticket
+                                             for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
+                                             if isinstance(finding.build_ticket, BuildTicket)}))
+                reservations = {id: self.open_ticket_reservation(ticket) for id in affected
                                 if (ticket := self._ticket(id))["state"] in ("assigned", "checkpointed")}
                 now = _now()
 
