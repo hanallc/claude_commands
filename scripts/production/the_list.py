@@ -9750,7 +9750,7 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
 
 
 def go_requests(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
-    """Find the open Go requests that nate can answer. The Studio Go box shows them; Needs me does not."""
+    """Find the open Go requests that nate can answer. Needs me shows them as rows that stop work now."""
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is AskKind.GO)
 
 
@@ -9763,6 +9763,15 @@ def go_request_count() -> int:
     """Count the open Go requests on the List for the console menu."""
     members = staff.snapshot()
     return sum(len(go_requests(row.studio.display, members)) for row in list_projections().rows)
+
+
+def needs_me_count() -> int:
+    """Count the open items with the Needs me mark or an open ask, for the Studio count in the console menu."""
+    members = staff.snapshot()
+    moment = now()
+    return sum(1 for row in list_projections().rows
+               if (item := row.studio.display).state is not ItemState.CLOSED and not parking_active(item.parked_until, moment)
+               and (ItemMark.NEEDS_ME in item.marks or needs_me_asks(item, members)))
 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:

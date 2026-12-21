@@ -4873,6 +4873,50 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("Result: PASS", body)
         self.assertFalse(self.notices)
 
+    def test_pass_stage_cannot_change_during_result_check_send_and_save(self) -> None:
+        self.result_sender.close()
+        row, path = self.linked_run()
+        stage = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        dispatch = stage.completion_id
+        following = replace(stage, completion_id=f"{dispatch}-second-stage")
+        steps: list[str] = []
+
+        def change_stage(step: str) -> None:
+            steps.append(step)
+            with self.assertRaises(BlockingIOError, msg=step), worker_panes.worker_id_lock(row.id):
+                progress_history.save_dispatch_delivery(self.run_dir, dispatch, following)
+
+        check, transport, deliver = (
+            detached_runs.matching_finished_result, send._send, send._send_kept)  # pyright: ignore[reportPrivateUsage]
+
+        def checked(worker: staff.StaffRow, run: Path, passed: dict[str, object],
+                    run_id: str) -> detached_run_record.RunRecord | None:
+            record = check(worker, run, passed, run_id)
+            change_stage("check")
+            return record
+
+        def sent(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            change_stage("send")
+            return transport(options, membership=membership)
+
+        def saved(entry: send.QueuedMessage, receipt: str) -> send.Result:
+            result = deliver(entry, receipt)
+            self.assertTrue(send.once_accepted(receipt))
+            change_stage("save")
+            return result
+
+        with (patch.object(detached_runs, "matching_finished_result", new=checked),
+              patch.object(send, "_send", new=sent), patch.object(send, "_send_kept", new=saved)):
+            self.assertEqual(finish(path, 0), 0)
+        self.assertEqual(steps, ["check", "send", "save"])
+        (target, body), = self.notices
+        self.assertEqual(target, send.staff_queue_key(row.id))
+        self.assertIn("Result: PASS", body)
+        with worker_panes.worker_id_lock(row.id):
+            progress_history.save_dispatch_delivery(self.run_dir, dispatch, following)
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        self.assertEqual(pass_recorder.dispatch_delivery(passed).completion_id, following.completion_id)
+
     def test_result_after_pass_cancellation_reaches_the_director_at_once(self) -> None:
         row, path = self.linked_run()
         self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)

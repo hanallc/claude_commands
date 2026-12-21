@@ -3281,11 +3281,21 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
-    return _question_reply_changes(reversed(item.log), item.legacy_read_replies)
+    return _question_reply_changes(reversed(item.log), item.legacy_read_replies, _nate_answer_times(item))
 
 
-def _question_reply_changes(log: Iterable[ItemChange], legacy_marks: frozenset[UnreadAnswerId]) -> Iterator[ItemChange]:
-    read_times: list[datetime] = []
+def _nate_answer_times(item: ListItem) -> tuple[datetime, ...]:
+    """An answer from Nate reads the replies that came before it."""
+    if item.conversation is None:
+        return ()
+    return tuple(message.time for message in item.conversation.messages
+                 if message.sender is list_exchange.Nate.USER and message.action is list_exchange.ConversationAction.ANSWER
+                 and isinstance(message.time, datetime))
+
+
+def _question_reply_changes(log: Iterable[ItemChange], legacy_marks: frozenset[UnreadAnswerId],
+                            answered: tuple[datetime, ...]) -> Iterator[ItemChange]:
+    read_times = list(answered)
     for change in log:
         if change.source == IMAGE_ANSWER_SOURCE:
             continue
@@ -3306,7 +3316,8 @@ def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
     replies = _reply_times(changes)
     if item.conversation is not None and isinstance(origin := item.native_question, NativeQuestionItem):
         prefix = origin.source_key + "/"
-        reads = tuple(read_through(entry) for entry in item.log if isinstance(entry.what, MarkedRead))
+        reads = (*_nate_answer_times(item),
+                 *(read_through(entry) for entry in item.log if isinstance(entry.what, MarkedRead)))
         for message in item.conversation.messages:
             if (message.request and message.action is list_exchange.ConversationAction.REPLY
                     and message.reply_to.startswith(prefix) and isinstance(message.time, datetime)

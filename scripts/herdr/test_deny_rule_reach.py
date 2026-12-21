@@ -32,9 +32,7 @@ PROMPT_RECORD = "production/prompt_record.py"
 LEDGER_PATH = "~/.local/state/prompt-ledger"
 PYTHON = "~/.claude/scripts/lib/py"
 DENY_RULES = (
-    f"Write({LEDGER_PATH}/**)",
     f"Edit({LEDGER_PATH}/**)",
-    "Write(~/.claude*/projects/**/*.jsonl)",
     "Edit(~/.claude*/projects/**/*.jsonl)",
     "Bash(herdr pane send-text*)",
     "Bash(herdr pane send-keys*)",
@@ -52,11 +50,14 @@ LEDGER_LOCATION = re.compile(
 
 
 def matching_rules(tool: str, value: str) -> tuple[str, ...]:
-    """Match the Bash prefixes and recursive path globs in this rule set."""
+    """Match the Bash prefixes and recursive path globs in this rule set.
+
+    Claude applies an Edit rule to every built-in tool that edits files, so it also refuses a Write call.
+    """
     matches: list[str] = []
     for rule in (*DENY_RULES, EXISTING_GH_RULE):
         rule_tool, _, pattern = rule[:-1].partition("(")
-        if tool != rule_tool:
+        if rule_tool != ("Edit" if tool == "Write" else tool):
             continue
         if tool == "Bash":
             if fnmatchcase(value, pattern):
@@ -375,10 +376,10 @@ class DenyRuleReachTests(TestCase):
             ("Bash", "gh api repos/hanallc/hana/actions/variables/MACOS_CI -X PATCH",
              ("Bash(gh api *actions/variables*)",)),
             ("Edit", f"{LEDGER_PATH}/2026-12.jsonl", (f"Edit({LEDGER_PATH}/**)",)),
-            ("Write", f"{LEDGER_PATH}/old/2026-12.jsonl", (f"Write({LEDGER_PATH}/**)",)),
+            ("Write", f"{LEDGER_PATH}/old/2026-12.jsonl", (f"Edit({LEDGER_PATH}/**)",)),
             ("Edit", f"{LEDGER_PATH}-backup/2026-12.jsonl", ()),
             ("Edit", "~/.claude1/projects/x/y.jsonl", ("Edit(~/.claude*/projects/**/*.jsonl)",)),
-            ("Write", "~/.claude/projects/y.jsonl", ("Write(~/.claude*/projects/**/*.jsonl)",)),
+            ("Write", "~/.claude/projects/y.jsonl", ("Edit(~/.claude*/projects/**/*.jsonl)",)),
             ("Edit", "~/.claude1/projects/x/y.json", ()),
         ):
             with self.subTest(tool=tool, value=value):

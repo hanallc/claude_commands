@@ -2026,7 +2026,7 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
     """Show one box with an Approved button for each open approval ask, and where each given Go went.
 
-    Open Go requests show in the Studio Go box (go_box), not in the row.
+    Open Go requests show in the Needs me list (go_rows), not in the row.
     """
     boxes = [go_sent_html(ask, names) for ask in entry.item.asks
              if ask.kind is list_records.AskKind.GO and ask.state is list_records.GoState.GIVEN]
@@ -2052,87 +2052,29 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
-GO_SHOW_NOTE = '<small class="list-show-note">Go requests are not counted here and do not show in this list.</small>'
-
-
-class GoCard(NamedTuple):
-    """Hold one open Go request for the Studio Go box."""
-
-    entry: ListRecord
-    ask: list_records.Ask
-    unread_reply: bool
-
-
-def waits_text(opened: datetime, today: datetime) -> str:
-    """Say how long a request waits: minutes, then hours, then days."""
-    minutes = max(0, int((today - opened).total_seconds() // 60))
-    if minutes < 60:
-        return f"waits {minutes} min"
-    hours = minutes // 60
-    return f"waits {hours} h" if hours < 48 else f"waits {hours // 24} days"
-
-
-def go_box(cards: Sequence[GoCard], secret: str, names: staff_names.StaffNames, today: datetime) -> str:
-    """Show one closed line that counts the open Go requests above the Studio filters; it opens to the requests, oldest first.
-
-    With no open request, show no box.
-    """
-    if not cards:
-        return ''
-    requesters = Requesters(names.members)
-    ordered = sorted(cards, key=lambda card: card.ask.opened)
-    return ('<details class="go-box" id="go-requests" data-go-box>'
-            + f'<summary id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
-            + '<small>oldest first</small><span class="go-toggle" aria-hidden="true"></span></summary>'
-            + '<ol>' + ''.join(go_card_html(card, secret, names, today, requesters) for card in ordered) + '</ol></details>')
-
-
-def go_request_row(card: GoCard, requesters: Requesters) -> ForYouRow:
-    """Keep the Go controls in Studio and use the shared For you row."""
-    entry, ask = card.entry, card.ask
+def go_request_row(entry: ListRecord, ask: list_records.Ask, requesters: Requesters) -> ForYouRow:
+    """Show one open Go request as a shared For you row in the Needs me list."""
     href = PAGE_PATH + page_frame.list_item_fragment(entry.keeper, entry.item.number, only_item=True)
     return ForYouRow(f"list-go/{entry.key}/{ask.ask_id}", "action", ask.what, "", "", "",
                      owner_name(requesters.members, ask.target), ask.why, ask.stops, ask.opened.isoformat(),
                      "open", "automatic", "", requester_reference=ask.target, requesters=requesters, question_href=href)
 
 
-def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today: datetime,
-                 requesters: Requesters) -> str:
-    """Show what, who, why and what stops for one Go request, with its Go and No buttons and its item links."""
-    entry, ask = card.entry, card.ask
-    member = names.members.by_id(ask.target)
-    assert member is not None
-    agent = names.html(member.id, member.name)
-    who = f"{agent}, {staff_role_html(member, names)}"
-    row = go_request_row(card, requesters)
-    for sender in row.requester_chain:
-        if not isinstance(sender, str) and sender.kind == "producer" and sender.id != member.id:
-            who += " · Producer " + names.html(sender.id, sender.name)
-    card_id = html.escape(f"go-{entry.key.replace('/', '-')}-{ask.ask_id}", quote=True)
-    token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
-    hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
-                     for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
-                                         ("ask", ask.ask_id), ("token", token)))
-    href = item_card_href(entry)
-    number = entry.item.number
-    stops = f'<dt>Stops</dt><dd>{item_text_html(ask.stops)}</dd>' if ask.stops else ''
-    answer = (f'<p class="go-answer"><span>Answer ready</span><a data-record-jump href="{href}">Read it in item {number}</a></p>'
-              if card.unread_reply else '')
-    return (f'<li class="go-card" data-go-card="{html.escape(ask.ask_id, quote=True)}" '
-            + f'data-key="{html.escape(entry.key, quote=True)}" aria-labelledby="{card_id}">'
-            + f'<div class="go-main"><h3 id="{card_id}">{item_text_html(ask.what)}</h3>'
-            + f'<p class="go-who">{who}</p>' + answer
-            + f'<dl><dt>Why</dt><dd>{item_text_html(ask.why)}</dd>{stops}</dl>'
-            + f'<a class="go-item" data-record-jump href="{href}">Item {number} · {html.escape(entry.item.title)}</a></div>'
-            + f'<div class="go-side"><p class="go-waits">{waits_text(ask.opened, today)}</p>'
-            + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-box-form="go">{hidden}'
-            + f'<button type="submit" aria-describedby="{card_id}-note">Go</button></form>'
-            + f'<form method="post" action="{go_ledger.GO_NO_PATH}" data-go-box-form="no">{hidden}'
-            + '<button type="submit">No</button></form>'
-            + f'<a class="go-ask" data-record-jump href="{href}">Ask a question</a>'
-            + f'<small id="{card_id}-note">Go sends your go to {agent}.</small>'
-            + '<p class="go-pending" role="status" hidden></p><p class="go-failure" role="status" hidden></p></div>'
-            + '</li>')
+def go_rows(root: Path) -> tuple[for_you_page.GoRow, ...]:
+    """Read the open Go requests from the published List rows, each with the signed fields of its Go and No forms."""
+    members = staff.snapshot()
+    requesters = Requesters(members)
+    secret = form_secret(root)
+    rows: list[for_you_page.GoRow] = []
+    for projection in the_list.list_projections().rows:
+        entry = ListRecord(projection.summary.keeper, projection.studio.display)
+        for ask in the_list.go_requests(entry.item, members):
+            token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
+            fields = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+                             for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
+                                                 ("ask", ask.ask_id), ("token", token)))
+            rows.append(for_you_page.GoRow(go_request_row(entry, ask, requesters), fields))
+    return tuple(rows)
 
 
 def report_state_time(item: list_records.ListItem, today: datetime) -> str:
@@ -6111,7 +6053,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     deferred_links = False
     shown = 0
     top_items: list[ListRecord] = []
-    go_cards: list[GoCard] = []
     settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
 
@@ -6135,7 +6076,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         open_followup = row_facts["followup"]
         answered_to_nate = the_list.answered_question_to_nate(entry.item)
         unread_reply = bool(replies)
-        go_cards.extend(GoCard(entry, ask, unread_reply) for ask in the_list.go_requests(entry.item, members))
         reply = item_reply(entry.item, parked=parked and not asked_after_park, unread_reply=unread_reply,
                            open_question=open_question, open_ask=open_ask, agent_question=agent_question,
                            open_followup=open_followup, answered_to_nate=answered_to_nate)
@@ -6280,12 +6220,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch(), warning=change_record_alert.studio_line())
-               + go_box(go_cards, secret, names, today)
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, selection.tags)
                + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
-               + _delivered_news_markup() + (GO_SHOW_NOTE if go_cards else '') + '</div>'
+               + _delivered_news_markup() + '</div>'
                + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers) + read_status
@@ -6295,6 +6234,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<template data-top-item-mark><span {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span></template>'
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
+               + for_you_page.stops_section()
+               + '<h2 class="stops-group" data-waits-heading hidden>Waits for you · <span data-waits-count>0</span></h2>'
                + '<div class="list-table">' + studio_page.LIST_TABLE_START + LIST_COLUMNS + '<thead><tr>' + headers + '</tr></thead>'
                + ''.join(rows) + '</table>'
                + f'<p data-empty{hide_empty}>No items in this view.</p></div>'
@@ -6729,37 +6670,6 @@ font-weight:600;cursor:pointer}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
 .list-go-sent b{color:var(--done)}
-.go-box{border:1px solid var(--warning);border-radius:14px;padding:10px 16px;margin:0 0 18px}
-.go-box[open]{padding-bottom:16px}
-.go-box summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:1.02rem;font-weight:700;color:var(--warning);
-cursor:pointer;list-style:none}
-.go-box summary::-webkit-details-marker{display:none}
-.go-box .go-count{padding:0 10px;border-radius:999px;background:var(--warning);color:#1b1503;font-size:.88rem}
-.go-box summary small{color:var(--ink-3);font-weight:400;font-size:.86rem}
-.go-toggle{margin-inline-start:auto;color:var(--accent);font-size:.88rem;font-weight:600}
-.go-toggle::after{content:"Show"}.go-box[open] .go-toggle::after{content:"Hide"}
-.go-box ol{display:grid;gap:10px;margin:12px 0 0;padding:0;list-style:none}
-.go-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;align-items:start;padding:13px 16px;
-border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:10px}
-.go-box[hidden]{display:none}
-.go-card h3{margin:0;font-size:1.06rem;overflow-wrap:anywhere}
-.go-who{margin:0 0 6px;color:var(--ink-2);font-size:.9rem}
-.go-card dl{display:grid;grid-template-columns:62px minmax(0,1fr);gap:3px 10px;margin:0;font-size:.92rem}
-.go-card dt{color:var(--ink-3)}.go-card dd{margin:0;overflow-wrap:anywhere}
-.go-answer{display:flex;flex-wrap:wrap;gap:4px 10px;margin:0 0 6px;font-size:.9rem}
-.go-answer span{color:var(--done);font-weight:700}.go-answer span::before{content:"● "}
-.go-item,.go-ask{display:block;margin-top:9px;font-size:.88rem}
-.go-side{text-align:right}
-.go-waits{margin:0 0 10px;color:var(--warning);font-size:.88rem;font-variant-numeric:tabular-nums}
-.go-side form{display:inline}
-.go-side button{min-height:36px;padding:8px 26px;border:0;border-radius:9px;background:var(--accent);color:#fff;font-weight:700;cursor:pointer}
-.go-side [data-go-box-form="no"] button{margin-left:8px;padding:8px 16px;border:1px solid var(--line);background:none;color:var(--ink-2);font-weight:600}
-.go-side button:disabled{opacity:.45;cursor:default}
-.go-side small{display:block;margin-top:8px;color:var(--ink-3);font-size:.8rem}
-.go-failure{margin:8px 0 0;color:var(--error)}
-.go-pending{margin:8px 0 0;color:var(--warning);font-weight:600}
-.list-show-note{color:var(--ink-3);font-size:.86rem}
-@media (max-width:700px){.go-card{grid-template-columns:minmax(0,1fr)}.go-side{text-align:left}}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note],[data-start-delay-note]){display:none}
@@ -6891,7 +6801,8 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
-}''' + record_table.ITEM_VIEW_STYLE + '''
+}''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + '''
+.go-failure{margin:8px 0 0;color:var(--error)}
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
 .list-eta.warning .list-eta-text small{color:var(--warning)}
@@ -7467,7 +7378,7 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + for_you_page.GO_SCRIPT + TAG_SCRIPT + '''
+''' + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
 const etaLines=new RegExp(''' + json.dumps("^" + ETA_LINES.pattern + "$") + r''');
 function showEtaLines(span,text){
@@ -8958,6 +8869,8 @@ function bindStudioQuestion(item,card,form,view){
    },
    finished:()=>{
     hold.restore();
+    // An answered question stays off the page until the next refresh brings its saved state.
+    if(saved && closes) holdCard(resultItem).hide();
     saving--;
     view.preserveRecordRowTop(()=>{
      if(saved && closes){
@@ -9037,6 +8950,20 @@ function presentListDetail(item,result,view=tableView){
  if(revision && typeof text==='string')
   view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,view}));
 }
+const waitsHeading=()=>content.querySelector('[data-waits-heading]');
+const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
+ openItem:link=>{
+  const key=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
+  if(key) void showListCard(key,link.textContent,{key,restore:()=>link.focus({preventScroll:true})},{readMissing:true});
+ },
+ itemRoot:()=>listOverlay,dialog:()=>reviewDialog,seconds:()=>content.dataset.refreshSeconds,
+ // A Studio card host shows one item, so it reads no rows.
+ enabled:!window.frameElement?.hasAttribute('data-studio-card-host'),
+ changed:({held})=>{
+  tableView.apply(false);
+  window.frameElement?.dispatchEvent(new CustomEvent('for-you-snapshot',{bubbles:true,detail:{held}}));
+ },
+});
 const tableView=createRecordTable({content:()=>content,
  pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,
  sortValues:data=>{
@@ -9127,6 +9054,12 @@ const tableView=createRecordTable({content:()=>content,
     if(delta) filterControl.setCount(button,Number(button.dataset.filterCount)+delta);
    }
   }
+  const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
+  if(needsMe && stops.count()) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+stops.count());
+  const waiting=active.show==='needs-me';
+  stops.show(waiting);
+  waitsHeading().hidden=!waiting;
+  waitsHeading().querySelector('[data-waits-count]').textContent=String(count);
   showQuestionChips(active.type);
   queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
@@ -9159,10 +9092,16 @@ const tableView=createRecordTable({content:()=>content,
   return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,
- counts:(items,count,{counts,keys})=>
-  count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
+ counts:(items,count,{counts,keys})=>{
+  // A question that stops work now also has its own row. Count it once, as a row that stops work now.
+  const stopKeys=stops.listKeys(),waitChips=['needs-me','question','answered'];
+  const twice=items.filter(item=>stopKeys.has(item.dataset.key) && !closedHidden(item.dataset) &&
+   listFilterChips(item.dataset).some(chip=>waitChips.includes(chip))).length;
+  const waits=Math.max(0,waitChips.reduce((sum,chip)=>sum+(counts.show[chip] ?? 0),0)-twice),now=stops.count();
+  return count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
    (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+
-   ((counts.show['needs-me'] ?? 0)+(counts.show.question ?? 0)+(counts.show.answered ?? 0))+' need you',
+   (now+waits)+' need you'+(now ? ': '+now+' stop work now · '+waits+' wait for you' : '');
+ },
 });
 function listOwnsFocus(){
  if(parent===window || document.hasFocus()) return true;
@@ -10907,12 +10846,6 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
 }
 
-// The Go box is one closed line. The Go entry of the menu opens the Studio at #go-requests, and the box opens there.
-function openGoBox(){
- if(location.hash==='#go-requests') content.querySelector('[data-go-box]')?.setAttribute('open','');
-}
-openGoBox();
-addEventListener('hashchange',openGoBox);
 function goNotice(data,message){
  const line=document.createElement('p');
  line.className='go-failure';
@@ -10921,60 +10854,36 @@ function goNotice(data,message){
  content.before(line);
 }
 document.addEventListener('submit',async event=>{
- const form=event.target instanceof Element ? event.target.closest('form[data-go-form],form[data-go-box-form]') : null;
+ const form=event.target instanceof Element ? event.target.closest('form[data-go-form]') : null;
  if(!form) return;
  const view=listOverlay.contains(form) ? activeListCard()?.view : tableView;
  if(!view || (view===tableView && !content.contains(form))) return;
  event.preventDefault();
- const card=form.closest('[data-go-card]'),box=card ?? form.closest('[data-ask]');
+ const box=form.closest('[data-ask]');
  const data=new URLSearchParams(new FormData(form)),path=form.action;
  data.set('page',location.href);
- if(card && window.frameElement && !window.frameElement.dispatchEvent(new CustomEvent('studio-go',{
-  cancelable:true,detail:{path,body:data.toString()}
- }))) return;
- const item=card ? null : recordFromDetail(form),key=item?.dataset.key;
+ const item=recordFromDetail(form),key=item.dataset.key;
  const hadFocus=box.contains(document.activeElement),asks=box.parentElement;
- const group=card?.closest('[data-go-box]');
  const placeholder=document.createComment('Go');
- const pending=card?.querySelector('.go-pending');
- const failure=box.querySelector('.go-failure');
- if(item){
-  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
-  data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
- }
- function countRequests(){
-  if(!group) return;
-  const count=group.querySelectorAll('[data-go-card]').length;
-  group.querySelector('.go-count').textContent=String(count);
-  group.hidden=!count;
- }
+ const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
+ data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
  startListSave();
- const submission=item && view.startAction(item);
+ const submission=view.startAction(item);
  let refreshListToken=false,result;
  try{
-  result=await sendGoAnswer(path,data,()=>{
-   if(failure) failure.hidden=true;
-   if(pending) pending.textContent=form.dataset.goBoxForm==='go' ? 'Sending your Go…' : 'Sending your No…';
-   box.replaceWith(placeholder);
-   countRequests();
-  },(reason,refused)=>{
+  result=await sendGoAnswer(path,data,()=>box.replaceWith(placeholder),(reason,refused)=>{
    placeholder.replaceWith(box);
-   countRequests();
    if(!box.isConnected) goNotice(data,'Not sent: '+reason);
-   else if(failure){
-    failure.textContent='Not sent: '+reason;
-    failure.hidden=false;
-   }else{
+   else{
     refreshListToken=refused && reason===listTokenRefusal;
     view.showActionResult(item,submission,'Item '+item.dataset.number,
      {kind:'failure',message:'Not sent: '+unsentListWords(reason,data.get('words'))});
    }
-   if(item && !refused && data.get('words').trim())
+   if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
   },message=>goNotice(data,message));
   if(!result) return;
   placeholder.remove();
-  if(card) return;
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
   view.preserveRecordRowTop(()=>{
    if(!asks.childNodes.length) asks.remove();
@@ -11325,7 +11234,8 @@ function applyListSnapshot(fresh){
  }
  restoreEvidenceDetails(fresh);
  logFolds.restore(fresh);
- if(content.querySelector('[data-go-box]')?.open) fresh.querySelector('[data-go-box]')?.setAttribute('open','');
+ // The rows that stop work now keep their own state across a Studio refresh.
+ fresh.querySelector('[data-stops-now]')?.replaceWith(stops.section);
  const linked=tableView.linkedItem;
  const missingLink=linked && !rowIn(content,linked);
  const freshOwnersChanged=fresh.dataset.ownerLabels!==content.dataset.ownerLabels;
