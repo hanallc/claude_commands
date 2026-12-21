@@ -359,6 +359,9 @@ enter to confirm · esc to exit"""
         self.assertEqual((self.staff_file.read_bytes(), self.fixture.panes.read_bytes()), before)
 
     def test_clear_releases_the_old_hold_even_if_its_marker_cannot_be_written(self) -> None:
+        from scripts.message.test_review_hold import held_release_inbox
+
+        _ = self.enterContext(held_release_inbox(self.root))
         owner = self.fixture.worker.id
         previous = staff.native_id(fixture_runtime_id("clear-without-hold-marker"))
         _ = staff.update_current_session(owner, previous)
@@ -370,8 +373,20 @@ enter to confirm · esc to exit"""
               mock.patch("sys.argv", ["adhoc_items.py", "67"])):
             adhoc_items.main()
 
+        from scripts.lib.atomic_file import write_text_atomic
+
+        start = review_hold._start_release
+        release = mock.Mock()
+
+        def record_release(command: list[str]) -> None:
+            if "--unread" in command:
+                with mock.patch.object(review_hold, "write_text_atomic", write_text_atomic):
+                    start(command)
+            else:
+                release(command)
+
         with (mock.patch.object(review_hold, "write_text_atomic", side_effect=PermissionError("marker denied")),
-              mock.patch.object(review_hold, "_start_release") as release,
+              mock.patch.object(review_hold, "_start_release", record_release),
               redirect_stderr(io.StringIO()) as errors):
             self.record_start()
 

@@ -1,7 +1,8 @@
 """Check producer batch recovery with private state."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, redirect_stderr
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
@@ -144,6 +145,16 @@ class TimerHost:
     @property
     def stderr(self) -> TextIO:
         return sys.stderr
+
+
+@contextmanager
+def held_release_inbox(root: Path) -> Iterator[Path]:
+    """Keep requests in a private inbox without starting a worker."""
+    with mock.patch.object(review_hold, "message_state_directory", return_value=root / "message"):
+        inbox = review_hold.release_inbox()
+        with (inbox / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield inbox
 
 
 def use_local_timer() -> AbstractContextManager[object]:
@@ -521,10 +532,7 @@ class ClearReviewHoldTests(StaffTestCase):
         from scripts.herdr.test_herdr import ClaudeForegroundSocket
         from scripts.message import sessions
 
-        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "message"))
-        inbox = review_hold.release_inbox()
-        lock = self.enterContext((inbox / "owner").open("a"))
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        inbox = self.enterContext(held_release_inbox(self.root))
         row = fixture_member("producer", name="Planner")
         previous = staff.native_id(fixture_runtime_id("review-hold-before-clear"))
         row = staff.update_current_session(row.current_session, previous)
