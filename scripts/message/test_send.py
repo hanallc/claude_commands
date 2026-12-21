@@ -39,7 +39,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import file_lock, folder_publication, session_folder
+from scripts.lib import file_lock, folder_publication, operation_deadline, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
 from scripts.message import review_hold, send
@@ -59,7 +59,7 @@ from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply,
 from scripts.message import roster
 from scripts.message import sessions
 from scripts.accounts import accounts, role_map
-from scripts.agents import remote, shutdown
+from scripts.agents import remote, shutdown, worker_lifecycle
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.accounts.home_test_support import scratch_accounts_config
@@ -2027,7 +2027,11 @@ class SendTests(SendFixture):
         _ = transcript.write_text(relay_transcript(send.agent_text(first, via_relay=True), at + timedelta(seconds=1)))
         rows = send.read_queue(send.queue_for("session:recipient"))
         with mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
-            self.assertEqual([send.relay_transcript_received(row["initial_receipt"]) for row in rows], [True, False])
+            received: list[bool | None] = []
+            for row in rows:
+                assert "initial_receipt" in row
+                received.append(send.relay_transcript_received(row["initial_receipt"]))
+            self.assertEqual(received, [True, False])
 
     def test_two_old_receipts_cannot_share_one_transcript_entry(self) -> None:
         self.session("recipient", "Recipient")
@@ -2043,7 +2047,7 @@ class SendTests(SendFixture):
         with (mock.patch.object(sessions, "transcript_locations", return_value=[transcript]),
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_delay_notice"),
-              mock.patch.object(send, "_send_kept", return_value=send.Result("sent", "accepted")) as retry):
+              mock.patch.object(send, "send_kept", return_value=send.Result("sent", "accepted")) as retry):
             self.assertEqual(send.deliver_kept(address), 0)
             self.assertEqual(send.deliver_kept(address), 0)
         self.assertEqual(retry.call_count, 2)
@@ -2093,12 +2097,12 @@ class SendTests(SendFixture):
         for path in (watch, result, claim):
             os.utime(path, (clock.time(), clock.time()))
         clock.elapsed += 601
-        postmaster._collect(root)
+        postmaster.collect_expired_files(root)
         self.assertTrue(watch.exists() and result.exists() and claim.exists())
         self.assertTrue(send.check_postmaster_result(identity))
         self.assertEqual(self.log()[-1]["outcome"], "sent")
         self.assertFalse(watch.exists())
-        postmaster._collect(root)
+        postmaster.collect_expired_files(root)
         self.assertFalse(result.exists() or claim.exists())
 
     def test_missing_postmaster_watch_is_not_a_completed_check(self) -> None:
@@ -2115,7 +2119,7 @@ class SendTests(SendFixture):
         archive = transcript.with_suffix(".jsonl.zst")
         _ = archive.write_bytes(b"archive")
         with (mock.patch.object(sessions, "transcript_locations", return_value=[archive, transcript]),
-              mock.patch.object(send.transcripts, "open_transcript", side_effect=AssertionError("archive decode"))):
+              mock.patch.object(transcripts, "open_transcript", side_effect=AssertionError("archive decode"))):
             self.assertFalse(send.relay_transcript_received(receipt))
 
     def test_busy_notice_lock_gives_the_notice_to_the_reader_without_delaying_delivery(self) -> None:
@@ -2177,7 +2181,7 @@ class SendTests(SendFixture):
             result = self.relay(message, timeout)
             if message.to.endswith("writer.sock"):
                 return send.Result("sent", "accepted")
-            timer.return_value = send.worker_lifecycle.effective_deadline()
+            timer.return_value = worker_lifecycle.effective_deadline()
             return result
 
         with (mock.patch.object(review_hold, "request_kept_delivery"),
@@ -2203,17 +2207,17 @@ class SendTests(SendFixture):
         self.session("writer", "Writer")
         identity = staff.StaffId("session:recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "socket timeout")
-        original = send._send_kept
+        original = send.send_kept
 
         def retry(entry: send.QueuedMessage, receipt: str) -> send.Result:
             result = original(entry, receipt)
-            timer.return_value = send.worker_lifecycle.effective_deadline() - 0.01
+            timer.return_value = worker_lifecycle.effective_deadline() - 0.01
             return result
 
         notice = send.send_delay_notice
 
         def notify(*args: str, **kwargs: bool) -> None:
-            if send.operation_deadline.remaining() < 1:
+            if operation_deadline.remaining() < 1:
                 raise TimeoutError("No time for the sender notice.")
             notice(*args, **kwargs)
 
@@ -2224,7 +2228,7 @@ class SendTests(SendFixture):
               redirect_stderr(io.StringIO())):
             self.assertEqual(self.send("--to", identity, "--from", "session:writer", "--text", "Report.").outcome, "kept")
             with (mock.patch.object(time, "monotonic", return_value=time.monotonic()) as timer,
-                  mock.patch.object(send, "_send_kept", side_effect=retry),
+                  mock.patch.object(send, "send_kept", side_effect=retry),
                   mock.patch.object(send, "send_delay_notice", side_effect=notify)):
                 send.release_kept(identity, {})
             self.assertEqual(len(self.relayed), 2)
@@ -2246,13 +2250,15 @@ class SendTests(SendFixture):
         from scripts.production import worker_admission
 
         def read(_line: bytes) -> None:
-            timer.return_value += 0.1
+            nonlocal elapsed
+            elapsed += 0.1
 
         with (mock.patch.object(review_hold, "request_kept_delivery"),
               mock.patch.object(sessions, "transcript_locations", return_value=[transcript])):
             self.assertEqual(self.send("--to", "session:recipient", "--from", "session:writer", "--text", "Report.").outcome, "kept")
             self.outcome = send.Result("sent", "accepted")
-            with (mock.patch.object(time, "monotonic", return_value=time.monotonic()) as timer,
+            elapsed = time.monotonic()
+            with (mock.patch.object(time, "monotonic", new=lambda: elapsed),
                   mock.patch.object(worker_admission, "transcript_record", side_effect=read) as scan):
                 send.release_kept(staff.StaffId("session:recipient"), {})
                 self.assertGreater(scan.call_count, 0)
@@ -2303,10 +2309,12 @@ class SendTests(SendFixture):
         with (mock.patch.object(send, "current_director_hold", return_value=mock.Mock(spec=review_hold.DirectorPauseHold)),
               mock.patch.object(send, "send", return_value=send.Result("refused", "gone")) as notice,
               mock.patch.object(send, "now", return_value=at) as clock):
+            current = at
             for _ in range(10):
                 _ = send.deliver_kept(member.id)
                 _ = send.next_kept_notice(notices)
-                clock.return_value += timedelta(seconds=review_hold.batch_retry_seconds())
+                current += timedelta(seconds=review_hold.batch_retry_seconds())
+                clock.return_value = current
         notice.assert_called_once()
         self.assertEqual(notices, {})
         self.assertEqual(len(send.read_queue(send.queue_path(owner))), 1)
@@ -2347,7 +2355,7 @@ class SendTests(SendFixture):
                 self.assertIn(fault, send.pending("staff:id-1"))
                 for path in root.glob("*/*.json"):
                     os.utime(path, (clock.time() - 601, clock.time() - 601))
-                postmaster._collect(root)
+                postmaster.collect_expired_files(root)
                 for folder in ("claimed", "results"):
                     self.assertFalse((root / folder / (watch.stem + ".json")).exists())
 
@@ -3742,7 +3750,7 @@ class SendTests(SendFixture):
         owner = staff.StaffId("session:original")
         row, = send.read_queue(send.queue_for(owner))
         self.assertTrue(row.get("socket_reply"))
-        with (mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "refused")) as attempt,
+        with (mock.patch.object(send, "send_kept", return_value=send.Result("failed", "refused")) as attempt,
               mock.patch.object(review_hold, "start_kept_delivery") as start):
             self.assertEqual([send.deliver_kept(owner) for _ in range(4)], [3] * 4)
             self.assertEqual(send.delivery_copies([send.kept_attempt_key(row)], owner), 0)
@@ -5157,7 +5165,7 @@ class SendTests(SendFixture):
               mock.patch.object(send, "send_delay_notice", side_effect=accept_notice) as notice,
               mock.patch.object(selectors.DefaultSelector, "select", side_effect=advance) as select, redirect_stderr(io.StringIO())):
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with mock.patch.object(send, "_send_kept", return_value=send.Result("retry", "busy")) as attempt:
+            with mock.patch.object(send, "send_kept", return_value=send.Result("retry", "busy")) as attempt:
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
                 attempt.assert_called_once()
                 notice.assert_called_once()
@@ -5250,7 +5258,7 @@ class SendTests(SendFixture):
         retries: dict[staff.StaffId, float] = {}
         at = send.now()
         with (mock.patch.object(send, "now", return_value=at) as clock, redirect_stderr(io.StringIO()),
-              mock.patch.object(send, "_send_kept", side_effect=[send.Result("failed", "busy")] * 7
+              mock.patch.object(send, "send_kept", side_effect=[send.Result("failed", "busy")] * 7
                                 + [send.Result("retry", "busy"), send.Result("pending", "busy"), OSError("busy")]) as attempt):
             for step in range(10):
                 send.release_kept(member.id, retries)
@@ -6416,7 +6424,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         for text in ("First report.", "Second report."):
             message = send.Message(member.name, "id-1", "", text, None, stamp=send.ClaudeSender("id-1"))
             send.enqueue(message, "busy", at, recipient=owner, kept_after_busy=True)
-        with (mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "busy")),
+        with (mock.patch.object(send, "send_kept", return_value=send.Result("failed", "busy")),
               mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
             self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
             self.assertEqual(self.relayed, [])
@@ -6652,7 +6660,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         _ = self.keep_while_busy(member, "First kept.")
-        real = send._send_kept  # pyright: ignore[reportPrivateUsage]
+        real = send.send_kept
         starts: list[staff.StaffId] = []
 
         def send_and_keep_another(entry: send.QueuedMessage, receipt: str) -> send.Result:
@@ -6660,7 +6668,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             review_hold.mark_kept(member.id)
             return real(entry, receipt)
 
-        with (mock.patch.object(send, "_send_kept", side_effect=send_and_keep_another),
+        with (mock.patch.object(send, "send_kept", side_effect=send_and_keep_another),
               mock.patch.object(review_hold, "start_kept_delivery", side_effect=starts.append)):
             self.assertEqual(send.deliver_kept(member.id), 0)
         self.assertEqual(starts, [member.id])
@@ -6670,7 +6678,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         _ = self.keep_while_busy(member, "Claimed, then a crash.")
-        with (mock.patch.object(send, "_send_kept", side_effect=RuntimeError("crash")),
+        with (mock.patch.object(send, "send_kept", side_effect=RuntimeError("crash")),
               mock.patch.object(review_hold, "start_kept_delivery")):
             with self.assertRaises(RuntimeError):
                 _ = send.deliver_kept(member.id)

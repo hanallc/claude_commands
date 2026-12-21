@@ -389,7 +389,7 @@ It reuses a reading only while its age is below that limit after subtraction.
 A reused reading never becomes stale before the next normal pass.
 The quota part uses the full age limit.
 The timer reads live usage on every pass if the notes limit is zero or less.
-The setting `usage_reuse.low_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
+The setting `usage.fast_read_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
 
 The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
 For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.

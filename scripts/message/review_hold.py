@@ -1270,6 +1270,12 @@ class PauseFiles:
     def discard_accepted(self, *, directory: Path | None = None) -> None:
         if self.sealed_path.exists():
             finish_director_pause_transfers(self, time(), message_state_directory() if directory is None else directory)
+            remaining = self.uncovered_messages()
+            # Director groups have their own retry after finish_director_pause_transfers.
+            if remaining:
+                sections = 1 + remaining.count("\n" + RELEASED_AT)
+                if not remaining.startswith(RELEASED_AT) or sections != remaining.count("\n<!-- review group "):
+                    return
             self.path.unlink(missing_ok=True)
 
     def late_messages(self) -> str:
@@ -1282,6 +1288,17 @@ class PauseFiles:
             raise ValueError(f"{self.path}: the open file differs from the sealed batch")
         return contents[len(sealed):].lstrip("\n")
 
+    def uncovered_messages(self) -> str:
+        """Keep words that arrived after the recipient read the follow-up."""
+        late = self.late_messages()
+        if not late:
+            return ""
+        try:
+            delivered = self.followup_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return late
+        return late.removeprefix(delivered).lstrip("\n")
+
     def followup_pending(self, directory: Path) -> bool:
         return not continuation_accepted(self.followup_key, directory) and bool(self.late_messages())
 
@@ -1290,10 +1307,10 @@ class PauseFiles:
 
     def followup(self) -> PauseFollowup | NoPauseFollowup:
         path = self.followup_path
-        if path.exists():
-            return PauseFollowup(path, self.followup_key)
         late = self.late_messages()
         if not late:
+            if not self.path.exists() and path.exists():
+                return PauseFollowup(path, self.followup_key)
             return NoPauseFollowup()
         write_text_atomic(path, late, new_file_mode=0o600)
         return PauseFollowup(path, self.followup_key)
@@ -2419,16 +2436,20 @@ def first_batch_relays(directory: Path) -> dict[str, dict[str, str]]:
         with suppress(FileNotFoundError), path.open("rb") as rows:
             for line in rows:
                 try:
-                    row = cast(dict[str, str], json.loads(line))
+                    value = cast(object, json.loads(line))
                 except ValueError:
                     continue
-                if not isinstance(row, dict) or row.get("event") != "relay":
+                if not isinstance(value, dict):
+                    continue
+                row = cast(dict[str, object], value)
+                if row.get("event") != "relay":
                     continue
                 key = row.get("key")
-                if not key or not isinstance(row.get("time"), str):
+                timestamp = row.get("time")
+                if not isinstance(key, str) or not key or not isinstance(timestamp, str):
                     continue
-                if key not in first or row["time"] < first[key]["time"]:
-                    first[key] = row
+                if key not in first or timestamp < first[key]["time"]:
+                    first[key] = cast(dict[str, str], row)
     return first
 
 
