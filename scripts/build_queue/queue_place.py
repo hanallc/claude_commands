@@ -407,7 +407,7 @@ class QueuePlace:
         mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, cancellation.CANCELLATION_SIGNALS)
         try:
             # bash -s with BASH_ENV runs the wait file and keeps the queue_place.py command line.
-            os.execvpe("bash", ["bash", "-s", "--", str(Path(__file__).resolve()), "--", *argv], environment)
+            exec_bash_wait(argv, environment)
         except OSError as error:
             print(f"queue place: Bash wait not started ({error}); the wait stays in Python", file=sys.stderr)
             _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -588,14 +588,20 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
                    local=replace(local_context(refreshed), trace_sampling=local.trace_sampling, admit_only=local.admit_only))
 
 
+def _stay() -> bool:
+    return False
+
+
 def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                        team_hint: admission_client.TeamRunsHint | admission_client.NoTeamRunsHint
-                       = admission_client.NO_TEAM_RUNS_HINT) -> PlacementEnd:
+                       = admission_client.NO_TEAM_RUNS_HINT,
+                       leave: Callable[[], bool] = _stay) -> PlacementEnd:
     """Send the placement request until the queue gives it a machine or ends its episode.
 
     An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
     gives no machine, and an error, cancel the episode with cancel_reason. A first-step wait names the
-    other waiting runs of its unit through team_hint.
+    other waiting runs of its unit through team_hint. When leave gives True between checks, the wait
+    cancels the episode and gives LeftQueue.
     """
     output = admission_client.WaitOutput(team_hint=team_hint)
     try:
@@ -615,6 +621,9 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
                 time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+                if leave():
+                    answer = admission_client.LeftQueue()
+                    break
         if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
             output.placement_notices(answer, placement_events=False)
             output.finished(left=isinstance(answer, wire.Assignment))
@@ -1242,6 +1251,26 @@ def local_placement_request(local: wire.AdmitRequest, repo: Path) -> wire.Placem
                                  local=replace(local_context(local), admit_only=True), plan=local.plan)
 
 
+def exec_bash_wait(argv: Sequence[str], environment: Mapping[str, str]) -> None:
+    """Replace this process with bash -s -- queue_place.py -- argv, which runs the BASH_ENV wait file.
+
+    With a terminal on stdin and stderr, bash -s is interactive and reads no BASH_ENV (List 5800). So Bash
+    gets /dev/null as stdin. A non-interactive Bash gives its background program /dev/null as stdin too, so
+    a program sees the same stdin from a terminal as from an agent. An OSError restores stdin.
+    """
+    terminal = os.dup(0)
+    null = os.open(os.devnull, os.O_RDONLY)
+    _ = os.dup2(null, 0)
+    os.close(null)
+    try:
+        os.execvpe("bash", ["bash", "-s", "--", str(Path(__file__).resolve()), "--", *argv], environment)
+    except OSError:
+        _ = os.dup2(terminal, 0)
+        raise
+    finally:
+        os.close(terminal)
+
+
 def shell_route(argv: Sequence[str]) -> bool:
     """True when QueuePlace.wait_in_shell can take the run of argv: a scoped cargo step on Linux."""
     return (sys.platform == "linux" and bool(argv) and Path(argv[0]).name == "cargo"
@@ -1280,7 +1309,7 @@ def wait_for_grant_in_shell(argv: Sequence[str], repo: Path, pass_fds: Sequence[
         mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, cancellation.CANCELLATION_SIGNALS)
         try:
             # bash -s with BASH_ENV runs wait.sh and keeps the queue_place.py command line.
-            os.execvpe("bash", ["bash", "-s", "--", str(Path(__file__).resolve()), "--", *argv], environment)
+            exec_bash_wait(argv, environment)
         except OSError as error:
             print(f"queue place: Bash wait not started ({error}); the wait stays in Python", file=sys.stderr)
             _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)

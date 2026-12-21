@@ -16,7 +16,6 @@ import io
 import json
 import math
 import os
-import pwd
 import re
 import shlex
 import shutil
@@ -572,8 +571,6 @@ class CommandLine(argparse.Namespace):
     resume_swap: bool = False
     server: str = ""
     direction: McpDirection = "off"
-    claude_stop_request: str = ""
-    codex_stop_request: str = ""
     move_log: Path = Path()
     batch: str = ""
     selection_id: str = ""
@@ -698,16 +695,6 @@ def accounts_home() -> Path:
 
 def _accounts_state_dir() -> Path:
     return accounts_home() / ".local/state/accounts"
-
-
-def is_mac_stop_authority() -> bool:
-    """Use the Mac transport only from natedev's installed account state."""
-    if remote.local_machine() != role_map.ROLE_MAP_HOST:
-        return False
-    try:
-        return accounts_home().resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    except (KeyError, OSError, RuntimeError):
-        return False
 
 
 def main_config_dir() -> Path:
@@ -2131,6 +2118,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                         and environment.get(models_registry.OPERATION_ENVIRONMENT[0])):
                     configuration = models_registry.launch_snapshot(environment)
                     configured = member_launch.configured_launch(row.id, worker_family=tool, configuration=configuration)
+                elif tool == "codex" and member_launch.session_reference(tool, arguments):
+                    configured = member_launch.configured_launch(row.id, worker_family=tool, resume_family="codex")
                 else:
                     configured = member_launch.configured_launch(row.id, worker_family=tool)
                 name = row.name
@@ -3820,37 +3809,46 @@ class InvalidProducerSettings:
     """The producers have no usable launch settings for this operation."""
 
 
-_scoped_producer_settings: ContextVar[list[models_registry.LaunchSettings | InvalidProducerSettings]] = (
-    ContextVar("scoped_producer_settings"))
+@dataclass
+class _MoveSettings:
+    producer: models_registry.LaunchSettings | InvalidProducerSettings | None = None
+    configuration: models_registry.LaunchModelConfiguration | None = None
+    configuration_failed: bool = False
+    failed_staff_ids: set[staff.StaffId] = field(default_factory=set)
+
+
+_scoped_settings: ContextVar[_MoveSettings] = ContextVar("scoped_settings")
 
 
 @contextmanager
 def settings_report_scope() -> Generator[None]:
-    """Resolve and report the producer settings once within an operation."""
+    """Report each settings error once per operation."""
     try:
-        _ = _scoped_producer_settings.get()
+        _ = _scoped_settings.get()
     except LookupError:
-        token = _scoped_producer_settings.set([])
+        token = _scoped_settings.set(_MoveSettings())
         try:
             yield
         finally:
-            _scoped_producer_settings.reset(token)
+            _scoped_settings.reset(token)
     else:
         yield
 
 
-def producer_settings() -> models_registry.LaunchSettings | InvalidProducerSettings:
-    """Read the settings of all producers; invalid settings exclude each producer."""
-    resolved = _scoped_producer_settings.get([])
-    if resolved:
-        return resolved[0]
+def producer_settings(row: staff.StaffRow | None = None) -> models_registry.LaunchSettings | InvalidProducerSettings:
+    """Cache only the default profile. Resolve each named producer separately."""
+    resolved = _scoped_settings.get(None) if row is None else None
+    if resolved is not None and resolved.producer is not None:
+        return resolved.producer
     try:
         settings: models_registry.LaunchSettings | InvalidProducerSettings = (
-            models_registry.producer_launch_settings())
+            models_registry.producer_launch_settings() if row is None else
+            models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind))
     except ValueError as error:
-        account_anomaly(f"producers: {error}")
+        account_anomaly(f"producers: {error}" if row is None else f"producer {row.name}: {error}")
         settings = InvalidProducerSettings()
-    resolved.append(settings)
+    if resolved is not None:
+        resolved.producer = settings
     return settings
 
 
@@ -3858,9 +3856,19 @@ def eligible_producers(membership: staff.StaffSnapshot, family: str) -> tuple[st
     """Select active, unpaused, local producers of the requested family."""
     from scripts.production import staff
 
+    return _eligible_session_rows(membership, staff.active(membership, "producer"), family)
+
+
+def _eligible_session_rows(membership: staff.StaffSnapshot, rows: Sequence[staff.StaffRow],
+                           family: str) -> tuple[staff.StaffRow, ...]:
+    """Select local sessions by owner or by launch settings for legacy rows."""
+    from scripts.herdr import pane_launch
+    from scripts.production import staff
+
     machine = _session_counts_machine()
+    scope = _scoped_settings.get(None) or _MoveSettings()
     result: list[staff.StaffRow] = []
-    for row in staff.active(membership, "producer"):
+    for row in rows:
         if isinstance(row.paused, staff.Paused):
             continue
         owner = staff.resolve_owner(membership, row.id)
@@ -3870,10 +3878,32 @@ def eligible_producers(membership: staff.StaffSnapshot, family: str) -> tuple[st
                 result.append(row)
         elif (isinstance(owner, staff.LegacyOwner)
                 and (not isinstance(row.doc, staff.LiveDoc) or row.doc.machine == machine)
-                and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)
-                and isinstance(settings := producer_settings(), models_registry.LaunchSettings)
-                and settings.kind == family):
-            result.append(row)
+                and (not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine == machine)):
+            if base_kind(row.kind) == "producer":
+                settings = producer_settings(row)
+            else:
+                if scope.configuration_failed or row.id in scope.failed_staff_ids:
+                    continue
+                try:
+                    if scope.configuration is None:
+                        scope.configuration = models_registry.current_launch_snapshot()
+                    settings = member_launch.staff_launch_settings(row, membership, scope.configuration)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    if scope.configuration is None:
+                        scope.configuration_failed = True
+                        account_anomaly(f"showrunners and units: {error}")
+                    else:
+                        scope.failed_staff_ids.add(row.id)
+                        account_anomaly(f"{row.name} ({row.current_session}): {error}")
+                    continue
+                if settings.kind == family:
+                    try:
+                        if pane_launch.current_kind(row) == "claude":
+                            continue
+                    except ValueError:
+                        pass  # Use the launch settings when the current family is unknown.
+            if isinstance(settings, models_registry.LaunchSettings) and settings.kind == family:
+                result.append(row)
     return tuple(result)
 
 
@@ -4944,7 +4974,7 @@ def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
 
 
 def _workers_move_rows(record: staff.StaffSnapshot, family: str) -> tuple[staff.StaffRow, ...]:
-    """Include Codex producers in the workers account selection."""
+    """Select workers and the Codex sessions that share their account."""
     from scripts.production import session_staff, staff
 
     def worker_matches(row: staff.StaffRow) -> bool:
@@ -4954,9 +4984,13 @@ def _workers_move_rows(record: staff.StaffSnapshot, family: str) -> tuple[staff.
         return isinstance(owner, staff.LegacyOwner) and (
             not row.current_session or session_staff.worker_family(record, row.id) == family)
 
-    producers: set[staff.StaffId] = {row.id for row in eligible_producers(record, family)} if family == "codex" else set()
+    sessions: set[staff.StaffId] = set()
+    if family == "codex":
+        directors = staff.active(record, "showrunner") + staff.active(record, "unit")
+        sessions.update(row.id for row in _eligible_session_rows(record, directors, family))
+        sessions.update(row.id for row in eligible_producers(record, family))
     return tuple(row for row in record.rows
-                 if (row.kind == "worker" and worker_matches(row)) or row.id in producers)
+                 if (row.kind == "worker" and worker_matches(row)) or row.id in sessions)
 
 
 @settings_report_scope()
@@ -4972,7 +5006,7 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
     lines: list[str] = []
     nothing = 0
     for row in rows:
-        if row.kind == "producer":
+        if base_kind(row.kind) != "worker":
             lines.append(f"{row.name} ({row.id}): would stop and resume the same conversation on {target}")
             continue
         try:
@@ -5003,9 +5037,10 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
     from scripts.production import staff
 
     try:
-        if base_kind(row.kind) == "producer":
-            owner = staff.resolve_owner(record, row.id)
-            if (not user_command and isinstance(owner, staff.StaffOwner)
+        kind = base_kind(row.kind)
+        if kind != "worker":
+            if (kind == "producer" and not user_command
+                    and isinstance(owner := staff.resolve_owner(record, row.id), staff.StaffOwner)
                     and not _producer_recovery_keeps_family(owner)):
                 return SessionMoveRefused(row.id, "a family change requires an operator", 0)
             batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
@@ -11127,10 +11162,6 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
             _ = control.add_argument("selection_id")
         if action in ("group-move-register", "group-move-close", "group-move-report"):
             _ = control.add_argument("change")
-    claude_stop = commands.add_parser("claude-stop-local")
-    _ = claude_stop.add_argument("claude_stop_request")
-    codex_stop = commands.add_parser("codex-stop-local")
-    _ = codex_stop.add_argument("codex_stop_request")
     writer = commands.add_parser("role-map-write")
     _ = writer.add_argument("change")
     _ = writer.add_argument("--check-move-capacity", action="store_true", help=argparse.SUPPRESS)
@@ -11726,24 +11757,6 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
     if hasattr(options, "label"):
         options.label = note_file.canonical_label(options.label)
     try:
-        if options.action == "claude-stop-local":
-            from scripts.production import codex_hard_stop
-
-            try:
-                request = codex_hard_stop.MacClaudeStopRequest.decode(options.claude_stop_request)
-                print(codex_hard_stop.run_mac_claude_stop(request, sys.stdin.fileno()).encode())
-            except (OSError, ValueError) as error:
-                raise AccountsError(f"accounts: Mac Claude stop: {error}") from error
-            return 0
-        if options.action == "codex-stop-local":
-            from scripts.production import codex_hard_stop
-
-            try:
-                codex_request = codex_hard_stop.MacCodexStopRequest.decode(options.codex_stop_request)
-                print(codex_hard_stop.run_mac_codex_stop(codex_request, sys.stdin.fileno()).encode())
-            except (OSError, ValueError) as error:
-                raise AccountsError(f"accounts: Mac Codex stop: {error}") from error
-            return 0
         if options.action == "trust":
             return trust_accounts()
         if options.action == "migrate-accounts-state":

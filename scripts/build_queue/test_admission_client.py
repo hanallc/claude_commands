@@ -1647,6 +1647,18 @@ print("placement image", flush=True)
                     self.assertEqual(launch.identity.unit, unit)
                     self.assertEqual(records.waiter_identity("nextest", "tree", records.request_owner("tree")).get("unit", ""), unit)
 
+    def test_a_merge_test_marks_a_step_that_is_not_a_verify_step(self) -> None:
+        # Each queued step of a merge test is a merge test step, not only a verify step (List 2714).
+        from scripts.build_queue import placement
+
+        with AdmissionFixture() as fixture:
+            original = fixture.request()
+            for marked, kind in (("1", placement.MERGE_TEST_RUN), ("", placement.STANDARD_RUN)):
+                with self.subTest(marked=marked), mock.patch.dict(os.environ, {placement.MERGE_TEST_RUN_ENV: marked}):
+                    request = client.step_request(list(original.argv), original.cwd, original.owner,
+                        original.since, original.sidecar, original.episode, original.profile)
+                    self.assertEqual(request.identity.run_kind, kind)
+
     def test_request_owner_takes_the_worktree_owner_after_a_family_with_no_owner(self) -> None:
         # With no owner variable and a family that names no owner, the worktree record names the owner.
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",

@@ -347,9 +347,9 @@ class ExecLaunchShellTests(unittest.TestCase):
                     resolved_environment = environment.copy()
                     if tool == "claude":
                         temporary = Path(resolved_environment.pop("TMPDIR"))
-                        folder = resolved_environment.pop(session_folder.FOLDER_ENV)
-                        self.assertEqual(temporary, session_root / folder)
-                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), temporary)
+                        folder = session_root / resolved_environment.pop(session_folder.FOLDER_ENV)
+                        self.assertEqual(temporary, session_folder.temp_folder(folder))
+                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), folder)
                     resolve.assert_called_once_with(tool, environment=resolved_environment, override="")
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)

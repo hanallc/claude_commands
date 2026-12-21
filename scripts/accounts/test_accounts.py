@@ -1073,89 +1073,6 @@ class AccountsTests(unittest.TestCase):
         self.live_reads.assert_not_called()
         self.codex_reads.assert_not_called()
 
-    def test_mac_claude_stop_command_checks_one_home_and_returns_the_report(self) -> None:
-        login = "signed-in@example.invalid"
-        self.login_directory("claude2", login, default=True)
-        protection = codex_hard_stop.ClaudeMoveProtection(frozenset({"fixture-session"}))
-        zero = codex_hard_stop.WeeklyZero("Claude", login, datetime(2026, 11, 29, tzinfo=timezone.utc))
-        request = codex_hard_stop.MacClaudeStopRequest(".claude", zero, protection)
-        report = codex_hard_stop.HardStopReport((12001,), (codex_hard_stop.ProcessStopFailure(12002, "fixture"),))
-
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        self.addCleanup(os.close, write)
-
-        def stop(home: Path, *, agent: str, move_guard: Callable[[codex_hard_stop.AccountProcess], bool],
-                 before_signal: codex_hard_stop.AccountCleanupStep,
-                 mac_authorization: codex_hard_stop.MacStopAuthorization) -> codex_hard_stop.HardStopReport:
-            self.assertEqual((home, agent, mac_authorization.channel.descriptor), (self.main_dir, "claude", read))
-            self.assertEqual(mac_authorization.weekly_zero, zero)
-            protected = codex_hard_stop.AccountProcess(ProcessLifetime(12001, "fixture"), "/opt/claude",
-                                                       ("claude",))
-            self.assertTrue(move_guard(protected))
-            before_signal(())
-            return report
-
-        with (patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
-              patch.object(sys, "stdin", SimpleNamespace(fileno=lambda: read)),
-              patch.object(codex_hard_stop, "stop_live", side_effect=stop) as hard_stop,
-              patch.object(staff, "runtime_id", return_value="fixture-session"),
-              redirect_stdout(io.StringIO()) as output):
-            wrong_login = replace(request, weekly_zero=replace(zero, login="other@example.invalid"))
-            self.assertEqual(accounts.main(["claude-stop-local", wrong_login.encode()]), 0)
-            hard_stop.assert_not_called()
-            self.assertEqual(accounts.main(["claude-stop-local", request.encode()]), 0)
-        hard_stop.assert_called_once()
-        empty, answered = output.getvalue().splitlines()
-        self.assertEqual(cast(dict[str, object], json.loads(empty))["killed"], [])
-        self.assertEqual(cast(object, json.loads(answered)), {"killed": [12001],
-            "failures": [{"pid": 12002, "reason": "fixture"}], "awaiting_exit": [], "unverified": []})
-
-    def test_mac_claude_stop_command_refuses_a_closed_channel(self) -> None:
-        zero = codex_hard_stop.WeeklyZero("Claude", "fixture@example.invalid", datetime(2026, 11, 29, tzinfo=timezone.utc))
-        request = codex_hard_stop.MacClaudeStopRequest(".claude", zero,
-            codex_hard_stop.ClaudeMoveProtection(frozenset()))
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        os.close(write)
-        with (patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
-              patch.object(sys, "stdin", SimpleNamespace(fileno=lambda: read)),
-              patch.object(codex_hard_stop, "stop_live") as hard_stop, redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(accounts.main(["claude-stop-local", request.encode()]), 1)
-        self.assertIn("the Mac stop request channel closed", errors.getvalue())
-        hard_stop.assert_not_called()
-
-    def test_mac_claude_stop_command_refuses_a_clock_deadline_request(self) -> None:
-        zero = codex_hard_stop.WeeklyZero("Claude", "fixture@example.invalid", datetime(2026, 11, 29, tzinfo=timezone.utc))
-        request = codex_hard_stop.MacClaudeStopRequest(".claude", zero,
-            codex_hard_stop.ClaudeMoveProtection(frozenset()))
-        fields = cast(dict[str, object], json.loads(request.encode()))
-        fields["signal_before"] = 1
-        with (patch.object(codex_hard_stop, "run_mac_claude_stop") as hard_stop,
-              redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(accounts.main(["claude-stop-local", json.dumps(fields)]), 1)
-        self.assertIn("the Mac stop request uses a clock deadline", errors.getvalue())
-        hard_stop.assert_not_called()
-
-    def test_mac_codex_stop_command_returns_the_report_or_refuses_a_closed_channel(self) -> None:
-        zero = codex_hard_stop.WeeklyZero("Codex", "fixture@example.invalid", datetime(2026, 11, 29, tzinfo=timezone.utc))
-        request = codex_hard_stop.MacCodexStopRequest(zero)
-        report = codex_hard_stop.HardStopReport((41,), ())
-        with (patch.object(codex_hard_stop, "run_mac_codex_stop", return_value=report) as hard_stop,
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(accounts.main(["codex-stop-local", request.encode()]), 0)
-        self.assertEqual(hard_stop.call_args.args[0], request)
-        self.assertEqual(codex_hard_stop.decode_mac_stop_report(output.getvalue()), report)
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        os.close(write)
-        with (patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
-              patch.object(sys, "stdin", SimpleNamespace(fileno=lambda: read)),
-              patch.object(codex_hard_stop, "stop_live") as live_stop, redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(accounts.main(["codex-stop-local", request.encode()]), 1)
-        self.assertIn("accounts: Mac Codex stop: the Mac stop request channel closed", errors.getvalue())
-        live_stop.assert_not_called()
-
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_status_names_live_account_and_codex_refusal_destination_separately(self) -> None:
         from scripts.message import sessions
@@ -2962,7 +2879,7 @@ class AccountsTests(unittest.TestCase):
             expected.update(named_environment(accounts.account_dir("claude2")))
             del expected["CLAUDE_CODE_OAUTH_TOKEN"]
             folder = self.root / "session" / Path.cwd().name
-            expected.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
+            expected.update(TMPDIR=str(session_folder.temp_folder(folder)), CLAUDE_SESSION_FOLDER=folder.name)
             self.assertEqual(self.run_cli("exec", "claude2", "--resume", "same-id"), (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "same-id"], expected)
 
@@ -3517,7 +3434,7 @@ class AccountsTests(unittest.TestCase):
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "inherited", "UNCHANGED": "value"}), patch.object(os, "execvpe") as launch:
             environment = {**os.environ, **named_environment(accounts.account_dir("claude3"))}
             folder = self.root / "session" / Path.cwd().name
-            environment.update(TMPDIR=str(folder), CLAUDE_SESSION_FOLDER=folder.name)
+            environment.update(TMPDIR=str(session_folder.temp_folder(folder)), CLAUDE_SESSION_FOLDER=folder.name)
             result = self.run_cli("exec", "claude3", "--resume", "conversation id", "-p", "a prompt")
         self.assertEqual(result, (0, "", ""))
         launch.assert_called_once_with(str(self.home / ".local/bin/claude"), [str(self.home / ".local/bin/claude"), "--resume", "conversation id", "-p", "a prompt"], environment)
@@ -3582,10 +3499,9 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual(program, str(self.home / ".local/bin/claude"))
                 self.assertEqual(UUID(arguments[2]).version, 4)
                 self.assertEqual(arguments, [program, "--session-id", arguments[2]])
-                folder = Path(environment["TMPDIR"])
-                self.assertEqual(folder.parent, self.root / "session")
+                folder = self.root / "session" / environment["CLAUDE_SESSION_FOLDER"]
                 self.assertEqual(environment, {**os.environ, **named_environment(accounts.account_dir("claude3")),
-                                                "TMPDIR": str(folder), "CLAUDE_SESSION_FOLDER": folder.name})
+                                                "TMPDIR": str(session_folder.temp_folder(folder)), "CLAUDE_SESSION_FOLDER": folder.name})
                 launch.assert_called_once()
 
     def test_exec_allows_login_before_a_new_label_has_a_note(self) -> None:
@@ -3716,8 +3632,7 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude2")))
         self.assertEqual(launch.call_args.args[2]["CLAUDE_PROBE_SESSION"], "1")
         environment = cast(dict[str, str], launch.call_args.args[2])
-        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
-        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
+        self.assertEqual(Path(environment["TMPDIR"]), session_folder.temp_folder(session_root / environment["CLAUDE_SESSION_FOLDER"]))
 
     def test_program_resolver_rejects_missing_and_non_executable_installs(self) -> None:
         program = self.home / ".local/bin/claude"
@@ -9639,6 +9554,8 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         return default, target
 
     def workers_member(self, name: str = "project-review") -> staff.StaffRow:
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"PATH": MODELS_RESOLVER_PATH})))
         _ = self.enterContext(patch.object(import_module("scripts.herdr.worker_panes"), "worker_run", return_value=self.root / "worker-run"))
         owner = fixture_member("showrunner", name="worker-owner")
         unit = fixture_member("unit", name="worker-unit", parent=owner.id,
@@ -9988,8 +9905,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             [accounts.AccountRoleBurn("claude3", ("unit directors",), 10, 1)])
 
     def test_workers_swap_records_producer_group_scope_and_retry_keeps_target(self) -> None:
-        _ = shutil.copyfile(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
-                            Path(os.environ["CONF_DIR"]) / "shutdown.conf")
+        (Path(os.environ["CONF_DIR"]) / "shutdown.conf").touch()
         source, _ = self.workers_fixture()
         machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
@@ -10039,18 +9955,70 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         producer = fixture_member("producer", name="codex-producer", backend=staff.CodexBackend(source),
             doc=staff.LiveDoc(machine, self.root / "codex-producer/plan.md"),
             worktree=staff.PresentWorktree(machine, self.root / "codex-producer"))
+        showrunner = fixture_member("showrunner", name="east")
+        unit = fixture_member("unit", name="desk", parent=showrunner.id)
+        paused = fixture_member("unit", name="paused", parent=showrunner.id)
+        _ = staff.set_hold(str(paused.id), staff.Paused("now", "user", "hold"))
+        _ = fixture_member("unit", name="west", parent=showrunner.id,
+                           worktree=staff.PresentWorktree(remote.other_machine(), self.root / "west"))
+        _ = fixture_member("showrunner", name="claude-runner")
+        mismatch = fixture_member("showrunner", name="still-claude")
+        broken = fixture_member("showrunner", name="broken")
+        second = fixture_member("showrunner", name="second")
         registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
-            'roles': {'producer': 'codex:gpt-test:high'},
+            "roles": {"producer": "codex:gpt-test:high", "showrunner": "codex:gpt-test:high",
+                      "unit": "codex:gpt-test:high", "showrunner.claude-runner": "claude:opus:high",
+                      "showrunner.broken": "invalid", "showrunner.second": "invalid"},
         })
+        members = (producer, showrunner, unit)
+        for member in members:
+            _ = staff.set_home(member.id, staff.SessionHome(source))
+        (registry.parent / "shutdown.conf").touch()
+        record = staff.local_snapshot()
+        record = replace(record, rows=tuple(
+            replace(row, current_session=staff.StaffId("")) if row.id in (broken.id, second.id) else row
+            for row in record.rows))
+
+        def current_kind(row: staff.StaffRow) -> str:
+            return "claude" if row.id == mismatch.id else "codex"
+
+        def stopped(identity: str, *_args: object, **_kwargs: object) -> stop_results.NotRunning:
+            return stop_results.NotRunning(identity)
+
+        def resumed(identity: str, target: str, *_args: object) -> stop_results.ClaudeUp:
+            return stop_results.ClaudeUp(identity, "w1:p1", target)
 
         with (patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
-              patch.object(stop_resume, "move_sessions", return_value=[stop_results.ResumePending(
-                  producer.current_session, "codex1", "destination is not ready")]) as producer_move,
+              patch.object(pane_moves, "run_for_worker") as worker,
+              patch.object(staff, "local_snapshot", return_value=record),
+              patch.object(pane_launch, "current_kind", side_effect=current_kind),
+              patch.object(stop_resume, "move_sessions", wraps=stop_resume.move_sessions) as moved_sessions,
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", side_effect=stopped),
+              patch.object(stop_resume, "_retire_prompt"),
+              patch.object(stop_resume, "_resume_move", side_effect=resumed) as resume,
               redirect_stdout(io.StringIO())):
-            _ = accounts.swap("workers", "codex1", why="auto: fixture", cause="auto")
-        producer_move.assert_called_once_with([str(producer.current_session)], "codex1", why="auto: fixture",
-                                             cause="auto", source_accounts={},
-                                             intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=False)
+            with (patch.object(models_registry, "current_launch_snapshot", side_effect=OSError("registry unavailable")),
+                  redirect_stderr(io.StringIO()) as errors):
+                _ = accounts.swap("workers", "codex1", dry_run=True)
+            self.assertEqual(errors.getvalue(), "accounts: anomaly: showrunners and units: registry unavailable\n")
+            with redirect_stderr(io.StringIO()):
+                preview = accounts.swap("workers", "codex1", dry_run=True)
+            assert isinstance(preview, accounts.WorkersSwapDryRun)
+            self.assertCountEqual(preview.lines, [
+                f"{row.name} ({row.id}): would stop and resume the same conversation on codex1" for row in members])
+            moved_sessions.assert_not_called()
+            with redirect_stderr(io.StringIO()) as errors:
+                _ = accounts.swap("workers", "codex1", why="auto: fixture", cause="auto")
+            self.assertCountEqual(errors.getvalue().splitlines(), [
+                f"accounts: anomaly: {row.name} (): expected <family>:<model>:<effort>" for row in (broken, second)])
+        worker.assert_not_called()
+        self.assertCountEqual(moved_sessions.call_args_list, [
+            call([str(row.current_session)], "codex1", why="auto: fixture", cause="auto", source_accounts={},
+                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=False) for row in members])
+        self.assertCountEqual([entry.args[:2] for entry in resume.call_args_list],
+                              [(str(row.current_session), "codex1") for row in members])
 
         launch = cast(Callable[..., None], getattr(accounts, "_launch_worker_moves"))
         for user_command in (False, True):
@@ -11061,6 +11029,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 saved_options = ["--model", "opus", "--permission-mode", "bypassPermissions", "--effort", "high"]
                 if name.startswith("parked"):
                     self.dispatch(row)
+                    # The fixture writes the pass directly. Add the link that begin_dispatch creates.
+                    progress_history._link_dispatch_state(row.id, self.run_dir)
                     pane = next(pane for pane, process in self.world.foreground.items()
                                 if self.world.processes[process[0]].current_identity == row.current_session)
                     self.world.foreground[pane][2].extend(saved_options)

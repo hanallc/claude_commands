@@ -39,7 +39,9 @@ A refusal by a length limit, a fixed text rule or the model counts as that refus
 That refusal names the findings of all sent fields. Each finding starts with its field name.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
-A successful `add` clears all refusals of the caller's `add` draft, because the caller's next `add` uses the same draft.
+Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
+So the refusal of one new item does not spend or clear the refusal of another.
+A successful `add` clears all refusals of its draft.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
@@ -266,6 +268,12 @@ The command prints the native ID for the answer command.
 An interrupted command with the same words resumes the filing until it prints the ID.
 `investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
 The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
+The command leaves the List item unchanged for the owner or a parent.
+Outside that chain, the requester can use the same command with the owner's staff ID.
+The List must name the caller's staff ID as the requester.
+The item must be New. The command refuses questions, scheduled items and items where nate wrote or made a page edit.
+The command closes the List item with “Filed in error” and records the caller's name.
+It then removes the Review entry. If that step fails, repeat the command.
 
 The List stores `nate`, the fixed staff ID of the requester, or a filing session that has no staff row. It stores no name.
 The reader refuses a name, and the refusal names the record, the value and `repair_list_requesters.py --write`.

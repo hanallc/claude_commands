@@ -56,7 +56,7 @@ from scripts.whoami.account_test_support import create_claude_account, stored_ro
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "move.next_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
+ACCOUNT_SETTINGS = "move.next_percent=0\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -2074,7 +2074,7 @@ window.fetch=(url,options)=>{{
         state.mkdir(parents=True)
         local = github_unlock.UnlockObservation(
             github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.COLD,
-            AT - timedelta(minutes=12))
+            AT - timedelta(minutes=15))
         peer = replace(local, checked_at=AT - timedelta(minutes=817))
         _ = (state / "natedev.json").write_text(local.json_line())
         _ = (state / "mac.json").write_text(peer.json_line())
@@ -2087,7 +2087,7 @@ window.fetch=(url,options)=>{{
 
         later = replace(sort_reading(), checked_at=AT + timedelta(microseconds=1))
         card = accounts_page.github_unlock_board(later, notice_days=7)
-        self.assertIn('<p class="muted">natedev: not known. The last check was 12 min ago.</p>', card)
+        self.assertIn('<p class="muted">natedev: not known. The last check was 15 min ago.</p>', card)
         self.assertNotIn('github-warmup', card)
 
     def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
@@ -2229,33 +2229,18 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(firefox_probe_results(page), [[]])
 
     def test_page_shows_token_states_and_renewal_steps_below_models(self) -> None:
-        notes = self.review_root.parent / "agents"
-        notes.mkdir()
-        made = AT - timedelta(days=335)
-        _ = (notes / "Mac fallback token.md").write_text(
-            f"---\naccount: claude9\nmade: {made.isoformat()}\nchecked_at: {AT.isoformat()}\n"
-            + f"last_good_use: {(AT - timedelta(minutes=1)).isoformat()}\n"
-            + f"last_login_failure: {AT.isoformat()}\n---\n", encoding="utf-8")
         config = Path(os.environ["CONF_DIR"]) / "showrunners.conf"
         dates = ("token_expiry.lead_days=30 7\n"
                  + "token_expiry.hana_linux_runners.ends=2026-11-22\n"
                  + "token_expiry.hana_macos_runner_query.ends=2026-11-14\n")
-        _ = config.write_text("mac_token.account=\n" + dates, encoding="utf-8")
-        with (patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}),
-              patch.object(accounts, "read_status", return_value=sort_reading())):
-            page = accounts_page.page()
-            mac_section = page.split(b'<details class="token-steps" data-token="mac_fallback">', 1)[1].split(b"</details>", 1)[0]
-            self.assertIn(b"<p>Set <code>mac_token.account</code> first.</p>", mac_section)
-            self.assertNotIn(b"<ol>", mac_section)
-            _ = config.write_text("mac_token.account=claude2\n" + dates, encoding="utf-8")
+        _ = config.write_text(dates, encoding="utf-8")
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
             page = accounts_page.page()
         self.assertLess(page.index(b'aria-label="Models"'), page.index(b'aria-label="Tokens"'))
         table = page.split(b'aria-label="Tokens"', 1)[1].split(b"</table>", 1)[0]
         rows = [match[1] for match in re.finditer(rb"<tr>(<td.*?)</tr>", table)]
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 2)
         for row, expected in zip(rows, (
-            (b"Mac fallback token", b"for claude2.", b">2026-12-15</time>", b">30</td>",
-             b'<span class="error">Login failed</span><br><span class="warning">Renew soon</span>'),
             (b"hana-linux-runners", b"Registers the Hana Linux CI runners.", b">2026-11-22</time>", b">7</td>",
              b'<span class="warning">Renew soon</span>'),
             (b"hana-macos-runner-query", b"Checks runner availability", b">2026-11-14</time>", b">0</td>",
@@ -2266,19 +2251,10 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         sections = [section.split(b"</details>", 1)[0].decode()
                     for section in page.split(b'<details class="token-steps" ')[1:]]
         self.assertEqual([section.split("<ol>", 1)[0] for section in sections], [
-            'data-token="mac_fallback"><summary>Replace the token on the Mac</summary>',
             'data-token="token_expiry.hana_linux_runners.ends"><summary>Renew hana-linux-runners</summary>',
             'data-token="token_expiry.hana_macos_runner_query.ends"><summary>Renew hana-macos-runner-query</summary>',
         ])
-        renewal, linux, macos = sections
-        steps = [match[1] for match in re.finditer(r"<li>(.*?)</li>", renewal)]
-        self.assertEqual(steps, [
-            "In a plain Terminal or iTerm window, not in a herdr pane, run <code>mac-token-renew</code>.",
-            "Approve access in the browser while signed in to claude2.",
-            "Copy the token that setup-token shows, then paste it at the hidden prompt and press Enter.",
-        ])
-        self.assertNotIn("<pre>", renewal)
-        self.assertNotIn('class="token-command"', renewal)
+        linux, macos = sections
         self.assertEqual(linux.count("<li>"), 5)
         self.assertIn("Keep Administration read and write. Set 366 days.", linux)
         self.assertIn(
@@ -2298,7 +2274,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_open_renewal_steps_stay_open_through_refresh(self) -> None:
         config = Path(os.environ["CONF_DIR"]) / "showrunners.conf"
-        _ = config.write_text("mac_token.account=claude2\ntoken_expiry.lead_days=30 7\n"
+        _ = config.write_text("token_expiry.lead_days=30 7\n"
                               + "token_expiry.hana_linux_runners.ends=2026-11-22\n"
                               + "token_expiry.hana_macos_runner_query.ends=2026-11-14\n", encoding="utf-8")
         with (patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.review_root.parent / "agents")}),
@@ -2317,7 +2293,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
  const steps=()=>[...document.querySelectorAll('.tokens-card details.token-steps')];
  const opened=()=>steps().filter(node=>node.open).map(node=>node.dataset.token).join(',');
  try{
-  check(steps().length===3 && opened()==='','each token has closed renewal steps');
+  check(steps().length===2 && opened()==='','each token has closed renewal steps');
   const linux=steps().find(node=>node.dataset.token==='token_expiry.hana_linux_runners.ends');
   const summary=linux.querySelector('summary');
   check(getComputedStyle(summary).cursor==='pointer','the summary shows a pointer');
@@ -2342,17 +2318,6 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
 })();</script>'''
         page = rendered.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
-
-    def test_page_marks_old_mac_token_metadata_stale(self) -> None:
-        notes = self.review_root.parent / "agents"
-        notes.mkdir()
-        made = AT - timedelta(days=2)
-        _ = (notes / "Mac fallback token.md").write_text(
-            f"---\nmade: {made.isoformat()}\nchecked_at: {made.isoformat()}\n---\n", encoding="utf-8")
-        with (patch.dict(os.environ, {"AGENT_NOTES_DIR": str(notes)}),
-              patch.object(accounts, "read_status", return_value=sort_reading())):
-            page = accounts_page.page()
-        self.assertIn(b">Stale token data</td>", page)
 
     def test_next_accounts_response_shows_nav_quota_from_the_same_store(self) -> None:
         home = self.review_root.parent / "home"
@@ -8218,7 +8183,7 @@ window.fetch=async(path,options)=>{
             settings = Path(temporary) / "review_links.conf"
             _ = write_config_fixture(Path(temporary) / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
             _ = write_config_fixture(Path(temporary) / "console.conf", PAGE_STATUS_SETTINGS)
-            _ = write_config_fixture(Path(temporary) / "showrunners.conf", "mac_token.account=\n")
+            _ = write_config_fixture(Path(temporary) / "showrunners.conf")
             write_machine_config(Path(temporary))
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
@@ -8259,7 +8224,7 @@ window.fetch=async(path,options)=>{
             settings = Path(temporary) / "review_links.conf"
             _ = write_config_fixture(Path(temporary) / "accounts.conf", ACCOUNT_SETTINGS + LOGIN_CARD_SETTINGS)
             _ = write_config_fixture(Path(temporary) / "console.conf", PAGE_STATUS_SETTINGS)
-            _ = write_config_fixture(Path(temporary) / "showrunners.conf", "mac_token.account=\n")
+            _ = write_config_fixture(Path(temporary) / "showrunners.conf")
             write_machine_config(Path(temporary))
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):

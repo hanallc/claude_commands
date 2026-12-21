@@ -577,6 +577,7 @@ writes `session-removal-proof.json` in the sweep state folder. It names the thre
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
 `sweep.py prove ended-phase-data <list> <list> <list>` writes `ended-phase-data-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended phase data row.
+`sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` the same way. Each list must contain an ended work folder row.
 `sweep.py prove retired-unit-run <list> <list> <list>` writes `retired-unit-run-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain a retired unit run row.
 A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.
@@ -681,7 +682,7 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
-The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-phase-data`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-phase-data`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
@@ -692,11 +693,29 @@ Inside a user namespace root cannot be checked. There the record is `~/.local/st
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
 The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
-For `ended-phase-data`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
+For `ended-phase-data`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-phase-data` are `ended phase data`.
-This kind covers only `<run>/phases/<phase>/bulk/` in a closed phase. The sweep keeps the phase notes.
+This kind covers only the `bulk/` folder in the work folder of a closed phase. The sweep keeps the phase notes.
 A `bulk/KEEP` file gives the reason to keep the data and prevents removal.
 Remove mode requires both `ended-phase-data-removal-proof.json` and nate's approval of `ended-phase-data`.
+The approval words for `ended-work-folder` are `folders of ended work`.
+This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
+The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) and reads no folder name (`scripts/lint/ended_work.py`).
+1. The work ended. Work with a List item ended when the item closed. Delivered is not Closed. Other work ended at the `end` time of its record.
+2. `work_folder.keep_days` days passed after that time.
+3. No open phase, worker, running command, process or file claim uses the folder. An open phase keeps the folder of a Closed item.
+4. The folder has no `KEEP` file and no `bulk/KEEP` file.
+5. Nothing in the folder changed in the last 4 hours, and its Git work is saved.
+A folder with an unreadable record, or with an item that the List cannot find or read, stays. The sweep names it.
+A folder with no `work.json` is outside this kind. A retired run goes as one `retired-unit-run` row.
+`end_old_phases.py` ends the open phases that had no event for `work_folder.keep_days` days, because an open phase keeps its folder.
+`scripts/direct/end_old_phases.py <unit> --dry-run` prints each such phase with its answer. `--all` covers each unit. Without `--dry-run`, the command ends the phases. It removes no file.
+- A pass, a wait, a file claim, an open List item or a commit that is not on main keeps the phase open. The newest open phase of a unit stays open.
+- A Closed item or a commit on main ends the phase as completed. A phase with no item and no commit ends as dropped.
+- The work record ends at the time of the command, so the folder stays for `work_folder.keep_days` more days.
+`tmp_sweep.py --work <List item or id>` prints the same judgment for the folders of one piece of work. It removes nothing.
+Remove mode requires `ended-work-folder-removal-proof.json` and nate's approval of `ended-work-folder`.
+The sweep reads the record, the List and the uses of the folder again before removal.
 The approval words for `retired-unit-run` are `retired unit runs`.
 The sweep lists the whole run folder once when the recorded owner has no staff row.
 A missing worktree alone does not qualify. Open phases, staff run pointers and active workers keep the folder.
@@ -875,6 +894,9 @@ It checks every combination of literal `\012` and newline for each of those path
 More than four `\012` sequences in one path make the process scan incomplete.
 The temporary sweep, build sweep, and cleanup use the same rules to decode process paths.
 Both sweeps keep entries when the process scan is incomplete.
+The temporary sweep reads only the processes of its own user. A process that the kernel hides does not count.
+If another process of this user cannot be read, the temporary sweep repeats the scan once.
+If the second scan is also incomplete, the sweep keeps every entry. The reason names the process and the failed read.
 The parent calls the Mac over SSH, checks the digest, and prints the list.
 The table quotes folder paths, sidecar names, and Git paths. A list-only row also shows any scan error.
 Only Nate runs the command with `--go <digest>` by hand. Use sudo on natedev for the gate moves.

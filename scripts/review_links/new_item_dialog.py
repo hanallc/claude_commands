@@ -1212,12 +1212,29 @@ def optional_feedback(words: str) -> str:
     return _text(words, "Your words", 10000) if words else ""
 
 
-ACTION_WORDS_HEADING = "\n\nNate's words:\n"
+NATE_AUTHOR = "Nate"
 
 
-def append_feedback(message: str, words: str) -> str:
-    """Add the words from the box to an action message."""
-    return message + ACTION_WORDS_HEADING + words if words.strip() else message
+def words_heading(author: str) -> str:
+    """Name who wrote the words, so an agent never reads the words of another agent as Nate's (List 5767)."""
+    return f"\n\n{author}'s words:\n"
+
+
+ACTION_WORDS_HEADING = words_heading(NATE_AUTHOR)
+
+
+def append_feedback(message: str, words: str, *, author: str = NATE_AUTHOR) -> str:
+    """Add the words from the box to an action message, under the name of their author."""
+    return message + words_heading(author) + words if words.strip() else message
+
+
+def filing_author(filing: CommandFiling | NoCommandFiling) -> str:
+    """Name the author of filed words: Nate, or the agent that filed its own words."""
+    if not isinstance(filing, CommandFiling) or filing.words is FilingWords.NATE:
+        return NATE_AUTHOR
+    if isinstance(filing.filer, SessionFiler):
+        return f"session {filing.filer.session_id}"
+    return staff.snapshot().page_name(filing.filer.staff_id, unavailable=filing.filer.staff_id)
 
 
 SCHEDULED_KIND = "scheduled"
@@ -1480,7 +1497,6 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
-:is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:not(:checked) + span svg { color: var(--item-icon); }
 :is(#review-new-item,[data-new-item-draft]) :is([data-recipients-status], [data-recipients-loading]) {
  margin: 0; color: var(--ink-2, #c3c2b7);
@@ -2072,23 +2088,21 @@ function bindDraft(dialog, fresh = false) {
   const recipient = recipientChips.querySelector('input:checked');
   const scheduled = isScheduled();
   const recovering = isRecovering();
-  const locked = recovering || (scheduled && !!savedItem);
-  dialog.classList.toggle('scheduled-locked', scheduled && locked);
-  words.readOnly = locked;
-  includePage.disabled = sending || locked;
-  changeAssignee.disabled = sending || locked;
+  words.readOnly = recovering;
+  includePage.disabled = sending || recovering;
+  changeAssignee.disabled = sending || recovering;
   if (changeAssignee.disabled) showAssigneeChoices(false);
-  for (const button of previews.querySelectorAll('button')) button.disabled = sending || locked;
-  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || locked;
+  for (const button of previews.querySelectorAll('button')) button.disabled = sending || recovering;
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || recovering;
   send.textContent = sending ? 'Sending…' : recovering ? 'Retry' : 'Send';
   laterButton.hidden = !canEditSeparateListDraft();
   laterButton.disabled = sending;
   sentDetails.hidden = scheduled;
   mockup.hidden = !isReportKind(form.elements.kind.value);
-  scheduledHelp.hidden = !scheduled || !!savedItem;
+  scheduledHelp.hidden = !scheduled;
   words.placeholder = scheduled ? 'Enter the instruction, start time, and repeat.' : wordsPlaceholder;
   for (const input of kindInputs) {
-   input.disabled = sending || locked || !!savedItem ||
+   input.disabled = sending || recovering || !!savedItem ||
      (input.value === 'scheduled' && awaitingEarlierSend);
   }
   send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
@@ -2316,6 +2330,10 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function listFilingReceipt(item) {
+  if (/^L[1-9][0-9]*$/.test(item.id)) {
+   return [item.receipt || 'Saved List item ' + item.id.slice(1) + '.',
+           ...(Array.isArray(item.readback) ? item.readback : []), item.notice_warning].filter(Boolean).join('\n');
+  }
   const {list_number: number, list_owner: owner, list_producer: producer} = item;
   if (!Number.isInteger(number) || number < 1) return '';
   const label = 'List item ' + number + '.';
@@ -3027,16 +3045,12 @@ function bindDraft(dialog, fresh = false) {
  function showConfirmation(item, label, {missingListRow = false} = {}) {
   savedItem = item;
   const saved = Boolean(item);
-  const scheduled = saved && item.id.startsWith('L');
   const url = item?.studio_report;
   const place = typeof url === 'string' && URL.canParse(url, location.origin)
    ? new URL(url, location.origin) : null;
   const studio = place?.origin === location.origin && place.pathname === '/console/studio.html';
   const locationText = studio ? ' in Studio' : missingListRow && !item.attachment_warning ? ' in Review' : '';
-  confirmation.textContent = scheduled
-   ? ['Saved List item ' + item.id.slice(1) + '.', item.receipt?.replace(/ List item [1-9][0-9]*\.$/, ''),
-      ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
-   : saved ? ['Saved ' + label + locationText + '.' +
+  confirmation.textContent = saved ? ['Saved ' + label + locationText + '.' +
       (missingListRow && locationText ? ' No List row was filed.' : ''), item.attachment_warning]
       .filter(Boolean).join('\n') : '';
   const receiptUrl = studioReceiptUrl(item);
@@ -3054,7 +3068,7 @@ function bindDraft(dialog, fresh = false) {
    confirmation.append('\n', link);
   }
   confirmation.hidden = savedControls.hidden = !saved;
-  body.hidden = saved && !scheduled;
+  body.hidden = saved;
   sendControls.hidden = saved;
   closeButton.hidden = Boolean(item?.attachment_warning);
   updateSend();
@@ -3324,12 +3338,10 @@ function bindDraft(dialog, fresh = false) {
     posted = true;
     if (usedPreview && captureSession?.preview.key === item.capture_key) captureSession.sent = true;
     const receiver = !hadEarlierSend && recipients?.find(recipient => recipient.id === item.recipient_id)?.name;
-    const hold = item.kind !== 'scheduled';
-    const signal = hold ? undefined : AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
-    return post({...item, ...capture, token}, {hold, receiver: receiver || undefined, signal,
+    return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
                 holdRequestId: submittedDraft?.holdRequestId});
    };
    let result;
@@ -3430,15 +3442,11 @@ function bindDraft(dialog, fresh = false) {
     if (!dialog.open) showDialog();
     showConfirmation(saved, savedLabel, {missingListRow: true});
     dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-   } else if (!saved.id.startsWith('L')) {
+   } else {
     close({sent: true});
     const target = dialog.isConnected ? dialog : document;
     if (!onList) target.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
     target.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: saved}));
-   } else {
-    if (!dialog.open) showDialog();
-    showConfirmation(saved);
-    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
    }
   } else {
    send.focus();

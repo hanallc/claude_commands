@@ -849,24 +849,20 @@ OWNER_OPTIONS_PROBE = r"""
     check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').textContent === reason,
           label + ' restores the words and the reason.');
    }
-   const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
+   const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
    await press('Retry');
-   release(Response.json({id:'L12', receipt:'Scheduled → cargo-liner. Producer: morty. List item 12.', readback:[
-    'Starts: Fri Jan 15 2027 13:00 PST (16:00 EST)', 'Repeats: Daily'
-   ]}));
+   const receipt = 'Scheduled → cargo-liner. Producer: morty. List item 12.';
+   const readback = ['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'];
+   release(Response.json({id:'L12', receipt, readback}));
    await saved;
-   check(dialog.open, 'The Scheduled confirmation opens.');
+   const toast = window.top.document.querySelector('[data-report-receipt]');
+   check(!dialog.open && toast?.textContent === [receipt, ...readback].join('\n') && !toast.querySelector('button'),
+         'Retry shows the receipt without a button when Undo is off.');
    check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
          'Scheduled Send has exactly the fields for a selected recipient.');
-   check(posted?.recipient_id === alternate.value && posted.words === words.value &&
+   check(posted?.recipient_id === alternate.value && posted.words === originalWords &&
          posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
-   check(!hidden(dialog.querySelector('[data-saved-controls]')) && scheduledInput.checked &&
-         dialog.querySelector('#new-item-saved').textContent.includes('Saved List item 12.') &&
-         dialog.querySelector('#new-item-saved').textContent.includes('Repeats: Daily'),
-         'The confirmation shows the saved List number, repeat, and selected type.');
-   check(dialog.querySelector('#new-item-saved').textContent.includes('Producer: morty.'),
-         'The confirmation names the mapped producer.');
   } else {
    dialog.querySelector('[data-kind="enhancement"] input').click();
    words.value = 'Show the next check in the row.';
@@ -1018,7 +1014,8 @@ RESTORED_SEND_PROBE = r"""
     choices.querySelector('[data-' + scenario + '-capture]').click();
     await ready(() => choices.hidden && !send.disabled);
    }
-   const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
+   const saved = new Promise(resolve => document.addEventListener(
+    warning ? 'review-item-saved' : 'review-item-created', resolve, {once:true}));
    send.click();
    await saved;
    if (captureChoice) {
@@ -1758,9 +1755,14 @@ const outcome = __OUTCOME__, kind = __KIND__;
 const linked = kind === 'question';
 const held = '/send-hold/' + 'a'.repeat(24);
 const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/owner/I1'};
+const scheduled = kind === 'scheduled';
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
-if (report) saved.list_number = 17;
+if (scheduled) Object.assign(saved, {
+ id:'L17', receipt:'Scheduled → builds. Producer: sdlc. List item 17.',
+ readback:['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'], notice_warning:'The notice failed.'
+});
+else if (report) saved.list_number = 17;
 if (outcome === 'report-receipt') Object.assign(saved, {
  list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
 });
@@ -1872,8 +1874,8 @@ const type = text => {
    check(words.value === 'The first words.' && dialog.querySelector('[name="kind"]:checked')?.value === kind &&
          dialog.querySelector('[name="recipient_id"]:checked')?.value === 'chosen',
          'The dialog restores the type, recipient and words.');
-   check(image && dialog.querySelector('[data-previews] img')?.src === image, 'The dialog restores the pasted image.');
-   check(dialog.querySelector('[name="include_page"]').checked && !dialog.querySelector('[data-capture-slot]').hidden,
+   if (!scheduled) check(image && dialog.querySelector('[data-previews] img')?.src === image, 'The dialog restores the pasted image.');
+   if (!scheduled) check(dialog.querySelector('[name="include_page"]').checked && !dialog.querySelector('[data-capture-slot]').hidden,
          'The dialog restores the pending page capture.');
    check(!toast() && events.length === 0 && realSends === (undo ? 0 : 1),
          'The page sends no success event after Undo or failure.');
@@ -1897,17 +1899,19 @@ const type = text => {
                      'The Question uses the producer route and the Builds assignee.');
   }
   if (report) {
-   const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
+   const receipt = scheduled ? [saved.receipt, ...saved.readback, saved.notice_warning].join('\n')
+    : outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
    const link = undoToast.querySelector('a');
    const destination = link && new URL(link.href);
-   check(saved.list_url ? destination?.pathname === '/console/' &&
+   check(!scheduled && saved.list_url ? destination?.pathname === '/console/' &&
           destination.searchParams.get('page') === 'studio' &&
           destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
           link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
-   check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
+   check(getComputedStyle(undoToast.querySelector('span')).whiteSpace === 'pre-line', 'The receipt keeps line breaks.');
+   check(fade.effect.getTiming().duration === (scheduled ? 12000 : 3000), 'Each receipt line gets three seconds.');
    fade.finish();
    await until(() => !toast(), 'The List receipt did not fade.');
   } else check(!toast(), 'The Undo toast disappears.');
@@ -1972,7 +1976,10 @@ window.fetch = async (path, options) => {
   if (item.request_id) {
    posts.push(item);
    if (shippedUnsent && item.kind === 'scheduled') {
-    if (!restored.scheduled) throw new TypeError('The Scheduled reply was lost.');
+    if (!restored.scheduled) {
+     lostHold = hold;
+     throw new TypeError('The Scheduled reply was lost.');
+    }
     return Response.json({id:'L1'});
    }
    if (!restored && posts.length === 1) {
@@ -2062,15 +2069,14 @@ async function checkSeparateScheduledDraft() {
   sessionStorage.setItem(probeKey, JSON.stringify({...restored, scheduled:posts[0]}));
  } else {
   await waitForStep(() => send.textContent === 'Retry' && !send.disabled, 'The Scheduled Retry did not recover on reload.');
+  const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
   send.click();
-  await waitForStep(() => !dialog.querySelector('#new-item-saved').hidden, 'The Scheduled Retry did not show confirmation.');
-  check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) &&
-        dialog.querySelector('#new-item-saved').textContent.startsWith('Saved List item 1.'),
-        'Scheduled Retry uses the same Send and confirms the saved item.');
-  check(pending()?.id === restored.id, 'Scheduled confirmation keeps the shipped pointer.');
-  dialog.querySelector('[data-done]').click();
+  await created;
+  check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) && !dialog.open,
+        'Scheduled Retry uses the same Send and keeps the dialog closed.');
+  check(pending()?.id === restored.id, 'Scheduled Retry keeps the shipped pointer.');
   launch.click();
-  await waitForStep(recipientsReady, 'The native draft did not open after Scheduled confirmation.');
+  await waitForStep(recipientsReady, 'The native draft did not open after Scheduled Retry.');
   check(type.checked && words.value === 'Keep the first List Send.' &&
         dialog.querySelectorAll('[data-previews] img').length === 1, 'Scheduled Retry preserves the native words and image.');
   if (send.disabled) throw new Error('The native Send is disabled.');
@@ -4010,6 +4016,13 @@ window.fetch = (path, options = {}) => {
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_non_list_send_closes_the_dialog_at_send(self) -> None:
         self.assert_held_send("success")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_scheduled_send_offers_undo_and_fades_after_each_receipt_line(self) -> None:
+        for outcome in ("undo", "report-receipt"):
+            with self.subTest(outcome=outcome):
+                probe = UNDO_PROBE.replace("__OUTCOME__", json.dumps(outcome)).replace("__KIND__", '"scheduled"')
+                self.assertEqual(firefox_probe_results(fixture_page(1440, photo=False, script=probe)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_send_shows_the_list_receipt_in_the_undo_message(self) -> None:

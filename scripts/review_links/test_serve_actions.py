@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -51,6 +52,7 @@ from scripts.review_links import (
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
     test_review_page,
 )
+from scripts.lib.user_zone import user_zone
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -932,23 +934,163 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertFalse(snapshot.records[key].unread_answer)
         self.assertNotIn(words.encode(), test_review_page.retained_body(snapshot, key))
 
-    def test_review_waits_for_directory_sync_and_list_commit_before_feature_closeout(self) -> None:
-        case = self.review_fixture(changes=1, feature_project=True)
+    @contextmanager
+    def busy_review_repository(self, listing: Path) -> Generator[None]:
+        root = listing.parent
+        # A second process must hold the lock because the owner can enter it again.
+        writer = [sys.executable, '-m', 'scripts.lib.main_push_lock', '--checkout', str(root), '--',
+                  sys.executable, '-c', 'import sys; print("locked", flush=True); sys.stdin.read()']
+        with subprocess.Popen(writer, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            assert process.stdout is not None
+            self.assertEqual(process.stdout.readline(), 'locked\n')
+            yield
+
+    def verdict_tick(self) -> None:
+        with patch.object(serve, "loaded_module_stamps", return_value={}):
+            self.server.next_code_check = 0
+            serve.ReviewLinksServer.service_actions(self.server)
+        thread = self.server.verdict_recovery
+        assert thread is not None
+        thread.join(TEST_HANG_GUARD_SECS)
+        self.assertFalse(thread.is_alive())
+
+    def check_verdict_retry(self, scenario: str) -> None:
+        case = self.review_fixture(changes=1, feature_project=True, use_git=True)
+        listing = case.fixture.review_list
+        intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, "C1").intent
+        key = "page-owner/C1"
+        self.propose_feature(key)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        git = ["git", "-C", str(listing.parent)]
+        with (patch.object(self.server, "service_actions"),
+              patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(change_page, "send_to_staff") as send,
+              patch.object(change_page, "close_feature_log", wraps=change_page.close_feature_log) as closeout,
+              patch.object(change_page, "apply_saved_linked_verdict", wraps=change_page.apply_saved_linked_verdict) as linked):
+            with self.busy_review_repository(listing):
+                status, body = self.post(review_page.PAGE_PATH, case.card_body(cache.get(), key, "works"))
+                self.finish_background_writes()
+                self.assertEqual(status, 200, body)
+                self.assertEqual(case.fixture.proposal(key)["status"], "landed")
+                send.assert_called_once()
+                self.assertTrue(intent.is_file())
+                if scenario == "still busy":
+                    self.verdict_tick()
+                    self.assertTrue(intent.is_file())
+                    self.assertNotEqual(subprocess.run([*git, "rev-parse", "--verify", "HEAD"], capture_output=True).returncode, 0)
+                if scenario == "restart":
+                    _ = self.enterContext(patch.object(change_review, "_verdict_commits", set[Path]()))
+                    self.server.delivery_status = change_page.DeliveryStatus(case.root)
+                    change_page.recover_pending(self.server.delivery_status)
+                    self.assertEqual(change_review.deferred_verdict_commits(case.root), (intent,))
+            if scenario == "other write":
+                change_review.record_review_log(listing, "C1", "Checked.", case.fixture.production)
+            self.verdict_tick()
+            self.assertFalse(intent.exists())
+            self.assertFalse(change_review.deferred_verdict_commits(case.root))
+            self.assertEqual(subprocess.check_output([*git, "show", f"HEAD:{listing.name}"]), listing.read_bytes())
+            self.assertEqual(subprocess.check_output([*git, "rev-list", "--count", "HEAD"]), b"1\n")
+            send.assert_called_once()
+            linked.assert_called_once()
+            self.assertEqual(closeout.call_args_list, [call(key, "works", check_only=True), call(key, "works")])
+
+    def test_list_close_queues_works_for_the_same_timed_retry(self) -> None:
+        case = self.review_fixture(changes=1, use_git=True)
+        listing = case.fixture.review_list
+        keeper = fixture_member("producer", name="morty").id
+        item = the_list.add(keeper, "Check the move", owner=case.fixture.unit.id, source="test", changes={})
+        change_review.save_item_link(listing, "C1", item.id, case.fixture.production)
+        with patch.object(self.server, "service_actions"), patch.object(self.server, "delivery_status", case.status):
+            with (self.busy_review_repository(listing),
+                  patch.object(change_review, "end_row_scratch", return_value=["try folder not checked: busy"])):
+                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",))
+                self.assertEqual(change_review.review_snapshot(listing).reviewed[0]["Verdict"], "works")
+            self.verdict_tick()
+            saved = subprocess.check_output(["git", "-C", str(listing.parent), "show", f"HEAD:{listing.name}"])
+            self.assertEqual(saved, listing.read_bytes())
+            intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, "C1").intent
+            self.assertEqual(change_review.PendingVerdictCleanup.load(intent).work, change_review.VerdictWork.SCRATCH)
+            with patch.object(change_page, "apply_saved_linked_verdict") as linked:
+                change_page.recover_pending(change_page.DeliveryStatus(case.root))
+                linked.assert_not_called()
+            self.assertFalse(intent.exists())
+
+    def test_timed_retry_commits_works_without_another_write(self) -> None:
+        self.check_verdict_retry("idle")
+
+    def test_timed_retry_keeps_works_when_the_lock_is_still_busy(self) -> None:
+        self.check_verdict_retry("still busy")
+
+    def test_restart_restores_the_timed_verdict_retry(self) -> None:
+        self.check_verdict_retry("restart")
+
+    def test_timed_retry_accepts_another_writers_commit(self) -> None:
+        self.check_verdict_retry("other write")
+
+    def test_review_saves_works_when_git_is_busy(self) -> None:
+        case = self.review_fixture(changes=2, use_git=True)
+        listing = case.fixture.review_list
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        with (patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_page, 'send_to_staff') as send):
+            with self.busy_review_repository(listing), redirect_stderr(StringIO()) as errors:
+                status, body = self.post(review_page.PAGE_PATH, case.card_body(cache.get(), 'page-owner/C1', 'works'))
+                self.finish_background_writes()
+                self.assertEqual(status, 200, body)
+                self.assertIn('written but not committed', errors.getvalue())
+                self.assertEqual(change_review.review_snapshot(listing).reviewed[0]['Verdict'], 'works')
+                send.assert_called_once()
+                request = case.card_body(cache.get(), 'page-owner/C2', 'not works')
+                status, body = self.post(review_page.PAGE_PATH, request)
+                self.finish_background_writes()
+                self.assertEqual(status, 200, body)
+                verdicts = {row['#']: row['Verdict'] for row in change_review.review_snapshot(listing).reviewed}
+                self.assertEqual(verdicts, {'C1': 'works', 'C2': 'not works'})
+            change_review.record_review_log(listing, 'C1', 'Check complete.', case.fixture.production)
+            saved = subprocess.check_output(['git', '-C', str(listing.parent), 'show', f'HEAD:{listing.name}'])
+            self.assertEqual(saved, listing.read_bytes())
+
+    def test_studio_saves_linked_verdicts_when_git_is_busy(self) -> None:
+        case = self.review_fixture(changes=2, use_git=True)
+        listing = case.fixture.review_list
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Check the moves', owner=case.fixture.unit.id, source='test', changes={})
+        keys = ('page-owner/C1', 'page-owner/C2')
+        _ = the_list.link(keeper, item.id, keys, source='test')
+        for row in ('C1', 'C2'):
+            change_review.save_item_link(listing, row, item.id, case.fixture.production)
+        browser = list_page.change_card_browser(case.root)
+        assert browser is not None
+        with self.busy_review_repository(listing):
+            for key, outcome in zip(keys, ('works', 'not works')):
+                change = review_page.read_linked_changes(case.root, {key}, staff.snapshot(), zone=user_zone())[key]
+                target = review_actions.read_linked_change_target(f'{keeper}/{item.id}', change)
+                card = review_page.linked_change_fields(change, target, browser)
+                fields = {name: [value] for name, value in {**card, 'outcome': outcome, 'feedback': ''}.items()}
+                with redirect_stderr(StringIO()) as errors:
+                    delivery = review_page.submit_linked_change(case.root, browser, fields, case.status).delivery
+                self.assertIn('written but not committed', errors.getvalue())
+                assert isinstance(delivery, change_page.MessageDelivery)
+                cleanup = delivery.scratch_cleanup
+                assert isinstance(cleanup, change_review.PendingVerdictCleanup)
+                self.assertEqual(cleanup.verdict, outcome)
+                if outcome == 'not works':
+                    with (patch.object(the_list, 'apply_linked_change_fault', side_effect=OSError('List write failed')),
+                          self.assertRaises(change_review.VerdictDurabilityUnconfirmed)):
+                        change_page.apply_saved_linked_verdict(cleanup, case.status)
+        self.assertIs(list_records.load(keeper, item.id).state, list_records.ItemState.WORKING)
+
+    def test_feature_closeout_requires_directory_sync_but_accepts_a_commit_warning(self) -> None:
+        case = self.review_fixture(changes=1, feature_project=True, use_git=True)
         key = 'page-owner/C1'
         self.propose_feature(key)
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         listing = case.fixture.review_list
         intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, 'C1')
-        events: list[str] = []
-
-        def commit(*_args: object, report_warning: Callable[[str], None]) -> None:
-            events.append('commit')
-            if events.count('commit') == 1:
-                report_warning('The fixture commit failed.')
-
-        def sync_directory(_folder: Path) -> None:
-            events.append('sync')
-
         with (patch.object(change_review, 'sync_folder', side_effect=OSError('The fixture directory sync failed.')) as sync,
               patch.object(self.server, 'review_cache', cache),
               patch.object(self.server, 'delivery_status', case.status),
@@ -961,16 +1103,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             send.assert_not_called()
             recover.assert_called_once_with(case.status, only=replace(intent, verdict='works', feature_review=key))
             self.assertEqual(sync.call_args_list, [call(listing.parent)] * 3)
+        fields = cast(dict[str, object], json.loads(intent.intent.read_text()))
+        self.assertNotIn('require_git_commit', fields)
+        fields['require_git_commit'] = True
+        _ = intent.intent.write_text(json.dumps(fields))
         with (patch.object(change_page, 'send_to_staff') as send,
-              patch.object(change_review, 'sync_folder', side_effect=sync_directory),
-              patch.object(change_review, '_commit', side_effect=commit)):
+              self.busy_review_repository(listing), redirect_stderr(StringIO()) as errors):
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
-            self.assertEqual(case.fixture.proposal(key)['status'], 'open')
-            self.assertTrue(intent.intent.exists())
-            send.assert_not_called()
+            self.assertIn('written but not committed', errors.getvalue())
+            send.assert_called_once()
+            self.assertEqual(case.fixture.proposal(key)['status'], 'landed')
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
-        self.assertEqual(events, ['sync', 'commit', 'sync', 'commit'])
-        self.assertEqual(case.fixture.proposal(key)['status'], 'landed')
+            send.assert_called_once()
+        self.assertTrue(intent.intent.exists())
+        change_page.recover_pending(change_page.DeliveryStatus(case.root))
         self.assertFalse(intent.intent.exists())
 
     def test_review_alerts_once_when_a_durable_feature_closeout_is_permanently_blocked(self) -> None:

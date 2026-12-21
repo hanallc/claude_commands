@@ -62,6 +62,10 @@ State:
   every production; a doc's own **User zone** line is not read.
 - `CHECKOUT` — this session's checkout, which must be on `MERGE_BRANCH`.
 - `SCRATCH` — this session's scratchpad directory, for files that only this session needs.
+  Only if Codex has no scratchpad directory, use these steps.
+  1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py new --task "run:$CODEX_THREAD_ID" --name showrunner` once at session start.
+  2. Use the path that the command prints as your scratchpad path for this session, including scheduled updates.
+  3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py end --task "run:$CODEX_THREAD_ID"` only when you permanently end this thread.
 - `STATE_DIR` — `~/.local/state/showrunner/<staff id>/session`, the showrunner's own state.
   It lasts across a new session id, a restart and a reboot, which a scratchpad does not.
 - `WAITING_STATE_DIR` — `<STATE_DIR>/waiting_state`, the shared `--state-dir` for `ci_points.py` and stateful `waiting.py` calls.
@@ -528,7 +532,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. The gate sends a user push when the nightly service finds a type failure with no assignment by the deadline. |
+| a nightly red notice | The gate assigns the fix. It sends a push only if no unit can take the fix by the deadline. To move it to another unit, run `gate.py nightly-assigned --result ID --unit UNIT`. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |

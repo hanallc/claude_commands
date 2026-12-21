@@ -33,7 +33,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
@@ -46,7 +46,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.message import send_result, send_budget, session_send
 from scripts.agents import remote, stop_results
-from scripts.whoami import mac_fallback_token, note_file, token_expiry
+from scripts.whoami import note_file, token_expiry
 
 from scripts.lib import conf, file_lock, models_registry, registry_rows  # noqa: E402
 
@@ -450,22 +450,10 @@ class PreviousClaudeExpiryDelivery(TypedDict):
     delivered_at: str
 
 
-class TokenDeliveryAttempt(TypedDict):
+class TokenExpiryAttempt(TypedDict):
     attempted_at: str
     delivered: bool
-
-
-class TokenExpiryAttempt(TokenDeliveryAttempt):
     event: str
-
-
-class PreviousMacTokenLoginClaim(TypedDict):
-    made: str
-    failure: str
-
-
-class MacTokenLoginClaim(PreviousMacTokenLoginClaim, TokenDeliveryAttempt):
-    pass
 
 
 class PendingClaudeWorkersMove(TypedDict):
@@ -481,7 +469,6 @@ class State(TypedDict):
     episodes: dict[str, Episode]
     claude_expiry: NotRequired[dict[str, ClaudeExpiryAttempt]]
     token_expiry_alerts: NotRequired[dict[str, TokenExpiryAttempt]]
-    mac_token_login_claim: NotRequired[MacTokenLoginClaim]
     codex_zero: NotRequired[dict[str, CodexZeroEpisode]]
     refusal_notices: NotRequired[dict[str, RefusalNotice]]
     pending_claude_workers_move: NotRequired[PendingClaudeWorkersMove]
@@ -499,8 +486,6 @@ class StoredState(TypedDict):
     episodes: dict[str, Episode]
     claude_expiry: NotRequired[dict[str, ClaudeExpiryAttempt | PreviousClaudeExpiryDelivery]]
     token_expiry_alerts: NotRequired[dict[str, TokenExpiryAttempt]]
-    mac_token_alerts: NotRequired[dict[str, TokenExpiryAttempt]]
-    mac_token_login_claim: NotRequired[MacTokenLoginClaim | PreviousMacTokenLoginClaim]
     codex_zero: NotRequired[dict[str, CodexZeroEpisode]]
     refusal_notices: NotRequired[dict[str, RefusalNotice]]
     pending_claude_workers_move: NotRequired[PendingClaudeWorkersMove]
@@ -533,8 +518,6 @@ def _stored_state(state: State) -> StoredState:
     saved = StoredState(episodes=state["episodes"])
     if token_attempts := state.get("token_expiry_alerts"):
         saved["token_expiry_alerts"] = token_attempts
-    if "mac_token_login_claim" in state:
-        saved["mac_token_login_claim"] = state["mac_token_login_claim"]
     if expiry_attempts := state.get("claude_expiry"):
         saved["claude_expiry"] = {label: attempt for label, attempt in expiry_attempts.items()}
     if "no_worker_mode" in state:
@@ -837,24 +820,10 @@ def state_file(*, stop_on_mode_entry: bool = True, check_stop_due: bool = True,
             migrated = _drop_legacy_routing(saved)
             state = State(episodes={})
             state["episodes"] = {note_file.canonical_label(label): episode for label, episode in saved.get("episodes", {}).items()}
-            old_mac_prefix = token_expiry.LEGACY_MAC_EXPIRY_ID + "/"
-            token_attempts = dict(saved.get("token_expiry_alerts", {}))
-            for slot, attempt in saved.get("mac_token_alerts", {}).items():
-                if not slot.startswith(old_mac_prefix):
-                    continue
-                key = f"{token_expiry.MAC_TOKEN}/{slot.removeprefix(old_mac_prefix)}"
-                current = token_attempts.get(key)
-                if current is None or (current["event"] == attempt["event"]
-                                       and attempt["delivered"] and not current["delivered"]):
-                    token_attempts[key] = attempt
+            token_attempts = {slot: attempt for slot, attempt in saved.get("token_expiry_alerts", {}).items()
+                              if not slot.startswith("mac_fallback/")}
             if token_attempts:
                 state["token_expiry_alerts"] = token_attempts
-            if "mac_token_login_claim" in saved:
-                claim = saved["mac_token_login_claim"]
-                state["mac_token_login_claim"] = (
-                    claim if "attempted_at" in claim and "delivered" in claim else
-                    MacTokenLoginClaim(made=claim["made"], failure=claim["failure"],
-                                       attempted_at=claim["failure"], delivered=False))
             if "claude_expiry" in saved:
                 state["claude_expiry"] = {
                     note_file.canonical_label(label): ClaudeExpiryAttempt(
@@ -2039,7 +2008,7 @@ def _push_outcome(delivery: PushDelivery) -> str:
 def alert_allowed(push_id: str) -> bool:
     """False when the Alerts page switched off the alert of this push."""
     if push_id in token_expiry.ALERT_IDS:
-        return token_expiry.allowed(push_id)
+        return token_expiry.allowed()
     return switch.allowed(CLAUDE_WEEKLY_QUOTA_ALERT if push_id == "quota.claude_expiry" else LOW_QUOTA_ALERT)
 
 
@@ -2313,10 +2282,14 @@ class PreparedClaudeMoveRunner(Protocol):
                  source_readings: Mapping[str, refusals.FreshReading]) -> list[str]: ...
 
 
+def _is_quota_stop_host() -> bool:
+    return sys.platform != "darwin" and role_map.is_role_map_host()
+
+
 def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccountsInUse, *,
                               clock: Callable[[], datetime] = _utc_now) -> list[str]:
     """Stop verified Claude processes under natedev's group selection claims."""
-    if sys.platform == "darwin" or not role_map.is_role_map_host():
+    if not _is_quota_stop_host():
         return []
     off: dict[str, tuple[str, agent_accounts.CreditsOff]] = {}
     for note in notes:
@@ -2372,8 +2345,6 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
                 if target.stop_is_due(clock()):
                     if deferred := _stop_claude_account(protection.protects, target, clock):
                         recoveries.append((target, protection, deferred))
-    if accounts.is_mac_stop_authority():
-        log.extend(_stop_exhausted_claude_on_mac(exhausted.values(), clock))
     for target, protection, deferred in recoveries:
         if target.stop_is_due(clock()):
             _ = _stop_claude_account(protection.protects, target, clock, recovery=deferred)
@@ -2436,49 +2407,6 @@ def _claude_move_protection(covered_groups: frozenset[role_map.ClaudeGroup]) -> 
     if unresolved:
         print("quota-alert: cannot check Claude move coverage: a move member has no staff row", file=sys.stderr)
     return codex_hard_stop.ClaudeMoveProtection(frozenset(sessions), staff_coverage_unverified=bool(unresolved))
-
-
-def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount],
-                                 clock: Callable[[], datetime]) -> list[str]:
-    log: list[str] = []
-    for evidence in exhausted:
-        with _claim_groups(_groups_on_accounts((evidence.label,))) as busy:
-            if not _stop_one_exhausted_claude_on_mac(evidence, clock, busy, log):
-                break
-    return log
-
-
-def _stop_one_exhausted_claude_on_mac(evidence: ExhaustedClaudeAccount, clock: Callable[[], datetime],
-                                     busy_groups: frozenset[role_map.ClaudeGroup], log: list[str]) -> bool:
-    """Stop one account's processes on the Mac; give False when the Mac did not answer."""
-    selections = role_map.read_role_map(fresh=True).groups
-    label = evidence.label
-    prepared: frozenset[role_map.ClaudeGroup] = frozenset(
-        group for group in role_map.CLAUDE_GROUPS
-        if isinstance(selected := cast(role_map.StoredGroupSelection | str | None, selections.get(group)), dict)
-        and selected.get("source_account") == label and selected["label"] != label)
-    protection = _claude_move_protection(busy_groups | prepared)
-    for home in (f".{label}", ".claude"):
-        now = clock()
-        reset = evidence.current_reset(now)
-        if not isinstance(reset, refusals.KnownReset):
-            break
-        weekly_zero = codex_hard_stop.WeeklyZero("Claude", evidence.login, evidence.source.weekly.at)
-        request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protection)
-        lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
-        try:
-            text = role_map.ssh_role_map(("claude-stop-local", request.encode()), machine="mac", lease=lease)
-            report = codex_hard_stop.decode_mac_stop_report(text)
-        except role_map.RemoteCommandRefused:
-            log.append(f"quota-alert: {label}: Mac stop not done for {home}; retry next pass.")
-            continue
-        except (OSError, ValueError, subprocess.SubprocessError):
-            log.append(f"quota-alert: {label}: Mac stop not confirmed for {home}; retry next pass.")
-            return False
-        _log_account_stop(f"{label} on mac", report)
-        if report.failures or report.awaiting_exit or report.unverified:
-            log.append(f"quota-alert: {label}: Mac stop incomplete for {home}; retry next pass.")
-    return True
 
 
 def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -2743,35 +2671,8 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     return report
 
 
-def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
-    """Stop the Mac Codex processes of an account natedev found at zero; return True when none is left."""
-    now = clock()
-    reading = refusals.stored_reading("codex", owner.login, now)
-    weekly = reading.weekly if isinstance(reading, (refusals.FreshReading, refusals.StaleReading)) else None
-    if not isinstance(weekly, refusals.ReadingWindow):
-        return False
-    if weekly.left != 0 or not isinstance(weekly.reset, refusals.KnownReset) or weekly.reset.at <= now:
-        return True
-    request = codex_hard_stop.MacCodexStopRequest(codex_hard_stop.WeeklyZero("Codex", owner.login, weekly.at))
-    lease = role_map.RequestChannelLease((weekly.reset.at - now).total_seconds())
-    try:
-        text = role_map.ssh_role_map(("codex-stop-local", request.encode()), machine="mac", lease=lease)
-        report = codex_hard_stop.decode_mac_stop_report(text)
-    except role_map.RemoteCommandRefused:
-        print(f"quota-alert: {owner.label}: Mac Codex stop not done; retry next pass.", flush=True)
-        return False
-    except (OSError, ValueError, subprocess.SubprocessError):
-        print(f"quota-alert: {owner.label}: Mac Codex stop not confirmed; retry next pass.", flush=True)
-        return False
-    _log_account_stop(f"{owner.label} on mac", report)
-    if report.failures or report.awaiting_exit or report.unverified:
-        print(f"quota-alert: {owner.label}: Mac Codex stop incomplete; retry next pass.", flush=True)
-        return False
-    return True
-
-
 def _end_weekly_zero_tracking(stopped: list[agent_accounts.KnownCodexAccount]) -> None:
-    """Stop tracking each account whose stops all reported done."""
+    """Stop tracking accounts after the local stop succeeds."""
     with state_file(stop_on_mode_entry=False) as state:
         tracked = state.get("weekly_zero_stop_accounts", {})
         for owner in stopped:
@@ -2911,19 +2812,17 @@ def _retry_weekly_zero_reports() -> None:
 @contextmanager
 def _weekly_zero_state(readings: CodexAlertPassReadings,
                        clock: Callable[[], datetime]) -> Generator[tuple[State, frozenset[str]]]:
-    from scripts.accounts import accounts
-
     with state_file(stop_on_mode_entry=False) as state:
         credit_accounts = agent_accounts.codex_credit_accounts()
         yield state, credit_accounts
+        if not _is_quota_stop_host():
+            return
         existing = set(state.get("weekly_zero_stop_cleanups", {}))
         exhausted = _exhausted_codex_accounts(state, readings, clock, credit_accounts)
 
-    # Keep an account tracked until each stop reports done, so a stale reading still retries.
+    # Retry incomplete stops even when the reading becomes stale.
     local = {owner: _stop_codex_account(owner, clock) for owner in exhausted}
     incomplete: set[agent_accounts.KnownCodexAccount] = set()
-    if exhausted and accounts.is_mac_stop_authority():
-        incomplete.update(owner for owner in exhausted if not _stop_codex_on_mac(owner, clock))
     for owner, report in local.items():
         if report is None or report.unverified or report.failures or report.awaiting_exit:
             incomplete.add(owner)
@@ -3409,23 +3308,20 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     return [f"quota Claude expiry {label} -> user: {_push_outcome(delivery)}"]
 
 
-def _token_retry_due(attempt: TokenDeliveryAttempt, now: datetime) -> bool:
+def _token_retry_due(attempt: TokenExpiryAttempt, now: datetime) -> bool:
     last = reset_time(attempt["attempted_at"])
     return not attempt["delivered"] and (not isinstance(last, note_file.KnownReset) or now >= last.value + timedelta(days=1))
 
 
-def _deliver_token_attempt(push: RenderedPush, attempt: TokenDeliveryAttempt, *,
-                           expiry_slot: str | None = None) -> list[str]:
+def _deliver_token_attempt(push: RenderedPush, attempt: TokenExpiryAttempt, *, expiry_slot: str) -> list[str]:
     delivery = tell_user(push)
     if not isinstance(delivery, PushUnconfirmed):
         with state_file() as state:
             alerts = state.get("token_expiry_alerts", {})
-            current = state.get("mac_token_login_claim") if expiry_slot is None else alerts.get(expiry_slot)
+            current = alerts.get(expiry_slot)
             if current is not None and current == attempt:
                 if isinstance(delivery, PushSent):
                     current["delivered"] = True
-                elif expiry_slot is None:
-                    _ = state.pop("mac_token_login_claim", None)
                 else:
                     del alerts[expiry_slot]
     return [f"{push.id} -> user: {_push_outcome(delivery)}"]
@@ -3442,38 +3338,6 @@ def _send_token_expiry(push: RenderedPush, slot: str, event: str, now: datetime)
     return _deliver_token_attempt(push, attempt, expiry_slot=slot)
 
 
-def _send_mac_token_login(now: datetime, zone: tzinfo) -> list[str]:
-    from scripts.notify.push_texts import render
-
-    with state_file() as state:
-        token = mac_fallback_token.read()
-        if not isinstance(token, mac_fallback_token.MacFallbackToken) or not token.recently_checked(now):
-            return []
-        failure = token.active_login_failure(now)
-        if not isinstance(failure, datetime):
-            return []
-        previous = state.get("mac_token_login_claim")
-        if previous is not None:
-            claimed_made = reset_time(previous["made"])
-            if isinstance(claimed_made, note_file.KnownReset) and claimed_made.value > token.made:
-                return []
-            if isinstance(claimed_made, note_file.KnownReset) and claimed_made.value == token.made:
-                claimed_failure = reset_time(previous["failure"])
-                if isinstance(claimed_failure, note_file.KnownReset):
-                    if failure < claimed_failure.value:
-                        return []
-                    good = token.last_good_use
-                    if not isinstance(good, datetime) or good <= claimed_failure.value:
-                        if not _token_retry_due(previous, now):
-                            return []
-                        failure = claimed_failure.value
-        claim = MacTokenLoginClaim(made=token.made.isoformat(), failure=failure.isoformat(),
-                                  attempted_at=now.isoformat(), delivered=False)
-        state["mac_token_login_claim"] = claim
-    time = failure.astimezone(zone).strftime(WEEKLY_EMPTY_FORMAT)
-    return _deliver_token_attempt(render(token_expiry.MAC_LOGIN_ID, time=time), claim)
-
-
 def token_alerts(now: datetime) -> list[str]:
     from scripts.notify.push_texts import render
 
@@ -3487,11 +3351,6 @@ def token_alerts(now: datetime) -> list[str]:
     missing = ", ".join(token.source for token in configured if isinstance(token.ends, token_expiry.EndUnavailable))
     log: list[str] = []
     zone = user_zone()
-    mac = mac_fallback_token.read()
-    if isinstance(mac, mac_fallback_token.MacFallbackToken) and mac.recently_checked(now):
-        if isinstance(mac.active_login_failure(now), datetime):
-            log += _send_mac_token_login(now, zone)
-        tokens.insert(0, (token_expiry.mac_token(mac, mac_fallback_token.Unknown.VALUE), mac.made.isoformat()))
     if missing:
         log.append(f"quota-alert: anomaly: token end dates unavailable: {missing}")
     if not tokens:
@@ -3502,7 +3361,7 @@ def token_alerts(now: datetime) -> list[str]:
         return [*log, "quota-alert: token expiry days unavailable"]
     for token, event in tokens:
         lead = token.expiry_lead(now, zone, leads)
-        end_date = token.end_date(zone)
+        end_date = token.end_date()
         if lead is not None and end_date is not None:
             push = render(token_expiry.EXPIRY_ALERT_ID, token=token.name, date=end_date.isoformat())
             log += _send_token_expiry(push, f"{token.key}/{lead}", event, now)
@@ -3511,7 +3370,6 @@ def token_alerts(now: datetime) -> list[str]:
 
 def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: ClaudeAccountsInUse,
                               codex_readings: CodexAlertPassReadings, clock: Callable[[], datetime]) -> list[str]:
-    stamp = now.isoformat(timespec="seconds")
     config = load_config()
     threshold = config["threshold_percent"]
     pushes: list[UserPush] = []
@@ -3520,6 +3378,12 @@ def _alert_for_saved_readings(notes: list[AgentNote], now: datetime, selection: 
     codex_readings = workers_pass.readings
     log = _codex_zero_alert(config, codex_readings, clock)
     log += enforce_claude_credit_use(notes, selection, clock=clock)
+    if _claude_quota_sender() and not quota_test_role():
+        renew_logins = cast(Callable[[], None], import_module("scripts.whoami.agent_notes").renew_logins)
+        renew_logins()
+        # The probe can save a reading after the pass starts.
+        now = max(now, clock())
+    stamp = now.isoformat(timespec="seconds")
     with state_file() as state:
         episodes = state["episodes"]
         _ = close_recovered(state, notes, threshold, selection, now, codex_readings)
@@ -3957,4 +3821,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
-

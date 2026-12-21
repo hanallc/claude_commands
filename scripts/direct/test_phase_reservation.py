@@ -1122,6 +1122,31 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertFalse(state_file.exists())
         self.assertEqual(marker.read_text().strip(), checkpoint)
 
+    def test_clear_accepts_a_berth_release_that_proves_rewritten_integration_without_phase_history(self) -> None:
+        # widget phase 37: Berth proved the work integrated as a rewritten commit while the phase stayed open.
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.session / "history")})))
+        reservation = "01a290d9-c909-7dc2-9d4d-ba8a9a8dc727"
+        directory = phase_reservation.phase_directory(self.session, "37")
+        _ = phase_reservation.enroll(directory, "37", "board_ready")
+        checkpoint = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(reservation, "run-1", checkpoint)))
+
+        def board(disposition: dict[str, str]) -> dict[str, object]:
+            return {"reservation_id": reservation, "lifecycle": {"status": "released_after_checkpoint",
+                    "protected_tip": checkpoint, "disposition": disposition}}
+
+        kept = board({"kind": "kept_on_branch", "evidence": "The phase stopped."})
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=kept):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "No phase history proves closure"):
+                _ = phase_reservation.clear(directory, repo=self.first)
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+        rewritten = board({"kind": "rewritten_integration", "evidence": "af10008bd7fc5517831851d81f0c1cb7bd354a90"})
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=rewritten):
+            self.assertTrue(phase_reservation.clear(directory, repo=self.first))
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), checkpoint)
+
     def closed_phase_history(self, phase: str, checkpoint: str | None) -> Path:
         history = self.session / "history"
         _ = self.enterContext(cast(contextlib.AbstractContextManager[object],

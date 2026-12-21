@@ -25,6 +25,7 @@ from scripts.production import gate
 from scripts.build_queue.step_estimator import read_measures
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import copies
+from scripts.alerts import switch
 from scripts.lib import build_folders, file_lock, limit_stops, process_group, scratch
 from scripts.test_times import gate_record
 from scripts.production.gate_modules import discover_test_modules, test_module_name
@@ -197,7 +198,7 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         run = gate.GateRun((), 11, 0, time_limit_report="time limit: limit 10 s; elapsed 11 s")
         environment = {"HERDR_BIN": MISSING_HERDR_BIN, "CONF_DIR": self.environment["CONF_DIR"]}
         with (mock.patch.dict(os.environ, environment, clear=True),
-              mock.patch.object(gate.switch, "allowed", return_value=True),
+              mock.patch.object(switch, "allowed", return_value=True),
               mock.patch.object(gate, "gate_output_path", return_value="gate.log"),
               mock.patch.object(subprocess, "run", return_value=
                                 subprocess.CompletedProcess([], 0, "KEPT: fixture", "")) as delivery,
@@ -206,7 +207,7 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
             self.assertEqual(os.environ["HERDR_BIN"], MISSING_HERDR_BIN)
         delivery.assert_called_once()
         self.assertEqual(delivery.call_args.args[0][2:6], ["--to", "session:owner", "--from", "gate"])
-        self.assertNotIn("HERDR_BIN", delivery.call_args.kwargs["env"])
+        self.assertNotIn("HERDR_BIN", cast(dict[str, str], delivery.call_args.kwargs["env"]))
 
     def test_gate_notices_preserve_test_isolation_and_configured_binaries(self) -> None:
         for marker in (build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV,

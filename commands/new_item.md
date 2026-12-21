@@ -9,6 +9,8 @@ argument-hint: "<type> <assignee> <description> [extra, such as a time]"
 
 The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py"`. Run it with the sandbox off.
 
+If you filed an item in error and it is still New, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/investigation.py remove --owner <recipient staff ID> --id I<n>`.
+
 The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
 Keep the same type, assignee, and session for the edit.
 The fixed text rules apply on each call. The command keeps the requester's words. It uses the first line as the title for the model and includes that line once.

@@ -22,7 +22,7 @@ from typing import Self, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.accounts.home_test_support import scratch_accounts_config
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami.note_file import note_name
@@ -174,15 +174,16 @@ class AgentNotesTests(unittest.TestCase):
 
         with (patch.object(agent_notes, "sys", SimpleNamespace(platform="darwin")),
               patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(agent_notes, "_publish_mac_token", return_value=[]),
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
               patch.object(agent_notes, "live_reports", return_value=[report]),
               patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
+              patch.object(agent_notes, "renew_logins") as renew,
               patch.object(quota_alert, "enforce_claude_credit_use") as check,
               patch.object(agent_notes, "complete_local_groups", side_effect=complete_usage) as complete):
             agent_notes.usage_only()
         check.assert_not_called()
+        renew.assert_not_called()
         complete.assert_called_once()
         self.assertEqual(note.path.read_bytes(), before)
 
@@ -275,6 +276,7 @@ class AgentNotesTests(unittest.TestCase):
             [sys.executable, str(Path(agent_notes.__file__).resolve()), "renew-logins"],
             start_new_session=True, stdin=subprocess.DEVNULL)
         self.assertEqual(child.mock_calls, [])
+        self.assertFalse(accounts.login_renewals_file().with_suffix(".probe.lock").exists())
         probe.assert_not_called()
         self.assertFalse(accounts.login_renewals_file().exists())
 
@@ -286,8 +288,8 @@ class AgentNotesTests(unittest.TestCase):
             self.assertEqual(usage_store.latest_read_outcome(stored), agent_accounts.UsageReadOutcome.STALE_TOKEN)
             with locked_history(self.root / "state/agent-notes/usage-only") as history:
                 self.assertNotIsInstance(history, ScheduleBusy)
-            with locked_history(self.root / "state/agent-notes/login-renewal") as history:
-                self.assertIsInstance(history, ScheduleBusy)
+            with file_lock.exclusive(accounts.login_renewals_file().with_suffix(".probe.lock"), wait=False) as lock:
+                self.assertIs(lock, file_lock.LockResult.BUSY)
             return accounts.LoginRenewed()
 
         with (self.saved_login_for_renewal(agent_accounts.UsageReadOutcome.STALE_TOKEN),
@@ -353,26 +355,6 @@ class AgentNotesTests(unittest.TestCase):
         probe.assert_not_called()
         self.assertEqual(output.getvalue(), f"already claimed by {os.getpid()}\n")
         self.assertFalse(usage_store.store_file().exists())
-        self.assertFalse(accounts.login_renewals_file().exists())
-
-    def test_renew_logins_skips_a_busy_renewal_lock_without_blocking_usage(self) -> None:
-        with (self.usage_only_renewal_read(agent_accounts.UsageReadOutcome.STALE_TOKEN) as reports,
-              patch.object(accounts, "renew_login") as probe,
-              patch.object(refusal_watch, "renew_expired_logins", wraps=refusal_watch.renew_expired_logins) as renewal,
-              patch.object(subprocess, "Popen") as launch,
-              redirect_stdout(io.StringIO()) as output,
-              locked_history(self.root / "state/agent-notes/login-renewal")):
-            reports.append(Report("Codex", usage_read_outcome=agent_accounts.UsageReadOutcome.CREDENTIALS_UNAVAILABLE))
-            agent_notes.usage_only()
-            agent_notes.renew_logins()
-        renewal.assert_called_once_with(self.now, True)
-        launch.assert_called_once()
-        probe.assert_not_called()
-        self.assertEqual(output.getvalue(),
-                         "usage refresh: 1 account(s) have login credentials unavailable in this session\n"
-                         + f"already claimed by {os.getpid()}\n")
-        self.assertEqual(usage_store.latest_read_outcome(usage_store.load()["desktop@example.invalid"]),
-                         agent_accounts.UsageReadOutcome.STALE_TOKEN)
         self.assertFalse(accounts.login_renewals_file().exists())
 
     def test_usage_only_child_start_error_keeps_saved_usage_and_usage_lines(self) -> None:

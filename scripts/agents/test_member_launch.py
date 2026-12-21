@@ -140,7 +140,6 @@ _NON_LAUNCH_LINES = {
     },
     "scripts/usage/collect.py": {  # Report sources.
         ('collect_local', '("claude", claude, claude_state), ("codex", codex, codex_state), ("history", history, history_state))'),
-        ('read_mac', '("claude", claude), ("codex", codex), ("history", history))'),
     },
     "scripts/whoami/agent_accounts.py": {  # Account probes.
         ('prepare_codex_home', 'executable("codex"), "app-server", "--listen", "stdio://",'),
