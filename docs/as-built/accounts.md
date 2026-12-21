@@ -260,6 +260,11 @@ The [trust guide](../accounts.md#trusted-worktrees) describes configured project
 
 ## Role map and launch selection
 
+`named_account_environment` sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` for named Claude accounts.
+This prevents the account question from stopping a move (List 5819).
+In tests with Claude Code 2.1.353, interactive resumes skipped the question and `claude -p` accepted a turn on the new account.
+Both kept the same session ID.
+
 Natedev owns the role map for both machines.
 The map contains the Claude groups `units`, `showrunners`, and `producers`.
 It also contains the Codex `workers` account and an optional timed Claude worker route.
