@@ -57,6 +57,27 @@ from scripts.lib.transcript_test_support import compressed_copy
 MISSING_ID = staff.StaffId("s00000000000")
 
 
+class UnreadRequestIsolationTests(unittest.TestCase):
+    def test_isolated_staff_keeps_requests_private_and_reports_a_late_redirect(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        outside = root / "outside"
+        private = root / "private"
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(outside)}),
+              self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+              isolated_staff_file(private / "staff.json", {})):
+            owner = fixture_member("showrunner", name="style-owner")
+            unit = fixture_member("unit", name="names", parent=owner.id,
+                                  worktree=staff.PresentWorktree(remote.local_machine(), private))
+            first = staff.native_id(fixture_runtime_id("names-current"))
+            _ = staff.update_current_session(unit.current_session, first)
+            request, = (private / "state/message/releases").glob("*.json")
+            self.assertEqual(json.loads(request.read_text()), ["deliver-kept", unit.id, "--unread", unit.current_session])
+            with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(outside / "redirect")}),
+                  redirect_stderr(io.StringIO())):
+                _ = staff.update_current_session(first, staff.native_id(fixture_runtime_id("names-next")))
+        self.assertFalse(outside.exists())
+
+
 class StaffCommandTestCase(StaffTestCase):
     """Run local CLI logic with the real parser, handlers, and private state."""
 
