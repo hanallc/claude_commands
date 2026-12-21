@@ -6050,6 +6050,8 @@ class Ledger:
 
     def applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
         """Whether the finding's change is in the code at commit."""
+        if self._ticket_snapshot_available():
+            return self.proposal_applied_check(finding, commit)
         rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
         if isinstance(rename, BindingRename):
             # Releasing a blocked finding's claim does not discard the merged ticket's
@@ -6103,6 +6105,8 @@ class Ledger:
 
     def _built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
         """A built boundary requires current-snapshot admission beside the applied/person proof."""
+        if self._ticket_snapshot_available():
+            return self._held_built_check(finding, commit)
         check = self.applied_check(finding, commit)
         source = self._commit_file(commit, finding.path)
         companions: tuple[BindingRename, ...] = ()
@@ -7016,10 +7020,11 @@ class Ledger:
                 "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
                 + "WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
             ).fetchall())
-            if reply["revision"] != self.revision() or ids != [identity for identity, in current]:
+            revision = self.revision()
+            if reply["revision"] != revision or ids != [identity for identity, in current]:
                 raise ChangedBeforeLock("the merged findings changed before the recheck")
             if ids:
-                self._write_build_change(_now(), effect)
+                self._apply_rust_ticket("build-change", {"revision": revision, "recorded_at": _now(), "effect": effect})
         return tuple(failures)
 
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
@@ -9174,13 +9179,15 @@ class Ledger:
         Workers judge outside this transaction. Their hold/record writes check pins and ticket state under
         their own write locks, so cancellation cannot race an old-body finding back into the ledger.
         """
-        def read(*, locked: bool = False) -> tuple[Withdrawal, tuple[TicketRecord, ...], tuple[RuleGenerationChange, ...]]:
-            if (self._ticket_writer is None or self._rule_checkouts
-                    or definitions != {rule.rule_id: rule for rule in self._load_rules()}):
+        def read(rust: bool, revision: int) -> tuple[Withdrawal, tuple[TicketRecord, ...], tuple[RuleGenerationChange, ...]]:
+            if not rust:
                 plan = self._superseded(definitions)
                 return plan, self._obsolete_tickets(definitions, plan), self._rule_generation_changes(definitions)
-            reply = self._ticket_read("withdrawal", locked=locked)
-            if json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}:
+            reply = self._ticket_read("withdrawal")
+            if reply["rule_pins"] != {key: rule.blob for key, rule in definitions.items()}:
+                raise ChangedBeforeLock("the rule pins changed during withdrawal")
+            if (json_object(reply["observed"])["ledger_revision"] != {"revision": revision}
+                    or self.revision() != revision):
                 raise ChangedBeforeLock("the ledger changed during withdrawal")
 
             def reason(row: dict[str, object]) -> RuleBodyChanged | SupersedingJudgment:
@@ -9192,27 +9199,36 @@ class Ledger:
                     raise LedgerError("unknown withdrawal reason")
                 return SupersedingJudgment(number(evidence["judgment_id"]), cast(Verdict, text(evidence["verdict"])), blob)
 
-            withdrawn = tuple(WithdrawnFinding(self._held(text(row["finding_id"])), reason(row))
-                              for row in map(json_object, json_list(reply["withdrawn"])))
-            kept = tuple(KeptForBuild(self._held(text(row["finding_id"])), reason(row), text(row["ticket"]))
-                         for row in map(json_object, json_list(reply["kept"])))
+            removed = tuple(map(json_object, json_list(reply["withdrawn"])))
+            protected = tuple(map(json_object, json_list(reply["kept"])))
+            ids = tuple(text(row["finding_id"]) for row in (*removed, *protected))
+            findings = self._requested_findings(ids) if ids else ()
+            withdrawn = tuple(WithdrawnFinding(item, reason(row))
+                              for item, row in zip(findings[:len(removed)], removed, strict=True))
+            kept = tuple(KeptForBuild(item, reason(row), text(row["ticket"]))
+                         for item, row in zip(findings[len(removed):], protected, strict=True))
             cancelled = tuple(self._ticket(text(identity)) for identity in json_list(reply["cancelled"]))
             changes: list[RuleGenerationChange] = []
+            previous = json_object(reply["previous_blobs"])
             for row in map(json_object, json_list(reply["generations"])):
                 rule = text(row["rule"])
-                previous, = cast(tuple[str], self._connection.execute(
-                    "SELECT rule_blob FROM rule_generations WHERE rule=?", (rule,)).fetchone())
-                changes.append(RuleGenerationChange(rule, previous, number(row["generation"]), text(row["current_blob"]),
-                                                    tuple(map(number, json_list(row["fresh_judgments"])))))
+                changes.append(RuleGenerationChange(rule, text(previous[rule]), number(row["generation"]),
+                                                    text(row["current_blob"]), tuple(map(number, json_list(row["fresh_judgments"])))))
             return Withdrawal(withdrawn, kept), cancelled, tuple(changes)
 
         def attempt() -> Withdrawal:
-            plan, cancelled, generations = read()
+            rust = (self._ticket_snapshot_available() and not self._rule_checkouts
+                    and definitions == {rule.rule_id: rule for rule in self._load_rules()})
+            revision = self.revision() if rust else 0
+            plan, cancelled, generations = read(rust, revision)
             if not plan.withdrawn and not cancelled and not generations:
                 return plan
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if read(locked=True) != (plan, cancelled, generations):
+                if rust:
+                    if self.revision() != revision or definitions != {rule.rule_id: rule for rule in self._load_rules()}:
+                        raise ChangedBeforeLock("the ledger or rules changed during withdrawal")
+                elif read(False, revision) != (plan, cancelled, generations):
                     raise ChangedBeforeLock("the findings or tickets changed while they were withdrawn; rerun")
                 now = _now()
                 for ticket in cancelled:
@@ -9317,14 +9333,32 @@ class Ledger:
         """Build each search inventory once and store it as one object group."""
         domain = self._search_domains.get((commit, pathspecs))
         if domain is None:
-            tip = self._tip(commit)
             paths: dict[str, list[str]] = {}
-            for path, entry in sorted(tip.entries.items()):
-                if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
-                    paths.setdefault(entry.object, []).append(path)
+            if (self._ticket_snapshot_available() and not self._maintaining_findings and self._follow_words is None
+                    and pathspecs in (("*.rs",), ("*.rs", "*.md"))):
+                reply = self._ticket_read("name_domain", commit=commit,
+                                          files="rust" if len(pathspecs) == 1 else "rust_and_markdown")
+                resolved = text(reply["commit"])
+                for pair in json_list(reply["paths"]):
+                    path, blob = map(text, json_list(pair))
+                    paths.setdefault(blob, []).append(path)
+                word_class = style_reader.NameWordClass.ASCII
+                for blob, words in json_object(reply["words"]).items():
+                    if words is None:
+                        self._reader_missing_blobs.add(blob)
+                    else:
+                        for word in map(text, json_list(words)):
+                            self._reader_word_blobs.setdefault((word_class, word), set()).add(blob)
+                    self._reader_indexed_blobs.add((word_class, blob))
+            else:
+                tip = self._tip(commit)
+                resolved = tip.commit
+                for path, entry in sorted(tip.entries.items()):
+                    if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
+                        paths.setdefault(entry.object, []).append(path)
             blobs = tuple(paths)
             group = (refill_findings.OBJECT_GROUP_PREFIX + "search:"
-                     + input_identity((tip.commit, pathspecs, SEARCH_DOMAIN_VERSION)))
+                     + input_identity((resolved, pathspecs, SEARCH_DOMAIN_VERSION)))
             domain = SearchDomain(group, blobs, frozenset(blobs), {blob: tuple(names) for blob, names in paths.items()})
             self._search_domains[(commit, pathspecs)] = domain
         if self._maintaining_findings:
@@ -9345,9 +9379,21 @@ class Ledger:
                        else frozenset(blob for blob in domain.blobs if not self._judgment_objects_available((blob,))))
             locale = self._search_locale()
             if (domain.group, locale) not in results.search.indexed_domains:
-                for blob in domain.blobs:
-                    if blob not in missing:
-                        results.word_index(blob, locale, lambda blob=blob: _git_words(self.repo, blob))
+                available = tuple(blob for blob in domain.blobs if blob not in missing)
+                for batch in batched(available, FOLLOW_BATCH_SIZE):
+                    words: dict[str, frozenset[str] | style_reader.UnreadableNames] = {}
+
+                    def calculate(blob: str) -> frozenset[str]:
+                        if self._ticket_writer is None:
+                            return _git_words(self.repo, blob)
+                        if not words:
+                            with _reader_prerequisite():
+                                words.update(style_reader.read_names(self.repo, batch, self._reader_word_class))
+                        entry = words[blob]
+                        return _git_words(self.repo, blob) if isinstance(entry, style_reader.UnreadableNames) else entry
+
+                    for blob in batch:
+                        results.word_index(blob, locale, lambda blob=blob: calculate(blob))
                 if not missing:
                     results.search.indexed_domains.add((domain.group, locale))
             matches = results.blobs_with_word(name, locale, domain.blob_set - missing if missing else domain.blob_set)
@@ -10480,6 +10526,15 @@ class Ledger:
             self.git_cache.read_blobs(wanted)
             cached = self.git_cache.contents
             contents = ((blob, cached[blob]) for blob in wanted)
+        elif wanted and self._maintaining_findings and self._ticket_writer is not None:
+            # The batch checks each object ID. Only cached and untracked sources need a separate check.
+            fresh: dict[str, bytes] = {}
+            for blob, data in blob_contents(self.repo, wanted, report_missing=True):
+                if not isinstance(data, bytes):
+                    data = _git_bytes(self.repo, "cat-file", "blob", blob).stdout
+                fresh[blob] = data
+                self._judgment_objects[blob] = True
+            contents = fresh.items()
         else:
             contents = blob_contents(self.repo, wanted) if wanted else ()
         if self._maintaining_findings:
@@ -11118,9 +11173,11 @@ class Ledger:
         self._refresh_site_rows()
         if tip.commit in self._built_rename_evidence:
             if self._maintaining_findings:
-                for object_id in self._built_rename_objects.get(tip.commit, ()):
-                    if not self._judgment_objects_available((object_id,)):
-                        _ = _git_bytes(self.repo, "cat-file", "-p", object_id)
+                objects = tuple(self._built_rename_objects.get(tip.commit, ()))
+                if not self._judgment_objects_available(objects):
+                    for object_id in objects:
+                        if not self._judgment_objects_available((object_id,)):
+                            _ = _git_bytes(self.repo, "cat-file", "-p", object_id)
             return self._built_rename_evidence[tip.commit]
         built_renames: list[BuiltRename] = []
         required_objects: set[str] = set()
@@ -11294,6 +11351,36 @@ class Ledger:
             return None
         return DeclarationInPlace(finding) if proof.in_place else DeclarationNotRead(finding)
 
+    def _rust_follow_groups(self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
+                            proofs: dict[str, QuietFollowProof], outcomes: dict[str, DeclarationOutcome],
+                            quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None],
+                            revision: int) -> tuple[tuple[str, ...], ...]:
+        available = [item for item in findings if self._missing_file_rename_source(item, tip) is None]
+        answers: dict[str, dict[str, object]] = {}
+        if available:
+            reply = self._ticket_read("quiet_follow", tip=tip.commit, ids=[item.finding_id for item in available],
+                                      proofs={key: {"witness": proof.witness, "ancestry": proof.ancestry,
+                                                    "in_place": proof.in_place} for key, proof in proofs.items()})
+            if revision != reply["revision"] or revision != self.revision():
+                raise ChangedBeforeLock("the ledger changed during follow")
+            answers = {item.finding_id: json_object(row) for item, row in
+                       zip(available, json_list(reply["answers"]), strict=True)}
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for item in findings:
+            key = item.finding_id
+            answer = answers.get(key, {"group": []})
+            if "reuse" in answer:
+                outcomes[key] = DeclarationInPlace(item) if answer["reuse"] else DeclarationNotRead(item)
+            elif "not_read" in answer:
+                quiet(DeclarationNotRead(item), tuple(map(text, json_list(answer["not_read"]))))
+            elif "in_place" in answer:
+                objects = tuple(map(text, json_list(answer["in_place"])))
+                blob = tip.blobs.get(item.path)
+                quiet(DeclarationInPlace(item), (*objects, blob) if blob else objects)
+            else:
+                groups.setdefault(tuple(map(text, json_list(answer["group"]))), []).append(key)
+        return tuple(tuple(group) for group in groups.values())
+
     def _follow_source_groups(
             self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
             quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None]
@@ -11335,6 +11422,9 @@ class Ledger:
                                        approved: Callable[[Path], bool]) -> DeclarationReading:
         results = self._finding_results()
         versions = results.facts.source_versions()
+        rust_groups = self._follow_outcomes_only and self._ticket_snapshot_available()
+        revision = self.revision() if rust_groups else 0
+        proofs: dict[str, QuietFollowProof] = {}
         findings = self._requested_findings(finding_ids)
         _ = self._built_renames(tip)
         results.prepare(finding_ids, "synced", self._judgment_objects_available)
@@ -11366,6 +11456,18 @@ class Ledger:
                     else:
                         scoped = results.load(finding_id, "follow_quiet", portable_identity,
                                               self._judgment_objects_available, approved)
+                        if rust_groups:
+                            if isinstance(scoped, StoredFindingProof):
+                                proof = cast(QuietFollowProof, self._decode_finding_proof(scoped.result))
+                                try:
+                                    if self._quiet_follow_site_inputs(tip, proof.explicit_paths, proof.scope) == proof.site_inputs:
+                                        proofs[finding_id] = proof
+                                except GitReadFailed:
+                                    raise
+                                except LedgerError:
+                                    pass
+                            pending[finding_id] = None
+                            continue
                         quiet = self._reuse_quiet_follow(scoped, finding, tip)
                         if quiet is None:
                             pending[finding_id] = None
@@ -11464,8 +11566,9 @@ class Ledger:
                                   objects, tuple(approvals.items()), crate=tip.crate(finding.path))
                 approvals.clear()
             if self._follow_outcomes_only:
-                groups = self._follow_source_groups(tuple(finding for finding in findings if finding.finding_id in pending),
-                                                     tip, quick)
+                candidates = tuple(finding for finding in findings if finding.finding_id in pending)
+                groups = (self._rust_follow_groups(candidates, tip, proofs, outcomes, quick, revision)
+                          if rust_groups else self._follow_source_groups(candidates, tip, quick))
                 del findings
                 self._flush_refill_writes()
                 for group in groups:
@@ -11667,7 +11770,7 @@ class Ledger:
             reply = self._ticket_read("follow", locked=changes is not None, ids=ids, tip=at, rules=str(rules),
                                       approvals=str(approvals), outcomes_only=self._follow_outcomes_only)
             if changes is not None:
-                for key in ("moves", "renames", "removals"):
+                for key in ("moves", "renames", "removals", "reservations"):
                     changes[key] = reply[key]
             return reply
 
@@ -11774,10 +11877,13 @@ class Ledger:
                 validate(current)
                 if current.outcomes != changed:
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
-                affected = {finding.build_ticket.ticket
-                            for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
-                            if isinstance(finding.build_ticket, BuildTicket)}
-                reservations = {id: self.open_ticket_reservation(ticket) for id in sorted(affected)
+                if changes:
+                    affected = tuple(map(text, json_list(changes.pop("reservations"))))
+                else:
+                    affected = tuple(sorted({finding.build_ticket.ticket
+                                             for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
+                                             if isinstance(finding.build_ticket, BuildTicket)}))
+                reservations = {id: self.open_ticket_reservation(ticket) for id in affected
                                 if (ticket := self._ticket(id))["state"] in ("assigned", "checkpointed")}
                 now = _now()
 

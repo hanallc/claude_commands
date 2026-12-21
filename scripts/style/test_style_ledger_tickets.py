@@ -1357,6 +1357,33 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("follow",), exercise)
 
+    def _held_output(self, copy: style_ledger.Ledger) -> tuple[int, str, str]:
+        location = style_ledger.LedgerLocation(self.repo, copy.database)
+        with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+            result = self.cli("held", "list")
+        return result.returncode, result.stdout, result.stderr
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_follow_groups(self) -> None:
+        seed = self.ledger()
+        identity = self.renamed_parent(seed)
+        tip = self.commit_tip(seed, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with copy.follow_outcomes():
+                reading = copy.declaration_reading([identity], lambda _: True)
+                self._check_writer_rollback(copy, "UPDATE ON held_findings",
+                                            lambda: copy.follow_declarations([identity], tip, lambda _: True, reading=reading))
+                for _ in range(2):
+                    _ = self.follow_approved(copy, [identity])
+                    replies.append(self._held_output(copy))
+                self.assertTrue(self.built_time(copy, identity))
+
+        self.compare_ticket_writers(seed, ("follow", "follow"), exercise)
+        self.assertEqual(replies[:2], replies[2:])
+        self.assertEqual(replies[0], replies[1])
+
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_hold_fold(self) -> None:
         rule = self.rule("fold", "tier: D\nfamily: modules\ninput_scope: file\n")
@@ -1616,6 +1643,50 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
         self.assertEqual(results[0], results[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_name_domain(self) -> None:
+        seed, _, _, _, tip = self.checkpointed_decision_ticket()
+        results: list[tuple[str, ...]] = []
+        pages: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            before = self.ledger_contents(copy)
+            for _ in range(2):
+                for name in ("New", "Outcome", "Out", "absent_name"):
+                    results.append(copy.files_naming(tip, name))
+                pages.append(self._held_output(copy))
+            self.assertEqual(self.ledger_contents(copy), before)
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(tip))
+            copy.tip_done(tip)
+
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
+        self.assertTrue(results[0])
+        self.assertEqual(results[2], ())
+        self.assertEqual(results[:8], results[8:])
+        self.assertEqual(pages[:2], pages[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_applied_single(self) -> None:
+        seed, _, _, ids, commit = self.checkpointed_decision_ticket()
+        replies: list[approved_renames.AppliedCheck] = []
+        pages: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            finding = tuple(copy.named_held(ids))[0]
+            before = self.ledger_contents(copy)
+            for _ in range(2):
+                answer = copy.applied_check(finding, commit)
+                self.assertIsInstance(answer, approved_renames.AppliedInCode)
+                replies.append(answer)
+                pages.append(self._held_output(copy))
+            self.assertEqual(self.ledger_contents(copy), before)
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(commit))
+            copy.tip_done(commit)
+
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
+        self.assertEqual(replies[:2], replies[2:])
+        self.assertEqual(pages[:2], pages[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_rename_batch(self) -> None:
