@@ -15,7 +15,9 @@ from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
-from scripts.production import list_records, change_review, delivery_state, session_pane, staff, the_list, unrouted_alert
+from scripts.production import (
+    list_exchange, list_records, change_review, delivery_state, session_pane, staff, the_list, unrouted_alert,
+)
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -382,6 +384,49 @@ class ListPageTests(ListPageFixture):
  await until(()=>item.getClientRects().length && item.textContent.includes('Disk full.'));
  check(words.value==='Use the wide layout.','The failed answer keeps the draft.');
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_answered_studio_question_stays_off_the_page(self) -> None:
+        item = self.studio_team_question()
+        followup = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                                         action=list_exchange.ConversationAction.ASK, words="Will the controls fit?",
+                                         request="followup", recipient=DWIGHT.id)
+        assert followup is not None
+        reply = the_list.save_message(MORTY.id, item.id, sender=DWIGHT.id,
+                                      action=list_exchange.ConversationAction.REPLY, words="Yes, with the new spacing.",
+                                      request="reply", reply_to=followup.message.id)
+        assert reply is not None
+        self.assertTrue(list_records.unread_answer_ids(reply.item))
+        with (patch.object(serve.ReviewLinksHandler, "deliver_review", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(r"""
+ const original=window.fetch;
+ let posts=0,release,requested;
+ const refreshing=new Promise(resolve=>requested=resolve),held=new Promise(resolve=>release=resolve);
+ window.fetch=async(path,options={})=>{
+  if(options.method==='POST') posts++;
+  else if(posts && new URL(path,location.href).pathname===location.pathname){requested();await held;}
+  return original(path,options);
+ };
+ const item=row(1);
+ await openRow(item);
+ const answer=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
+ await until(answer);
+ answer().form.elements.feedback.value='Use the wide layout.';
+ answer().click();
+ await refreshing;
+ await paint();
+ check(!row(1)?.getClientRects().length,'The answered question stays off the page before the refresh.');
+ release();
+ await until(()=>!row(1) || row(1)!==item || row(1).dataset.state==='Closed');
+ await paint();
+ check(!row(1)?.getClientRects().length,'The answered question stays off the page after the refresh.');
+""")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(saved.state, list_records.ItemState.CLOSED)
+        self.assertFalse(list_records.unread_answer_ids(saved))
+        self.assertIs(saved.unread_at, list_records.NoTimestamp.UNSET)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_overlay_actions_return_with_words_after_refusal(self) -> None:

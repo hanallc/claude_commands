@@ -8949,6 +8949,8 @@ function bindStudioQuestion(item,card,form,view){
    },
    finished:()=>{
     hold.restore();
+    // An answered question stays off the page until the next refresh brings its saved state.
+    if(saved && closes) holdCard(resultItem).hide();
     saving--;
     view.preserveRecordRowTop(()=>{
      if(saved && closes){
