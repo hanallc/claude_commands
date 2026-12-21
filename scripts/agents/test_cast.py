@@ -170,10 +170,18 @@ class CastTests(unittest.TestCase):
                         self.assertEqual(readme.read_text(), original)
 
     def test_unknown_claude_version_leaves_no_row_readme_or_journal(self) -> None:
+        self.assert_cast_refused(session_footer.ScreenModel("opus-4-5", "high"), "opus-4-5", "/model")
+
+    def test_disallowed_claude_effort_leaves_no_row_readme_or_journal(self) -> None:
+        self.assert_cast_refused(session_footer.ScreenModel("opus-4-6", "medium"),
+                                 "effort 'medium' is not allowed for agent 'opus'")
+
+    def assert_cast_refused(self, shown: session_footer.ScreenModel, *messages: str) -> None:
         with (producer_first_fixture("claude") as world,
               patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(restart, "claude_account_model", side_effect=fixture_version),
-              patch.object(restart, "claude_pane_profile", return_value=session_footer.ScreenModel("opus-4-5", "high"))):
+              patch.object(restart, "claude_pane_profile", return_value=shown)):
+            _ = write_registry(world.case.root / "configuration/models.conf", {"claude.agents": {"opus": "high"}}, update=True)
             world.active = True
             client = world.case.client
             world.environment = {"CLAUDE_CONFIG_DIR": str(world.home), "HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane}
@@ -184,8 +192,8 @@ class CastTests(unittest.TestCase):
             before = models_registry.current_launch_snapshot().text
             status, text = self.invoke("dwight", "producer")
             self.assertEqual(status, 2, text)
-            self.assertIn("opus-4-5", text)
-            self.assertIn("/model", text)
+            for message in messages:
+                self.assertIn(message, text)
             self.assertEqual(models_registry.current_launch_snapshot().text, before)
             self.assertFalse(readme.exists())
             self.assertFalse(producer_creation.cast_path("dwight").exists())

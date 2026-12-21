@@ -133,6 +133,7 @@ class ProducerLaunchRequest:
     fork: ProducerForkReceipt | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
     owner_generation: int | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
     live_transfer: bool = False
+    live_adoption: bool = False
 
     @property
     def environment_key(self) -> str:
@@ -153,6 +154,8 @@ class ProducerLaunchRequest:
             fields["owner_generation"] = self.owner_generation
         if self.live_transfer:
             fields["live_transfer"] = True
+        if self.live_adoption:
+            fields["live_adoption"] = True
         return {**base, self.environment_key: json.dumps(fields)}
 
     def expected_launch(self, entry: NativePaneLaunch) -> CurrentLaunch:
@@ -178,7 +181,7 @@ def process_producer_launch_request(member: staff.StaffId) -> ProducerLaunchRequ
         settings=models_registry.LaunchSettings(*settings) if settings is not None else ProducerOwnerFromStaff.CURRENT,
         revision=request.get("revision", ""), fork=ProducerForkReceipt(**fork) if fork is not None else ProducerOwnerFromStaff.CURRENT,
         owner_generation=request.get("owner_generation", ProducerOwnerFromStaff.CURRENT),
-        live_transfer=request.get("live_transfer", False))
+        live_transfer=request.get("live_transfer", False), live_adoption=request.get("live_adoption", False))
 
 
 def producer_launch_request_key(member: staff.StaffId) -> str:
@@ -206,6 +209,7 @@ class ProducerLaunchRequestFields(TypedDict):
     fork: NotRequired[ProducerForkFields]
     owner_generation: NotRequired[int]
     live_transfer: NotRequired[bool]
+    live_adoption: NotRequired[bool]
 
 
 @contextmanager
@@ -227,19 +231,13 @@ _producer_publication_configuration = ContextVar[models_registry.LaunchModelConf
 )
 
 
-_adoption_check = ContextVar[Callable[[CurrentLaunch], None] | None]("producer_adoption_check", default=None)
-
-
 @contextmanager
-def producer_publication_configuration(configuration: models_registry.LaunchModelConfiguration, *,
-                                        verify_adoption: Callable[[CurrentLaunch], None] | None = None) -> Generator[None]:
+def producer_publication_configuration(configuration: models_registry.LaunchModelConfiguration) -> Generator[None]:
     """Use the launch configuration when publishing a producer pane."""
     scope = _producer_publication_configuration.set(configuration)
-    check = _adoption_check.set(verify_adoption)
     try:
         yield
     finally:
-        _adoption_check.reset(check)
         _producer_publication_configuration.reset(scope)
 
 
@@ -907,8 +905,11 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         if test_role and isinstance(request.settings, models_registry.LaunchSettings):
             if not request.revision or request.settings.kind != request.kind:
                 raise ValueError("producer publication has no bound profile revision")
-            if verify_adoption := _adoption_check.get():
-                verify_adoption(observed_launch)
+            if request.live_adoption:
+                client = cast(Callable[[str], NativePaneServer], import_module("scripts.herdr.herdr").Herdr)(path.stem)
+                verify_adoption = cast(Callable[[NativePaneServer, CurrentLaunch, models_registry.LaunchSettings, Path], None],
+                                       import_module("scripts.agents.stop_resume").verify_producer_conversation)
+                verify_adoption(client, observed_launch, request.settings, request.home)
             elif request.live_transfer:
                 client = cast(Callable[[str], NativePaneServer], import_module("scripts.herdr.herdr").Herdr)(path.stem)
                 verify = cast(Callable[[NativePaneServer, str, str, models_registry.LaunchSettings], None],

@@ -569,7 +569,7 @@ def producer_conversation_profile(client: herdr.Herdr, entry: pane_launch.Curren
     return models_registry.LaunchSettings(kind, model, effort, ""), home
 
 
-def _verify_producer_conversation(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
+def verify_producer_conversation(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
                                  settings: models_registry.LaunchSettings, home: Path) -> None:
     current, actual_home = producer_conversation_profile(client, entry)
     if actual_home.resolve() != home.resolve():
@@ -617,7 +617,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             if bound:
                 if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
                     raise ValueError("the live producer differs from the selected pane, backend or account")
-                _verify_producer_conversation(client, entry, settings, configured_home)
+                verify_producer_conversation(client, entry, settings, configured_home)
                 producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
             elif entry["pane_id"]:
                 pane_record.write(client.session, entry)
@@ -632,12 +632,9 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             if entry["pane_id"]:
                 expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
-                with pane_launch.producer_launch_request(expectation):
+                with pane_launch.producer_launch_request(replace(expectation, live_adoption=True)):
                     if bound:
-                        def verify_adoption(observed: pane_launch.CurrentLaunch) -> None:
-                            _verify_producer_conversation(client, observed, settings, configured_home)
-
-                        with pane_launch.producer_publication_configuration(configuration, verify_adoption=verify_adoption):
+                        with pane_launch.producer_publication_configuration(configuration):
                             pane_record.write(client.session, entry)
                     else:
                         row = pane_launch.staff_admitted(row)
