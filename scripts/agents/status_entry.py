@@ -140,7 +140,7 @@ def _peer_status_fields(output: str, inventory_report: Inventory) -> dict[str, l
     result: dict[str, list[str]] = {}
     for session, parsed in zip(report["sessions"], inventory_report["sessions"], strict=True):
         if isinstance(display := session.get("codex_account"), str):
-            cast(dict[str, object], cast(object, parsed))["codex_account"] = display
+            parsed["codex_account"] = display
         identity = cast(str, session["session_id"])
         workers = session.get("kept_workers")
         if isinstance(workers, list) and all(isinstance(name, str) for name in cast(list[object], workers)):
