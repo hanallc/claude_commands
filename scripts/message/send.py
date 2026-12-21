@@ -11852,10 +11852,7 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
             code = deliver_kept_group(member, paths, entries, receipt)
     # A keeper can arrive after the claim and lose its own try for the drain lock.
     if not code and review_hold.kept_marker(identity).exists():
-        if any(director_pending(item) for item in entries):
-            review_hold.start_kept_delivery(identity, timer=True)
-        else:
-            review_hold.start_kept_delivery(identity)
+        review_hold.start_kept_delivery(identity)
     if code:
         review_hold.mark_kept(identity)
         _ = report_late_kept(member, entries)
@@ -12295,7 +12292,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             entry["prior_copies"] = copies
             if worker_result:
                 if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
-                    if director_pending(entry):
+                    if director_pending(entry) and (entry.get("resume_failure") or not entry.get("result_escalated")):
                         director_attempted = True
                         _ = hand_off_kept(member, entry, receipt, copies)
                     result = send_worker_result(member, entry, receipt)
@@ -12340,7 +12337,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             try:
                 if not director_attempted and hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
                     event = "handoff"
-                elif not park or worker_expired:
+                elif not park or not active_kept(entry) or (worker_expired and "result_pass" not in entry):
                     return EXIT["failed"]
             except staff.StaffUnreadable as error:
                 print(f"Worker result for {owner} remains queued: {error}", file=sys.stderr)
@@ -12502,6 +12499,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     _ = row.message.pop("kept_after_busy", None)
                     if worker_result:
                         row.message["kept_receipt"] = receipt
+                        if event == "handoff":
+                            row.message["result_director_accepted"] = True
                     else:
                         _ = row.message.pop("kept_receipt", None)
                     _ = row.message.pop("kept_notice_at", None)
@@ -12521,8 +12520,11 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             kept_claim_path(owner).unlink(missing_ok=True)
         if not (worker_result and park):
             _forget_kept_receipts_locked([receipt, *(key for key in keys if key.startswith("kept-attempt:"))])
-    if park and worker_result and not entry.get("result_director_accepted"):
-        review_hold.mark_kept(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
+    if park and worker_result and event != "handoff" and not entry.get("result_director_accepted"):
+        # The first director retry now owns the parked row. Later failures use the release backoff.
+        identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
+        if not review_hold.start_kept_delivery(identity, timer=True):
+            return EXIT["failed"]
     if park and worker_result and entry.get("result_pass") and isinstance(member, staff.StaffRow):
         # The pass can end before the director receives the result.
         reconcile_run_results(member.id)
