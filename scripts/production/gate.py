@@ -2602,6 +2602,16 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                imports: tuple[str, ...] = (),
                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT,
                fail_fast: bool = False) -> GateRun:
+    if (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
+            and isinstance(selected, SelectedModules) and len(selected.paths) == 27):
+        excluded = {"test_merge_checkpoint_" + name + ".py" for name in ("batch", "rerun_interrupt", "rerun_publication")}
+        paths = {str(path.relative_to(repo)) for path in (repo / "scripts/production").glob("test_merge_checkpoint*.py")
+                 if path.name not in excluded}
+        if paths == set(selected.paths):
+            result = subprocess.run([str(python_shim(repo)), "-m", "scripts.production.checkpoint_cost_probe",
+                                     "--box", str(suite_location.path), *selected.paths], cwd=repo,
+                                    stdout=sys.stdout, stderr=sys.stderr, timeout=900, check=False)
+            print("CHECKPOINT_PROBE exit", result.returncode, flush=True)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
                            mode=mode, machine=machine, suite_location=suite_location, local_grant=local_grant,
