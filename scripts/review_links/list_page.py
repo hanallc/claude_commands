@@ -1074,11 +1074,7 @@ def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pi
     late = ('<span class="list-state state-blocked" data-question-late>Late</span>'
             if location is ItemBadgeLocation.SUMMARY and question_late else '')
     if pill is not None and not hides_state:
-        question = f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>'
-        waiting = list_records.ItemMark.WAITING_ON_QUESTION
-        if waiting in item.marks:
-            question += f'<span class="list-state {MARK_TONES[waiting]}" data-item-mark>{waiting.value}</span>'
-        return question + late
+        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>' + late
     primary = primary_mark(item.state, item.marks)
     pills: list[str] = []
     if primary is not None:
