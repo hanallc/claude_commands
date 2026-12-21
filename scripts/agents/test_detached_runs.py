@@ -4498,6 +4498,43 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertFalse(list(self.fixture.root.rglob("*.delivery-job")))
         self.assertEqual(self.notices, [])
 
+    def test_director_stop_delivers_the_reason_and_keeps_the_pass(self) -> None:
+        cases: tuple[tuple[Literal["claude", "codex"], bool, str], ...] = (
+            ("claude", False, "w1:p1"), ("codex", False, "w1:p2"), ("codex", True, "w1:p3"))
+        reason = "The director replaced the check."
+        for family, parked, pane in cases:
+            with self.subTest(family=family, parked=parked):
+                self.inputs.clear()
+                self.notices.clear()
+                name = "parked" if parked else "active-" + family
+                row = self.fixture.worker(name, family=family)
+                self.fixture.world.add(row, pane, family=family)
+                dispatch, reply = self.begin_pane_pass(row)
+                if parked:
+                    launch = progress_history.ParkedWorkerLaunch(row.current_session, family, "fixture-model", "", "", "", "")
+                    self.assertTrue(progress_history.record_worker_park(
+                        self.run_dir, row.id, dispatch, dispatch, launch=launch))
+                    self.fixture.world.remove_pane(pane)
+                active = progress_history.active_dispatch(row.id, self.run_dir)
+                self.assertIsInstance(active, progress_history.ActiveDispatch)
+                record = self.record(row, name)
+                record.update(pid=DEAD_PID, command_group=DEAD_PID, command_started="private-start",
+                              pane_dispatch_id=dispatch, worker_park_confirmed=parked)
+                path = Path(record["log"]).with_suffix(".json")
+                write_text_atomic(path, json.dumps(record))
+                self.assertTrue(self.record_confirmed_group_stop(path, reason))
+                self.assertEqual(finish(path, 143), 0)
+                if parked and not self.inputs:
+                    self.fixture.world.add(row, pane, family=family)
+                    send.resume_run_results(row.id)
+                (target, text), = self.inputs
+                self.assertEqual(target, row.id)
+                self.assertIn("Result: STOPPED (exit 143)", text)
+                self.assertIn(f"Stop reason: {reason}", text)
+                self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), active)
+                self.assertEqual(self.notices, [])
+                self.assertFalse(reply.exists())
+
     def test_a_worker_stop_delivers_the_result_and_keeps_its_pass(self) -> None:
         reason = "The newer check replaces this run."
         cases = (("command group", "impl", "w1:p1", self.assert_worker_group_stop),
