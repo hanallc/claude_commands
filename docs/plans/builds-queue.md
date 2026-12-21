@@ -2362,7 +2362,7 @@ User 2026-11-12, change review C1474: "okay - it's time to retire the /build:que
 ### Phase 44aa — queue_place.py starts a program with no signal handler  · status: done (85ed7572d, sent to land alone on builds)
 **Depends on:** none to build; it lands alone on builds.
 
-The user's rule, via builds 2026-11-12: no signal handlers. `queue_place.py:293` wraps the program start in `build_folders.defer_signals()`, which installs `signal.signal` handlers. sdlc devtools deletes `defer_signals` when both callers are gone; `merge_gate.py` is the other caller.
+No signal handlers. This is sdlc's call, via builds 2026-11-12, not a user rule. `queue_place.py:293` wraps the program start in `build_folders.defer_signals()`, which installs `signal.signal` handlers. sdlc devtools deletes `defer_signals` when both callers are gone; `merge_gate.py` is the other caller.
 
 1. Remove the `defer_signals` call from `QueuePlace.popen`.
 2. Make an interrupt in the start window safe without a handler: write each record atomically, and let the next start find and clean up a program whose holder died before it was tracked.

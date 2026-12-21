@@ -1,6 +1,6 @@
 """Test offload probe."""
 from __future__ import annotations
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 import json
@@ -8,7 +8,6 @@ import os
 import subprocess
 import time
 import unittest
-import warnings
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import cast
 from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
-from scripts.mac_test import claim_state, command_capture, eligibility, offload
+from scripts.mac_test import claim_state, eligibility, offload
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import caller_admission
 if TYPE_CHECKING:
@@ -27,55 +26,13 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import copies
 from scripts.mac_test.offload_test_support import (
-    HANA, ClaimChild, claim_action, hold_fixture_offload_folder, split_mac_run_command,
+    HANA, hold_fixture_offload_folder, split_mac_run_command,
 )
 from scripts.mac_test.test_floor_sweep import install_floor_sweep_stub
 from scripts.mac_test.offload_command_test_support import MacCommandFixture
 
 
-class _ClaimProcesses:
-    def __init__(self, case: OffloadCommandTests) -> None:
-        self.case: OffloadCommandTests = case
-
-    def __getattr__(self, name: str) -> object:
-        return cast(object, getattr(subprocess, name))
-
-    def Popen(self, arguments: Sequence[str], **options: object) -> object:
-        action = claim_action(arguments)
-        if not self.case.first_release_started or action is None:
-            process = cast(Callable[..., object], subprocess.Popen)(arguments, **options)
-            if action == "release":
-                type(self.case).first_release_started = True
-            return process
-
-        admission = caller_admission(self.case, self.case.root, self.case.environment)
-        with admission.loop_turn():
-            # The admission loop pauses between turns. Keep the parent fork warning out of the command output.
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore", r"This process \(pid=\d+\) is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.$",
-                    DeprecationWarning, module=r"scripts\.lib\.fork_test_support$",
-                )
-                return ClaimChild.fork(arguments, options, self.case)
-
-
 class OffloadCommandTests(MacCommandFixture):
-    first_release_started: ClassVar[bool] = False
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        # Keep the first claim and release on the real launcher for each suite run.
-        cls.first_release_started = False
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        processes = _ClaimProcesses(self)
-        for module in (offload, command_capture):
-            _ = self.enterContext(mock.patch.object(module, "subprocess", processes))
-
     def test_unreachable_status_sets_backoff_without_a_second_probe(self) -> None:
         self.fixture["probe_status"] = 255
         self.sync_fixture()
