@@ -712,6 +712,25 @@ class NextNumber(StrEnum):
     AVAILABLE = "next available number"
 
 
+@dataclass(frozen=True)
+class ReservedNumber:
+    """A number that reserve_numbers gave before its item was made."""
+
+    number: int
+
+
+def reserve_numbers(keeper: staff.StaffId, count: int) -> tuple[ReservedNumber, ...]:
+    """Reserve item numbers in order, with no item. A number that gets no item stays unused."""
+    store = item_store(keeper)
+    reserved: list[ReservedNumber] = []
+    with _list_allocation(store):
+        for _ in range(count):
+            number = store.next_number()
+            store.reserve_number(number)
+            reserved.append(ReservedNumber(number))
+    return tuple(reserved)
+
+
 @contextmanager
 def locked_item(keeper: staff.StaffId, identity: str) -> Generator[ListItem]:
     """Read the item and hold its List write lock."""
@@ -2825,7 +2844,8 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
 
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         changes: ItemChanges,
-        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: ListRequester = _CREATION_DEFAULTS["requested_by"],
+        number: int | NextNumber | ReservedNumber = NextNumber.AVAILABLE,
+        requested_by: ListRequester = _CREATION_DEFAULTS["requested_by"],
         assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
         new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT,
         assignee_copy: ScheduledAssigneeCopy | NoScheduledAssigneeCopy = NoScheduledAssigneeCopy.ABSENT,
@@ -2853,11 +2873,15 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
 
     with _list_allocation(store):
         next_number = store.next_number()
-        chosen = next_number if isinstance(number, NextNumber) else number
+        chosen = (next_number if isinstance(number, NextNumber)
+                  else number.number if isinstance(number, ReservedNumber) else number)
         identity = f"L{chosen}"
         if os.path.lexists(store.path(identity)):
             raise ListError(f"{identity}: the item already exists")
-        if chosen < next_number:
+        if isinstance(number, ReservedNumber):
+            if chosen >= next_number:
+                raise ListError(f"{identity}: the number is not reserved")
+        elif chosen < next_number:
             raise ListError(f"{identity}: the next available number is L{next_number}")
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
@@ -2885,7 +2909,8 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         _check_links(item.number, changes, require_related=require_related,
                      read_dependency=lambda number: read_reference(number, scope=assigned_to))
         _require_active_producers((item.producer,), staff.authority_snapshot())
-        store.reserve_number(chosen)
+        if not isinstance(number, ReservedNumber):
+            store.reserve_number(chosen)
         if before_save is not None:
             before_save(chosen)
         _save(store, item)
@@ -6933,6 +6958,26 @@ def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     return replace(item, blocked_by=blocked, marks=marks)
 
 
+def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
+    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
+    def edit(item: ListItem) -> ListItem:
+        if before_done(item):
+            return item
+        for number in befores:
+            if number == item.number or number in after_numbers(item):
+                continue
+            linked = _wait_after(keeper, item, number)
+            # The end of an After link starts a Blocked item. A Queued item stays in its queue until its owner starts it.
+            item = replace(linked, marks=item.marks) if item.state is ItemState.QUEUED else linked
+        if words and words not in item.next_step:
+            next_step = f"{item.next_step}\n{words}" if item.next_step else words
+            item = replace(item, next_step=next_step, marks=item.marks | {ItemMark.BLOCKED})
+        return item
+
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, source, unread=False).item
+
+
 def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     """Remove an After link. An item that waited on it starts when nothing else holds it."""
     blocked = tuple(link for link in item.blocked_by if (link.number, link.condition) != (number, AFTER_CONDITION))
@@ -9018,6 +9063,61 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str) 
                          unread=False).item
         queue_order.write(owner, queue_order.placed(queue_order.read(owner), identity, top=top))
     return queued
+
+
+class QueueRowEnd(Enum):
+    """How an owner ends a row of its unit queue."""
+
+    OPENED = "the owner opened the work"
+    REMOVED = "the owner removed the entry"
+
+
+QUEUE_ROW_REMOVED = "Removed with /unit:queue clear"
+
+
+def queue_row_ended(item: ListItem, row: str) -> bool:
+    return any(entry.what == list_records.QueueDone(row) for entry in item.log)
+
+
+def end_queue_row(keeper: staff.StaffId, identity: str, row: str, end: QueueRowEnd, *, owner: staff.StaffId,
+                  made: bool, source: str) -> ListItem:
+    """End one row of a unit queue: its "queue done" entry and the change of its item are one write."""
+    entry = list_records.QueueDone(row)
+    states = {ItemState.QUEUED} if end is QueueRowEnd.OPENED else {ItemState.NEW, ItemState.QUEUED} if made else set[ItemState]()
+
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        if item.state not in states or item.owner != owner or queue_row_ended(item, row):
+            raise ListError(f"{item.id} changed. Try again.")
+        if end is QueueRowEnd.OPENED:
+            return replace(item, state=ItemState.WORKING)
+        return _closed_item(item, moment, QUEUE_ROW_REMOVED, source, NoSchedule.UNSET)
+
+    def event(changed: ListItem) -> FieldChange:
+        if changed.state is ItemState.CLOSED:
+            return FieldChange("Closed", {"closing_words": QUEUE_ROW_REMOVED})
+        return FieldChange("Updated", {"state": changed.state})
+
+    with queue_order.locked(owner):
+        item = list_records.load(keeper, identity)
+        if queue_row_ended(item, row):
+            return item
+        if item.state not in states or item.owner != owner:
+            return _append_queue_done(keeper, identity, entry, source)
+        ended = _change(keeper, identity, edit, event, source, unread=False,
+                        question_move=QuestionMove.CLOSE if end is QueueRowEnd.REMOVED else QuestionMove.OTHER,
+                        follow=lambda _before, _after, moment: (ItemChange(moment, entry, source),)).item
+        queue_order.write(owner, tuple(place for place in queue_order.read(owner) if place != identity))
+        return ended
+
+
+def _append_queue_done(keeper: staff.StaffId, identity: str, entry: list_records.QueueDone, source: str) -> ListItem:
+    """Add only the entry. The item keeps its fields, its unread mark and its times."""
+    store = item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, identity)
+        changed = replace(item, log=(*item.log, ItemChange(now(), entry, source)))
+        _save(store, changed, previous_producer=item.producer)
+    return changed
 
 
 def move_before(keeper: staff.StaffId, identity: str, target: str) -> None:
