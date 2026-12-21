@@ -4313,7 +4313,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
         for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
-                     "staff-expiry", "copy-limit", "custom"):
+                     "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked"):
             with self.subTest(case=case):
                 self.check_parked_retry(case)
 
@@ -4321,21 +4321,49 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.inputs.clear()
         self.notices.clear()
         row = self.fixture.worker(case, family="codex")
-        dispatch, _ = self.begin_pane_pass(row)
-        launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
-        self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
         record = self.record(row, case)
-        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+        record["pid"] = DEAD_PID
+        if case != "unlinked":
+            dispatch, _ = self.begin_pane_pass(row)
+            record["pane_dispatch_id"] = dispatch
+            if case != "active":
+                launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+                self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
         path = Path(record["log"]).with_suffix(".json")
         if case == "custom":
             done = path.with_suffix(".done")
             write_text_atomic(done, "The custom check passed.")
             record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
-        if case in ("lock", "refusal", "repeat", "staff-expiry", "copy-limit", "custom"):
+        if case in ("lock", "refusal", "repeat", "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked"):
             with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
                 self.assertEqual(finish(path, 0 if case == "custom" else 23), detached_runs.FINISH_RETRY)
             queue = send.queue_path(send.staff_queue_key(row.id))
+            if case in ("active", "unlinked"):
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                (recipient, body), = self.inputs
+                self.assertEqual(recipient, row.id)
+                self.assertIn(f"Detached run: {case}\n", body)
+                return
+            if case == "staff-outage":
+                queued, = send.read_queue(queue)
+                expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
+                retries: dict[staff.StaffId, float] = {}
+                director = self.fixture.parent.id
+                with (patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("staff unavailable")),
+                      patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept)):
+                    for _ in range(2):
+                        with patch.object(send, "now", return_value=expiry):
+                            send.release_kept_mailbox(row.id, retries, ready=False)
+                        self.assertGreater(retries[row.id], expiry.timestamp())
+                        expiry = datetime.fromtimestamp(retries[row.id], timezone.utc)
+                retained, = send.read_queue(queue)
+                self.assertEqual(retained["key"], queued["key"])
+                notice, = send.read_queue(send.queue_path(send.staff_queue_key(director)))
+                self.assertIn("staff unavailable", notice["text"])
+                self.assertIn(record["run_id"], notice["text"])
+                self.assertTrue(review_hold.kept_marker(director).is_file())
+                return
             if case == "staff-expiry":
                 queued, = send.read_queue(queue)
                 expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
