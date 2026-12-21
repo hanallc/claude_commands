@@ -2674,6 +2674,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         raise GateRefused(f"type dirs not found under {repo}: {', '.join(absent)}")
     type_groups = {group.module: group for group in type_check_groups(repo, type_dirs)}
     runner = module_runner(repo)
+    probe_launcher = (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
+                      and isinstance(selected, (SelectedModules, NamedModules))
+                      and selected.paths == ("scripts/direct/test_assign_launcher.py",))
+    if probe_launcher:
+        runner = runner.with_name("launcher_cost_probe.py")
     gate_parent = gate_suite_parent(repo, suite_location)
     report_retained_gate_test_folders(gate_parent)
     hold = BuildHoldWait() if needs_shared_slots and isinstance(machine, SharedMachine) else None
@@ -2956,6 +2961,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             if isinstance(job.cpu_slot, SharedCPUSlot):
                                 job.cpu_slot.release()
                         running.remove(job)
+                        if probe_launcher and job.kind is GateJobKind.TEST_MODULE:
+                            from scripts.test_times import launcher_cost_probe
+
+                            launcher_cost_probe.publish(result.output, result.cpu_seconds, repo, python)
+                            probe_launcher = False
+                            runner = module_runner(repo)
                         if admission is not None:
                             admission.release(job.process.pid)
                         if shared and result.memory_stopped:
