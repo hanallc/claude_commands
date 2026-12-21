@@ -859,7 +859,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         cases = lf_cases + tuple((source.replace("\n", "\r\n") + ending, codes)
                                 for source, codes in lf_cases for ending in ("", "\r\n"))
         sections = "".join(
-            "<section>" + list_page.ListProgress("", NOW, source, "", True).next_step_html() + "</section>"
+            "<section>" + list_page.ListProgress("", NOW, source, "").next_step_html() + "</section>"
             for source, _ in cases
         )
         probe = r'''
