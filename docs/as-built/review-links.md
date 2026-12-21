@@ -2829,7 +2829,11 @@ Send, answer, Close and replacement use the same question lock.
 The server stores question locks in the shared showrunner state folder.
 The lock name uses a hash of the full source path and question ID.
 The sender releases the Review and store locks before it calls `send.py`.
-At startup, the server reports each unsent question once. It sends one alert even if the showrunner is the only recipient.
+The server sends a saved List or Mockups question until the recipient has it. A failed or unconfirmed send goes again each minute.
+At startup, the server sends each question that has no accepted send.
+Each send uses the same message ID, so the recipient gets one copy.
+A question that fails again sends no second alert.
+At startup, the server reports each unsent Review question once. It sends one alert even if the showrunner is the only recipient.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
@@ -2999,8 +3003,8 @@ A missing confirmation leaves the outcome `unknown`.
 Recovery takes the row lock, the saved attempt lock, and the lock named by the saved job ID without waiting.
 Recovery creates missing lock files.
 Recovery skips a busy lock. If a lock fails to open, recovery logs one line.
-Recovery verifies the saved question before it reports an unsent attempt.
-A send marker prevents another send.
+Recovery verifies the saved question before it sends the question again.
+A live sender holds its locks, so recovery starts no second send beside it.
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
@@ -4870,10 +4874,10 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-Recovery never sends a question. Recovery and live sends use the same function to alert the team before the result write.
+Recovery sends List and Mockups questions again. It never sends a Review question.
+Recovery and live sends use the same function to alert the team before the result write.
 If the result write fails, the server reports the original failure and the write error on one line.
-For an unsent List or Images question, the server saves the failure in the closeout record if the attempt write fails.
-The next startup uses the attempt ID to restore the result without another report or alert.
+If a List or Mockups attempt write fails, the server sends the question again with the same attempt ID.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.
