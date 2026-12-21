@@ -322,6 +322,16 @@ Studio shows readable List rows when a record fails to load.
 The page names the unavailable source and offers **Retry**.
 A refresh clears a failed action notice when the saved row changes or leaves the List.
 
+## Words of the List
+
+`config/workflow.conf` defines the words for states, marks and types.
+No page or tool uses the reader yet.
+`scripts/production/workflow.py` uses the common config reader once per pass.
+For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
+If the live file is missing, the reader uses the repository file.
+If a word is missing or blank, the reader uses the repository word.
+It keeps the other live words.
+
 ## List record format
 
 The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
