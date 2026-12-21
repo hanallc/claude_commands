@@ -4519,7 +4519,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertIsInstance(active, progress_history.ActiveDispatch)
                 record = self.record(row, name)
                 record.update(pid=DEAD_PID, command_group=DEAD_PID, command_started="private-start",
-                              pane_dispatch_id=dispatch, worker_park_confirmed=parked)
+                              pane_dispatch_id=dispatch)
+                if parked:
+                    record["worker_park_confirmed"] = True
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
                 self.assertTrue(self.record_confirmed_group_stop(path, reason))
