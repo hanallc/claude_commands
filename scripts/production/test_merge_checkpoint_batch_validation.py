@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -90,11 +90,12 @@ raise SystemExit(merge_checkpoint.main())
         publish = merge_checkpoint.publish_checkpoint
 
         def checked_publish(request: merge_checkpoint.MergeRequest, folder: Path, tip: str, *,
-                            before_publish: Callable[[str], None] | None = None) -> str:
+                            before_publish: Callable[[str], None] | None = None,
+                            while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
             filed, = self.blocking_items()
             self.assertEqual(filed.item.title, f"Test {GROUP_Y} fails intermittently")
             self.assertIn(GROUP_Y, {failure.key.name for failure in self.group().failure_items})
-            return publish(request, folder, tip, before_publish=before_publish)
+            return publish(request, folder, tip, before_publish=before_publish, while_validating=while_validating)
 
         with self.gate(verdict), patch.object(merge_checkpoint, "publish_checkpoint", side_effect=checked_publish):
             _ = self.batch(alpha)
@@ -179,13 +180,14 @@ if not changed.exists():
         steps.attach_mock(self.reload_part, "reload")
 
         def checked_publish(request: merge_checkpoint.MergeRequest, folder: Path, tip: str, *,
-                            before_publish: Callable[[str], None] | None = None) -> str:
+                            before_publish: Callable[[str], None] | None = None,
+                            while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
             filed, = self.blocking_items()
             receipt, = self.group().failure_items
             self.assertEqual(receipt.key.name, GROUP_Y)
             self.assertIn(GROUP_Y, filed.item.title)
             self.assertEqual(self.origin_tip("production"), self.start)
-            return publish(request, folder, tip, before_publish=before_publish)
+            return publish(request, folder, tip, before_publish=before_publish, while_validating=while_validating)
 
         with (self.gate(lambda _: (0, f"killed for memory: {GROUP_Y}; retrying once\n")),
               patch.object(merge_checkpoint, "file_blocking", wraps=merge_checkpoint.file_blocking) as filing,

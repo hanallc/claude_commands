@@ -2389,6 +2389,10 @@ def validation_push_failure(checkout: Path, log: Path, status: int,
     return ValidationPushFailed(f"{cause} — log {log}", frozenset(paths))
 
 
+type ValidationWait = Callable[[list[str], Path, dict[str, str], IO[str], tuple[int, ...]], int]
+"""Run the validation command with its output file and give its exit status."""
+
+
 def wait_stoppable(command: list[str], checkout: Path, environment: dict[str, str], output: IO[str],
                    pass_fds: tuple[int, ...]) -> int:
     """Run a command that has no effect on origin. A stop ends its process group at once."""
@@ -2412,8 +2416,7 @@ def wait_complete(command: list[str], checkout: Path, environment: dict[str, str
 
 def run_validation_push(command: list[str], checkout: Path, log: Path, environment: dict[str, str], *,
                         pass_fds: tuple[int, ...] = (),
-                        wait: Callable[[list[str], Path, dict[str, str], IO[str], tuple[int, ...]], int] = wait_complete
-                        ) -> str:
+                        wait: ValidationWait = wait_complete) -> str:
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a+", encoding="utf-8", errors="replace") as output:
         _ = output.write("\n=== validate_and_push.sh ===\n")
