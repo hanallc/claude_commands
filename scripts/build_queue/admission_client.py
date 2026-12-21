@@ -3119,4 +3119,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Measure only (List 643): run the scripts imports a second time in a scratch module table.
+    import importlib as _importlib
+    _saved = {name: module for name, module in sys.modules.items() if name == "scripts" or name.startswith("scripts.")}
+    for _name in _saved:
+        del sys.modules[_name]
+    try:
+        _ = _importlib.import_module("scripts.build_queue.admission_client")
+    finally:
+        for _name in [name for name in sys.modules if name == "scripts" or name.startswith("scripts.")]:
+            del sys.modules[_name]
+        sys.modules.update(_saved)
     raise SystemExit(main())
