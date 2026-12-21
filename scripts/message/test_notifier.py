@@ -291,6 +291,7 @@ def queue(daemon, thread, text, **options):
 
 with (patch.object(send, "machine", return_value=host),
       patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+      patch.object(send, "codex_client_attached", return_value=True),
       patch.object(codex_daemon, "queue", side_effect=queue)):
     result = send.send(send.parse(args))
 print(result.outcome.upper() + ": " + result.detail)

@@ -5302,6 +5302,29 @@ def _pending_owner_is_current(session: sessions.SessionRecord) -> bool:
             and current["messagingSocketPath"] == session["messagingSocketPath"])
 
 
+def codex_client_attached(daemon: codex_daemon.CodexDaemon, thread: str) -> bool:
+    """Read the clients again before a daemon send or a hook drain."""
+    from scripts.herdr import pane_reader
+
+    def warn(reason: str) -> None:
+        print(f"Cannot check Codex clients: {reason}", file=sys.stderr)
+
+    by_home, errors = pane_reader.codex_process_scan().client_claims
+    if errors:
+        warn(", ".join(errors))
+        return True
+    clients = by_home.get(daemon.home, {})
+    if thread in clients.values():
+        return True
+    if "" not in clients.values():
+        return False
+    sessions = codex_daemon.loaded_sessions(daemon.socket)
+    if isinstance(sessions, codex_daemon.DaemonUnreadable):
+        warn(sessions.reason)
+        return True
+    return thread in pane_reader.attached_codex_threads(daemon.home, clients, sessions, warn)
+
+
 def pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             output: PendingTextFormat | CodexHookContext = PendingTextFormat.TEXT) -> str:
     """Drain native session keys and the current member's fixed staff key."""
@@ -5318,6 +5341,11 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
     session: sessions.SessionRecord | None = None
     if isinstance(to, CodexQueueOwner):
         own = to.thread_id
+        if isinstance(output, CodexHookContext):
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            daemon = codex_daemon.CodexDaemon(home, home / "app-server-control/app-server-control.sock")
+            if not codex_client_attached(daemon, own):
+                return ""
         keys = [f"session-{own}", f"session:{own}", f"codex:{own}", own]
     else:
         records = sessions.live_sessions()
@@ -7550,6 +7578,8 @@ def deliver_codex(
     if isinstance(recipient, CodexPaneRecipient):
         return _deliver_codex_pane(message, recipient, text, timeout, repeat=pane_repeat,
                                    logical_recipient=review_recipient, aliases=pane_aliases)
+    if not codex_client_attached(recipient.daemon, recipient.thread_id):
+        return RelayNotStarted("failed", f"{recipient.address} waits for a Codex client")
     if message.review_batch and message.key is not None:
         key = message.key
         digest = hashlib.sha256(json.dumps((key, review_recipient)).encode()).hexdigest()
@@ -7608,6 +7638,8 @@ def _queue_codex_batch(message: Message, recipient: CodexSessionRecipient, key: 
         if receipt is codex_daemon.BatchReceipt.RECEIVED:
             return codex_daemon.Queued()
         if receipt is codex_daemon.BatchReceipt.ABSENT:
+            if not codex_client_attached(recipient.daemon, recipient.thread_id):
+                return codex_daemon.QueueDisconnected(f"{recipient.address} waits for a Codex client")
             queued = submit()
     return queued
 

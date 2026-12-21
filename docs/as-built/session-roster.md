@@ -785,8 +785,11 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
 - The roster checks daemon threads after it selects workers and foreground panes. It reads `CodexProcessScan.client_claims` once for all account homes.
 - A loaded thread without a client has `WaitingForCodexClient` reach. Its `codex:<thread>` address stays valid.
   Send keeps the message in the existing queue. The next release after a client attaches sends the message.
-- A resume claim identifies the thread. A fresh client can own a thread without a claim.
-  If the roster cannot read the clients or distinguish possible owners, it reports a warning and keeps the daemon route.
+- A resume claim identifies only its own thread. A fresh client needs one remaining user thread with the same working directory.
+  The roster warns about ambiguous claims. Threads without proof wait.
+  If the process scan fails, the roster warns and keeps the daemon route.
+- Send checks the client again before each submission. The Codex hook checks before it reads the queue.
+  After a disconnect, the message stays in the queue until a client returns.
 - Send uses `thread/queue/add` on the selected daemon. It reports `SENT` after the daemon accepts the message.
 
 ### Messages to the user
@@ -1015,7 +1018,8 @@ Release recalculates the priority of a kept decision.
 - **Session discovery.** ListAgents lists local Claude sessions. `roster.py` lists Claude and Codex sessions on both machines.
   It includes each worker's unit director and showrunner. Claude and Codex sessions both send with `send.py`.
 
-- **The user's Codex windows are sessions of interest.** They list as freestanding Codex sessions from every account daemon. `send.py` reaches a loaded thread through its owning daemon's control socket; an unloaded thread fails, and `--agents` counts the loaded sessions.
+- **The user's Codex windows are sessions of interest.** The roster lists freestanding Codex sessions from each account daemon. `--agents` counts loaded sessions.
+  `send.py` keeps messages for a known unloaded thread until the thread loads and a client attaches.
 
 - **Both machines by default.** Units run on both machines, so `roster.py` and `broadcast.py` cover both; `--here` limits them. A machine that does not answer is one line, and the rest still prints.
 

@@ -1281,6 +1281,26 @@ def use_codex_scan(scan: CodexProcessScan) -> Generator[None]:
         _codex_scan.reset(token)
 
 
+def attached_codex_threads(home: Path, clients: Mapping[int, str], sessions: list[codex_daemon.DaemonSession],
+                           warn: Callable[[str], None]) -> set[str]:
+    """Use explicit claims first. Only a fresh client can take the one remaining thread."""
+    from scripts.message import codex_daemon
+
+    loaded = {session.thread_id for session in sessions}
+    claimed = {thread for thread in clients.values() if thread}
+    if claimed - loaded:
+        warn(f"A Codex client in {home} claims a thread outside the loaded list")
+        return claimed & loaded
+    for pid, thread in clients.items():
+        if not thread:
+            try:
+                claimed.add(codex_daemon.prove_thread(home, pid, clients, sessions, lambda: _client_cwd(pid)).id)
+            except ValueError as error:
+                warn(str(error))
+            break
+    return claimed
+
+
 def _client_cwd(pid: int) -> str:
     if platform() == "darwin":
         folder = darwin_process_cwds([pid])[pid]

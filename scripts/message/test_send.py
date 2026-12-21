@@ -58,6 +58,7 @@ from scripts.message import codex_daemon
 from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply, write_codex_account
 from scripts.message import roster
 from scripts.message.roster import roster as read_roster
+from scripts.message.send import codex_client_attached
 from scripts.message import sessions
 from scripts.accounts import accounts, role_map
 from scripts.agents import remote, shutdown, worker_lifecycle
@@ -5958,7 +5959,28 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
+    def test_client_exits_after_the_roster_read(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "codex_client_attached", codex_client_attached))
+        thread = fixture_runtime_id("disconnect")
+        address = f"codex:{thread}"
+        environment = fake_unit_host.environment(self.root)
+        Path(environment["HERDR_PROC"]).mkdir(exist_ok=True)
+        observed = roster.Roster([self.daemon_row(thread)], [])
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Thread report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            queue.assert_not_called()
+            self.assertEqual(len(send.read_queue(send.queue_for(staff.StaffId(address)))), 1)
+            fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread],
+                                   {"CODEX_HOME": str(self.daemon_owner().home)})
+            _ = send.release_waiting_batches({})
+            queue.assert_called_once()
+
     def test_known_thread_waits_for_the_codex_daemon_to_restart(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "codex_client_attached", codex_client_attached))
         home = self.daemon_owner().home
         environment = {**fake_unit_host.environment(self.root), "ROSTER_RUN_ROOT": str(self.root / "runs"),
                        "ROSTER_CODEX_SOCKET": str(self.daemon_owner().socket)}
@@ -7719,6 +7741,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             elif method == "thread/read":
                 reply(connection, request, {"thread": {
                     "id": "account-thread", "name": name, "cwd": str(self.root),
+                    "threadSource": "user", "ephemeral": False,
                     "status": {"type": "idle"},
                 }})
             elif method == "thread/queue/add":

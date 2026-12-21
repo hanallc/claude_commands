@@ -423,7 +423,7 @@ class UnreadableSessionRecordProblem(str):
 
 
 class CodexClientWarning(str):
-    """Send keeps the daemon route when the roster cannot determine client ownership."""
+    """The client scan lacks proof for one or more Codex threads."""
 
 
 class PeerNotReachedProblem(str):
@@ -1538,10 +1538,10 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
     # Send uses the foreground pane when the daemon also lists its thread.
     pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
 
+    from scripts.herdr import pane_reader
+
     @cache
     def client_claims() -> tuple[dict[Path, dict[int, str]], list[str]]:
-        from scripts.herdr import pane_reader
-
         claims, errors = pane_reader.codex_process_scan().client_claims
         if errors:
             warnings.append(CodexClientWarning("Cannot check Codex clients: " + ", ".join(errors)))
@@ -1559,13 +1559,9 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
         if not visible:
             continue
         by_home, errors = client_claims()
-        claims = set(by_home.get(owner.home, {}).values())
-        loaded = {session.thread_id for session in daemon}
-        # A fresh client can own a thread without a resume claim.
-        if errors or claims - loaded:
-            if not errors and len(loaded - claims) > 1:
-                warnings.append(CodexClientWarning(f"Cannot match a Codex client to one thread in {owner.home}"))
-            claims = loaded
+        claims = ({session.thread_id for session in daemon} if errors else
+                  pane_reader.attached_codex_threads(owner.home, by_home.get(owner.home, {}), daemon,
+                                                     lambda reason: warnings.append(CodexClientWarning(reason))))
         codex_sessions.extend(
             RosterEntry(
                 machine=machine,

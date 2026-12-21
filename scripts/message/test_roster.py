@@ -645,6 +645,19 @@ class RosterTests(unittest.TestCase):
             else f"review:{entry.assignment.slot}" if isinstance(entry.assignment, roster.WorkerAssignment) else ""
         ): entry for entry in found.entries}
 
+    def test_other_resume_claim_does_not_open_a_stale_thread(self) -> None:
+        self._herdr_process(991097, 1, ["codex", "resume", "00000000-0000-4000-8000-000000000012"],
+                            CODEX_HOME=str(self.root.parent))
+        stale = codex_daemon.DaemonSession("stale", str(self.home), "idle", user_thread=True)
+        live = replace(self._daemon_sessions()[1], user_thread=True)
+        with mock.patch.object(codex_daemon, "loaded_sessions", return_value=[live, stale]):
+            found = roster.roster(os.environ, roster.ThisMachine())
+        reaches = {entry.thread.thread_id: entry.reach for entry in found.entries
+                   if isinstance(entry.thread, roster.CodexThread)}
+        self.assertEqual(reaches[live.thread_id], roster.Messageable(f"codex:{live.thread_id}"))
+        self.assertEqual(reaches["stale"], roster.WaitingForCodexClient("codex:stale"))
+        self.assertTrue(any(isinstance(warning, roster.CodexClientWarning) for warning in found.warnings))
+
     def test_codex_session_without_a_staff_row_is_freestanding_and_lists_successfully(self) -> None:
         result, _, errors = self._run_main("--json")
         entry = self._entries()["codex:eaa2b2bc-f66c-5ac8-98a1-ed9d5a1eb539"]

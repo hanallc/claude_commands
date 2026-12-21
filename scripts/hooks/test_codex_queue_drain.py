@@ -18,7 +18,7 @@ from unittest import main, mock
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send
-from scripts.production import staff
+from scripts.production import fake_unit_host, staff
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
@@ -34,14 +34,32 @@ class CodexQueueDrainTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fake_unit_host.environment(self.root), "CODEX_HOME": str(self.root / ".codex"),
             "XDG_STATE_HOME": str(self.root / "state"), "CODEX_THREAD_ID": "inherited-thread",
             "CLAUDE_CODE_SESSION_ID": "", "HERDR_BIN": MISSING_HERDR_BIN,
             "CONF_DIR": str(HOOK.parents[2] / "config"),
         })))
         _ = self.enterContext(mock.patch.object(send, "STATE", self.root / "state/message"))
+        self.attach()
         member = staff.StaffRow(staff.StaffId(THREAD), "producer", "Agent", staff.StaffRoot(),
                                current_session=staff.StaffId(THREAD))
         _ = self.write_document({"schema": 2, "rows": [member.to_json()]})
+
+    def attach(self) -> None:
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", THREAD],
+                               {"CODEX_HOME": os.environ["CODEX_HOME"]})
+
+    def test_disconnect_leaves_the_message_for_the_next_client(self) -> None:
+        queue = self.keep(THREAD, "Read after resume.")
+        before = queue.read_bytes()
+        fake_unit_host.process(os.environ, 1234, 1, ["sh"], {})
+        with mock.patch.object(send, "log_kept_locked", wraps=send.log_kept_locked) as record:
+            self.assertEqual(self.invoke("PostToolUse"), "")
+            record.assert_not_called()
+        self.assertEqual(queue.read_bytes(), before)
+        self.attach()
+        self.assertIn("Read after resume.", self.invoke("SessionStart"))
+        self.assertEqual(self.invoke("PostToolUse"), "")
 
     def keep(self, thread: str, text: str) -> Path:
         send.enqueue(send.Message(f"session:{thread}", "builder", "Review", text, text,
