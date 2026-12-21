@@ -62,6 +62,10 @@ State:
   every production; a doc's own **User zone** line is not read.
 - `CHECKOUT` — this session's checkout, which must be on `MERGE_BRANCH`.
 - `SCRATCH` — this session's scratchpad directory, for files that only this session needs.
+  Only if Codex has no scratchpad directory, use these steps.
+  1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py new --task "run:$CODEX_THREAD_ID" --name showrunner` once at session start.
+  2. Use the path that the command prints as your scratchpad path for this session, including scheduled updates.
+  3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py end --task "run:$CODEX_THREAD_ID"` only when you permanently end this thread.
 - `STATE_DIR` — `~/.local/state/showrunner/<staff id>/session`, the showrunner's own state.
   It lasts across a new session id, a restart and a reboot, which a scratchpad does not.
 - `WAITING_STATE_DIR` — `<STATE_DIR>/waiting_state`, the shared `--state-dir` for `ci_points.py` and stateful `waiting.py` calls.
@@ -611,7 +615,7 @@ notice to the unit director before any merge command runs:
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
-   Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step.
+   Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step. A first test run stops at once.
 5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
    nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
 6. **Run the checkpoint.**

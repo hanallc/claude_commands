@@ -558,7 +558,10 @@ def remove(label: str) -> None:
 
 
 def return_member(label: str) -> str:
-    """Ask the group that claims the row to return it at its next step, and give the group ID (group 8, Dec 12)."""
+    """Ask the group that claims the row to return it at its next step, and give the group ID (group 8, Dec 12).
+
+    A group in its first test run stops that run and returns the row at once (List 5821).
+    """
     with _reconciled() as (items, _groups):
         row = items[position(items, label)]
         if not (group_id := row.get("claimed_by")):
@@ -1812,7 +1815,7 @@ def parser() -> argparse.ArgumentParser:
         _ = where.add_argument("--before")
     removed = commands.add_parser("withdraw", aliases=["remove"], help="withdraw a free row")
     _ = removed.add_argument("label")
-    returned = commands.add_parser("return-member", help="return one claimed row at its group's next step")
+    returned = commands.add_parser("return-member", help="return one claimed row at its group's next step; a first test run stops at once")
     _ = returned.add_argument("label")
     _ = commands.add_parser("take-bump", help="claim or recover a bump and print its merge arguments")
     _ = commands.add_parser("recover-group", help="print the ID of a group to resume")

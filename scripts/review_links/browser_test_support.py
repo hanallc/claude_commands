@@ -501,7 +501,8 @@ class MarionetteFirefox(Browser):
         profile.mkdir()
         _ = (profile / "user.js").write_text(
             FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
+        self.log: Path = root / "firefox.log"
+        with self.log.open("wb") as log:
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],

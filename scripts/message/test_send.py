@@ -39,7 +39,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import file_lock, session_folder
+from scripts.lib import file_lock, folder_publication, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
 from scripts.message import review_hold, send
@@ -1080,6 +1080,32 @@ class SendTests(SendFixture):
                 start.assert_called_once_with("session:recipient")
             send.release_kept(staff.StaffId("session:recipient"), {}, ready=True)
             self.assertEqual(self.relayed.pop().text, reason)
+
+    def test_held_session_folder_does_not_obscure_the_relay_result(self) -> None:
+        self.session("recipient", "Recipient")
+        key = folder_publication.PublicationKey(self.root, (session_folder.HOLDS,))
+        held = folder_publication.PublicationNameHeld(key)
+        args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body",
+                "--summary", "Preview", "--review-delivery", "--key"]
+        for reply, code, line in ((OK, 0, "SENT:"), ('{"success":false,"message":"Rejected"}', 3, "FAILED:")):
+            events = stream(INIT, call(STAND_IN), answer(reply))
+            with (self.subTest(line=line), redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors,
+                  mock.patch.object(send, "relay", REAL_RELAY),
+                  mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                  mock.patch.object(session_folder, "configured_root", return_value=self.root),
+                  mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
+                  mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
+                  mock.patch.object(send, "run", return_value=(0, events, ""))):
+                self.assertEqual(send.main([*args, f"review:held-{code}"]), code, output.getvalue() + errors.getvalue())
+                publication.assert_called_once()
+                self.assertIn(line, output.getvalue())
+                if code:
+                    self.assertIn("Rejected", output.getvalue())
+                self.assertNotIn(str(held), errors.getvalue() + output.getvalue())
+                raw, = (self.root / "relay").glob("*.jsonl")
+                self.assertEqual(json.loads(raw.read_text().splitlines()[0]), {"session_folder": str(held)})
 
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"})))
@@ -4241,7 +4267,7 @@ class SendTests(SendFixture):
 
     def test_director_group_records_three_unconfirmed_copies_without_a_push(self) -> None:
         at = self.director_batch()
-        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3\nreceipt_scan_max_seconds=30")
         self.assertEqual(self.send_director("Original report.").outcome, "kept")
         key = review_hold.BatchRecipientKey.director("recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
@@ -4489,13 +4515,16 @@ class SendTests(SendFixture):
         write_text_atomic(request, payload)
         pending, _ = review_hold.release_request(review_hold.kept_command(third))
         elapsed = 0.0
+        expired = Event()
 
         def finish_request(identity: staff.StaffId) -> int:
             nonlocal elapsed
             if identity == first:
                 elapsed = 7.0
+                expired.set()
                 return send.EXIT["failed"]
             if identity == second:
+                self.assertTrue(expired.wait(2))
                 review_hold.start_kept_delivery(third)
                 self.assertTrue(pending.exists())
             else:
@@ -4518,7 +4547,7 @@ class SendTests(SendFixture):
                   mock.patch.object(subprocess, "Popen", side_effect=confirm) as launch,
                   mock.patch.object(os, "dup2", side_effect=AssertionError("unexpected fallback"))):
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
-            self.assertEqual(deliver.call_args_list, [mock.call(first), mock.call(second)])
+            self.assertCountEqual(deliver.call_args_list, [mock.call(first), mock.call(second)])
             launch.assert_called_once()
             self.assertEqual(launch.call_args.kwargs["stdin"], lock.fileno())
             self.assertEqual(launch.call_args.args[0][-2:], ["release-worker", "confirm"])
@@ -5048,7 +5077,7 @@ class SendTests(SendFixture):
             for _ in range(2):
                 self.assertEqual(send.drain_release_requests(folder, deferred=deferred), set())
         self.assertEqual(errors.getvalue().count("cannot read the request"), 1)
-        scan.assert_called_once_with(None, respect_deadlines=True, pending={request})
+        scan.assert_called_once_with(None, respect_deadlines=True, pending={request}, collect_into=None)
         self.assertEqual(request.read_text(), '["deliver-kept", "recipient"]')
         self.assertFalse(list(folder.glob("*.invalid")))
         with (mock.patch.object(time, "monotonic", return_value=deferred[request].deadline),

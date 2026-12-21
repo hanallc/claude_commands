@@ -5332,21 +5332,27 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                     if request in gate_rows:
                         _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
                                                          request.unit.name, request.commit))
-            if formatted:
-                _checkout_group_tip(production, formatted)
-                result = _test_group_tip(production, tuple(sorted(paths)), commands, formatted, run.base_commit, log,
-                                         item_for_step=item_for_step if gate_rows else None, authorize=authorize)
-            else:
-                try:
-                    result = run_tree(run, paths, checkout, merge_tests=commands, log=log,
-                                      row_commits=None if plan is None else plan.row_commits, merge_row=merge_row,
-                                      item_for_step=item_for_step if gate_rows else None, authorize=authorize)
-                except _GroupRowRefused as error:
-                    detail = str(error)
-                    with log.open("a", encoding="utf-8") as output:
-                        _ = output.write(f"{detail}\n")
-                    refusal = merge_group_record.InputRefusal(error.row, detail, run_id)
-                    result = _group_no_verdict(detail)
+            try:
+                with _first_run_return_watch(group):
+                    if formatted:
+                        _checkout_group_tip(production, formatted)
+                        result = _test_group_tip(production, tuple(sorted(paths)), commands, formatted, run.base_commit, log,
+                                                 item_for_step=item_for_step if gate_rows else None, authorize=authorize)
+                    else:
+                        try:
+                            result = run_tree(run, paths, checkout, merge_tests=commands, log=log,
+                                              row_commits=None if plan is None else plan.row_commits, merge_row=merge_row,
+                                              item_for_step=item_for_step if gate_rows else None, authorize=authorize)
+                        except _GroupRowRefused as error:
+                            detail = str(error)
+                            with log.open("a", encoding="utf-8") as output:
+                                _ = output.write(f"{detail}\n")
+                            refusal = merge_group_record.InputRefusal(error.row, detail, run_id)
+                            result = _group_no_verdict(detail)
+            except _ReturnRequested:
+                # The row leaves at the next step. The other rows gate again without it.
+                print(f"Group {group.group_id}: the line asked for a return, so the first test run stopped.", flush=True)
+                return group
 
     checked = authorization[0] if authorization else run
     if isinstance(checked, merge_bisect.Plan):
@@ -5882,14 +5888,71 @@ def _requested_return(group: merge_group_record.GroupRecord) -> land_queue.Batch
     """The first pending member that the line asks the group to return, between two steps (group 8, Dec 12).
 
     A group that stopped at adding_entries also returns it (group 52, Dec 13).
+    A group with no plan returns it before its first test run (List 5821).
     """
-    if group.step not in (merge_group_record.Step.GATING, merge_group_record.Step.PLANNING,
-                          merge_group_record.Step.ADDING_ENTRIES) or group.plan is None:
+    if group.step not in (merge_group_record.Step.CLAIMED, merge_group_record.Step.GATING,
+                          merge_group_record.Step.PLANNING, merge_group_record.Step.ADDING_ENTRIES):
         return None
     rows = land_queue.return_requests(group)
     returned = {entry.row for entry in group.returns}
     return next((member.row for member in group.members if member.row in rows and member.row not in returned
                  and member.outcome is merge_bisect.Outcome.PENDING), None)
+
+
+class _ReturnRequested(BaseException):
+    """The line asked the group to return a row during its first test run (List 5821)."""
+
+
+def _return_poll_seconds() -> float:
+    def positive(value: str) -> float:
+        if re.fullmatch(r"[0-9]+(\.[0-9]+)?", value) is None or float(value) <= 0:
+            raise ValueError("Use a positive number of seconds.")
+        return float(value)
+
+    config = conf.read("merge_groups")
+    if not isinstance(config.settings, dict) and config.settings.missing:
+        return 15.0
+    return config.value("return_poll_seconds", positive, default=15.0)
+
+
+@contextmanager
+def _first_run_return_watch(group: merge_group_record.GroupRecord) -> Generator[None]:
+    """Stop the first test run of the group when the line asks it to return a row (List 5821).
+
+    The first run tests every pending row, so its result cannot serve the other rows after one row leaves.
+    A later run keeps its result: the group returns the row after it. The stop reaches only this process.
+    """
+    if group.plan is not None or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = {member.row for member in group.members if member.outcome is merge_bisect.Outcome.PENDING}
+    finished = threading.Event()
+    main = threading.main_thread().ident
+    assert main is not None
+
+    def watch() -> None:
+        while not finished.wait(_return_poll_seconds()):
+            try:
+                asked = land_queue.return_requests(group)
+            except (OSError, ValueError):
+                continue
+            if asked & pending:
+                signal.pthread_kill(main, signal.SIGUSR1)
+                return
+
+    def stop(_number: int, _frame: FrameType | None) -> None:
+        cancellation.stop(_ReturnRequested())
+
+    previous = signal.signal(signal.SIGUSR1, stop)
+    watcher = threading.Thread(target=watch, name="return-watch", daemon=True)
+    try:
+        cancellation.start_masked_thread(watcher)
+        yield
+    finally:
+        finished.set()
+        if watcher.is_alive():
+            watcher.join()
+        _ = signal.signal(signal.SIGUSR1, previous)
 
 
 def _return_group_input(batch: _GroupBatch, group: merge_group_record.GroupRecord, entry: merge_group_record.ReturnEntry
@@ -6127,7 +6190,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 group = _resume_group_base(batch, group, upstream, _group_main(batch.production), changed_inputs=True)
                 batch = _with_member_items(batch, group)
         plan = group.plan
-        if plan is None and group.counts.pending:
+        if plan is None and group.counts.pending and group.step is not merge_group_record.Step.RETURNING:
             if group.step is not merge_group_record.Step.GATING:
                 group = group.begin(merge_group_record.Step.GATING)
             group = _run_group_gate(batch, group)
@@ -6138,11 +6201,11 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
             group = _publish_group_part(batch, group, action)
             _exec_next_group_part(group.group_id)
             continue
-        if plan is not None and (group.step is merge_group_record.Step.RETURNING or any(
+        if group.step is merge_group_record.Step.RETURNING or plan is not None and any(
                 decision.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE,
                                      merge_bisect.Outcome.HELD_WITH_ANCESTOR)
                 and any(member.outcome is merge_bisect.Outcome.PENDING
-                        for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided)):
+                        for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided):
             try:
                 with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
                     input_return = next((entry for entry in group.returns if entry.row == group.row and entry.input_refusal),
@@ -6154,7 +6217,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 upstream = fetch_gate_base(batch.production, "return")
                 group = _resume_group_base(batch, group, upstream, _group_main(batch.production))
                 continue
-            if group.plan != plan:
+            if plan is None or group.plan != plan:
                 continue
         if plan is None or plan.stop is merge_bisect.Hold.DONE:
             if group.counts.pending:

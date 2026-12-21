@@ -367,6 +367,7 @@ class KeyChanges[T](MutableMapping[str, T]):
 
 class _ReleaseKeyState(TypedDict):
     paused_batches: NotRequired[list[str]]
+    paused_receipts: NotRequired[dict[str, str]]
     last: dict[str, str]
     once_accepted: NotRequired[bool]
 
@@ -2411,26 +2412,59 @@ def director_batch_needs_retry(session: str) -> bool:
         return True
 
 
+def first_batch_relays(directory: Path) -> dict[str, dict[str, str]]:
+    """Count the earliest relay confirmation for each batch across all timing files."""
+    first: dict[str, dict[str, str]] = {}
+    for path in (directory / "batch-events.jsonl", *(directory / "batch-events").glob("*.json*")):
+        with suppress(FileNotFoundError), path.open("rb") as rows:
+            for line in rows:
+                try:
+                    row = cast(dict[str, str], json.loads(line))
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("event") != "relay":
+                    continue
+                key = row.get("key")
+                if not key or not isinstance(row.get("time"), str):
+                    continue
+                if key not in first or row["time"] < first[key]["time"]:
+                    first[key] = row
+    return first
+
+
 def batch_event(directory: Path, key: str, event: str, recipient: str, *,
                 entry_id: str = "", replaces: str = "") -> None:
     """Save timing evidence independently of the message log and delivery decisions."""
-    from scripts.message import repeat_guard
+    from scripts.message import postmaster, repeat_guard
 
     row = {"key": key, "event": event, "time": datetime.fromtimestamp(time(), timezone.utc).isoformat(), "to": recipient}
     if replaces:
         row["replaces"] = replaces
     if entry_id:
         row["entry_id"] = entry_id
+    journal = directory / "batch-events.jsonl"
+    archive = directory / "batch-events"
     try:
-        repeat_guard.append_jsonl(directory / "batch-events.jsonl", row)
+        today = datetime.now(timezone.utc).date()
+        with suppress(FileNotFoundError):
+            if datetime.fromtimestamp(journal.stat().st_mtime, timezone.utc).date() < today:
+                with journal.open("rb") as previous:
+                    fcntl.flock(previous, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    info = os.fstat(previous.fileno())
+                    if os.path.samestat(info, journal.stat()) and datetime.fromtimestamp(info.st_mtime, timezone.utc).date() < today:
+                        archive.mkdir(parents=True, exist_ok=True)
+                        _ = journal.rename(archive / (uuid4().hex + ".jsonl"))
+                postmaster.prune_batch_events(directory)
+        repeat_guard.append_jsonl(journal, row)
     except OSError as error:
-        path = directory / "batch-events" / (uuid4().hex + ".json")
+        path = archive / (uuid4().hex + ".json")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(path, json.dumps(row), new_file_mode=0o600)
         except OSError as failure:
             repeat_guard.warn(f"batch accounting lost {row!r}: {error}, {failure}")
         else:
+            postmaster.prune_batch_events(directory)
             repeat_guard.warn(f"batch accounting saved {key} {event} in {path}: {error}")
 
 
@@ -2668,13 +2702,15 @@ def _record_resumed_queue(files: PauseFiles, directory: Path) -> None:
         if not state or not (batches := state.get("paused_batches")):
             return
         remaining = set(batches)
+        receipts = state.get("paused_receipts", {})
         for key, path in ((files.continuation_key, files.sealed_path), (files.followup_key, files.followup_path)):
             if remaining and _continuation_accepted(keys, key):
                 contents = path.read_text(encoding="utf-8")
                 for batch in sorted(remaining):
-                    if _key_marker(_pause_once_key(batch)) in contents:
+                    if _key_marker(receipts.get(batch, _pause_once_key(batch))) in contents:
                         batch_event(directory, batch, "resume", f"staff:{files.identity}")
                         remaining.remove(batch)
+                        _ = receipts.pop(batch, None)
         if len(remaining) != len(batches):
             state["paused_batches"] = sorted(remaining)
             write_message_keys(directory, keys)

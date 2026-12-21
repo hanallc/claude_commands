@@ -60,8 +60,8 @@ For a console page change, name `docs/console_pages.md` in the prompt.
    Run `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>`.
    Use the run's `.json` file beside its log as `<record>`.
    The command checks the supervisor and command identity before it stops the command group.
-   Your pass stays active if your native session record verifies the run's owner staff ID.
-   The supervisor sends you the STOPPED result with your reason.
+   Your pass stays active even when the director stops the run.
+   You receive the STOPPED result and the reason as your next message.
    If the supervisor dies, the next start or worker restore reaps the record and delivers its result.
    To recover it directly, run
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py reap --session-dir <run>`.

@@ -122,9 +122,14 @@ One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
 At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
-It processes one mailbox at a time in the same process, even without a release request.
-It then tries each saved group without an active timer.
-It waits for each conversation in turn for up to `director_batch_retry_seconds`.
+It includes each saved group without an active timer in the startup scan.
+The worker groups startup tasks and inbox requests by recipient. Director groups use the saved staff ID when available.
+Each recipient keeps its request order. Different recipients share a thread pool with the Python default worker limit.
+The worker reads the wake pipe during delivery. A free thread can start a new recipient immediately.
+Requests for a busy recipient stay on disk until its current delivery ends.
+The worker also keeps one task per mailbox or batch that a scan finds without a request file.
+These tasks run when the recipient becomes free.
+Each conversation wait lasts up to `director_batch_retry_seconds`.
 The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
 A busy producer without a timer gets a new timer after the first bounded wait.
@@ -242,9 +247,15 @@ The `time` field uses UTC with fractional seconds. An urgent replacement names t
 Exclude that old key from the count of missing arrivals.
 Codex records daemon or pane acceptance, including acceptance that a later check confirms.
 A queue read counts when the reader takes the body. A pause transfer waits for acceptance of the snapshot.
+Send checks each queue marker or once marker in the accepted snapshot before it records a resume.
 A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
-Send appends one line per event. It sets no size limit and does not rotate `batch-events.jsonl`.
-Available disk space limits the file size.
+The first write on a new UTC date moves the previous journal to `message/batch-events/*.jsonl`.
+Postmaster uses `error_retention_days` in `config/postmaster.conf` for archives and fallback files. The default is seven days.
+Postmaster removes expired files on rotation, fallback, or a status check.
+Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
+Send holds the batch state lock during the release event write.
+The normal write costs one file status check and one append.
+If two senders compete for the journal lock, the second sender writes one fallback file and checks the archive for expired files.
 A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
 Send reports the separate file or both write errors. The timing records do not control delivery.
 
@@ -320,7 +331,8 @@ Send retries a kept message when the conversation lock opens or the recipient en
 If Send misses the event, the timer normally retries after one minute.
 For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
 Send checks the saved receipts before it submits another copy.
-If a batch receipt check is incomplete, Send waits up to `receipt_scan_max_seconds` before it permits another submission.
+If Send cannot read a kept receipt, it retries in the same turn when it owns the claim or the previous owner released it.
+The recipient can receive a duplicate. A readable confirmation prevents another submission.
 The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
 Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
 After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
@@ -329,7 +341,14 @@ An idle Codex thread needs no new turn for the timer to submit the queued messag
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.
 At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
-Send records a director group as possibly delivered at the limit.
+Send saves earlier relay receipts for a kept batch before it releases each claim.
+At the copy limit, Send checks all copies of a kept batch until the last attempt reaches `receipt_scan_max_seconds`.
+The first retry after the deadline checks all receipts once more.
+A match records the relay entry and removes the batch. Send submits no more copies during these checks.
+At the copy limit, Send keeps the director group for receipt checks only.
+Each retry checks the saved receipts from newest to oldest. A match confirms acceptance and records the matching relay entry.
+If no receipt matches within `receipt_scan_max_seconds`, Send records the group as possibly delivered.
+A release without a retry timer records the uncertain result immediately.
 A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
 Each holder checks the mark after it releases the conversation lock.

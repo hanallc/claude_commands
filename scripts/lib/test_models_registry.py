@@ -16,7 +16,7 @@ import sys
 import tempfile
 from threading import Event, get_ident
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -173,6 +173,30 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def test_cast_saves_the_live_row_during_a_merge(self) -> None:
+        from scripts.agents import cast as producer_cast
+
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"producer": "claude:opus:high"}})
+        self.seed()
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+        line = "producer.dwight=codex:gpt-test:medium"
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save,
+              patch("builtins.print") as output):
+            row = registry_rows.RowChange("roles", "producer.dwight", line)
+            with main_push_lock.merge_lock(self.repo, "cast-test"):
+                configuration = producer_cast.save_profile(row)
+                _ = producer_cast.save_profile(row)
+                save.assert_called_once()
+                self.assertTrue(save.call_args.kwargs["publish_conditionally"])
+                output.assert_any_call("The producer.dwight row is live now. The running merge publishes it to main.")
+                self.assertIn(line, path.read_text())
+                self.assertEqual(configuration.text, path.read_text())
+                self.assertNotIn(line, self.git("show", "HEAD:config/models.conf").stdout)
+            self.assertTrue(models_registry.publish_pending(path))
+            self.assertIn(line, self.git("show", "origin/main:config/models.conf").stdout)
+
     def test_migration_reconcile_receipt_clears_the_pending_mac(self) -> None:
         config = self.repo / "config"
         registry = write_registry(config / "models.conf")
@@ -291,7 +315,27 @@ mac.hosts=mac-fixture.local
                       self.assertRaisesRegex(OSError, "publication pending")):
                     prune()
             clear.assert_not_called()
+            with ExitStack() as merge:
+                merge.enter_context(main_push_lock.merge_lock(self.repo, "prune-test"))
+
+                def stop_merge(_repo: Path, _branch: str) -> str:
+                    merge.close()
+                    return self.git("rev-parse", "origin/main").stdout.strip()
+
+                with (patch.object(models_registry, "_fetch", side_effect=stop_merge),
+                      self.assertRaisesRegex(OSError, "No merge will publish")):
+                    prune()
+                clear.assert_not_called()
+                self.assertNotIn(("roles", key), registry_rows.role_values(path.read_text()))
             with main_push_lock.merge_lock(self.repo, "prune-test"):
+                def restore_profile(_repo: Path, _branch: str) -> str:
+                    write_text_atomic(path, before)
+                    return self.git("rev-parse", "HEAD").stdout.strip()
+
+                with (patch.object(models_registry, "_fetch", side_effect=restore_profile),
+                      self.assertRaisesRegex(OSError, "The model registry kept changing")):
+                    prune()
+                clear.assert_not_called()
                 prune()
                 clear.assert_called_once_with(frozenset({key}))
                 self.assertNotIn(("roles", key), registry_rows.role_values(path.read_text()))
@@ -385,6 +429,33 @@ mac.hosts=mac-fixture.local
         roles = models_registry.parse_registry(shared)["roles"]
         self.assertNotIn(worker_key, roles)
         self.assertNotIn(owner_key, roles)
+
+    def test_prune_rechecks_the_worker_after_a_merge_advances_head(self) -> None:
+        worker = staff.StaffId("retired-worker")
+        key = f"worker.{worker}"
+        path = write_registry(self.repo / "config/models.conf")
+        self.seed()
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(path, {"roles": {key: "claude:opus:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Add the worker profile")
+        _ = self.git("push", "-q", "origin", "main")
+        peer = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = self.git("reset", "--hard", original)
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+
+        def advance_head(_repo: Path, _branch: str) -> str:
+            _ = self.git("merge", "--ff-only", peer)
+            return peer
+
+        with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
+              patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(staff, "is_owner", return_value=False),
+              main_push_lock.merge_lock(self.repo, "prune-test"),
+              patch.object(models_registry, "_fetch", side_effect=advance_head)):
+            models_registry.remove_retired_test_models(None, frozenset({worker}),
+                                                       pilot_reserved=lambda _key, _value, _record: False)
+        self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
 
     def test_prune_retries_each_new_main_commit_until_main_stops_moving(self) -> None:
         key = "unit.parent/desk.model"

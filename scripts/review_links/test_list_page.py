@@ -5014,9 +5014,17 @@ window.fetch=async(path,options)=>{
         node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
         probe = fuzzy_search.SCRIPT + fuzzy_search.HIGHLIGHT_SCRIPT + r'''
 const assert=require('node:assert/strict');
+// Count only arrays that the search creates. queryObjects collects garbage first.
+class Uint8Array extends globalThis.Uint8Array {}
 const shared='a'.repeat(4095),word=shared+'b',candidate=shared+'c';
 const fold=character=>character;
-const endings=['c',...Array.from({length:2048},(_,index)=>String.fromCodePoint(0x4e00+index))];
+const endings=['c',...Array.from({length:511},(_,index)=>String.fromCodePoint(0x4e00+index))];
+function checkCache(){
+ assert.ok(fuzzyPairs.units<=fuzzyPairCacheUnits);
+ let units=0;
+ for(const key of fuzzyPairs.comparisons.keys()) units+=key.length;
+ assert.equal(fuzzyPairs.units,units);
+}
 let marked=0;
 applyFuzzyMarks=(_element,mask)=>{
  assert.equal(mask.length,4096);
@@ -5027,20 +5035,29 @@ const highlight=fuzzyHighlighter(word,fold);
 for(const ending of endings){
  const textContent=shared+ending;
  assert.equal(fuzzyMatches(word,[textContent]),true);
+ checkCache();
  highlight({textContent,querySelectorAll:()=>[]});
 }
 assert.equal(marked,endings.length);
+assert.equal(require('node:v8').queryObjects(Uint8Array),0);
 for(const ending of endings){
  const query=shared+(ending==='c' ? 'b' : ending);
  assert.equal(fuzzyMatches(query,[candidate]),true);
+ checkCache();
  fuzzyHighlighter(query,fold)({textContent:candidate,querySelectorAll:()=>[]});
 }
 assert.equal(marked,2*endings.length);
 assert.equal(fuzzyPairs.comparisons.size,1);
 assert.equal(fuzzyMatches('',[candidate]),true);
 assert.equal(fuzzyPairs.comparisons.size,0);
+checkCache();
+// The separator adds one unit to the two halves of the key.
+const half='a'.repeat(fuzzyPairCacheUnits/2-1);
+assert.equal(fuzzyMatches(half+'b',[half+'c']),true);
+assert.equal(fuzzyPairs.comparisons.size,0);
+checkCache();
 '''
-        result = subprocess.run([node, '--max-old-space-size=96', '-e', probe], cwd=self.root,
+        result = subprocess.run([node, '--max-old-space-size=32', '-e', probe], cwd=self.root,
                                 capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
 

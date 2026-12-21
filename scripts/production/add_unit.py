@@ -710,6 +710,43 @@ def _clear_unit_intent(production: Production, unit: str) -> None:
         pilot_intent_locator(production.owner.id, unit).unlink(missing_ok=True)
 
 
+def _interrupted_pilot_retired(fields: dict[str, object], record: staff.StaffSnapshot,
+                               parent: staff.StaffRow, unit: str) -> bool:
+    """Require a new retirement of this parent's unit after the enrollment attempt."""
+    key = fields.get("pilot_retirement_key")
+    owner = fields.get("pilot_pending_owner")
+    return (record.completeness is staff.StaffCompleteness.COMPLETE
+            and fields.get("parent_id") == parent.id and fields.get("name") == unit
+            and isinstance(key, str) and key in record.retired_test_model_keys
+            and any(key == registry_rows.RoleKey("unit", (name, unit), "model").encoded()
+                    for name in parent.current_and_former_names)
+            and isinstance(owner, str) and bool(owner) and record.by_member_reference(owner) is None
+            and not any(row.parent == staff.ReportsTo(parent.id) and unit in row.current_and_former_names
+                        for row in record.all_rows))
+
+
+def _legacy_codex_receipt(path: Path, owner: str, opening: dict[str, str], native: str) -> bool:
+    """Match the old opening to the original owner's exact Codex turn."""
+    from scripts.agents.stop_resume import CodexProducerPromptCursor
+
+    if (any(key.startswith("handoff_") for key in opening)
+            or opening.get("session_id") != native or opening.get("resume") != native
+            or not opening.get("prompt") or not opening.get("prompt_confirmed_at")):
+        return False
+    try:
+        intent = member_launch.read_unit_launch_intent(path)
+        if not isinstance(intent, member_launch.UnitLaunchIntent) or intent.account.tool != "codex":
+            return False
+        start = datetime.fromisoformat(opening.get("launched_at", ""))
+        if start.tzinfo is None:
+            return False
+        transcript = herdr.SessionTranscript(intent.home, staff.native_id(owner))
+        receipt = CodexProducerPromptCursor(transcript, start).submitted_prompt(opening["prompt"], exact=True)
+        return isinstance(receipt, herdr.PromptSubmitted) and receipt.at.isoformat() == opening["prompt_confirmed_at"]
+    except (ValueError, staff.StaffRefused, OSError):
+        return False
+
+
 def _retired_pilot_opening(production: Production, unit: str, record: staff.StaffSnapshot, *,
                            legacy_identity: str | None = None) -> Path | None:
     """Find the opening for an admitted pilot that the authority removed."""
@@ -724,15 +761,25 @@ def _retired_pilot_opening(production: Production, unit: str, record: staff.Staf
         fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return None
+    owner = fields.get("pilot_admitted_owner")
     if fields.get("pilot_admitted") is not True:
-        return None
+        if not _interrupted_pilot_retired(fields, record, production.owner, unit):
+            return None
+        owner = fields["pilot_pending_owner"]
     opening = path.parents[2] / "add-unit-openings" / production.owner.id / path.name
     pending = read_opening(opening)
     native = pending.get("session_id") or pending.get("resume")
-    owner = fields.get("pilot_admitted_owner")
-    if legacy_identity is not None and (not legacy_identity or owner != legacy_identity
-                                        or fields.get("parent_id") != production.owner.id or fields.get("name") != unit):
-        return None
+    if legacy_identity is not None:
+        if not legacy_identity or fields.get("parent_id") != production.owner.id or fields.get("name") != unit:
+            return None
+        if owner != legacy_identity:
+            legacy = read_opening(opening.parent.parent / opening.name)
+            if not isinstance(owner, str) or not owner or not fields.get("intent_id"):
+                return None
+            linked = (legacy.get("handoff_owner") == owner and legacy.get("handoff_session") == legacy_identity
+                      and legacy.get("handoff_intent") == fields["intent_id"])
+            if not linked and not _legacy_codex_receipt(path, owner, legacy, legacy_identity):
+                return None
     if any((owner == row.id or native == row.current_session
             or (owner is None and unit in row.current_and_former_names
                 and row.parent == staff.ReportsTo(production.owner.id)))
@@ -781,6 +828,18 @@ def pilot_intent_active_here(record: staff.StaffSnapshot, address: registry_rows
             if isinstance(read_pilot_approval(path, reservation=True), NoPilotLaunch):
                 continue
             intent = member_launch.read_unit_launch_intent(path)
+            # Pruning can remove the retirement key. Keep the proof for the next Add Unit.
+            fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            if _interrupted_pilot_retired(fields, record, parent, name):
+                try:
+                    with staff.slot_operation(sha256(name.encode()).hexdigest(), name):
+                        if json.loads(path.read_text(encoding="utf-8")) != fields:
+                            return True
+                        fields.update(pilot_admitted=True, pilot_admitted_owner=fields["pilot_pending_owner"])
+                        write_text_atomic(path, json.dumps(fields, sort_keys=True) + "\n")
+                except staff.StaffSlotBusy:
+                    return True
+                continue
         except Refusal as error:
             raise ValueError(str(error)) from error
         if (isinstance(intent, member_launch.UnitLaunchIntent)
@@ -1588,10 +1647,26 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
         if intent.account.tool == "claude":
             require_claude_director(request, transcript, intent.profile.settings)
     admission: UnitAdmissionOptions = {"allow_namesakes": True} if request.allow_namesakes else {}
-    if check_process is not None:
-        check_process()
     if unit_process is not None:
         admission["unit_process"] = unit_process
+    if (isinstance(intent, member_launch.UnitLaunchIntent) and request.unit_kind is not None
+            and development_roles.is_test_kind(request.unit_kind) and development_roles.is_test_kind(request.production.owner.kind)):
+        path = launch_intent_path(request)
+        pilot = read_pilot_approval(path, reservation=True)
+        if isinstance(pilot, ConfirmedPilotPublication):
+            record = staff.authority_snapshot()
+            key = registry_rows.RoleKey("unit", (request.production.owner.name, request.unit_id), "model").encoded()
+            enrolled = record.by_current_session(transcript.session_id)
+            if (enrolled is not None and enrolled.kind == request.unit_kind and enrolled.name == request.unit_id
+                    and enrolled.parent == staff.ReportsTo(request.production.owner.id)):
+                write_text_atomic(path, pilot_intent_text(intent, pilot, admitted_owner=enrolled.id))
+            elif (enrolled is None and record.completeness is staff.StaffCompleteness.COMPLETE
+                  and key not in record.retired_test_model_keys):
+                fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+                fields.update(pilot_pending_owner=transcript.session_id, pilot_retirement_key=key)
+                write_text_atomic(path, json.dumps(fields, sort_keys=True) + "\n")
+    if check_process is not None:
+        check_process()
     row = ensure_staff_unit(request.production, request.unit_id,
         worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
         runtime_id=transcript.session_id, unit_type=unit_type, **admission)
@@ -1913,8 +1988,9 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
 
 
 def reopen_stopped_codex_claim(request: UnitLaunch, intent: member_launch.UnitLaunchIntent, pending: Path,
-                              fields: dict[str, str], retained: str) -> herdr.PromptSubmitOutcome | NoPendingOpening:
+                              fields: dict[str, str], enrolled: staff.StaffRow) -> herdr.PromptSubmitOutcome | NoPendingOpening:
     """Keep the saved opening and resume the stopped Staff session in a new pane."""
+    retained = enrolled.current_session
     claimed = fields.get("session_id") or fields.get("resume")
     if claimed and claimed != retained:
         observed = herdr.read_conversation(claimed, "codex")
@@ -1936,6 +2012,10 @@ def reopen_stopped_codex_claim(request: UnitLaunch, intent: member_launch.UnitLa
         fields["prompt"] = codex_unit_opening_prompt(fields)
     for key in ("pane", "terminal", "original_pane", "first_turn_pid", "first_turn_start", "launch_marker", "first_turn_prompt"):
         _ = fields.pop(key, None)
+    if (development_roles.is_test_kind(enrolled.kind) and enrolled.id != retained
+            and enrolled.parent == staff.ReportsTo(request.production.owner.id) and enrolled.name == request.unit_id
+            and isinstance(enrolled.ownership, staff.RecordedOwnership) and enrolled.ownership.family == "codex"):
+        fields.update(handoff_owner=enrolled.id, handoff_session=retained, handoff_intent=intent.intent_id)
     fields.update(session_id=retained, resume=retained)
     write_text_atomic(pending, json.dumps(fields) + "\n")
     return NoPendingOpening()
@@ -2052,7 +2132,7 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
                                       + f"Run ps -p {saved.pid} -o pid,lstart,args to inspect the process.")
                     raise Refusal(stop_first_turn(saved, "the Codex process still runs outside the claimed terminal"))
         if missing_pane_owner is not None:
-            return reopen_stopped_codex_claim(request, intent, pending, fields, missing_pane_owner.current_session)
+            return reopen_stopped_codex_claim(request, intent, pending, fields, missing_pane_owner)
         if isinstance(row, pane_reader.NoPane) and not identity and saved is None and not marker:
             identity = fields.get("resume", "")
         if not identity:
@@ -2634,6 +2714,24 @@ def reserve_admission(request: UnitLaunch, record: staff.StaffSnapshot,
     return reservation
 
 
+def _recover_admission_base(request: UnitLaunch, pending: Path) -> None:
+    """Match the old base to the admission commit for this production and unit."""
+    legacy = pending.parent.parent / pending.name
+    if pending.exists() or not legacy.is_file() or not request.worktree.is_dir():
+        return
+    base = legacy.read_text(encoding="utf-8").strip()
+    if not base or base != git(request.production, "-C", str(request.worktree), "rev-parse", "HEAD").stdout.strip():
+        return
+    tip = git(request.production, "rev-parse", request.production.merge_branch).stdout.strip()
+    unit = f": add unit {request.unit_id} ("
+    subjects = git(request.production, "log", "--first-parent", "--format=%s", "--fixed-strings",
+                   f"--grep={unit}", f"{base}..{tip}").stdout.splitlines()
+    if subjects != [f"production({request.production.name}){unit}{request.mode_name})"]:
+        return
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    _ = legacy.rename(pending)
+
+
 def publish_unit(ready: ReadyToLaunch, *,
                  record: staff.StaffSnapshot | None = None) -> UnitAdmissionPending | UnitMembershipPublished:
     """Admit the actual worktree before committing its stub plan."""
@@ -2647,6 +2745,9 @@ def publish_unit(ready: ReadyToLaunch, *,
         write_text_atomic(pending, before + "\n")
     write_stub(request)
     commit_unit(request, ready.plan_transition)
+    # A retry can create the first commit that identifies the owner of the old base.
+    if request.unit_kind is not None and development_roles.is_test_kind(request.unit_kind):
+        _recover_admission_base(request, pending)
     # Keep the original base until the worktree includes its admission commit.
     if pending.exists():
         base = pending.read_text(encoding="utf-8").strip()

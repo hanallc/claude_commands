@@ -123,7 +123,7 @@ def _print_started(row: staff.StaffRow, account: str, tab: str) -> None:
     print(f"{row.name}: staff {row.id}, account {account}, tab {tab}")
 
 
-def _tell_list_producer(row: staff.StaffRow, job: str) -> None:
+def tell_list_producer(row: staff.StaffRow, job: str) -> None:
     """Tell the List producer the new name, staff ID and job; the key stops a second notice on a repeat."""
     try:
         keeper = staff.list_keeper_id()
@@ -151,11 +151,26 @@ def _create_readme(path: Path, text: str) -> None:
         raise FileExistsError(f"{path}: the README path is occupied")
 
 
-def add(name: str, *, job: str = "") -> int:
-    """Save the creation request before it changes the registry or document."""
+def check_request(name: str, job: str) -> None:
     producer_creation.check_name(name)
     if len(job.splitlines()) > 1 or "\n" in job or "\r" in job:
         raise ValueError("--job must contain one line")
+
+
+def producer_readme(name: str, job: str) -> str:
+    template = TEMPLATE.read_text(encoding="utf-8")
+    values = {"name": name, "job": job}
+    return re.sub(r"\{(name|job)\}", lambda match: values[match[1]], template)
+
+
+def prepare_folder(folder: Path, readme: str) -> None:
+    _create_readme(folder / "README.md", readme)
+    install_producer_media_rules(folder)
+
+
+def add(name: str, *, job: str = "") -> int:
+    """Save the creation request before it changes the registry or document."""
+    check_request(name, job)
     folder = stop_resume.producer_folder(name)
     path = producer_creation.record_path(name)
     with producer_creation.operation(name):
@@ -174,7 +189,7 @@ def add(name: str, *, job: str = "") -> int:
                 if own is None or own.id != _text(saved, "staff"):
                     raise ValueError(f"{name}: the saved creation belongs to another staff state")
                 if isinstance(saved.get("opening_confirmed"), str):
-                    _tell_list_producer(own, _text(saved, "job"))
+                    tell_list_producer(own, _text(saved, "job"))
                     _print_started(own, _text(saved, "account"), _text(saved, "tab"))
                     return 0
             if own is not None and (own.doc != staff.LiveDoc(remote.local_machine(), folder)
@@ -185,16 +200,13 @@ def add(name: str, *, job: str = "") -> int:
         else:
             require_free_name(name, record)
             _ = models_registry.producer_launch_settings(name=name, kind=staff.admission_kind("producer", name))
-            template = TEMPLATE.read_text(encoding="utf-8")
-            values = {"name": name, "job": job}
-            readme = re.sub(r"\{(name|job)\}", lambda match: values[match[1]], template)
+            readme = producer_readme(name, job)
             saved = {"job": job, "readme": readme, "folder": str(folder),
                      "opening_since": datetime.now(timezone.utc).isoformat(), "creation_id": uuid4().hex}
             producer_creation.write_record(path, saved)
         if current_marker is None and not isinstance(saved.get("opening_confirmed"), str):
             producer_creation.claim(name, producer_creation.marker_for(saved))
-        _create_readme(folder / "README.md", _text(saved, "readme"))
-        install_producer_media_rules(folder)
+        prepare_folder(folder, _text(saved, "readme"))
         request = stop_resume.ProducerFirstStart(name, folder)
         result = stop_resume._locked_first_producer_resume(request, to="")  # pyright: ignore[reportPrivateUsage]
         if not isinstance(result, stop_resume.ClaudeUp):
@@ -204,7 +216,7 @@ def add(name: str, *, job: str = "") -> int:
             raise ValueError(f"{name}: the first start did not record the producer")
         producer_creation.write_record(path, {**producer_creation.read_record(path), "staff": admitted.id,
                                                "account": result.account, "tab": result.pane_id})
-        _tell_list_producer(admitted, _text(saved, "job"))
+        tell_list_producer(admitted, _text(saved, "job"))
         _print_started(admitted, result.account, result.pane_id)
         return 0
 

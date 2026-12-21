@@ -218,8 +218,14 @@ def output_lease_use(output: Path) -> str:
         return lease if isinstance(lease, str) else ""
 
 
+@dataclass(frozen=True)
+class CheckedFinish:
+    snapshot: staff.StaffSnapshot
+    discard_line: str = ""
+
+
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
-                 ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | None:
+                 ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal changes nothing.
 
     Discard skips the checks of the work: uncommitted files and commits that are not on main.
@@ -251,7 +257,14 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
         return worktrees.Kept(path, WorktreeKeepReason.IN_USE.value)
     if (output := worktrees.output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
-    return None
+    if discard:
+        evidence = found[1]
+        local = evidence.branches.local
+        origin = evidence.push_tip
+        line = worktrees.discard_line(record.branch, local.commit if isinstance(local, merged_branch.PresentTip) else "",
+                                     origin.commit if isinstance(origin, merged_branch.PresentTip) else "")
+        return CheckedFinish(snapshot, line)
+    return CheckedFinish(snapshot)
 
 
 def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
@@ -292,6 +305,9 @@ def finish(path: Path, *, discard: bool = False,
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
     """
+    from scripts.direct import phase_reservation
+
+    discard_line = ""
     requested = path
     path = path.resolve()
     record_path = worktree_records.record_file(path)
@@ -313,8 +329,15 @@ def finish(path: Path, *, discard: bool = False,
         adopted = worktrees.adopt_head_branch(path, record, discard=discard)
         if isinstance(adopted, worktrees.Kept):
             return adopted
-        if (refusal := check_finish(path, adopted, discard=discard)) is not None:
-            return refusal
+        checked = check_finish(path, adopted, discard=discard)
+        if not isinstance(checked, CheckedFinish):
+            return checked
+        discard_line = checked.discard_line
+        try:
+            _ = phase_reservation.release_before_removal(path, Path(adopted.repo), checked.snapshot,
+                                                         discard=discard_line)
+        except phase_reservation.StateRefused as error:
+            return worktrees.Kept(path, removal_guard.single_line(error))
         if adopted != record:
             worktrees.write_record(adopted)
             revision = worktrees.worktree_record_revision(record_path)
@@ -328,7 +351,7 @@ def finish(path: Path, *, discard: bool = False,
             record = adopted
     if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
-    return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision),
+    return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
                                           merged_branch.AdvertisedHeads(), keep_without_own_work=False,
                                           discard=discard)
 

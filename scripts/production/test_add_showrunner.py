@@ -812,6 +812,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                           if key.startswith(("CLAUDE_", "SHOWRUNNER_", "HERDR_")) or key == "ENABLE_TOOL_SEARCH"},
                          {"ENABLE_TOOL_SEARCH": "true", "HERDR_AGENT_PANE": "1",
                           "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
+                          "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
                           "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         self.assertEqual(opened[-1], "--no-focus")
         started, = self.claude_arguments()
@@ -1225,6 +1226,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                           if key.startswith(("CLAUDE_", "SHOWRUNNER_", "HERDR_")) or key == "ENABLE_TOOL_SEARCH"},
                          {"ENABLE_TOOL_SEARCH": "true", "HERDR_AGENT_PANE": "1",
                           "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
+                          "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
                           "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         self.assertEqual(self.opened()[-1], "--no-focus")
         self.assertNotIn("caller-token", json.dumps(self.herdr_calls()))

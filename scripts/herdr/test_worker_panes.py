@@ -40,7 +40,9 @@ from scripts.production.staff_test_support import (
     FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
     fixture_session, fixture_worker,
 )
+from scripts.lib import conf as lib_conf
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib import file_lock, models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
@@ -51,7 +53,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
-from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, pane_starts, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -3122,7 +3124,7 @@ worker.{row.id}=320000
                       patch.object(shutdown_record, "read", return_value=[]),
                       patch.object(worker_panes, "worker_dispatch_state",
                                    return_value=worker_panes.DispatchHoldsWorker("submitted pass awaits completion"))):
-                    outcome = pane_end.close_ended("agents", pane, "")
+                    outcome = pane_end.close_ended("agents", pane, "", lock_seconds=5)
                 if moving:
                     self.assertEqual(outcome, "kept: an account move owns the worker")
                     self.assertIn(pane, self.world.locations)
@@ -3140,11 +3142,107 @@ worker.{row.id}=320000
                       patch.object(self.world, "pane_row", return_value=row, create=True),
                       patch.object(self.world, "pane_activity", return_value=activity, create=True),
                       patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
-                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9"), outcome)
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9", lock_seconds=5), outcome)
                 if outcome == "closed":
                     close.assert_called_once_with("w1:p9", terminal="terminal-9")
                 else:
                     close.assert_not_called()
+
+    def test_the_pane_sweep_checks_each_launched_pane_with_no_agent(self) -> None:
+        rows: list[dict[str, object]] = [
+            {"pane_id": "w1:p1", "agent": None, "terminal_id": "t1"},
+            {"pane_id": "w1:p2", "agent": "codex", "terminal_id": "t2"},
+            {"pane_id": "w1:p3", "agent": None, "terminal_id": "t3"},
+            {"pane_id": "w1:p4", "agent": None, "terminal_id": "t4"},
+        ]
+
+        @final
+        class Client:
+            def listed(self, _kind: str) -> list[dict[str, object]]:
+                return rows
+
+        outcomes = {"w1:p1": "closed", "w1:p3": "closed", "w1:p4": "kept: a restart resumes the worker"}
+
+        def check(_session: str, pane: str, _terminal: str, *, lock_seconds: float) -> str:
+            self.assertEqual(lock_seconds, lib_conf.read("shutdown").number("upkeep_row_wait_seconds"))
+            return outcomes[pane]
+
+        def unrecorded(_session: str, pane: str, _terminal: str, _label: str, *, lock_seconds: float,
+                       started: pane_starts.PaneStart | None = None) -> str:
+            del started
+            return check(_session, pane, _terminal, lock_seconds=lock_seconds)
+
+        with (patch.object(herdr, "Herdr", return_value=Client()),
+              patch.object(pane_launch, "read", return_value={"w1:p1": {}, "w1:p2": {}, "w1:p4": {}}),
+              patch.object(pane_starts, "read", return_value={"w1:p3": pane_starts.PaneStart("x", 1.0), "w1:gone": pane_starts.PaneStart("y", 1.0)}),
+              patch.object(pane_starts, "forget") as forget,
+              patch.object(pane_end, "close_unrecorded", side_effect=unrecorded) as unrecorded_check,
+              patch.object(pane_end, "close_ended", side_effect=check) as checked):
+            self.assertEqual(pane_end.sweep("agents"), ["pane w1:p1: closed", "pane w1:p3: closed"])
+        self.assertEqual([item.args for item in checked.call_args_list], [("agents", "w1:p1", "t1"), ("agents", "w1:p4", "t4")])
+        self.assertEqual([item.args for item in unrecorded_check.call_args_list], [("agents", "w1:p3", "t3", "")])
+        self.assertEqual(unrecorded_check.call_args.kwargs["started"], pane_starts.PaneStart("x", 1.0))
+        forget.assert_called_once_with("agents", "w1:gone")
+
+    def test_a_start_record_proves_a_failed_start_after_its_deadline(self) -> None:
+        row = {"pane_id": "w1:p6", "label": "", "terminal_id": "terminal-6"}
+        cases = ((pane_starts.PaneStart("astra-review", time.time() + 600), "kept: the agent start is under way"),
+                 (pane_starts.PaneStart("astra-review", time.time() - 1), "closed"))
+        for started, outcome in cases:
+            with self.subTest(outcome=outcome):
+                with (patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_unrecorded("agents", "w1:p6", "terminal-6", "", lock_seconds=5,
+                                                               started=started), outcome)
+                self.assertEqual(close.call_count, 1 if outcome == "closed" else 0)
+
+    def test_the_ended_process_check_closes_the_pane_of_a_worker_that_left_staff(self) -> None:
+        entry = {"staff_id": "01a00000-0000-7000-8000-000000000000"}
+        row = {"pane_id": "w1:p5", "label": "gone", "terminal_id": "terminal-5"}
+        with (patch.object(pane_launch, "read", return_value={"w1:p5": entry}),
+              patch.object(self.world, "pane_row", return_value=row, create=True),
+              patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+              patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+            self.assertEqual(pane_end.close_ended("agents", "w1:p5", "terminal-5", lock_seconds=5), "closed")
+        close.assert_called_once_with("w1:p5", terminal="terminal-5")
+
+    def test_the_ended_process_check_closes_an_ended_probe_pane_only_at_its_shell(self) -> None:
+        entry = {"session_id": "probe-session", "name": "", "environment": {PROBE_ENV: "1"}}
+        row = {"pane_id": "w1:p8", "label": "cc353test-6e", "terminal_id": "terminal-8"}
+        for activity, outcome in ((herdr.PaneAtShell(), "closed"),
+                                  (herdr.PaneRunning(("claude",)), "kept: the probe pane has foreground work")):
+            with self.subTest(outcome=outcome):
+                with (patch.object(pane_launch, "read", return_value={"w1:p8": entry}),
+                      patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=activity, create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p8", "terminal-8", lock_seconds=5), outcome)
+                self.assertEqual(close.call_count, 1 if outcome == "closed" else 0)
+
+    def test_a_pane_with_no_launch_record_closes_only_when_its_label_proves_a_worker_start(self) -> None:
+        worker = self.worker("failedstart")
+        label = worker_panes.agent_name(self.parent, worker.name)
+        cases = ((label, "closed"), (worker_panes.agent_name(self.parent, "goneworker"), "closed"),
+                 ("", "kept: the pane has no launch record"), ("notes", "kept: the pane has no launch record"))
+        for pane_label, outcome in cases:
+            with self.subTest(label=pane_label):
+                row = {"pane_id": "w1:p7", "label": pane_label, "terminal_id": "terminal-7"}
+                with (patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_unrecorded("agents", "w1:p7", "terminal-7", pane_label,
+                                                               lock_seconds=5), outcome)
+                self.assertEqual(close.call_count, 1 if outcome == "closed" else 0)
+
+    def test_the_ended_process_check_writes_its_outcome_to_the_log(self) -> None:
+        with TemporaryDirectory() as folder, ExitStack() as stack:
+            _ = stack.enter_context(patch.object(pane_launch, "record_directory", return_value=Path(folder)))
+            _ = stack.enter_context(patch.object(pane_end, "close_ended", return_value="kept: the pane holds no worker"))
+            _ = stack.enter_context(redirect_stdout(io.StringIO()))
+            self.assertEqual(pane_end.main(["--session", "agents", "--pane", "w1:p5"]), 0)
+            line, = (Path(folder) / "pane_end.log").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(line.endswith(" pane w1:p5: kept: the pane holds no worker"), line)
 
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")

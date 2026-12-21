@@ -120,6 +120,7 @@ class PendingWorktreeEnd:
     record: WorktreeRecord
     record_path: Path
     revision: tuple[int, int, int]
+    discard_line: str = ""
 
     def record_change(self) -> str:
         try:
@@ -1167,13 +1168,24 @@ def discard_log() -> Path:
     return state_folder().parent / DISCARD_LOG
 
 
+def discard_tips(branch: str, local: str, origin: str) -> str:
+    return f"branch={branch} local={local or '-'} origin={origin or '-'}"
+
+
+def discard_line(branch: str, local: str, origin: str) -> str:
+    """Use the same evidence for Berth and the branch log."""
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return f"{stamp} {discard_tips(branch, local, origin)}"
+
+
 def record_discard(branch: str, local: str, origin: str) -> None:
-    """Write the branch and its two tips before a discard deletes commits that main does not have."""
+    write_discard_line(discard_line(branch, local, origin))
+
+
+def write_discard_line(line: str) -> None:
     path = discard_log()
     path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    line = f"{stamp} branch={branch} local={local or '-'} origin={origin or '-'}\n"
-    _append_branch_log(path, line)
+    _append_branch_log(path, line + "\n")
 
 
 def _append_branch_log(path: Path, line: str) -> None:
@@ -1222,7 +1234,12 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     origin_kept = False
     if discard:
         origin = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
-        record_discard(branch, local, origin)
+        if pending.discard_line:
+            if pending.discard_line.partition(" ")[2] != discard_tips(branch, local, origin):
+                return Kept(path, "the branch tips changed after the discard check")
+            write_discard_line(pending.discard_line)
+        else:
+            record_discard(branch, local, origin)
         origin_kept = bool(origin) and (not local or not merged_branch.is_ancestor(run, origin, local))
     if not origin_kept and isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
@@ -1632,12 +1649,9 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         production_doc.require_removable_checkout(path, repository, registered.get(path, ""))
     except production_doc.ProductionPathsError as error:
         raise Refused(1, str(error)) from error
-    if isinstance(layout, RecordedWorktreeOutput):
-        from scripts.direct import phase_reservation
+    from scripts.direct import phase_reservation
 
-        for owner in staff_record().rows:
-            if owner.name == layout.unit:
-                phase_reservation.release_checkout(owner, path, repository)
+    _ = phase_reservation.release_before_removal(path, repository, staff_record())
     retain_checkout = os.path.lexists(path) or _is_registered_worktree(path, repository)
     if before_report is None:
         report_output()

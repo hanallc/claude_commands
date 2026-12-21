@@ -1453,25 +1453,10 @@ class CompletedWorkerPass:
     dispatch_id: str
 
 
-class StoppedPassCleanup(Enum):
-    COMPLETE = "no stop cleanup needs a retry"
-    RETRY = "retry the stop cleanup"
-
-
 class StoppedDiagnosticRecovery(Enum):
     SETTLED = "all diagnostics were delivered"
     PENDING = "diagnostic delivery remains pending"
     UNREADABLE = "diagnostic evidence is unreadable"
-
-
-@dataclass(frozen=True)
-class StoppedRunPassCompletion:
-    outcome: str
-    send_notice: Callable[[], StoppedPassCleanup]
-
-
-class NoOwningPanePass(Enum):
-    UNRECORDED = "the run has no open or stopped pane pass"
 
 
 class ReleasedWorkerPass(Enum):
@@ -3127,10 +3112,6 @@ def close(parent: StaffId, name: WorkerName, *,
                     if (isinstance(observed, ClosedWorker) and terminal
                             and any(_text(item, "terminal_id") in ("", terminal) for item in read.panes)):
                         return _uncertain(row, "the parked terminal's closure is unconfirmed")
-                    if not isinstance(observed, ClosedWorker) or terminal:
-                        confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
-                                       import_module("scripts.agents.detached_runs").confirm_worker_park)
-                        confirm(park.run, row, passed)
             _retire_launch(row, client, record)
             _layout(parent, evidence)
             return Closed()

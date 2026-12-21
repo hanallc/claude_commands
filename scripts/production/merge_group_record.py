@@ -472,11 +472,14 @@ class GroupRecord:
         """Save the return outcome and continue with the remaining rows."""
         def finish(current: GroupRecord) -> GroupRecord:
             plan = current.plan
-            if (current.row != entry.row or plan is None or entry not in current.returns
+            if (current.row != entry.row or entry not in current.returns
                     or not entry.input_refusal or not entry.receipt):
                 raise ValueError("The group has no receipt for this input refusal.")
             updated = current._with_outcome(entry.row, bisect.Outcome.SENT_BACK,
                                             {"log": entry.log, "completion_receipt": entry.receipt})
+            if plan is None:
+                # Before the first test run: the next gate tests the remaining rows (List 5821).
+                return replace(updated, scope=scope)._begin(Step.PLANNING)
             commit = entry.row.commit
             alias_pending = any(member.row.commit == commit and member.outcome is bisect.Outcome.PENDING
                                 for member in updated.members)

@@ -40,7 +40,7 @@ from unittest.mock import Mock, call, patch
 from scripts.accounts import accounts
 from scripts.agents import member_launch, restart
 from scripts.herdr import pane_reader, foreground_test_support, herdr, message_proof
-from scripts.herdr import pane_launch
+from scripts.herdr import pane_launch, pane_starts
 from scripts.herdr import fake_herdr
 from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
@@ -4250,6 +4250,22 @@ class LaunchDestinationTests(StaffTestCase):
         with herdr.reboot_lock(exclusive=True):
             pass
 
+    def test_main_home_resume_skips_the_account_question_after_a_numbered_account(self) -> None:
+        identity = fixture_runtime_id("standalone-on-numbered-account")
+        _ = staff.create_session("solo", identity, staff.SessionLaunchFolder("natedev", self.root),
+                                 staff.SessionHome(self.root / "home/.claude2"))
+        dialog = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+        prepared = herdr.PreparedAgentEnvironment(self.root, {}, frozenset({"CLAUDE_CONFIG_DIR", dialog}))
+        with (patch.object(herdr, "Herdr", return_value=Mock(spec=herdr.Herdr)),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "open_tab", return_value="solo-pane") as opened,
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+            _ = herdr.launch_prepared_agent("agents", herdr.NewTab("solo", "solo"), prepared,
+                "claude", ["--resume", identity, "-n", "solo"], herdr.NoOpeningPrompt(), 1000, agent="solo")
+        environment = cast(dict[str, str], opened.call_args.args[4])
+        self.assertNotIn("CLAUDE_CONFIG_DIR", environment)
+        self.assertEqual(environment[dialog], "1")
+
     def test_declined_resume_explains_manual_prompt_recovery(self) -> None:
         prepared = herdr.PreparedAgentEnvironment(self.root, {})
         client = cast(herdr.Herdr, Mock())
@@ -4495,11 +4511,14 @@ class LaunchDestinationTests(StaffTestCase):
                 herdr.PreparedAgentEnvironment(self.root, environment), "codex", [],
                 herdr.NoOpeningPrompt(), 5000, agent="existing")
         self.assertLess(len(typed[0]), 512)
-        self.assertFalse(Path(shlex.split(typed[0])[1]).exists())
+        script = Path(shlex.split(typed[0])[1])
+        self.assertEqual(sourced[0], script.read_text(encoding="utf-8"))
         shell = subprocess.run([shutil.which("zsh") or "/bin/zsh", "-dfi"],
-            input=f'{sourced[0]}\nprint -r -- "$LONG_FIXTURE"\n', cwd=self.root,
-            env={**environment, **fixture_zsh_environment()}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            input=f'{typed[0]}\nprint -r -- "$LONG_FIXTURE"\n', cwd=self.root,
+            env={**environment, **fixture_zsh_environment(), "PATH": os.environ["PATH"]},
+            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertIn(value, shell.stdout.splitlines(), shell.stderr)
+        self.assertFalse(script.exists())
 
     def test_every_launch_keeps_the_shell_after_the_agent_returns(self) -> None:
         for kind in ("claude", "codex"):
@@ -4532,6 +4551,8 @@ class LaunchDestinationTests(StaffTestCase):
                             launched = herdr.launch_prepared_agent("agents", destination, prepared, kind, [],
                                 herdr.NoOpeningPrompt(), 5000, agent=purpose)
                         self.assertEqual(launched.pane, "launched-pane")
+                        started = pane_starts.read("agents").get("launched-pane")
+                        self.assertEqual(started and started.name, None if purpose == "existing" else purpose)
                         if kind == "codex" and purpose == "unit":
                             pane_environment = cast(dict[str, str], opened.call_args.args[4])
                             self.assertTrue(pane_environment.keys().isdisjoint(inherited))
@@ -6729,6 +6750,7 @@ class HerdrTests(unittest.TestCase):
         _ = shutil.copy2(Path(herdr.__file__).with_name("place.py"), isolated / "place.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("herdr_types.py"), isolated / "herdr_types.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("pane_launch.py"), isolated / "pane_launch.py")
+        _ = shutil.copy2(Path(herdr.__file__).with_name("pane_starts.py"), isolated / "pane_starts.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("pane_env.py"), isolated / "pane_env.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("launch_records.py"), isolated / "launch_records.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("message_proof.py"), isolated / "message_proof.py")
@@ -7629,6 +7651,26 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(any(value.split("=", 1)[0] in {"TERM", "COLORTERM"} for value in exports))
         self.assertNotIn("TERM", removals)
         self.assertNotIn("COLORTERM", removals)
+
+    def test_launch_leaves_the_script_for_the_shell_to_remove(self) -> None:
+        self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": [
+            {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "terminal-one"}]}}))
+        self.configure_claude_start("w1:p1", "worker")
+        write_script = herdr._launch_script_file  # pyright: ignore[reportPrivateUsage]
+        written: list[Path] = []
+
+        def keep_path(script: str) -> Path:
+            written.append(write_script(script))
+            return written[-1]
+
+        with patch.object(herdr, "_launch_script_file", side_effect=keep_path):
+            _ = herdr.launch_prepared_agent("fixture", herdr.ExistingPane("w1:p1", "terminal-one"),
+                herdr.PreparedAgentEnvironment(self.root, {}), "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
+        path, = written
+        self.addCleanup(path.unlink, missing_ok=True)
+        # List 3003: a start can fail before the shell reads the script; the first script line removes it.
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_text(encoding="utf-8").splitlines()[0], f"rm -f -- {shlex.quote(str(path))}")
 
     def test_child_environment_keeps_term(self) -> None:
         child = pane_reader.child_environment({"TERM": "dumb", "COLORTERM": "", "KEPT_SETTING": "kept"})

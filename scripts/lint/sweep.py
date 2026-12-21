@@ -6352,6 +6352,8 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
 
 
 def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.StaffSnapshot) -> int:
+    from scripts.direct import phase_reservation
+
     still = finished_worktrees.finished_unit_worktrees(
         row.source, row.unit_folder, row.unit_folder.name, snapshot, keep_unstarted=True)
     if row.path not in still:
@@ -6361,7 +6363,11 @@ def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.Sta
     try:
         # A process that takes the checkout lock after the check above makes this removal stop.
         with finished_worktrees.hold_checkout_lock(row.path):
+            _ = phase_reservation.release_before_removal(row.path, row.source, snapshot)
             result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
+    except phase_reservation.StateRefused as error:
+        print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
+        return 0
     except BlockingIOError:
         print(f"kept {str(row.path)!r}: {finished_worktrees.WorktreeKeepReason.LOCK_HELD.value}")
         return 0

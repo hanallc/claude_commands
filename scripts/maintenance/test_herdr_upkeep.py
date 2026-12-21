@@ -17,6 +17,7 @@ from unittest.mock import Mock, call, patch
 from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.maintenance import herdr_upkeep as job
+from scripts.hooks import staff_session_identity
 from scripts.herdr import herdr, detection_rules, herdr_types
 from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -99,6 +100,28 @@ class UpkeepTests(unittest.TestCase):
         _ = script.write_text("pass\n")
         with patch.object(job, "__file__", str(script)):
             self.assertEqual(job.run_job(), 0)
+
+    def test_copy_check_reads_the_panes_once_and_checks_only_stale_units_and_showrunners(self) -> None:
+        parent = staff.ReportsTo(staff.StaffId("parent"))
+        members: tuple[tuple[str, staff.Kind], ...] = (
+            ("alpha", "unit"), ("beta", "unit"), ("gamma", "unit"),
+            ("director", "showrunner"), ("producer", "producer"), ("worker", "worker"))
+        rows = tuple(staff.StaffRow(staff.StaffId(name), kind, name, parent, current_session=staff.StaffId(name))
+                     for name, kind in members)
+        launches = {row.name: {"staff_id": row.id, "pane_id": row.name, "written_at": "2026-12-20"} for row in rows}
+        reports = {row.name: f"old-{row.name}" for row in rows}
+        reports["beta"] = "beta"
+        panes = [{"pane_id": pane, "session_id": value} for pane, value in reports.items()]
+        read_panes = Mock(return_value=panes)
+        with (patch.object(pane_record, "read_strict", return_value=launches) as read,
+              patch.object(herdr, "Herdr", return_value=Mock(panes=read_panes)),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(rows)),
+              patch.object(staff_session_identity, "rebind_copy") as repair):
+            self.assertEqual(job._copy_panes("agents"), (launches, reports))  # pyright: ignore[reportPrivateUsage]
+        read.assert_called_once_with("agents")
+        read_panes.assert_called_once_with()
+        self.assertEqual(repair.call_args_list, [
+            call(row, entries={row.name: launches[row.name]}, reports=reports) for row in (rows[0], rows[2], rows[3])])
 
     def test_layout_and_rule_refresh_share_the_current_running_sessions(self) -> None:
         current = herdr.SessionEntry(name="shared", running=True, default=False,

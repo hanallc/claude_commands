@@ -310,6 +310,19 @@ def _prune(root: Path, folder: str, seconds: float) -> None:
             continue
 
 
+def error_retention_seconds() -> int:
+    return conf.read("postmaster").whole("error_retention_days") * 86400
+
+
+def prune_batch_events(state: Path) -> None:
+    try:
+        seconds = error_retention_seconds()
+    except conf.Unusable as error:
+        print(f"Cannot prune batch events. {error}", file=sys.stderr)
+        return
+    _prune(state, "batch-events", seconds)
+
+
 def _collect(root: Path) -> None:
     for folder in ("outbox", "claimed", "results"):
         _prune(root, folder, 10 * 60)
@@ -493,7 +506,9 @@ def _today_counts(state: Path) -> tuple[Counter[str], Counter[str]]:
 def status(state: Path) -> int:
     root = state / "postmaster"
     _collect(root)
-    _prune(root, "errors", 7 * 24 * 60 * 60)
+    retention = error_retention_seconds()
+    _prune(root, "errors", retention)
+    _prune(state, "batch-events", retention)
     heartbeat = _heartbeat(root, sessions.live_sessions())
     running = (f"running, heartbeat {heartbeat.age:.1f} s old, worker {heartbeat.record['run']}"
                if isinstance(heartbeat, FreshHeartbeat) else "not running")

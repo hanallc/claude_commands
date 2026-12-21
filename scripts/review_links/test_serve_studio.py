@@ -49,7 +49,7 @@ from uuid import uuid4
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result
-from scripts.review_links.browser_test_support import Firefox, firefox_probe_results
+from scripts.review_links.browser_test_support import MarionetteFirefox, firefox_probe_results, shared_firefox
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_member
@@ -65,6 +65,21 @@ from scripts.review_links.review_links_test_support import (
 
 
 DOCUMENT_NAVIGATION = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+
+
+@contextmanager
+def studio_firefox(*, timeout: float) -> Generator[MarionetteFirefox]:
+    """Use the Studio timeout only while the probe owns the shared Firefox."""
+    browser = shared_firefox()
+    with browser.stop_on_error():
+        socket_timeout = browser.connection.gettimeout()
+        browser.connection.settimeout(timeout)
+        timeouts = cast(dict[str, object], browser.command("WebDriver:GetTimeouts"))
+        _ = browser.command("WebDriver:SetTimeouts", {"script": int(timeout * 1000)})
+        yield browser
+        if not browser.closed:
+            _ = browser.command("WebDriver:SetTimeouts", {"script": timeouts["script"]})
+            browser.connection.settimeout(socket_timeout)
 
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
@@ -302,16 +317,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             del handler.headers["Sec-Fetch-Mode"]
             return send_head(handler)
 
-        with (patch.object(self.server, "review_cache", cache), tempfile.TemporaryDirectory() as folder,
-              patch.object(serve.ReviewLinksHandler, "send_head", plain_http)):
-            browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
-            try:
-                for target in (url, origin + review_actions.studio_card_url(key),
-                               origin + review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key}),
-                               origin + review_page.PAGE_PATH + "?" + urlencode({"body": key})):
-                    with self.subTest(target=target), browser.page(target, 1440, 900):
-                        browser.wait_for_load(origin + studio_page.PAGE_PATH)
-                        self.assertEqual(browser.script("""
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(serve.ReviewLinksHandler, "send_head", plain_http),
+              studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser):
+            for target in (url, origin + review_actions.studio_card_url(key),
+                           origin + review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key}),
+                           origin + review_page.PAGE_PATH + "?" + urlencode({"body": key})):
+                with self.subTest(target=target), browser.page(target, 1440, 900):
+                    browser.wait_for_load(origin + studio_page.PAGE_PATH)
+                    self.assertEqual(browser.script("""
 const frame=document.querySelector('[data-list-review-dialog][open] iframe');
 if(!frame) return 'No open record';
 const doc=frame.contentDocument;
@@ -328,18 +342,16 @@ for(const choice of choices){
 }
 return doc.body.innerText.includes('Stored layout Question');
 """, []), True)
-                        if target == url:
-                            card = origin + review_actions.studio_card_url(key)
-                            result = browser.command("WebDriver:ExecuteAsyncScript", {"args": [card], "script": """
+                    if target == url:
+                        card = origin + review_actions.studio_card_url(key)
+                        result = browser.command("WebDriver:ExecuteAsyncScript", {"args": [card], "script": """
 const [url,done]=arguments;
 const frame=document.createElement('iframe');
 frame.onload=()=>done(frame.contentWindow.location.href);
 frame.src=url;
 document.body.append(frame);
 """})
-                            self.assertEqual(cast(dict[str, object], result)["value"], card)
-            finally:
-                browser.close()
+                        self.assertEqual(cast(dict[str, object], result)["value"], card)
 
     def test_saved_links_prefer_reviews_then_the_newest_item(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -376,17 +388,14 @@ document.body.append(frame);
         self.addCleanup(cache.close)
         origin = f"http://127.0.0.1:{self.port}"
         destination = origin + studio_page.PAGE_PATH + page_frame.list_item_fragment(keeper, item.number)
-        with patch.object(self.server, "review_cache", cache), tempfile.TemporaryDirectory() as folder:
-            browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
-            try:
-                for field, key in (("jump", question), ("jump", investigation_key), ("jump", scope), ("item", change)):
-                    url = origin + review_page.PAGE_PATH + "#" + urlencode({field: key})
-                    with self.subTest(key=key), browser.page(url, 1440, 900):
-                        browser.wait_for_load(destination)
-                        self.assertEqual(browser.script("return new URLSearchParams(location.hash.slice(1)).get('item');", []),
-                                         f"{keeper}/{identity}")
-            finally:
-                browser.close()
+        with (patch.object(self.server, "review_cache", cache),
+              studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser):
+            for field, key in (("jump", question), ("jump", investigation_key), ("jump", scope), ("item", change)):
+                url = origin + review_page.PAGE_PATH + "#" + urlencode({field: key})
+                with self.subTest(key=key), browser.page(url, 1440, 900):
+                    browser.wait_for_load(destination)
+                    self.assertEqual(browser.script("return new URLSearchParams(location.hash.slice(1)).get('item');", []),
+                                     f"{keeper}/{identity}")
 
     def test_review_report_card_routes_open_studio(self) -> None:
         case = self.review_fixture()
@@ -432,13 +441,11 @@ document.body.append(frame);
         bookmark = origin + review_page.PAGE_PATH + "#" + urlencode({"jump": key})
         destination = origin + review_page.filed_item_target(target, cache.get().item_targets).studio_url()
         with (patch.object(self.server, "review_cache", cache),
-              tempfile.TemporaryDirectory(prefix="proposal-jump-") as folder):
-            browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
-            try:
-                with browser.page(bookmark, 1440, 900):
-                    browser.wait_for_load(destination)
-                    result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
-                        "args": [target.number], "script": """
+              studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser):
+            with browser.page(bookmark, 1440, 900):
+                browser.wait_for_load(destination)
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                    "args": [target.number], "script": """
 const [number, done] = arguments;
 const row = document.querySelector('tbody[data-number="' + number + '"]');
 const toggle = row?.querySelector('.list-toggle');
@@ -452,9 +459,7 @@ function check() {
 observer.observe(toggle, {attributes:true});
 check();
 """}))
-                    self.assertIs(result.get("value"), True, result)
-            finally:
-                browser.close()
+                self.assertIs(result.get("value"), True, result)
 
     def test_review_links_for_enhancements_and_tasks_open_studio(self) -> None:
         case = self.review_fixture()
@@ -848,14 +853,15 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         close = Mock(side_effect=process.close)
         start = Mock(side_effect=failure)
         join = Mock()
-        browser = Mock(spec=Firefox, process=process, close=close)
+        browser = Mock(spec=MarionetteFirefox, process=process, close=close)
         watcher = Mock(spec=threading.Thread, start=start, join=join)
         with ExitStack() as patches:
-            def open_browser(*_args: object, **_kwargs: object) -> Mock:
+            @contextmanager
+            def open_browser(*_args: object, **_kwargs: object) -> Generator[Mock]:
                 _ = patches.enter_context(patch.object(threading, "Thread", return_value=watcher))
-                return browser
+                yield browser
 
-            _ = patches.enter_context(patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser))
+            _ = patches.enter_context(patch.object(sys.modules[__name__], "studio_firefox", side_effect=open_browser))
             with self.assertRaises(RuntimeError) as raised:
                 _ = self.check_console_browser(b"")
 
@@ -868,18 +874,25 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
     def test_console_probe_reports_the_firefox_exit_status(self) -> None:
         process = self.enterContext(launch_process([sys.executable, "-c", "raise SystemExit(7)"]))
 
+        log = self.root.parent / "firefox.log"
+        _ = log.write_bytes("earlier probe — done\n".encode())
+
         @contextmanager
         def page(*_args: object, **_kwargs: object) -> Generator[None]:
+            with log.open("ab") as stream:
+                _ = stream.write(b"fixture exit\n")
             yield
 
-        def open_browser(folder: Path, *, timeout: float) -> SimpleNamespace:
+        @contextmanager
+        def open_browser(*, timeout: float) -> Generator[SimpleNamespace]:
             self.assertEqual(timeout, TEST_HANG_GUARD_SECS)
-            _ = (folder / "firefox.log").write_text("fixture exit\n")
-            return SimpleNamespace(process=process, page=page, close=process.close)
+            yield SimpleNamespace(process=process, page=page, close=process.close, log=log)
 
-        with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
-             self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
+        with patch.object(sys.modules[__name__], "studio_firefox", side_effect=open_browser), \
+             self.assertRaisesRegex(AssertionError, "Firefox exited with status 7") as raised:
             _ = self.check_console_browser(b"")
+        self.assertIn("fixture exit", str(raised.exception))
+        self.assertNotIn("earlier probe", str(raised.exception))
 
     def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
         # The workload runs until the browser closes, so the watch registers before the exit.
@@ -918,11 +931,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             process.stdin.close()
             self.assertEqual(process.wait(timeout=5), 7)
 
-        def open_browser(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        @contextmanager
+        def open_browser(*_args: object, **_kwargs: object) -> Generator[SimpleNamespace]:
             _ = patches.enter_context(patch.object(threading, "Thread", side_effect=make_watcher))
-            return SimpleNamespace(process=process, page=Mock(side_effect=failure), close=close_browser)
+            log = self.root.parent / "firefox.log"
+            log.touch()
+            yield SimpleNamespace(process=process, page=Mock(side_effect=failure), close=close_browser, log=log)
 
-        with (ExitStack() as patches, patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser),
+        with (ExitStack() as patches, patch.object(sys.modules[__name__], "studio_firefox", side_effect=open_browser),
               patch.object(process_group, "sys", SimpleNamespace(platform="darwin")),
               patch.object(process_group, "os", SimpleNamespace()), patch.object(process_group, "select", mac_select),
               self.assertRaises(RuntimeError) as raised):
@@ -1009,11 +1025,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         route = "/console-browser?page=studio"
 
         origin = f"http://127.0.0.1:{self.port}"
-        with tempfile.TemporaryDirectory(prefix="console-browser-") as temporary, ExitStack() as process_watches:
+        with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser, ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
-            folder = Path(temporary)
-            browser = Firefox(folder, timeout=TEST_HANG_GUARD_SECS)
             passed = False
             test_ended = threading.Event()
             try:
@@ -1033,13 +1047,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 def run(place: str) -> None:
                     nonlocal step
                     step = "Load the console."
+                    log_start = browser.log.stat().st_size
                     with browser.page(origin + place, 1440, 900, dark=True, reduced_motion=True):
                         try:
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
                             self.fail(f"The console probe stopped at this step. {step}")
                         if isinstance(result, FirefoxExited):
-                            log = (folder / "firefox.log").read_text(errors="replace")
+                            with browser.log.open("rb") as stream:
+                                _ = stream.seek(log_start)
+                                log = stream.read().decode(errors="replace")
                             raise FirefoxExited(f"during this step. {step}\n{log}")
                         self.assertEqual(result, [])
 
@@ -1054,10 +1071,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.fail(f"Firefox exited with status {browser.process.returncode} {error}")
             finally:
                 self.server.RequestHandlerClass = handler
-                if passed:
-                    test_ended.set()
                 try:
-                    browser.close()
+                    if passed:
+                        test_ended.set()
+                    else:
+                        browser.close()
                 finally:
                     if started_watcher is not None:
                         started_watcher.join(TEST_HANG_GUARD_SECS)
