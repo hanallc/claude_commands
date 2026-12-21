@@ -2591,7 +2591,7 @@ for path in paths:
 
 
 # Paths from top300_modules.tsv in descending order of median CPU time.
-COST_MODULES = (
+COST_MODULES: tuple[str, ...] = (
     "build_queue/test_admission_service.py",
     "review_links/test_list_page.py",
     "message/test_send.py",
@@ -2895,34 +2895,78 @@ COST_MODULES = (
 )
 
 
-def measure_cases(repo: Path, location: GateBoxParent) -> None:
+SIX_KEY = "hooks/test_session_start_ste.py"
+A_KEY = "hooks/test_session_start_temp_root.py"
+B_KEY = "hooks/test_staff_hold.py"
+SIX_MODULES = (
+    "message/test_send.py", "direct/test_verify_doc_checkout.py", "direct/test_assign_launcher.py",
+    "production/test_merge_checkpoint_rerun_publication.py", "review_links/test_list_page_changes.py",
+    "aws_target/test_real_aws_cli.py",
+)
+
+
+def measurement_modules(paths: tuple[str, ...]) -> tuple[str, ...]:
+    if len(paths) != 1:
+        return ()
+    key = paths[0].removeprefix("scripts/")
+    if key == SIX_KEY:
+        return SIX_MODULES
+    if key not in (A_KEY, B_KEY):
+        return ()
+    return tuple(module for index, module in enumerate(COST_MODULES)
+                 if (index % 4 in (0, 3)) == (key == A_KEY)
+                 and not module.startswith("production/test_merge_checkpoint")
+                 and module not in (SIX_KEY, A_KEY, B_KEY))
+
+
+def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...], limit_s: float = 840) -> None:
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    deadline = time.monotonic() + limit_s
+    detailed = modules == SIX_MODULES
     compile_bytecode(repo)
     print("L643 module status CPU imports Python git bash other test missing missingCPU", flush=True)
 
     def single(module: str) -> subprocess.CompletedProcess[str]:
+        arguments = ["--tests", "20", "--commands", "40"] if detailed else ["--commands", "1"]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
         return subprocess.run([
             sys.executable, "-c",
             "import sys; sys.path.insert(0, sys.argv[3]); from scripts.test_times.module_cost import box_cost; box_cost()",
-            str(location.path), "--tree", str(repo), "--no-bytecode", "--commands", "1", module,
-        ], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", check=False)
+            str(location.path), "--tree", str(repo), str(deadline), "--no-bytecode", *arguments, module,
+        ], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", check=False,
+            timeout=remaining + 5)
 
     programs: dict[str, list[float]] = {}
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        jobs = {pool.submit(single, module): module for module in COST_MODULES}
+    with ThreadPoolExecutor(max_workers=2 if detailed else 16) as pool:
+        jobs = {pool.submit(single, module): module for module in modules}
         for job in as_completed(jobs):
             module = jobs[job]
-            result = job.result()
+            try:
+                result = job.result()
+            except (TimeoutError, OSError, subprocess.TimeoutExpired):
+                print("L643CUT", module, flush=True)
+                continue
             lines = result.stdout.splitlines()
             split = next((line[6:] for line in lines if line.startswith("SPLIT ")), "")
             total = next((line[10:] for line in lines if line.startswith("Trace CPU ")), "")
             if not split or not total:
-                print("L643ERROR", module, result.returncode, result.stderr[-400:], flush=True)
+                if result.stderr:
+                    print("L643ERROR", module, result.returncode, result.stderr[-400:], flush=True)
+                print("L643CUT", module, flush=True)
                 continue
             values, commands = split.split(" | ", 1)
             print("L643ROW", module, result.returncode, total, values, flush=True)
-            for name, starts, cpu, imports in json.loads(commands):
+            rows = cast(list[tuple[str, int, float, float]], json.loads(commands))
+            if detailed:
+                for line in lines:
+                    if not line.startswith("SPLIT "):
+                        print(line)
+                for command in sorted(rows, key=lambda entry: -entry[2])[:40]:
+                    print("L643CMD", module, json.dumps(command), flush=True)
+            for name, starts, cpu, imports in rows:
                 row = programs.setdefault(name, [0, 0.0, 0.0])
                 row[0] += starts
                 row[1] += cpu
@@ -2946,8 +2990,8 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                fail_fast: bool = False) -> GateRun:
     if (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
             and isinstance(selected, SelectedModules)
-            and set(selected.paths) == {"scripts/" + module for module in COST_MODULES}):
-        measure_cases(repo, suite_location)
+            and (modules := measurement_modules(selected.paths))):
+        measure_cases(repo, suite_location, modules)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
                            mode=mode, machine=machine, suite_location=suite_location, local_grant=local_grant,
