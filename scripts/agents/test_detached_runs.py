@@ -1153,6 +1153,7 @@ class DetachedRunsTests(unittest.TestCase):
         """Give the worker a pass in the run state."""
         write_text_atomic(self.session / unit_runs.STATE_FILE, json.dumps({
             "owner_staff_id": self.unit.id, "pass": {WORKER: {
+                "launcher_command": ["private-launcher"],
                 "instance_id": "pass-1", "worker_id": self.worker_id, "status": status, "started_at": started_at}}}))
 
     def run_files(self, run_id: str) -> list[str]:
@@ -5260,7 +5261,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         case = self.stopped_pane_pass()
         case.agent.notice_failures = 1
         with (patch.object(detached_runs, "_group_is_live", return_value=False),
-              contextlib.redirect_stderr(io.StringIO())):
+              self.assertRaisesRegex(ValueError, "director message failed")):
             self.cancel_pass_after_result(case.row, case.dispatch, case.detached_record)
         self.assertEqual(case.agent.notices, [])
         self.assertFalse(pass_notices.is_settled(self.run_dir, case.dispatch, "stopped"))
