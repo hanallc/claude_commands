@@ -334,8 +334,26 @@ The header omits empty fields.
 - `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
 - `working_count` defaults to zero. `not_before` holds an ISO time.
 - `report` holds the first report. Each entry in `later_reports` uses the same format.
+- A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
+- The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
+- The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
 - Each entry in `proofs` holds an ID, time, source, words and a link. The link can be empty.
 - `sections` lists the heading and character count of each extra section between Done when and Log.
+
+The first report sets the item type, description and Delivered check. Studio shows this report.
+The List rejects later reports without a first report.
+The List searches all reports by key, scope or kind. An exact key takes priority over a shared scope.
+Review uses the current key and submission scope for handoff. Saved links also keep the original key.
+A failed change verdict adds its report after the existing reports unless another item holds it.
+A linked failure with words adds a report only if the item already has a report.
+A linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.
+An update replaces the report with the same kind and key in its original position.
+The log keeps the verdicts in order. Review and Studio omit report words from their summary records.
+
+Each delivery with proof saves the words, source and delivery time.
+The item ID and delivery log position identify the proof. If that ID exists, the writer adds a unique numeric suffix.
+The List refuses a repeat while the item remains Delivered.
+A new delivery after a return to Working adds another proof.
 
 Added and Updated entries can record the parent, design, Working count and earliest start time.
 A removal uses JSON null except for `not_before`, which records the time.

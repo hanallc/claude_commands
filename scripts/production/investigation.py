@@ -800,12 +800,18 @@ def list_destination_has_submission(destination: ListDestination, scope: str) ->
     """Check the saved report reference at the List destination."""
     store = record_store.NumberedRecords(destination.keeper, "list", "L", "list item", InvestigationError)
     fields, _ = store.read(f"L{destination.number}")
-    reference = cast(object, json.loads(fields.get("report", "null")))
-    match reference:
-        case [str(), str(), str(), str(saved_scope)]:
-            return saved_scope == scope
-        case _:
-            return False
+
+    def matches(reference: object) -> bool:
+        match reference:
+            case [str(), str(), str(), str(saved_scope)]:
+                return saved_scope == scope
+            case _:
+                return False
+
+    if matches(cast(object, json.loads(fields.get("report", "null")))):
+        return True
+    later = cast(object, json.loads(fields.get("later_reports", "[]")))
+    return isinstance(later, list) and any(matches(row) for row in cast(list[object], later))
 
 
 def list_evidence_record(key: str) -> Investigation:

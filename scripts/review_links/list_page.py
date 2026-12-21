@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
@@ -3324,16 +3324,18 @@ def validation_result(report: list_records.ListReport, number: int, review: revi
 
 def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, *,
                            change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
-    report = item.report
-    if (not isinstance(report, list_records.ListReport) or report.evidence_key in change_keys
-            or (review := reviews.get(report.evidence_key)) is None):
-        return ''
-    words = review_items.list_reply(review)
-    if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
-        # The report already shows the native investigation answer.
-        words = ''
-    details = review_page.answer_section(words) if words else ''
-    return details + validation_result(report, item.number, review)
+    for report in list_records.item_reports(item):
+        if report.evidence_key in change_keys or (review := reviews.get(report.evidence_key)) is None:
+            continue
+        words = review_items.list_reply(review)
+        if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
+            # The report already shows the native investigation answer.
+            words = ''
+        details = review_page.answer_section(words) if words else ''
+        details += validation_result(report, item.number, review)
+        if details:
+            return details
+    return ''
 
 
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
@@ -3352,8 +3354,9 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
         if event.who == 'nate' and event.words.partition(':')[0] == 'validate':
             problem = review_items.validation_problem(change, item.number, review_items.ValidationLogStart(index + 1))
             return review_page.section('Validation result', problem) if problem else ''
-    if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == change.key:
-        return validation_result(item.report, item.number, change)
+    for report in list_records.item_reports(item):
+        if report.kind is list_records.ReportKind.VALIDATION and report.evidence_key == change.key:
+            return validation_result(report, item.number, change)
     return ''
 
 
@@ -3408,7 +3411,12 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
 
 def review_version(item: list_records.ListItem) -> str:
     key = item.report.evidence_key if isinstance(item.report, list_records.ListReport) else ''
-    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews, key)), quote=True)
+    version: tuple[object, ...] = (str(item.updated), len(item.log), item.reviews, key)
+    if item.later_reports:
+        # Keep the report words out of the page data.
+        history = json.dumps([asdict(report) for report in item.later_reports])
+        version += (hashlib.sha256(history.encode()).hexdigest(),)
+    return html.escape(json.dumps(version), quote=True)
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,

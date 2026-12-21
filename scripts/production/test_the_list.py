@@ -4918,6 +4918,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(verdicts[-1], (moved, "Check (picture deleted)"))
             self.assertEqual(retried.log, saved.log)
 
+        with self.subTest(retry="picture cleanup on a later report"):
+            other = self.add("Check a later picture")
+            words = "Check /console/images.html#image=abcdef123456"
+            _ = the_list.file_change_verdict_report(other.id, "runner/C14", "Keep this.", title=other.title)
+            _ = the_list.file_change_verdict_report(other.id, "runner/C13", words, title=other.title)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            retried = list_records.load(MORTY.id, other.id)
+            self.assertEqual(retried.later_reports[0].words, "Check (picture deleted)")
+            self.assertEqual(retried.report, list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C14", "Keep this."))
+
         with self.subTest(retry="cleanup removes just one of two stale links"):
             other = self.add("Check two stale pictures")
             first = self.register_list_picture("First picture")
@@ -7789,6 +7800,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((unproved.state, unproved.latest_status, unproved.next_step),
                          (list_records.ItemState.WORKING, "\n".join((the_list.NOT_PROVED, *lines)), "Build the button."))
         self.assertEqual(the_list.delivered_status_lines(unproved), ())
+        self.assertEqual(unproved.proofs, ())
         with patch.object(the_list, "now", return_value=live):
             self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open New item at any scroll position.",
                                           "--where", "Each console page, top right.", "--proof",
