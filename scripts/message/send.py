@@ -11461,8 +11461,8 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
     path = queue_path(owner)
     if not path.exists():
         return
-    changed = False
-    wake: set[str] = set()
+    wake = changed = False
+    unclaimed: set[str] = set()
     with locked():
         rows = _read_queue_rows(path)
         instance, closed = ("", ended) if ended else _result_dispatch(identity)
@@ -11487,8 +11487,9 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             if not resume or ("result_pass" in entry and (closed or not instance or linked != instance)):
                 continue
             # A timer marker does not guarantee a delivery attempt before the deadline.
-            if "kept_id" in entry:
-                wake.add(entry["kept_id"])
+            wake = True
+            if linked and "kept_id" in entry and not entry.get("kept_receipt"):
+                unclaimed.add(entry["kept_id"])
             if not active_kept(entry):
                 entry["result_escalated"] = True
                 entry["kept_notice_at"] = now().timestamp() + conf.read("send").number("session_batch_minutes") * 60
@@ -11500,13 +11501,14 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             _forget_kept_receipts_locked(receipts)
     if wake:
         review_hold.request_kept_delivery(identity)
+    if unclaimed:
         # Record the request only after it succeeds. A later finish can recover an interrupted restore.
         with locked():
             rows = _read_queue_rows(path)
             changed = False
             for index, row in enumerate(rows):
-                if (isinstance(row, ReadableQueueRow) and row.message.get("kept_id", "") in wake
-                        and not row.message.get("resume_requested_delivery")):
+                if (isinstance(row, ReadableQueueRow) and row.message.get("kept_id", "") in unclaimed
+                        and not row.message.get("kept_receipt") and not row.message.get("resume_requested_delivery")):
                     row.message["resume_requested_delivery"] = True
                     rows[index] = _new_queue_row(row.message)
                     changed = True
