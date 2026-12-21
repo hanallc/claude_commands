@@ -127,10 +127,15 @@ The local release worker sends the kept messages to the member's current session
 The release worker reads the previous queue in order.
 A bare `dequeue` consumes the oldest item, including a timer.
 A `remove` or `popAll` row consumes the matching item.
-The worker keeps only peer messages with a Delivery ID.
+The worker keeps peer messages with a Delivery ID or a final batch receipt.
+It uses the receipt as the group ID and keeps the whole group together.
 It skips IDs in user records of either session or in the current queue.
 It saves the messages in the staff mailbox before it removes the request.
-Each message retains its sender, text, Sent time and Delivery ID.
+The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
+Codex keeps the Sent time and group text but omits the Delivery ID from the message text.
+The pending reader shows the original Sent line and the ID beside the queue time.
+A stop after the staff commit or a lost remote reply can prevent the request.
+A Mac owner restore through state_backup_peer.py does not request recovery.
 The mailbox follows the member through later session changes.
 The worker retries a transcript read error up to the release request limit.
 At the limit, it records the failure and retains the request for inspection.

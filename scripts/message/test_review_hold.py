@@ -533,7 +533,7 @@ class ClearReviewHoldTests(StaffTestCase):
         from scripts.message import sessions
 
         inbox = self.enterContext(held_release_inbox(self.root))
-        row = fixture_member("producer", name="Planner")
+        row = fixture_member("producer", name="Planner", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
         previous = staff.native_id(fixture_runtime_id("review-hold-before-clear"))
         row = staff.update_current_session(row.current_session, previous)
         before = set(inbox.glob("*.json"))

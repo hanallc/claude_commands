@@ -977,6 +977,8 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
 
     def test_runtime_session_changes_only_current_session_in_one_write_and_rerun_changes_no_byte(self) -> None:
         runner, unit, worker = self.tree()
+        unit = staff.set_worktree(unit.id, staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
+                                  expected=unit.worktree)
         new_id = staff.StaffId("00000000-0000-4000-8000-000000000004")
         before_bytes = self.staff_file.read_bytes()
         calls: list[bytes] = []
@@ -3283,7 +3285,7 @@ class StaffTests(StaffCommandTestCase):
         at = datetime.now(timezone.utc)
         with (inbox / "owner").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            producer = fixture_member("producer", name="reader")
+            producer = fixture_member("producer", name="reader", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
             alternate = fixture_member("test_producer", name="i1716-reader-1")
             first = staff.publish_owner(alternate, alternate.current_session, "claude", "natedev", started_at=at)
             with self.assertRaises(staff.StaffRefused):
@@ -3717,6 +3719,36 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(request.read_text(), payload)
         self.assertEqual(changed.current_session, session)
         self.assertEqual(staff.by_id(producer.id), changed)
+
+        runner = fixture_member("showrunner", name="worker-runner")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            _ = staff.update_current_session(runner.current_session, staff.native_id(fixture_runtime_id("unknown-host")))
+        self.assertIn("previous host is unknown", errors.getvalue())
+        unit = fixture_member("unit", name="models", parent=runner.id,
+                              worktree=staff.PresentWorktree("mac", self.root / "models"))
+        worker = fixture_member("worker", name="impl", parent=unit.id)
+        with (self.machine("mac"),
+              mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "mac-message"),
+              (review_hold.release_inbox() / "owner").open("a") as lock):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = staff.update_current_session(worker.current_session, staff.native_id(fixture_runtime_id("next-worker")))
+            request, payload = review_hold.release_request(
+                [*review_hold.kept_command(worker.id), "--unread", worker.current_session])
+            self.assertEqual(request.read_text(), payload)
+
+            write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", self.root, "mac")
+            destination = self.root / "build/project/planner/next"
+            destination.mkdir(parents=True)
+            successor = staff.native_id(fixture_runtime_id("managed-transfer"))
+            moved = staff.transfer_producer(producer.id, successor, staff.SessionHome(self.root / "account"),
+                                            staff.PresentWorktree("mac", destination))
+            self.assertEqual(moved.current_session, successor)
+            self.assertTrue(any(command[0] == "--publication" and command[2] == "transfer-producer"
+                                for command in self.ssh_commands()))
+            request, payload = review_hold.release_request(
+                [*review_hold.kept_command(producer.id), "--unread", session])
+            self.assertEqual(request.read_text(), payload)
 
     def test_a_remote_producer_transfer_uses_one_owner_write(self) -> None:
         morty = fixture_member("producer", name="morty")

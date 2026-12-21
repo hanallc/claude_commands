@@ -2832,7 +2832,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
             raise StaffUnreadable(f"{machine}: {error}") from error
     try:
         result = _decode(reply)
-        if isinstance(result, dict) and arguments[0] in _SESSION_WRITES:
+        if isinstance(result, dict):
             fields = cast(dict[str, object], result)
             match fields.pop("unread_session", None):
                 case [str(host), str(previous)]:
@@ -3270,7 +3270,9 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
     try:
         from scripts.agents import remote
 
-        if not host or same_worktree_host(host, remote.local_machine()):
+        if not host:
+            print(f"Cannot request unread messages for {identity}: the previous host is unknown.", file=sys.stderr)
+        elif same_worktree_host(host, remote.local_machine()):
             _pause_storage().request_unread_delivery(identity, previous)
         elif is_owner() and (reply := _unread_sessions.get(None)) is not None:
             reply[identity] = host, previous
@@ -3281,14 +3283,19 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
         print(f"Cannot request unread messages for {identity}: {error}", file=sys.stderr)
 
 
-def _recover_previous_session(row: StaffRow) -> None:
+def _recover_previous_session(row: StaffRow, membership: StaffSnapshot) -> None:
     """Use the previous owner even when the new session uses Codex."""
     owner: RecordedOwnership | LegacyOwnership | OwnerReceipt = row.ownership
     if isinstance(owner, LegacyOwnership):
         owner = next((item for item in reversed(row.owner_receipts)
                       if item.native_session == row.current_session), owner)
     if isinstance(owner, LegacyOwnership):
-        _request_unread(row.id, row.current_session, member_machine(row))
+        host = member_machine(row)
+        if not host and base_kind(row.kind) == "worker":
+            parent = membership.parent_of(row)
+            if parent is not None:
+                host = member_machine(parent)
+        _request_unread(row.id, row.current_session, host)
     elif owner.family == "claude":
         _request_unread(row.id, row.current_session, owner.host)
 
@@ -3375,7 +3382,7 @@ def _staff_transaction(
         for member in proposed:
             prior = original.rows_by_id.get(member.id)
             if prior is not None and prior.current_session != member.current_session:
-                _recover_previous_session(prior)
+                _recover_previous_session(prior, original)
         return result
     except worker_lifecycle.OperationDeadlineExpired:
         raise

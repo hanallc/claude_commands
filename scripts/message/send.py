@@ -5249,7 +5249,7 @@ def queued_text(entries: list[QueuedMessage]) -> str:
             delivery_preview(f"Queued message {index} of {len(entries)}, from {entry['from']} at {entry['time']}:",
                              urgent=entry.get("urgent", False))
             + shown_sender_line(entry["from"], entry.get("shown_sender", entry["from"]))
-            + queued_sent_line(entry["time"]),
+            + (entry["unread_header"] if "unread_header" in entry else queued_sent_line(entry["time"])),
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
             batch_text=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
@@ -8731,7 +8731,8 @@ def agent_text(message: Message, *, via_relay: bool = False) -> str:
     first, separator, rest = text.partition("\n")
     sender = relay_session_name(message.sender) if via_relay else message.sender
     preview = delivery_preview(first, urgent=message.urgent)
-    tag = f" · Delivery ID: {message.delivery_id}" if via_relay and message.delivery_id else ""
+    recovered_group = message.kept_batch_text and text.endswith(f"Batch receipt: {message.delivery_id}")
+    tag = f" · Delivery ID: {message.delivery_id}" if via_relay and message.delivery_id and not recovered_group else ""
     body = stamped_text(preview + shown_sender_line(sender, message.shown_sender) + message.sent_header + tag,
                         separator + rest, message.stamp, batch_text=batch_text)
     claim = message.direct_relay_claim
@@ -13122,7 +13123,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                       kept_batch_text=options.kept_batch_text, socket_reply=raw_socket or options.socket_reply)
     if options.kept_entry and "unread_header" in options.kept_entry:
         header, _, original_id = options.kept_entry["unread_header"].partition(" · Delivery ID: ")
-        message = replace(message, sent_header=header, delivery_id=original_id)
+        message = replace(message, sent_header=header, delivery_id=original_id,
+                          kept_batch_text=message.text.endswith(f"Batch receipt: {original_id}"))
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, resolved.registry, resolved.running)
@@ -14446,7 +14448,8 @@ def unreadable_release_request(request: Path, version: tuple[int, int] | None, e
 
 PEER_HEADER = re.compile(
     r"([^\n]*)\nSender native id: ([^\n]+)(?:\nShown sender: ([^\n]+))?"
-    r"((?:\nSent: [^\n]+)? · Delivery ID: ([0-9a-f]{32}))(?=\n|$)")
+    r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32})(?=\n|$)"
+    r"|(?=\n[\s\S]*\nBatch receipt: ([0-9a-f]{32})\s*\Z))")
 
 
 def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
@@ -14460,7 +14463,7 @@ def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
         for source in sources:
             queue: list[str] = []
             for line in transcripts.transcript_lines(source):
-                if b'"queue-operation"' not in line and b'Delivery ID:' not in line:
+                if b'"queue-operation"' not in line and b'Delivery ID:' not in line and b"Batch receipt:" not in line:
                     continue
                 row = transcripts.transcript_fields(line)
                 if row is None:
@@ -14487,16 +14490,18 @@ def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
                 for text in texts:
                     envelope = transcript_relay_envelope(text)
                     if envelope and (header := PEER_HEADER.match(envelope[1])):
-                        received.add(header[5])
+                        received.add(header[5] or header[6])
             for item in queue:
                 envelope = transcript_relay_envelope(item)
                 if not envelope or not (header := PEER_HEADER.match(envelope[1])):
                     continue
                 name = re.search(r' from-name="([^"]+)"', item.partition("\n")[0])
                 sender = name[1].removeprefix("relay/") if name else header[3]
-                pending[header[5]] = Message(owner, sender, header[1], header[1] + envelope[1][header.end():], None,
-                                             header[3] or sender, stamp=read_sender_stamp(header[2]),
-                                             sent_header=header[4], delivery_id=header[5])
+                receipt = header[5] or header[6]
+                pending[receipt] = Message(
+                    owner, sender, header[1], header[1] + envelope[1][header.end():], None,
+                    header[3] or sender, stamp=read_sender_stamp(header[2]), sent_header=header[4] or "",
+                    delivery_id=receipt, kept_batch_text=bool(header[6]))
         if not pending.keys() - received:
             return []
     return [message for tag, message in pending.items() if tag not in received]
@@ -14516,14 +14521,15 @@ def keep_unread(identity: staff.StaffId, previous: str) -> None:
         rows = _read_queue_rows(path)
         saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
         for message in messages:
-            if message.sent_header in saved:
+            header = f"{message.sent_header} · Delivery ID: {message.delivery_id}"
+            if header in saved:
                 continue
             at = now()
             entry = _queue_entry(message, "Unread in the previous session.", at)
             entry["stable_recipient"] = owner
             entry["kept_after_busy"] = True
             entry["kept_id"] = uuid.uuid4().hex
-            entry["unread_header"] = message.sent_header
+            entry["unread_header"] = header
             entry["kept_notice_at"] = at.timestamp() + delay
             rows.append(_new_queue_row(entry))
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -5992,6 +5992,7 @@ class SendTests(SendFixture):
                 _ = send.drain_release_requests(folder)
             mailbox = send.queue_path(send.staff_queue_key(member.id))
             self.assertEqual([item["summary"] for item in send.read_queue(mailbox)], ["First", "Second"])
+            self.assertIn(first.splitlines()[4], send.queued_text(send.read_queue(mailbox)))
             self.assertEqual(request.read_text(), payload)
             _ = send.drain_release_requests(folder)
             for _ in range(2):
