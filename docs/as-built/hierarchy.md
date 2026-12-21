@@ -117,7 +117,8 @@ Records and logs live under `<run>/detached_runs/`.
 The command runs in its own session, and the record saves its process group.
 `detached_runs.py stop` signals the command group.
 The supervisor stays alive and delivers the result.
-A worker that stops its own run keeps its pass active and receives the STOPPED result.
+A stop ends only the detached run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
 The supervisor installs no signal handler.
 The orphan reaper finishes a dead supervisor's record and delivers its result during start, restore, or explicit recovery.
 Results return to the worker or its current holder. Callers do not poll.
