@@ -127,6 +127,8 @@ The worker groups startup tasks and inbox requests by recipient. Director groups
 Each recipient keeps its request order. Different recipients share a thread pool with the Python default worker limit.
 The worker reads the wake pipe during delivery. A free thread can start a new recipient immediately.
 Requests for a busy recipient stay on disk until its current delivery ends.
+The worker also keeps one task per mailbox or batch that a scan finds without a request file.
+These tasks run when the recipient becomes free.
 Each conversation wait lasts up to `director_batch_retry_seconds`.
 The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
@@ -248,7 +250,8 @@ A queue read counts when the reader takes the body. A pause transfer waits for a
 Send checks each queue marker or once marker in the accepted snapshot before it records a resume.
 A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
 The first write on a new UTC date moves the previous journal to `message/batch-events/*.jsonl`.
-Postmaster removes archives and fallback files older than seven days on rotation, fallback, or a status check.
+Postmaster uses `error_retention_days` in `config/postmaster.conf` for archives and fallback files. The default is seven days.
+Postmaster removes expired files on rotation, fallback, or a status check.
 Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
 Send holds the batch state lock during the release event write.
 The normal write costs one file status check and one append.
@@ -328,7 +331,8 @@ Send retries a kept message when the conversation lock opens or the recipient en
 If Send misses the event, the timer normally retries after one minute.
 For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
 Send checks the saved receipts before it submits another copy.
-If a batch receipt check is incomplete, Send waits up to `receipt_scan_max_seconds` before it permits another submission.
+If Send cannot read a kept receipt, it retries in the same turn when it owns the claim or the previous owner released it.
+The recipient can receive a duplicate. A readable confirmation prevents another submission.
 The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
 Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
 After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
