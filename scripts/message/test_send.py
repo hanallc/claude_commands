@@ -61,7 +61,7 @@ from scripts.message import sessions
 from scripts.accounts import accounts, role_map
 from scripts.agents import remote, shutdown, worker_lifecycle
 from scripts.agents.test_support import ShutdownTestCase
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.whoami import usage_store
@@ -3927,6 +3927,7 @@ class SendTests(SendFixture):
     def test_socket_recovery_reads_a_failed_result_after_a_short_write(self) -> None:
         at = send.now()
         write = os.write
+        expected: list[tuple[str | None, str, str]] = []
         for order in ("after", "during"):
             key = f"socket-recovery:{order}"
             send.append_record(self.root / "socket-recovery-attempts.jsonl",
@@ -3950,6 +3951,21 @@ class SendTests(SendFixture):
             if order == "after":
                 send.log(message, result, at)
             self.assertEqual(send.socket_reply_outcomes()[key], send.SocketReplyOutcome.FAILED)
+            expected.extend([(None, "Release inbox wait", "measured"), (key, message.text, "failed")])
+            rows: list[tuple[object, object, object]] = []
+            for line in (self.root / "log.jsonl").read_text().splitlines(keepends=True):
+                self.assertTrue(line.endswith("\n"))
+                try:
+                    value: object = json.loads(line)
+                except json.JSONDecodeError:
+                    # Only overlapping writes can leave fragments before the complete rows.
+                    self.assertEqual(order, "during")
+                    self.assertIsNone(send.loads(line))
+                    continue
+                self.assertIsInstance(value, dict)
+                row = send.as_dict(value)
+                rows.append((row["key"], row["summary"], row["outcome"]))
+            self.assertCountEqual(rows, expected)
 
     def test_an_interrupted_socket_drain_retries_without_duplicate_or_lost_messages(self) -> None:
         self.session("verify-session", "verify")
@@ -4962,10 +4978,12 @@ with open(sys.argv[1], "a") as log:
         for recipient in ("message", "release", "producer"):
             first = f"before {recipient}"
             command = [sys.executable, "-I", "-S", "-c", writer, str(path), recipient, str(self.root / ".lock"), first]
-            with subprocess.Popen(command,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+            with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child,
+                  ExitStack() as cleanup):
+                _ = cleanup.callback(child.kill)
                 assert child.stdout is not None
-                self.assertEqual(child.stdout.readline(), "locked\n")
+                with LauncherHangGuard("message log writer handshake").protect():
+                    self.assertEqual(child.stdout.readline(), "locked\n")
 
                 if recipient == "release":
                     send.log_release_wait(recipient, "producer-batch:example", "busy", send.now().timestamp())
@@ -4976,6 +4994,8 @@ with open(sys.argv[1], "a") as log:
                 else:
                     message = send.Message(recipient, "fixture", "Preview", "body", None)
                     send.log(message, send.Result("sent", "Delivered."), send.now())
+                _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(child.returncode, 0)
             expected.extend((first, recipient))
             self.assertEqual([row["to"] for row in self.log()], expected)
 

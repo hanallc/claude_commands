@@ -256,7 +256,7 @@ Use `review_hold.first_batch_relays(directory)` to count only the earliest relay
 Send holds the batch state lock during the release event write.
 Journal writers share a lock and check that the open file is still the current journal.
 Rotation needs an exclusive lock. Neither operation waits for the lock.
-A busy message log does not block this journal.
+The journal and the message log use separate files. Both use the same row checks.
 If rotation or the append fails, Send saves the event under `message/batch-events/*.json` and checks the archive for expired files.
 Send reports the separate file or both write errors. The timing records do not control delivery.
 
@@ -866,7 +866,10 @@ The caller reads no configuration file.
 The check and event workers use Python `-I -S` to skip site hooks.
 They load local modules from the checkout that contains the worker.
 The worker reads policy and state, takes nonblocking state locks, and publishes state.
-Send writes each message log row with one `os.write` on a file open with `O_APPEND`.
+Send normally appends each row with one `os.write` on a file open with `O_APPEND`.
+After a short write, Send writes the remaining bytes.
+Send checks that each row starts on a new line and that no other writer split it.
+If either check fails, Send repeats the row on a fresh line. Readers skip incomplete lines.
 Neither Send nor `escalate.py` takes a file lock to append to `log.jsonl`.
 Errors, busy locks, corrupt state, and timeouts admit the message and print a diagnostic.
 Person and phone exemptions precede worker launch.
