@@ -594,35 +594,48 @@ def _verify_producer_launch_profile(client: herdr.Herdr, entry: pane_launch.Curr
                                       configuration.environment(native.process.environment), home)
 
 
+def _producer_adoption_entry(identity: str, pane: str, client: herdr.Herdr) -> tuple[pane_launch.CurrentLaunch, staff.SessionHome]:
+    entry = producer_adoption_launch(identity, pane, client)
+    home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
+    if not isinstance(home, staff.SessionHome):
+        raise ValueError("producer account is unavailable")
+    return entry, home
+
+
+def prove_producer_adoption(identity: str, pane: str, client: herdr.Herdr, settings: models_registry.LaunchSettings,
+                            configured_home: Path) -> tuple[pane_launch.CurrentLaunch, staff.SessionHome]:
+    """Check the live producer before a cast or staff admission."""
+    entry, home = _producer_adoption_entry(identity, pane, client)
+    if not entry["pane_id"] or pane_launch.agent_kind(entry) != settings.kind or home.path.resolve() != configured_home.resolve():
+        raise ValueError("the live producer differs from the selected pane, backend or account")
+    verify_producer_conversation(client, entry, settings, configured_home)
+    return entry, home
+
+
 def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, client: herdr.Herdr, *,
                          settings: models_registry.LaunchSettings, configured_home: Path,
-                         configuration: models_registry.LaunchModelConfiguration | Callable[[], models_registry.LaunchModelConfiguration],
+                         configuration: models_registry.LaunchModelConfiguration,
                          source_owner: StaffRow | None = None, recover_committed: bool = False,
                          member: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW) -> ClaudeUp:
     """Admit one proved live conversation without a launch."""
     try:
-        entry = producer_adoption_launch(identity, pane, client)
+        bound = models_registry.producer_profile_is_bound(request.name, configuration)
+        if bound:
+            entry, home = prove_producer_adoption(identity, pane, client, settings, configured_home)
+        else:
+            entry, home = _producer_adoption_entry(identity, pane, client)
         native = staff.native_id(entry["session_id"])
-        home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
-        if not isinstance(home, staff.SessionHome):
-            raise ValueError("producer account is unavailable")
         folder = Path(entry["cwd"])
         kind = pane_launch.agent_kind(entry)
         with build_folders.hold_checkout_publication(folder):
             entry["name"] = request.name
             machine = remote.local_machine()
             member_kind = member.kind if isinstance(member, staff.StaffRow) else staff.admission_kind("producer", request.name)
-            bound = callable(configuration) or models_registry.producer_profile_is_bound(request.name, configuration)
             producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
             if bound:
-                if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
-                    raise ValueError("the live producer differs from the selected pane, backend or account")
-                verify_producer_conversation(client, entry, settings, configured_home)
                 producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
             elif entry["pane_id"]:
                 pane_record.write(client.session, entry)
-            if callable(configuration):
-                configuration = configuration()
             clone = (isinstance(member, staff.StaffRow) and is_test_kind(member.kind)
                      and isinstance(member.clone_of, staff.ProducerClone))
             row = staff.ensure(member_kind, name=request.name, runtime_id=native,
@@ -632,7 +645,8 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             if entry["pane_id"]:
                 expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
-                with pane_launch.producer_launch_request(replace(expectation, live_adoption=True)):
+                expectation = replace(expectation, profile_check=pane_launch.ProducerProfileCheck.LIVE_ADOPTION)
+                with pane_launch.producer_launch_request(expectation):
                     if bound:
                         with pane_launch.producer_publication_configuration(configuration):
                             pane_record.write(client.session, entry)

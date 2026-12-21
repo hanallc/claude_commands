@@ -158,14 +158,12 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
             print(target.account_report(label))
             return 0
 
-        def prepare_cast() -> models_registry.LaunchModelConfiguration:
+        if own is None or not recovering:
+            _ = stop_resume.prove_producer_adoption(identity, pane, client, target.settings, target.home)
             configuration = save_profile(change)
             producer_lifecycle.prepare_folder(folder, producer_lifecycle.producer_readme(name, job))
-            return configuration
-
-        if own is None or not recovering:
             _ = stop_resume.adopt_named_producer(stop_resume.ProducerFirstStart(name, folder), identity, pane, client,
-                settings=target.settings, configured_home=target.home, configuration=prepare_cast)
+                settings=target.settings, configured_home=target.home, configuration=configuration)
             own = staff.initial_snapshot().by_current_session(identity)
         else:
             _ = save_profile(change)
