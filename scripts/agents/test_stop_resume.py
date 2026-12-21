@@ -3712,6 +3712,9 @@ class StopResumeTests(unittest.TestCase):
         _ = self.enterContext(patch.object(stop_resume, "monotonic", lambda: self.clock.elapsed))
         # Restore the real clock before the cleanup waits for the release worker.
         self.addCleanup(self.wait_for_release_worker)
+        # Own the private inbox while the test saves requests. Close it before the cleanup checks the lock.
+        owner = self.enterContext((review_hold.release_inbox() / "owner").open("a"))
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _ = self.enterContext(patch.object(time, "sleep", self.advance))
         _ = self.enterContext(patch.object(unit_runs, "held", return_value=[]))
         _ = self.enterContext(patch.object(pane_record, "seed", self.seed))
