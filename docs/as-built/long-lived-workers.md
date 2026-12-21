@@ -702,7 +702,8 @@ The waiter records the unscoped command's exit. This gives the same result as fi
 A signal makes the waiter write a note beside the run record.
 The shell starts the stop command, which sends TERM to the command group.
 The stop command checks the identity again before it sends KILL after the grace period.
-The waiter saves the exit status with an atomic rename.
+The waiter shell writes the exit status to `<run>.exit` itself. It starts no program, because a program adds its memory to the finisher's.
+An empty exit file is not a saved status.
 The launcher waits for the waiter to exit and starts `finish` from the saved source checkout.
 The command cleans the slice and puts the result in the queue before it marks the run finished.
 The reaper uses the same queue when it finishes a running orphan.

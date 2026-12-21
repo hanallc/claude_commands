@@ -3063,6 +3063,9 @@ def _saved_exit_status(path: Path) -> int | None:
         text = path.with_suffix(".exit").read_text().strip()
     except FileNotFoundError:
         return None
+    if not text:
+        # The waiter creates the file before it writes the status.
+        return None
     if not text.isascii() or not text.isdecimal() or len(text) > 3 or int(text) > 255:
         raise ValueError(f"{path.stem}: invalid command exit status")
     return int(text)
