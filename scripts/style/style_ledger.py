@@ -12290,6 +12290,12 @@ class Ledger:
         so does each row whose commit is not under every one of them, whenever it was recorded. A removed row outside tip
         stays.
         """
+        if self._ticket_writer is not None and at_tip is None and not self._maintaining_findings:
+            if not any(row.verdict == "removed" for row in rows):
+                return rows
+            retained = cast(list[int], self._history(self._ticket_writer, {"surviving": {
+                "tip": tip, "rows": [(row.commit, row.verdict == "removed") for row in rows]}}))
+            return tuple(rows[index] for index in retained)
         removals: set[str] = set()
         for row in rows:
             if row.verdict == "removed":
@@ -12528,7 +12534,8 @@ class Ledger:
                 action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
                 raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
             expected = "absent" if revision is None else {"revision": revision}
-            if (("checkpoint" not in selection and "decline" not in selection and "ledger_revision" not in reply)
+            if (("checkpoint" not in selection and "decline" not in selection and "history" not in selection
+                 and "ledger_revision" not in reply)
                     or reply.get("ledger_revision", expected) != expected
                     or self.selection_revision() != revision):
                 raise ChangedBeforeLock("the ledger changed during coverage")
@@ -12540,6 +12547,15 @@ class Ledger:
 
     def judged_at_base(self, cells: Iterable[Cell], base: str) -> tuple[Cell, ...]:
         """Return the stale cells that a ticket based at base cannot change. Only a merge into base changes their inputs."""
+        if self._ticket_writer is not None and self._connection.in_transaction:
+            stale = tuple(cell for cell in cells if cell.state == "stale")
+            if not stale:
+                return ()
+            tip = self._tip(base)
+            keys = [(cell.rule, cell.path) for cell in stale]
+            history = _decision(self._ticket_writer, "coverage", {"history": keys})
+            result = self._ticket_coverage(history={"history": history, "query": {"repeated": tip.commit}})
+            return tuple(stale[i] for i in cast(list[int], result["repeated"]))
         if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
             supplied = tuple(cells)
             tip = self._tip(base)
@@ -12572,6 +12588,27 @@ class Ledger:
             yield from self._coverage_rows(rule_id, crate)
             # A coverage read inside a selection commits its cells now; the declaration stage does not hold them.
             self._flush_refill_writes()
+
+    def _locked_judgments(self, writer: style_reader.TicketWriter, cells: JudgmentCells, component: Rule,
+                          paths: list[tuple[str, str]]) -> Iterator[tuple[Cell, str]]:
+        """Read each component on the connection that owns the selection."""
+        if not paths:
+            return
+        keys = [(component.rule_id, path) for path, _ in paths]
+        history = cast(dict[str, object], _decision(writer, "coverage", {"history": keys}))
+        result = self._ticket_coverage(history={"history": history, "query": "states"})
+        states = cast(list[tuple[CellState, str | None]], result["states"])
+        rows = cast(list[dict[str, object]], history["cells"])
+        publications: list[dict[str, object]] = []
+        for (path, member), (state, verdict), row in zip(paths, states, rows, strict=True):
+            cell = Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state)
+            cells.used.add((cell.rule, path))
+            publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or ""})
+        if cells.facts.rust:
+            _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
+                                 cells.facts.catalog, publications)
+        for (path, member), (state, verdict) in zip(paths, states, strict=True):
+            yield Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state), verdict or ""
 
     def _coverage_rows(self, rule_id: str | None = None, crate: str | None = None) -> Iterator[tuple[Cell, str]]:
         self._catalog = self._load_rules()
@@ -12639,6 +12676,12 @@ class Ledger:
                 if rule_id is not None and rule_id.endswith("#uncovered") and component.rule_id != rule_id:
                     continue
                 observed_rules.append(component.rule_id)
+                if self._ticket_writer is not None and self._connection.in_transaction and component.tier != "A":
+                    members = [(path, path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path))
+                               for path in component_paths]
+                    yield from self._locked_judgments(self._ticket_writer, maintained, component,
+                                                      [(path, owner) for path, owner in members if crate is None or owner == crate])
+                    continue
                 for path in component_paths:
                     cell_crate = path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path)
                     if crate is not None and cell_crate != crate:

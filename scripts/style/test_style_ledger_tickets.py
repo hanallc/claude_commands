@@ -752,6 +752,38 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_locked_history(self) -> None:
+        rule = self.rule("locked")
+        path = self.sources[0]
+        self.set_tip(self.initial_tip)
+        self.record(rule, path, self.initial_tip)
+        self.write(path, "pub fn later() {}\n")
+        self.set_tip(self.commit("Change the judged file"))
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    with copy.selection_write():
+                        cells = tuple(copy.cells(rule))
+                        self.assertEqual([c.path for c in copy.judged_at_base(cells, self.initial_tip)], [path])
+                        with self.assertRaisesRegex(RuntimeError, "undo"), copy.selection_effect():
+                            _ = db.execute("DELETE FROM judgments WHERE rule=? AND path=?", (rule, path))
+                            self.assertFalse(copy.judged_at_base(cells, self.initial_tip))
+                            self.assertTrue(all(c.state == "open" for c in copy.cells(rule)))
+                            raise RuntimeError("undo")
+                        self.assertEqual(tuple(copy.cells(rule)), cells)
+                        result = self.cli("status", "--json")
+                        replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_judgment_history(self) -> None:
         rule = self.rule("history")
         path, current = self.sources[:2]
