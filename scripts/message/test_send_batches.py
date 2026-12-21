@@ -1797,7 +1797,7 @@ class SendTests(SendFixture):
             self.assertEqual(result, 0)
             self.assertFalse(send.read_queue(send.queue_for(owner)))
 
-    def test_slow_retry_receipt_cannot_block_kept_delivery_after_the_deadline(self) -> None:
+    def test_slow_retry_receipt_leaves_time_for_immediate_resubmission(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "receipt_scan_max_seconds=300")
         self.session("recipient", "Recipient")
         owner = staff.StaffId("session:recipient")
@@ -1821,9 +1821,6 @@ class SendTests(SendFixture):
             self.outcome = send.Result("sent", "accepted")
             with mock.patch.object(send, "relay_transcript_received", side_effect=exhaust_scan) as scan:
                 clock.return_value = datetime.fromtimestamp(retries[owner], timezone.utc)
-                send.release_kept(owner, retries)
-                self.assertEqual(len(self.relayed), 1)
-                clock.return_value = at + timedelta(seconds=301)
                 send.release_kept(owner, retries)
                 self.assertEqual(len(self.relayed), 2)
                 scan.assert_called_once()
@@ -4453,14 +4450,18 @@ class SendTests(SendFixture):
                                    "session": "recipient", "text": "", "body_sha256": "a" * 64,
                                    "delivery_id": "original-entry"}}}}}
         if unreadable:
+            options = local_options(["--to", owner, "--text", entry["text"], "--key", temporary, "--once-per-key"])
+            message = send.Message(owner, "send.py", "Group", entry["text"], temporary, once_per_key=True)
+            stable = send.StableRecipient(owner)
             with (mock.patch.object(sessions, "transcript_locations", side_effect=OSError("unreadable")) as locations,
-                  mock.patch.object(send, "_owner_released", return_value=True),
-                  mock.patch.object(send, "staff_key_before_wait", wraps=send.staff_key_before_wait) as check,
-                  redirect_stderr(io.StringIO())):
-                result = send.deliver_kept(member.id)
-            check.assert_called()
+                  mock.patch.object(send, "_owner_released", return_value=True)):
+                result = send.staff_key_before_wait(message, options._replace(kept_entry=entry), member,
+                                                    send.NO_RELAY_REPLY_MAILBOX, stable, stable, None, send.now(),
+                                                    eligible=True)
             locations.assert_called()
-            self.assertEqual(result, 0)
+            self.assertIsNone(result)
+            with mock.patch.object(review_hold, "start_kept_delivery"):
+                self.assertEqual(send.deliver_kept(member.id), 0)
             self.assertEqual(len(self.relayed), 1)
             return
         with mock.patch.object(send, "relay_transcript_received", return_value=True) as scan:
