@@ -3210,6 +3210,25 @@ class SendTests(SendFixture):
         self.assertTrue({"via", "postmaster", "seconds"}.isdisjoint(self.log()[-1]))
         self.assertEqual(self.relayed, [])
 
+    def test_a_contender_cannot_use_the_previous_delivery_lock(self) -> None:
+        message = send.Message("recipient", "sender", "", "Update", "report")
+        with ExitStack() as owner:
+            self.assertTrue(owner.enter_context(send.delivery_turn(message)))
+            with send.delivery_turn(message) as acquired:
+                self.assertFalse(acquired)
+
+            # The contender opens the file before the owner finishes and takes the lock after it finishes.
+            flock = fcntl.flock
+
+            def finish_before_lock(stream: TextIO, operation: int) -> None:
+                owner.close()
+                flock(stream, operation)
+
+            with mock.patch.object(fcntl, "flock", new=finish_before_lock), send.delivery_turn(message) as stale:
+                self.assertFalse(stale)
+            with send.delivery_turn(message) as successor:
+                self.assertTrue(successor)
+
     def test_repeat_window_is_per_key_and_recipient(self) -> None:
         self.session("other", "other")
         self.assertEqual(self.send("--key", "k", "--repeat-minutes", "30", "--text", "one").outcome, "sent")
@@ -3222,6 +3241,9 @@ class SendTests(SendFixture):
             self.assertEqual(self.send("--key", "k", "--repeat-minutes", "30", "--text", "four").outcome, "sent")
         self.assertEqual([entry["outcome"] for entry in self.log()], ["sent", "skipped", "sent", "sent"])
         self.assertEqual(set(self.claims("k")), {"staff:bogus", "staff:other"})
+        self.assertEqual(self.send("--key", "report", "--recipient-key", "stable-recipient",
+                                   "--repeat-minutes", "30", "--text", "Report ready.").outcome, "sent")
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
 
     def test_legacy_direct_relay_reclaims_a_stopped_sender(self) -> None:
         pid = os.getpid()
@@ -6635,6 +6657,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 release.set()
             holder.result()
             self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
         self.assertEqual(send.send(notice).outcome, "skipped")
         self.assertEqual(self.kept_entries(member), [])
         self.assertEqual([message.key for message in self.relayed], [notice.key])
