@@ -144,6 +144,35 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_combined_creation(self) -> None:
+        rule, issue, ids = self.decision_findings()
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip, "main")
+        other = self.root / "other.md"
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET proposal=? WHERE finding_id=?", (str(other), ids[1]))
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def add(crate: str = "crates/alpha", family: str = "names") -> None:
+                copy.ticket_add("1", ticket_owner_id("names"), "proposal", family, crate, list(self.sources[:2]),
+                                [rule], proposal=str(issue), proposals=(other,), finding_ids=ids)
+
+            for crate, family in (("crates", "names"), ("crates/alpha", "types")):
+                before = self.ledger_contents(copy)
+                with self.assertRaisesRegex(style_ledger.LedgerError, "1: combined decisions must share one family and crate"):
+                    add(crate, family)
+                self.assertEqual(self.ledger_contents(copy), before)
+            self._check_writer_rollback(copy, "INSERT ON tickets", add)
+            add()
+            add()
+            replies.append(self._held_output(copy))
+            self.assertEqual(replies[-1][0], 0)
+
+        self.compare_ticket_writers(seed, ("add", "add"), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_sequence(self) -> None:
         rule = self.rule("sequence")
         blob = self.blob(rule)
@@ -296,6 +325,32 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         tables = ("berth-claims-table", "berth-claims-index")
         insert = tables + ("berth-save-claim",)
         self.compare_ticket_writers(ledger, ("base", "reservation") + insert + tables + insert * 2, exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_holder_retry(self) -> None:
+        seed, _, _, _, _ = self.checkpointed_decision_ticket()
+        claim = "01900000-0000-7000-8000-000000000001"
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "UPDATE ON tickets", lambda: copy.ticket_merge("1"))
+            self.assertEqual(copy.ticket_merge("1"), ())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("CREATE TABLE ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT, worktree TEXT)")
+                _ = db.execute("INSERT INTO ticket_berth_releases VALUES (?, '1', ?)", (claim, str(self.repo.resolve())))
+            with (mock.patch("scripts.direct.phase_reservation.phase_claim_holders", return_value={}),
+                  mock.patch.object(copy, "_release_berth_claim", side_effect=[
+                      style_ledger.HeldReservationRelease("busy", True),
+                      style_ledger.HeldReservationRelease("released", False)]) as release):
+                self.assertEqual(copy.retry_merged_berth_releases(), ("busy",))
+                self.assertEqual(copy.retry_merged_berth_releases(), ())
+                self.assertEqual(copy.retry_merged_berth_releases(), ())
+                self.assertEqual(release.call_count, 2)
+            replies.append(self._held_output(copy))
+            self.assertEqual(replies[-1][0], 0)
+
+        self.compare_ticket_writers(seed, ("merge", "merge", "berth-finish-release"), exercise)
+        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_summary(self) -> None:
