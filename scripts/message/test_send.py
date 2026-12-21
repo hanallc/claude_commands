@@ -6143,6 +6143,49 @@ class SendTests(SendFixture):
                     pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
                     self.assertEqual(sum(previous in row["text"] for row in pending), 1)
 
+            wake, _ = review_hold.release_request(review_hold.kept_command(send.PENDING_READER))
+            def refuse_notice(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+                if path.parent == folder and path.suffix == ".json":
+                    raise OSError("inbox full")
+                write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+            for fault in ("delivery request", "archive and request", "write only", "invalid"):
+                with self.subTest(fault=fault), ExitStack() as faults:
+                    previous = staff.native_id(str(uuid4()))
+                    source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+                    source.touch()
+                    projects.symlink_to(projects)
+                    review_hold.request_unread_delivery(member.id, previous)
+                    request, _ = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
+                    warning = request.with_suffix(".warning")
+                    if fault in ("write only", "invalid"):
+                        warning.write_text("invalid")
+                        if fault == "write only":
+                            warning.chmod(0o200)
+                    else:
+                        for _ in range(2):
+                            _ = send.drain_release_requests(folder)
+                        if fault == "archive and request":
+                            _ = faults.enter_context(mock.patch.object(send, "save_failed_message", side_effect=OSError()))
+                            _ = faults.enter_context(mock.patch.object(send, "write_atomic", side_effect=refuse_notice))
+                        else:
+                            wake.unlink(missing_ok=True)
+                            _ = faults.enter_context(mock.patch.object(review_hold, "write_text_atomic",
+                                                                       side_effect=refuse_notice))
+                    _ = send.drain_release_requests(folder)
+                    projects.unlink()
+                    if fault == "delivery request":
+                        _ = send.drain_release_requests(folder)
+                        with self.subTest(case="retry after recovery"):
+                            self.assertTrue(any(previous in path.read_text() for path in folder.glob("*.json")))
+                    faults.close()
+                    if fault in ("archive and request", "delivery request"):
+                        _ = send.drain_release_requests(folder)
+                    pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                    self.assertTrue(any(previous in row["text"] for row in pending))
+                    self.assertEqual(json.loads(wake.read_text()), ["deliver-kept", send.PENDING_READER])
+                    _ = send.drain_release_requests(folder)
+
     def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
         self.session("recipient", "Reader")
@@ -6171,6 +6214,31 @@ class SendTests(SendFixture):
             successor.assert_called_once_with(lock.fileno())
             _ = send.drain_release_requests(folder)
         self.assertFalse(list(folder.glob("*.json")))
+
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=1")
+        text = '<cross-session-message from-name="relay/Writer">\nLate\n</cross-session-message>'
+        source.write_text('{}\n{}\n' + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+        read = transcripts.transcript_lines
+
+        def timed_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
+            nonlocal elapsed
+            for line in read(path, offset=offset) if offset else read(path):
+                elapsed += 1
+                yield line
+
+        with ((folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()),
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(transcripts, "transcript_lines", timed_lines)):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            for attempt in range(5):
+                _ = send.drain_release_requests(folder, expires=elapsed + 1)
+                if attempt == 1:
+                    with self.subTest(case="notice before the next timeout"):
+                        pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                        self.assertTrue(any(previous in row["text"] for row in pending))
+            with self.subTest(case="progress across timeouts"):
+                self.assertEqual([item.summary for item in self.relayed], ["Late"])
 
     def test_notice_guard_refuses_an_invalid_request_outside_the_fixture(self) -> None:
         from scripts.production.staff_test_support import guard_unread_notices
