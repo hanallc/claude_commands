@@ -196,11 +196,13 @@ class ListStopTest(unittest.TestCase):
         self.assertFalse(added.exists())
         self.assertEqual(note.read_text(encoding="utf-8"), "two")
 
-    def test_the_list_store_holds_the_route_files_and_leaves_out_the_handoff_caches(self) -> None:
+    def test_the_list_store_holds_the_settings_of_each_keeper_and_leaves_out_the_handoff_caches(self) -> None:
         settings = conf.read(Path(__file__).resolve().parents[2] / "config/list_stop.conf")
         store = next(store for store in manifest.read_stores(settings) if store.name == "list")
-        self.assertTrue(store.holds(PurePosixPath("keeper/list/.routes.json")))
-        for path in (".routes.json", ".list-handoffs.json", ".list-handoffs.stamps"):
+        for path in ("keeper/list/.routes.json", "keeper/list/.model.json", "keeper/list/.sources/owner.json"):
+            with self.subTest(path=path):
+                self.assertTrue(store.holds(PurePosixPath(path)))
+        for path in (".routes.json", ".model.json", ".list-handoffs.json", ".list-handoffs.stamps"):
             with self.subTest(path=path):
                 self.assertFalse(store.holds(PurePosixPath(path)))
 
