@@ -27,29 +27,35 @@ def source_name(path: str) -> str:
     return path
 
 
-CAUSES = ("import", "wait", "git_fixture", "child_process", "code_under_test", "test_code", "other")
+CAUSES = ("import", "wait", "git_fixture", "child_process", "code_under_test", "test_code", "harness", "other")
+LAST_STACK_RULE = CAUSES.index("child_process")
+OTHER = CAUSES.index("other")
 
 
 @cache
-def frame_priority(path: str, function: str) -> int:
-    """Lower indexes take priority across the entire stack."""
+def frame_priority(path: str, qualname: str) -> int:
+    """Use the short function name for the four rules that apply to the whole stack."""
     file = path.rsplit("/", 1)[-1]
-    name = function.lower()
+    name = qualname.rsplit(".", 1)[-1].lower()
     if path.startswith("<frozen importlib._bootstrap") or "/importlib/" in path or path.startswith("importlib/"):
         return CAUSES.index("import")
     if (any(word in name for word in ("wait", "poll", "until", "sleep"))
             or file == "selectors.py" or (file == "queue.py" and name == "get")):
         return CAUSES.index("wait")
-    test = file.startswith("test_") or any(word in file for word in ("test_support", "fixture", "conftest"))
+    test = (file.startswith("test_") or file.endswith(("_test.py", "_tests.py", "tests.py"))
+            or any(word in file for word in ("test_support", "fixture", "conftest")))
     if test and any(word in name for word in ("git", "repo", "commit", "clone", "worktree")):
         return CAUSES.index("git_fixture")
     if file == "subprocess.py" or ("/multiprocessing/" in path and (file, name) in {
             ("popen_fork.py", "_launch"), ("forkserver.py", "main"), ("util.py", "spawnv_passfds")}):
         return CAUSES.index("child_process")
-    # The test runner is on every stack. It does not identify the code under test.
-    if path.startswith("scripts/") and not test and path != "scripts/test_times/module_run.py":
-        return CAUSES.index("code_under_test")
-    return CAUSES.index("test_code" if test else "other")
+    if not path.startswith("scripts/"):
+        return OTHER
+    if path == "scripts/lib/session_python_startup/sitecustomize.py" and qualname.startswith("_unittest_boundary.<locals>."):
+        return OTHER
+    if path.startswith(("scripts/test_times/", "scripts/lib/session_python_startup/")):
+        return CAUSES.index("harness")
+    return CAUSES.index("test_code" if test else "code_under_test")
 
 
 def sample(module: str, report: Path) -> Callable[[], None]:
@@ -67,16 +73,19 @@ def sample(module: str, report: Path) -> Callable[[], None]:
             return
         total += 1
         seen: set[str] = set()
-        priority = CAUSES.index("other")
+        priority = OTHER
         need_script = True
         while frame is not None:
             code = frame.f_code
             if code is run_worker.__code__:
                 break
             path = source_name(code.co_filename)
-            if priority:
-                priority = min(priority, frame_priority(path, code.co_name))
             name = code.co_qualname
+            if priority:
+                candidate = frame_priority(path, name)
+                # Only a whole-stack rule can replace the newest scripts frame.
+                if priority == OTHER or candidate <= LAST_STACK_RULE:
+                    priority = min(priority, candidate)
             line = f"{path}:{frame.f_lineno} {name}"
             if not seen:
                 leaf[line] += 1
