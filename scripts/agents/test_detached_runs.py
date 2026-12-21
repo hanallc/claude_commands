@@ -1036,6 +1036,17 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(len({run["run_id"] for run in live}), 5)
         self.assertEqual([run["command"] for run in live], [command] * 5)
 
+    def test_two_starts_with_the_same_random_part_keep_two_records(self) -> None:
+        random = SimpleNamespace(token_hex=MagicMock(side_effect=["0000", "0000", "0001"]))
+        with (patch.object(time, "strftime", return_value="20260101T000000"),
+              patch.object(detached_runs, "secrets", random)):
+            for name in ("first", "second"):
+                popen, _ = self.start([name])
+                popen.assert_called_once()
+        records = [cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                   for path in sorted((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json"))]
+        self.assertEqual([record["command"] for record in records], [["first"], ["second"]])
+
     def test_start_deletes_a_finished_run_without_an_open_pass(self) -> None:
         paths = self.seat_runs(3)
         self.update_record(paths[0], status="finished", exit_code=0, finished_at=OLD_END)
