@@ -5995,6 +5995,7 @@ class SendTests(SendFixture):
                     print(json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}), file=stream)
                     if title == "Question":
                         print('{"type":"queue-operation","operation":"enqueue",', file=stream)
+                        print('{"type":"queue-operation","operation":"enqueue","content":"<cross-sess', file=stream)
                         print(json.dumps({"type": "queue-operation", "operation": "dequeue"}), file=stream)
                     if title == "Read":
                         print(json.dumps({"type": "user", "message": {"content": text}}), file=stream)
@@ -6012,6 +6013,7 @@ class SendTests(SendFixture):
             with self.subTest(case="damaged enqueue"):
                 notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
                 self.assertIn(f"{source}:2", notice["text"])
+                self.assertIn(f"{source}:3", notice["text"])
             for _ in range(3):
                 _ = send.drain_release_requests(folder)
             addresses = {"uds:" + row["messagingSocketPath"]: "session:" + row["sessionId"]
@@ -6108,6 +6110,79 @@ class SendTests(SendFixture):
             _ = send.drain_release_requests(folder)
             self.assertEqual([item.summary for item in self.relayed], ["Forwarded"])
             self.relayed.clear()
+
+    def test_unread_notice_survives_a_failed_counter_or_archive(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        self.session("recipient", "Reader")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        projects = self.root / ".claude2/projects"
+        projects.parent.mkdir()
+        with (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for counter in (False, True):
+                with self.subTest(counter=counter):
+                    previous = staff.native_id(str(uuid4()))
+                    source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.touch()
+                    projects.symlink_to(projects)
+                    review_hold.request_unread_delivery(member.id, previous)
+                    request, _ = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
+                    archive = self.root / "undelivered-messages"
+                    if counter:
+                        request.with_suffix(".warning").mkdir()
+                    else:
+                        archive.touch()
+                    for _ in range(4 if counter else 3):
+                        _ = send.drain_release_requests(folder)
+                    projects.unlink()
+                    if not counter:
+                        archive.unlink()
+                    _ = send.drain_release_requests(folder)
+                    pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                    self.assertEqual(sum(previous in row["text"] for row in pending), 1)
+
+    def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
+        self.session("recipient", "Reader")
+        identity = self.staff_rows["recipient"].id
+        previous = staff.native_id(str(uuid4()))
+        folder = review_hold.release_inbox()
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        source.touch()
+        elapsed = 0.0
+
+        def slow_read(path: Path) -> Generator[bytes]:
+            nonlocal elapsed
+            self.assertEqual(path, source)
+            elapsed = 1.0
+            yield b'{}'
+            self.fail("The worker continued the scan after its lifetime.")
+
+        with ((folder / "owner").open("a") as lock,
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(transcripts, "transcript_lines", slow_read),
+              mock.patch.object(send, "hand_over_release_worker") as successor):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+            successor.assert_called_once_with(lock.fileno())
+            _ = send.drain_release_requests(folder)
+        self.assertFalse(list(folder.glob("*.json")))
+
+    def test_notice_guard_refuses_an_invalid_request_outside_the_fixture(self) -> None:
+        from scripts.production.staff_test_support import guard_unread_notices
+
+        case = unittest.TestCase()
+        try:
+            guard_unread_notices(case, self.root / "narrow")
+            with self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"):
+                _ = send.save_failed_message("request", "send.py", "Failed", "Check the release request.", "fixture")
+        finally:
+            with self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"):
+                _ = case.doCleanups()
 
     def test_archive_failure_keeps_the_notice_retry_and_delivers_intact_messages(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
