@@ -121,6 +121,9 @@ Each producer timer retry checks for late messages.
 
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
 The request names the staff ID and the previous session.
+If the caller holds the previous transcript, the authority returns the previous host and session with the updated row.
+The caller then saves the request in its local inbox.
+The local release worker sends the kept messages to the member's current session.
 The release worker reads the previous queue in order.
 A bare `dequeue` consumes the oldest item, including a timer.
 A `remove` or `popAll` row consumes the matching item.

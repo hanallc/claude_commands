@@ -3704,6 +3704,20 @@ class StaffTests(StaffCommandTestCase):
         clone = admit()
         self.assertEqual(staff.by_id(identity), clone)
 
+    def test_mac_keeps_the_request_for_its_previous_session_after_a_remote_write(self) -> None:
+        producer = fixture_member("producer", name="planner", doc=staff.LiveDoc("mac", self.root / "plan.md"))
+        session = staff.native_id(fixture_runtime_id("planner-successor"))
+        with (self.machine("mac"),
+              mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "mac-message"),
+              (review_hold.release_inbox() / "owner").open("a") as lock):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            changed = staff.update_current_session(producer.current_session, session)
+            request, payload = review_hold.release_request(
+                [*review_hold.kept_command(producer.id), "--unread", producer.current_session])
+            self.assertEqual(request.read_text(), payload)
+        self.assertEqual(changed.current_session, session)
+        self.assertEqual(staff.by_id(producer.id), changed)
+
     def test_a_remote_producer_transfer_uses_one_owner_write(self) -> None:
         morty = fixture_member("producer", name="morty")
         session = staff.native_id(fixture_runtime_id("morty-claude"))
