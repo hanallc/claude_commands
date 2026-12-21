@@ -6402,9 +6402,11 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         if isinstance(destination, SplitPane):
             client.label_pane(pane, destination.label)
         with suppress(OSError):
-            # The pane sweep closes a pane whose start failed before its launch record (List 3003).
-            pane_starts.record(name, pane, agent_name if isinstance(agent_name, str) else agent,
-                               time.time() + timeout_ms / 1000)
+            # The pane sweep closes a pane that this launch opened when no launch record follows (List 3003).
+            if isinstance(destination, (NewTab, ForkTab, SplitPane)):
+                pane_starts.record(name, pane, agent_name if isinstance(agent_name, str) else agent, timeout_ms / 1000)
+            else:
+                pane_starts.forget(name, pane)
         script = agent_alias_script(kind, prepared.env)
         if isinstance(destination, (ExistingPane, ForkTab)) or isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
             # Set the environment in the selected shell before the agent starts.

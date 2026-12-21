@@ -40,7 +40,7 @@ from unittest.mock import Mock, call, patch
 from scripts.accounts import accounts
 from scripts.agents import member_launch, restart
 from scripts.herdr import pane_reader, foreground_test_support, herdr, message_proof
-from scripts.herdr import pane_launch
+from scripts.herdr import pane_launch, pane_starts
 from scripts.herdr import fake_herdr
 from scripts.message import codex_daemon
 from scripts.herdr.fake_herdr import CommandResponse
@@ -4535,6 +4535,8 @@ class LaunchDestinationTests(StaffTestCase):
                             launched = herdr.launch_prepared_agent("agents", destination, prepared, kind, [],
                                 herdr.NoOpeningPrompt(), 5000, agent=purpose)
                         self.assertEqual(launched.pane, "launched-pane")
+                        started = pane_starts.read("agents").get("launched-pane")
+                        self.assertEqual(started and started.name, None if purpose == "existing" else purpose)
                         if kind == "codex" and purpose == "unit":
                             pane_environment = cast(dict[str, str], opened.call_args.args[4])
                             self.assertTrue(pane_environment.keys().isdisjoint(inherited))
@@ -6732,6 +6734,7 @@ class HerdrTests(unittest.TestCase):
         _ = shutil.copy2(Path(herdr.__file__).with_name("place.py"), isolated / "place.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("herdr_types.py"), isolated / "herdr_types.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("pane_launch.py"), isolated / "pane_launch.py")
+        _ = shutil.copy2(Path(herdr.__file__).with_name("pane_starts.py"), isolated / "pane_starts.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("pane_env.py"), isolated / "pane_env.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("launch_records.py"), isolated / "launch_records.py")
         _ = shutil.copy2(Path(herdr.__file__).with_name("message_proof.py"), isolated / "message_proof.py")

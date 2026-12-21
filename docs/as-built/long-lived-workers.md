@@ -1032,7 +1032,8 @@ Each outcome line goes to `pane_end.log` in the launch record folder.
 Herdr upkeep applies the same check to each launched pane that shows no agent, so a missed close is corrected on the next upkeep run.
 The sweep also closes, at its shell, an ended probe pane and a pane with no launch record whose label is the `agent_name` of a staff owner and a worker; a failed start leaves that label.
 Any other pane with no launch record stays open.
-Each agent start writes a start record, with the agent name and the start deadline, before the agent starts.
+An agent start that opens a pane writes a start record, with the agent name and the start deadline, before the agent starts.
+A start in an existing pane writes no start record and removes an old one.
 After that deadline, the sweep closes, at its shell, a pane with a start record and no launch record.
 The sweep also closes, at its shell, an ended pane whose launch record names a staff row that is gone.
 Restore reopens workers with active dispatches, and the unit's own workers in the restart record.

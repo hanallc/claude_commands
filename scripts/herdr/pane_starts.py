@@ -1,12 +1,13 @@
 """Pane start records (List 3003).
 
-A launcher records each pane before it types the agent command.
+A launcher records each pane that it opens before it types the agent command.
 The record proves that the pane was opened for an agent when the start fails before a launch record exists.
 The pane sweep closes such a pane after the start deadline and forgets the records of panes that are gone.
 """
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
@@ -32,8 +33,9 @@ def _folder(session: str) -> Path:
     return record_directory() / FOLDER / session
 
 
-def record(session: str, pane: str, name: str, deadline: float) -> None:
+def record(session: str, pane: str, name: str, start_seconds: float) -> None:
     """Record that this pane is opened for the named agent, before the agent command runs."""
+    deadline = time.time() + start_seconds
     folder = _folder(session)
     folder.mkdir(parents=True, exist_ok=True)
     write_text_atomic(folder / f"{pane}.json", json.dumps({"name": name, "deadline": deadline}) + "\n")
