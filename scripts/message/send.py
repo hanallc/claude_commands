@@ -11126,7 +11126,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         result = PauseHandoff("kept", f"the group is held in {hold.path}")
                     else:
                         result = route_director_batch(session, remaining, generation, owner, row, membership, stopped=stopped)
-                        if retired is not None and isinstance(result, (
+                        if isinstance(retired, staff.StaffRow) and isinstance(result, (
                                 ConfirmedSocketMiss, DirectorGenerationUnavailable, DirectorBatchUndeliverable)):
                             result = deliver_to_retirement_supervisor(
                                 retired, batch.receipt, review_hold.director_batch_text(remaining.messages))
@@ -11440,7 +11440,7 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
             return retry
         current = progress_history.recorded_dispatch_run(member.id)
         if current is progress_history.DispatchRunNotRecorded.MISSING and "result_pass" not in entry:
-            return _send_kept(entry, receipt)
+            return send_kept(entry, receipt)
         if not isinstance(current, progress_history.RecordedDispatchRun):
             return retry
         run = current.directory
@@ -11457,7 +11457,7 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
         entry["text"] = entry["text"].replace(f"\nLog: {record['log']}\n", f"\nLog: {log}\n", 1)
         if entry["text"].endswith(f"\nLog: {record['log']}"):
             entry["text"] = entry["text"].removesuffix(record["log"]) + str(log)
-        return _send_kept(entry, receipt)
+        return send_kept(entry, receipt)
 
 
 def keep_failed_worker_notice(identity: staff.StaffId, sender: str, body: str, stamp: SenderStamp, key: str) -> Result:
@@ -12070,7 +12070,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
                     result = send_worker_result(member, entry, receipt)
             else:
-                result = _send_kept(entry, receipt)
+                result = send_kept(entry, receipt)
         except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed) as error:
             if worker_result:
                 print(f"Worker result for {owner} remains queued: {error}", file=sys.stderr)
@@ -12406,7 +12406,7 @@ def _forget_kept_receipts_locked(receipts: list[str]) -> None:
         write_key_states(states)
 
 
-def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
+def send_kept(entry: QueuedMessage, receipt: str) -> Result:
     """Keep the original key in the queue. A failed relay blocks further sends with that key."""
     key = entry["key"]
     if (queued_once(entry) or entry["reason"] == REPEAT_KEPT
