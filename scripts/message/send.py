@@ -14645,7 +14645,7 @@ def record_unread_failure(warning: Path, identity: staff.StaffId, previous: str,
 def possible_peer_enqueue(line: bytes) -> bool:
     if not re.search(rb'"operation"\s*:\s*"enqueue"', line):
         return False
-    content = re.search(rb'"content"\s*:\s*"([^"]*)', line)
+    content = re.search(rb'"content"\s*:\s*"([^"\r\n]*)', line)
     if not content or b"cross-session-message" in line:
         return True
     return any(prefix.startswith(content[1]) or content[1].startswith(prefix)
