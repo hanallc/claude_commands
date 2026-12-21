@@ -140,10 +140,10 @@ def stored_group_labels(path: Path) -> dict[str, str]:
 
 
 def named_environment(config_dir: Path) -> dict[str, str]:
-    """What a session on a named account's directory starts with."""
     return {
         "CLAUDE_CONFIG_DIR": str(config_dir),
         "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path.home() / ".claude"),
+        "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
     }
 
 
@@ -3333,6 +3333,21 @@ class AccountsTests(unittest.TestCase):
         _ = self.seed_claude_credit_check(setting="claude3")
         self.assertIsInstance(accounts.prepared_account("claude3", resume=False), accounts.PreparedAccount)
 
+    def test_only_claude_launches_disable_the_account_dialog(self) -> None:
+        from scripts.agents import member_launch
+
+        key = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+        for tool in ("claude", "codex"):
+            with self.subTest(tool=tool):
+                launch = member_launch.ConfiguredLaunch(
+                    note_file.NumberedAccountLabel(tool, 2), member_launch.ModelId("fixture"),
+                    member_launch.Effort("high"), bound_home=self.home / f".{tool}2")
+                environment = accounts.configured_launch_environment(launch)
+                if tool == "claude":
+                    self.assertEqual(environment[key], "1")
+                else:
+                    self.assertNotIn(key, environment)
+
     def test_prepared_account_named_ready_returns_only_launch_changes_without_exec(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
         self.login_directory("claude3", "unit@example.invalid")
@@ -3746,10 +3761,11 @@ class AccountsTests(unittest.TestCase):
         for label, directory in (("codex1", numbered), ("codex2", home)):
             with self.subTest(label=label), patch.dict(os.environ, {
                 "CODEX_HOME": str(self.root / "inherited"), "PRESERVED_MARKER": "keep",
+                "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
             }), patch.object(sys.stdin, "isatty", return_value=True), patch.object(os, "execvpe") as launch:
                 self.assertEqual(self.run_cli("exec", label, *arguments), (0, "", ""))
                 launch.assert_called_once_with(str(self.home / ".local/bin/codex"), [str(self.home / ".local/bin/codex"), *arguments],
-                    {**os.environ, "CODEX_HOME": str(directory)})
+                                               {**os.environ, "CODEX_HOME": str(directory)})
 
     def test_exec_workers_follows_the_stored_selection_instead_of_the_callers_home(self) -> None:
         home, numbered = self.workers_fixture()
@@ -9779,7 +9795,8 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                          f"cd {shlex.quote(str(folder))} && {named_prefix(accounts.account_dir('claude2'))}claude")
         config_dir = self.root / "account ' directory"
         expected = (f"cd {shlex.quote(str(folder))} && CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} "
-                    + f"CLAUDE_CODE_REMOTE_MEMORY_DIR={shlex.quote(str(self.root / '.claude'))} claude")
+                    + f"CLAUDE_CODE_REMOTE_MEMORY_DIR={shlex.quote(str(self.root / '.claude'))} "
+                    + "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 claude")
         with patch.object(Path, "home", return_value=self.root):
             self.assertEqual(accounts.trust_command(folder, accounts.NamedAccount("fixture", config_dir)), expected)
 

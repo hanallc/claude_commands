@@ -6320,6 +6320,12 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 session_id = owner.current_session
                 member = owner.id
                 folder_member = session_folder.member_for(owner, membership)
+                if (owner.kind == "session" and kind == "claude" and "--resume" in agent_arguments
+                        and not prepared.env.get("CLAUDE_CONFIG_DIR")):
+                    # A direct Herdr resume can use the main home after a numbered account.
+                    dialog = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+                    prepared = replace(prepared, env={**prepared.env, dialog: "1"},
+                                       unset_environment=prepared.unset_environment - {dialog})
                 if (owner.kind != "session" and kind in ("claude", "codex")
                         and isinstance(configured, member_launch.LaunchWithoutStaff)):
                     configured = member_launch.configured_launch(owner.id, worker_family=kind)
