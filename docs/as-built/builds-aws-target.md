@@ -1005,7 +1005,11 @@ Then it reads the current result margin and calculates the time left again.
 If no time remains, the scaler refuses the upload.
 Otherwise, the upload timeout is the greater of the remaining time and `api_timeout_s`.
 After the upload, the scaler reads live Spot offers and checks the launch deadline again.
-It limits the bid to the lower of the current Spot cap and the reserved hourly rate.
+After the Spot price read, the scaler reads the result margin again.
+The reserved hourly rate and the current Spot cap both limit the bid, including on resume.
+If history excludes every offer, the scaler records the reasons and skips the upload.
+If the estimate and reserve exceed the remaining time before or after upload, the queue ends the run.
+An expired request or booking takes precedence over the estimate.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.

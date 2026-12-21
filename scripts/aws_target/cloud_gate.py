@@ -1916,7 +1916,7 @@ class GateWorker:
             missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
             times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
             full_run_s = 0.0
-            if ((full_run or affected) and not request.get('split')
+            if ((full_run or affected) and self.clock() < expires and not request.get('split')
                     and slow and len(slow) == len(modules)):
                 full_run_s = full_history(vcpus)
             expected_run_s = (module_run_estimate(list(times.values()), vcpus, estimate_factor, full_run_s=full_run_s)
@@ -1940,17 +1940,22 @@ class GateWorker:
             # Any eligible offer can launch without headroom after the first pass.
             sizes_to_time = {row.instance_type for row in placement.eligible(candidates)
                              if row.instance_type not in unauthorized and (row.region, row.zone) not in placement.interrupted_zones}
+            if self.clock() > last_valid_send:
+                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            if not sizes_to_time:
+                # Use the normal ranking evidence even when no offer needs a price.
+                _ = self.rank_variants(candidates, history_mode, request_expiry=expires, gate_job=gate_job,
+                                       live_policy=offer_policy, dropped_offers=self.dropped_offer_evidence,
+                                       placement=placement)
+                return CloudDeclined(NO_LIVE_SPOT_OFFER)
             shortest = float('inf')
-            slow_estimate = False
             for size in sizes_to_time:
-                if self.clock() >= min(expires, booking.expires):
-                    break
                 cpus = ledger.gate_vcpus(size, values) or CPU_TRIAL_VCPUS.get(size, 0)
-                estimate = run_estimate(cpus, 1.0)[2]
-                if estimate < shortest:
-                    shortest = estimate
-                    slow_estimate = bool(estimate and slow_history(cpus))
-            startup_before = startup_seconds() if 0 < shortest < float('inf') else GateStartupUnmeasured()
+                shortest = min(shortest, run_estimate(cpus, 1.0)[2])
+                if self.clock() > last_valid_send:
+                    record_lifetime_stop(request, 'launch refused')
+                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            startup_before = startup_seconds() if shortest else GateStartupUnmeasured()
 
             def reserve_seconds() -> float:
                 if not shortest:
@@ -1963,7 +1968,7 @@ class GateWorker:
 
             if remaining() <= 0:
                 record_lifetime_stop(request, 'launch refused')
-                if slow_estimate and self.clock() <= last_valid_send:
+                if self.clock() <= last_valid_send:
                     return estimate_refusal(shortest, reserve_seconds())
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             self._upload_current_files(folder, request, deployment, remaining)
@@ -1977,18 +1982,26 @@ class GateWorker:
                 if reason:
                     return CloudDeclined(reason)
             booking = self.book.require_gate_launchable(attempt)
-            values = settings()
-            current = trial_spot_policy(values) if paired else gate_spot_policy(values)
-            offer_policy = replace(offer_policy, cap=min(current.cap, booking.usd_per_hour))
             startup_seconds.cache_clear()
             if shortest:
-                startup_before = startup_seconds()
-                if self.clock() > expires - reserve_seconds() - shortest:
+                if self.clock() > last_valid_send:
                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                startup_before = startup_seconds()
+                reserve = reserve_seconds()
+                if self.clock() > last_valid_send:
+                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+                if self.clock() > expires - reserve - shortest:
+                    record_lifetime_stop(request, 'launch refused')
+                    return estimate_refusal(shortest, reserve)
 
         prepared = start.inputs
         readings = (prepared.prices if isinstance(prepared, _LaunchInputs) and prepared.candidates == candidates
                     else self.live_spot_prices(candidates))
+        if private_source:
+            # A resumed worker also needs the reservation cap after the price read.
+            values = settings()
+            current = trial_spot_policy(values) if paired else gate_spot_policy(values)
+            offer_policy = replace(offer_policy, cap=min(current.cap, booking.usd_per_hour))
         self.price_read_evidence = tuple({'region': row.region, 'seconds': row.seconds, 'used': row.used}
                                          for row in readings)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
@@ -2104,7 +2117,7 @@ class GateWorker:
                 latest_launch = last_valid_send
                 reserve_s = 0.0
                 if expected_run_s:
-                    reserve_s = self.api.timeout_s + values.number('result_margin_s')
+                    reserve_s = self.api.timeout_s + settings().number('result_margin_s')
                     startup = startup_seconds()
                     if not isinstance(startup, GateStartupUnmeasured):
                         reserve_s += startup
