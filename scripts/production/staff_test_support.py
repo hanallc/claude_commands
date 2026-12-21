@@ -1256,7 +1256,9 @@ def isolated_unread_requests(root: Path) -> Generator[None]:
               guard_release_paths(target, failures)):
             save_unread_request(identity, previous, host)
 
-    with mock.patch.object(review_hold, "request_unread_delivery", save):
+    # Staff can request a notice after the request guard exits.
+    with (guard_release_paths(root, failures),
+          mock.patch.object(review_hold, "request_unread_delivery", save)):
         yield
     # Staff catches errors after a commit. Fail the fixture at cleanup too.
     if failures:
