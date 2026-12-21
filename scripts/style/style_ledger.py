@@ -3405,6 +3405,8 @@ class Ledger:
         self._refill_available_blobs: set[str] = set()
         self._git_operation_depth: int = 0
         self._publishing_selection: bool = False
+        self._base_read: tuple[object, ...] = ()
+        self._base_indices: tuple[int, ...] = ()
         self.database: Path = database
         self.git_cache: GitReadCache | NoGitReadCache = git_cache
         self._rule_checkouts: list[Path] = []
@@ -3581,6 +3583,8 @@ class Ledger:
                 raise
             finally:
                 self._publishing_selection = False
+                self._base_read = ()
+                self._base_indices = ()
 
     @contextmanager
     def selection_effect(self) -> Generator[None]:
@@ -3604,6 +3608,7 @@ class Ledger:
         try:
             yield
         except BaseException:
+            self._base_read = ()
             _ = self._connection.execute("ROLLBACK TO selection_effect")
             raise
         finally:
@@ -7884,8 +7889,9 @@ class Ledger:
         unread: dict[str, str] = {}
         facts = RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None)
         if facts.rust:
+            objects = tuple(dict.fromkeys(blobs.values()))
             counts, required_ids, missing = cast(tuple[dict[str, int], list[str], list[str]], facts.rust(
-                "lookup-counts", store, tuple(blobs.values()), tuple(self._refill_available_blobs.intersection(blobs.values()))))
+                "lookup-counts", store, objects, tuple(self._refill_available_blobs.intersection(objects))))
             unread = {blob: blob for blob in missing}
             required = {blob: blob for blob in required_ids}
         else:
@@ -12553,9 +12559,24 @@ class Ledger:
                 return ()
             tip = self._tip(base)
             keys = [(cell.rule, cell.path) for cell in stale]
-            history = _decision(self._ticket_writer, "coverage", {"history": keys})
+            history = cast(dict[str, object], _decision(self._ticket_writer, "coverage", {"history": keys}))
+            # A savepoint rollback can restore an earlier revision. Compare the selected rows too.
+            inputs = (tip.commit, history, tuple(self._rule_checkouts), self.selection_revision())
+            if (self._publishing_selection and not history["branch"]
+                    and self._base_read == (*inputs, self._connection.total_changes, self._loaded_catalog)):
+                return tuple(stale[i] for i in self._base_indices)
             result = self._ticket_coverage(history={"history": history, "query": {"repeated": tip.commit}})
-            return tuple(stale[i] for i in cast(list[int], result["repeated"]))
+            ancestry = cast(list[tuple[tuple[str, str], bool]], result["ancestry"])
+            if ancestry:
+                facts = self._judgment_facts()
+                with facts.publication():
+                    for pair, answer in ancestry:
+                        facts.store_input("ancestor", pair, JUDGMENT_READER_VERSION, json.dumps(answer))
+            indices = tuple(cast(list[int], result["repeated"]))
+            if self._publishing_selection and not history["branch"]:
+                self._base_read = (*inputs, self._connection.total_changes, self._loaded_catalog)
+                self._base_indices = indices
+            return tuple(stale[i] for i in indices)
         if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
             supplied = tuple(cells)
             tip = self._tip(base)
