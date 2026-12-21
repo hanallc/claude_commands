@@ -5,6 +5,8 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import isolated_staff_file, unit_membership, recorded_showrunner
 from scripts.production import staff
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 import re
 import shlex
@@ -454,6 +456,29 @@ if "-E" not in args:
         histories: dict[bool, tuple[Path, str, str, str]] = {}
         for failure in ("push", "final-fetch", "gate-base-fetch", "gate-base-ref", *validation_failures):
             with self.subTest(failure=failure):
+                step, diagnostic = validation_failures.get(failure, ("", ""))
+                validation = f"!!! VALIDATION FAILED at step: {step} !!!" if step and not step.startswith("direct push") else ""
+                progress = "still waiting for memory (47 min): place 8 in line"
+                if failure in ("cargo-mend warning", "branch moved"):
+                    self.restore_fixture(self.fixture_snapshot)
+                    self.push = "validate_and_push"
+                    self.production_doc()
+                    sha = self.checkpoint(rust_file, push=False)
+                    push_log = self.root / f"merge_{sha[:7]}_push.log"
+                    _ = push_log.write_text(f"=== STEP: {step} ===\n{diagnostic}\n{validation}\n{progress}\n")
+                    args = merge_checkpoint.checkpoint_parser().parse_args([
+                        "--production", "example", "alpha", "2", sha, "--started", STARTED,
+                        "--review-trial", TRIAL, "--delivers", DELIVERS,
+                    ])
+                    stream = StringIO()
+                    with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(stream):
+                        request = merge_checkpoint.request_from(args)
+                        with push_log.open() as lines:
+                            error = merge_checkpoint.validation_push_failure(self.checkout, push_log, 1, lines)
+                        status = merge_checkpoint.report_validation_push_stop(error, ((request, (rust_file,)),))
+                    self.assertEqual(status, 1, stream.getvalue())
+                    self.assert_push_diagnostic(failure, diagnostic, validation, progress, push_log, stream.getvalue(), rust_file)
+                    continue
                 missing_module = failure == "rustfmt missing module"
                 if missing_module in histories:
                     snapshot, before, remote, main = histories[missing_module]
@@ -474,9 +499,6 @@ if "-E" not in args:
                     self.assertNotEqual(before, remote)
                     main = self.push_main_change("main-only.txt", "independent main work\n")
                     histories[missing_module] = self.save_fixture("unpublished"), before, remote, main
-                step, diagnostic = validation_failures.get(failure, ("", ""))
-                validation = f"!!! VALIDATION FAILED at step: {step} !!!" if step and not step.startswith("direct push") else ""
-                progress = "still waiting for memory (47 min): place 8 in line"
                 if failure == "rustfmt missing module":
                     _ = self.git("rm", rust_file, cwd=self.unit)
                     _ = self.git("commit", "-m", "Remove alpha module",
@@ -550,24 +572,7 @@ exec {shlex.quote(real_git)} "$@"
                 self.assertIn("push: failed", result.process.stdout)
                 if step:
                     push_log = self.root / "scratch" / f"merge_{checkpoint[:7]}_push.log"
-                    summary = (f"Error writing files: failed to resolve mod `alpha`: {rust_file} does not exist"
-                               if failure == "rustfmt missing module" else diagnostic.splitlines()[0])
-                    cause = " ".join(part for part in (validation, summary) if part)
-                    if failure == "long diagnostic":
-                        stop = result.process.stdout[result.process.stdout.index("push: failed — "):].splitlines()[0]
-                        self.assertTrue(stop.startswith(f"push: failed — {validation} error: unexpected closing"), stop)
-                        self.assertTrue(stop.endswith(f" — log {push_log}"), stop)
-                        self.assertNotIn(summary, stop)
-                    else:
-                        self.assertIn(f"push: failed — {cause} — log {push_log}",
-                                      result.process.stdout)
-                    self.assertNotIn(progress, result.process.stdout)
-                    notices = [line for line in result.process.stdout.splitlines() if line.startswith("send ")]
-                    if failure in ("git fatal", "branch moved"):
-                        self.assertEqual(notices, ["send alpha: the showrunner will inspect the failed command"])
-                    else:
-                        self.assertEqual(notices, [f"send alpha: repair the push failure in {rust_file} "
-                                                   + "and send a new checkpoint"])
+                    self.assert_push_diagnostic(failure, diagnostic, validation, progress, push_log, result.process.stdout, rust_file)
                     logged = f"=== STEP: {step} ===\n{diagnostic}\n{validation}\n{progress}\n"
                     self.assertRegex(push_log.read_text(), "[^\n]+".join(map(re.escape, logged.split("@CWD@"))))
                     if failure == "validation rollback":
@@ -584,6 +589,26 @@ exec {shlex.quote(real_git)} "$@"
                 self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), remote)
                 self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
 
+    def assert_push_diagnostic(self, failure: str, diagnostic: str, validation: str, progress: str,
+                               push_log: Path, output: str, rust_file: str) -> None:
+        summary = (f"Error writing files: failed to resolve mod `alpha`: {rust_file} does not exist"
+                   if failure == "rustfmt missing module" else diagnostic.splitlines()[0])
+        cause = " ".join(part for part in (validation, summary) if part)
+        if failure == "long diagnostic":
+            stop = output[output.index("push: failed — "):].splitlines()[0]
+            self.assertTrue(stop.startswith(f"push: failed — {validation} error: unexpected closing"), stop)
+            self.assertTrue(stop.endswith(f" — log {push_log}"), stop)
+            self.assertNotIn(summary, stop)
+        else:
+            self.assertIn(f"push: failed — {cause} — log {push_log}",
+                          output)
+        self.assertNotIn(progress, output)
+        notices = [line for line in output.splitlines() if line.startswith("send ")]
+        if failure in ("git fatal", "branch moved"):
+            self.assertEqual(notices, ["send alpha: the showrunner will inspect the failed command"])
+        else:
+            self.assertEqual(notices, [f"send alpha: repair the push failure in {rust_file} "
+                                       + "and send a new checkpoint"])
 
 if __name__ == "__main__":
     _ = unittest.main()
