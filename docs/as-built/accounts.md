@@ -553,15 +553,29 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
+The refusal watcher checks for a live local batch of the group while it holds the selection claim.
+This check also covers a weekly refusal that triggers the next rule.
+The watcher logs the running batch and leaves the group to that batch.
+It records the existing selection for refusals on the source account.
+A later pass completes remaining sessions on that account selection without repeating the refusal.
 The completion pass checks for a live local batch with the same group and selection.
 The process ID and start time identify the owner.
 The completion pass logs the live owner once and leaves the members to that batch.
 A later pass can complete remaining members after the owner exits, even without an end mark.
 A manual move keeps priority over an automatic move.
 The row deadline does not limit the total time of the batch.
-An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
-It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
+An automatic move starts free rows first.
+At `move.stuck_seconds` from `config/accounts.conf`, the mover checks the holder of each busy row.
+The mover sends SIGTERM to a confirmed holder.
 It sends SIGKILL if the same job still holds the row after the grace period.
+Only automatic moves check the holder’s group progress before each signal.
+The check matches the process ID and start time.
+The automatic mover skips the signal if the group mover wrote progress within `move.stuck_seconds`.
+It also skips the signal while a stopped member has no saved resume message.
+Other jobs can still lose the row while they make progress.
+After the holder exits, the new mover records each unfinished session as failed, including sessions outside the new batch.
+It keeps the stop status and sends each pending resume message through the local relay once.
+It records the relay result and keeps the command if the relay cannot confirm delivery.
 A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
