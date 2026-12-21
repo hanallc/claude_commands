@@ -878,6 +878,8 @@ def _pane_composer_region(client: Herdr, pane: str, screen: str, *, codex: bool,
         if target:
             return _test_session_kind(target)
         try:
+            if codex:
+                return _test_session_kind(client.native_session(pane, "codex", pane_reader.PROGRAM_TIMEOUT_SECONDS))
             row = client.pane_row(pane)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return False
@@ -997,9 +999,7 @@ class WaitTimedOut:
     """The CLI or its subprocess exhausted the wait deadline."""
 
 
-@dataclass(frozen=True)
-class UnreadableCwd:
-    detail: str
+UnreadableCwd = pane_reader.UnreadableCwd
 
 
 class PaneShellAncestry(Enum):
@@ -3056,9 +3056,8 @@ class Herdr(pane_reader.HerdrReader):
                             row = self.pane_row(pane)
                             if isinstance(row, pane_reader.NoPane) or row.get("terminal_id") != terminal:
                                 raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
-                    elif (load.identity and pane_reader.pane_session(agent) == load.identity
-                          and (status is AgentStatus.UNKNOWN or agent.get("agent") is None)):
-                        # Older pane reports identify the conversation before they report readiness.
+                    elif (load.identity and (status is AgentStatus.UNKNOWN or agent.get("agent") is None)
+                          and self._restart_identity(pane, kind, agent, load.identity)):
                         with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                             agent = pane_reader.json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
                         if agent.get("agent") == kind:
@@ -3455,6 +3454,15 @@ class Herdr(pane_reader.HerdrReader):
                 time.sleep(min(PANE_POLL_SECONDS, remaining))
         return PromptInputTimedOut(screen)
 
+    def _restart_identity(self, pane: str, kind: str, row: Mapping[str, object], target: str) -> bool:
+        if kind != "codex":
+            return pane_reader.pane_session(row) == target
+        try:
+            return self.native_session(pane, kind, operation_deadline.remaining(_STARTUP_QUERY_SECONDS),
+                                       pane_row=row) == target
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            return False
+
     def adopt_restart(self, pane: str, start: RetainedAgentStart, target: str, kind: str,
                       opening: OpeningPrompt | NoOpeningPrompt, launched_at: datetime, deadline: float,
                       *, name: str) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
@@ -3471,8 +3479,8 @@ class Herdr(pane_reader.HerdrReader):
                     if row.get("terminal_id", start.terminal) != start.terminal:
                         raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
                     status = AgentStatus.decode(row.get("agent_status", "unknown"))
-                    legacy_ready = (pane_reader.pane_session(row) == target
-                                    and (status is AgentStatus.UNKNOWN or row.get("agent") is None))
+                    legacy_ready = (poll is not None and (status is AgentStatus.UNKNOWN or row.get("agent") is None)
+                                    and self._restart_identity(pane, kind, row, target))
                     if poll is None or legacy_ready or (row.get("agent") == kind and status.idle
                                                        and row.get("interactive_ready", True) is True):
                         forget_pane_evidence(self.session, pane)
@@ -5252,10 +5260,19 @@ def loaded_threads(client: LoadedThreadClient, deadline: float) -> set[str]:
 def codex_conversations(*, wanted: str = "") -> CodexConversations:
     from scripts.message import codex_daemon
 
-    candidates: list[tuple[int, list[str]]] = []
+    scan = pane_reader.codex_process_scan()
+    scan.daemons.update((read.owner.home, read.sessions) for read in codex_daemon.read_daemons(os.environ))
+    with pane_reader.use_codex_scan(scan):
+        return _codex_conversations(scan, wanted)
+
+
+def _codex_conversations(scan: pane_reader.CodexProcessScan, wanted: str) -> CodexConversations:
+    from scripts.message import codex_daemon
+
+    candidates = scan.candidates
     unknown: list[tuple[int, str] | str] = []
-    process_root = pane_reader.proc_root()
-    process_paths: list[Path] = []
+    process_root = scan.root
+    process_paths = scan.paths
 
     @cache
     def pane_servers() -> dict[int, str]:
@@ -5305,30 +5322,13 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             return False
         return owner is not None and wanted not in (owner.id, owner.current_session)
 
-    try:
-        if pane_reader.platform() == "darwin":
-            for process in pane_reader.darwin_processes(complete=True):
-                if isinstance(process.arguments, pane_reader.UnreadableProcessArguments):
-                    add_unknown(process.pid, "Codex argv unknown")
-                else:
-                    candidates.append((process.pid, list(process.arguments.argv)))
+    for problem in scan.unknown:
+        if isinstance(problem, str):
+            unknown.append(problem)
         else:
-            process_paths = list(process_root.iterdir())
-            for path in process_paths:
-                if not path.name.isdecimal():
-                    continue
-                try:
-                    if path.stat().st_uid == os.getuid():
-                        candidates.append((int(path.name), pane_reader.process_arguments(path)))
-                except FileNotFoundError:
-                    if path.exists():
-                        add_unknown(int(path.name), "process argv unknown")
-                except OSError:
-                    add_unknown(int(path.name), "process argv unknown")
-    except (HerdrFailure, OSError, ValueError) as error:
-        unknown.append(f"Codex process list unknown: {error}")
+            add_unknown(*problem)
     live: dict[str, tuple[int, ...]] = {}
-    daemon_reads = {read.owner.home: read.sessions for read in codex_daemon.read_daemons(os.environ)}
+    daemon_reads = scan.daemons
     for home, observed in daemon_reads.items():
         if isinstance(observed, codex_daemon.DaemonUnreadable):
             unknown.append(f"{home} (Codex daemon unknown: {observed.reason})")
@@ -5762,36 +5762,7 @@ def _darwin_attached_clients(name: str) -> ClientsAttached | NoClientAttached | 
     return ClientsAttached(count) if count else NoClientAttached()
 
 
-def _darwin_process_cwds(pids: Sequence[int]) -> dict[int, str | UnreadableCwd]:
-    """Read candidate working directories with one lsof call; retain failures for each pid."""
-    if not pids:
-        return {}
-    command = [os.environ.get("HERDR_LSOF", "lsof"), "-a", "-p",
-               ",".join(str(pid) for pid in pids), "-d", "cwd", "-Fpn"]
-    try:
-        result = pane_reader.run_program(command)
-    except (HerdrFailure, subprocess.TimeoutExpired) as error:
-        return {pid: UnreadableCwd(str(error)) for pid in pids}
-    directories: dict[int, list[str]] = {pid: [] for pid in pids}
-    current_pid = 0
-    for field in result.stdout.splitlines():
-        if field.startswith("p"):
-            current_pid = int(field[1:]) if field[1:].isdecimal() else 0
-        elif field.startswith("n/") and current_pid in directories:
-            directories[current_pid].append(field[1:])
-    failure = subprocess.CompletedProcess(command, result.returncode, "", result.stderr)
-    working_directories: dict[int, str | UnreadableCwd] = {}
-    for pid, paths in directories.items():
-        if len(paths) == 1:
-            working_directories[pid] = paths[0]
-            continue
-        try:
-            pane_reader.require_success(failure, f"process {pid} cwd")
-        except HerdrFailure as error:
-            working_directories[pid] = UnreadableCwd(str(error))
-        else:
-            working_directories[pid] = UnreadableCwd(f"process {pid}: expected one cwd, found {len(paths)}")
-    return working_directories
+_darwin_process_cwds = pane_reader.darwin_process_cwds
 
 
 def _darwin_herdr_processes(*, inherited_marks_only: bool = False) -> list[HerdrProcess]:

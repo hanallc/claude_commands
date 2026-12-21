@@ -1249,12 +1249,30 @@ class MixedRestartTests(ShutdownTestCase):
         shell_pids: dict[str, int] = {}
         live: dict[str, int] = {}
         unconfirmed: dict[str, int] = {}
+        loaded: dict[int, codex_daemon.DaemonSession] = {}
+        lock = RLock()
+        daemon_thread = pane_reader._daemon_thread  # pyright: ignore[reportPrivateUsage]
+
+        def prove_thread(home: Path, pid: int) -> codex_daemon.DaemonThread:
+            # A sibling can exit between the process scan and the daemon read.
+            # Use the same lock as exit_process for both reads in this fixture.
+            with lock:
+                return daemon_thread(home, pid)
+
+        _ = fixture.enter_context(patch.object(pane_reader, "_daemon_thread", prove_thread))
+
+        def loaded_sessions(path: Path, **_options: object) -> list[codex_daemon.DaemonSession]:
+            if path.parent.parent != root / ".codex1":
+                return []
+            with lock:
+                return list(loaded.values())
+
+        _ = fixture.enter_context(patch.object(codex_daemon, "loaded_sessions", side_effect=loaded_sessions))
         shell_env: dict[str, dict[str, str]] = {}
         requests: list[str] = []
         signals: list[int] = []
         launches: list[str] = []
         messages: list[tuple[staff.StaffId, str]] = []
-        lock = RLock()
         proc = root / "proc"
 
         def process(pid: int, parent: int, argv: list[str], marks: dict[str, str]) -> None:
@@ -1284,6 +1302,7 @@ class MixedRestartTests(ShutdownTestCase):
                 for folder in (sessions.sessions_dir(), Path(marks["CLAUDE_CONFIG_DIR"]) / "sessions"):
                     write_text_atomic(folder / f"{pid}.json", json.dumps(record))
             else:
+                loaded[pid] = codex_daemon.DaemonSession(row.current_session, str(root), "idle", user_thread=True)
                 rollout = root / ".codex1/sessions" / f"rollout-{row.current_session}.jsonl"
                 write_text_atomic(rollout, json.dumps({"type": "session_meta", "payload": {"id": row.current_session}}) + "\n")
             live[pane] = pid
@@ -1456,6 +1475,7 @@ class MixedRestartTests(ShutdownTestCase):
                 if pid in surviving:
                     unconfirmed[pane] = pid
                     raise PermissionError("TEST worker stop is unconfirmed")
+                _ = loaded.pop(pid, None)
                 _ = panes[pane].pop("agent_session", None)
                 write_text_atomic(proc / str(shell_pids[pane]) / "task" / str(shell_pids[pane]) / "children", "")
                 shutil.rmtree(proc / str(pid))
