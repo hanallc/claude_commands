@@ -79,7 +79,7 @@ from uuid import UUID, uuid4
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
-from scripts.lib import berth_board, build_folders, copy_record, unit_runs
+from scripts.lib import berth_board, build_folders, copy_record, git_files, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -2221,16 +2221,31 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
         raise StateRefused(f"reservation {reservation}: {detail}")
 
 
+def _removal_reservations(root: Path) -> tuple[berth_board.Reservation, ...]:
+    try:
+        common = git_files.at(root).common_dir
+    except (git_files.GitFilesError, OSError):
+        pass  # Let Berth check the repository when Git metadata is unavailable.
+    else:
+        try:
+            _ = (common / LEDGER_DIRECTORY).lstat()
+        except FileNotFoundError:
+            return ()
+        except OSError as error:
+            raise StateRefused(f"board unavailable ({error})") from error
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.BoardUnavailable):
+        raise StateRefused(f"board unavailable ({board.reason})")
+    return board.reservations()
+
+
 def release_before_removal(checkout: Path, repository: Path, snapshot: staff.StaffSnapshot, *,
                            discard: str = "") -> list[str]:
     """Release the checkout's holds while Berth can still inspect its files."""
     checkout = checkout.resolve()
     released: list[str] = []
     abandoned: set[str] = set()
-    board = berth_board.read_board(checkout if checkout.is_dir() else repository)
-    if isinstance(board, berth_board.BoardUnavailable):
-        raise StateRefused(f"board unavailable ({board.reason})")
-    for row in board.reservations():
+    for row in _removal_reservations(checkout if checkout.is_dir() else repository):
         if row.lifecycle not in (ACTIVE, "outstanding") or row.holder_worktree_root.resolve() != checkout:
             continue
         if _release_holder(checkout, row.reservation_id, discard):

@@ -32,7 +32,7 @@ from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
 from scripts.berth import work_name
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture
+from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -45,6 +45,7 @@ ACTIVE: dict[str, object] = {"kind": "active", "active_phase_reservation": {
 
 
 def checkout_board(checkout: Path) -> dict[str, object]:
+    (git_files.at(checkout).common_dir / phase_reservation.LEDGER_DIRECTORY).mkdir(exist_ok=True)
     entry = {"reservation_id": "fixture-claim", "target": "refs/heads/main",
              "holder": {"worktree_root": str(checkout), "branch": "topic"},
              "source": {"kind": "explicit"}, "scopes": [{"kind": "file", "path": "code.txt"}],
@@ -1199,6 +1200,18 @@ class WorktreeAttributionTests(unittest.TestCase):
         _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
         _ = self.closed_phase_history("2", None)
         return owner, directory, checkout
+
+    def test_removal_without_cargo_berth_requires_an_absent_ledger(self) -> None:
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        snapshot = staff.StaffSnapshot((replace(owner, run=staff.OpenRun(self.session)),))
+        with mock.patch.dict(os.environ, {"PATH": str(self.case / "no-tools")}):
+            with self.subTest(ledger="absent"), mock.patch.object(phase_reservation, "release_checkout") as release:
+                self.assertEqual(phase_reservation.release_before_removal(self.first, self.main, snapshot), [])
+                release.assert_called_once()
+            ledger.mkdir()
+            with self.subTest(ledger="present"), self.assertRaisesRegex(phase_reservation.StateRefused, "board unavailable.*cargo-berth"):
+                _ = phase_reservation.release_before_removal(self.first, self.main, snapshot)
 
     def test_discard_keeps_a_claim_when_the_ledger_is_busy(self) -> None:
         path = busy_checkout_ledger(self.case, self.second, dict(os.environ))
