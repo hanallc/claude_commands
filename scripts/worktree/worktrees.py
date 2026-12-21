@@ -5432,15 +5432,17 @@ def branch_only_origin(repo: Path, ref: str, *, all_heads: bool) -> BranchOrigin
     url = single_push_url(urls)
     check_push_destination(repo, url)
     # A server that falls back to v0 hides symbolic refs other than HEAD.
-    lines = git(repo, "-c", "protocol.version=2", "ls-remote", "--symref", "--", url,
-                "HEAD", "refs/heads/*").stdout.splitlines()
-    return parse_branch_origin(url, ref, lines, all_heads=all_heads)
+    output = git(repo, "-c", "protocol.version=2", "ls-remote", "--symref", "--", url,
+                 "HEAD", "refs/heads/*").stdout
+    return parse_branch_origin(url, ref, output, all_heads=all_heads)
 
 
-def parse_branch_origin(url: str, ref: str, lines: list[str], *, all_heads: bool) -> BranchOrigin:
+def parse_branch_origin(url: str, ref: str, output: str, *, all_heads: bool) -> BranchOrigin:
     heads: dict[str, str] = {}
     links: dict[str, str] = {}
-    for line in lines:
+    for line in output.split("\n"):
+        if not line:
+            continue
         value, name = line.split("\t", 1)
         if value.startswith("ref: "):
             links[name] = value.removeprefix("ref: ")
@@ -5459,6 +5461,8 @@ def parse_branch_origin(url: str, ref: str, lines: list[str], *, all_heads: bool
             if start == "HEAD" and name == ref:
                 raise Refused(1, f"{ref}: protected origin default branch")
         if start == "HEAD":
+            if not name.startswith("refs/heads/"):
+                raise Refused(1, f"{ref}: the origin default branch chain leaves refs/heads")
             default_ref = name
         elif all_heads:
             _ = heads.pop(start, None)

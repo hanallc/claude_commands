@@ -2391,10 +2391,17 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
                     self.assertIn(refusal, result.stdout)
                     if case == "indirect":
                         # Local Git reports the final target of HEAD. Some servers report each link.
-                        lines = ["ref: refs/heads/peer\tHEAD", f"{tip}\tHEAD", f"ref: {ref}\trefs/heads/peer",
-                                 f"{tip}\trefs/heads/peer", f"{tip}\t{ref}", f"{tip}\trefs/heads/holder"]
-                        with self.assertRaisesRegex(worktrees.Refused, refusal):
-                            _ = worktrees.parse_branch_origin(str(self.origin), ref, lines, all_heads=True)
+                        for target, message in ((ref, refusal), ("refs/meta/alias", "default branch chain leaves refs/heads")):
+                            with self.subTest(target=target):
+                                output = (f"ref: refs/heads/peer\tHEAD\n{tip}\tHEAD\nref: {target}\trefs/heads/peer\n"
+                                          f"{tip}\trefs/heads/peer\n{tip}\t{ref}\n{tip}\trefs/heads/holder\n")
+                                with self.assertRaisesRegex(worktrees.Refused, message):
+                                    _ = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                        with self.subTest(case="Unicode separator"):
+                            neighbor = "refs/heads/release\u2028candidate"
+                            output = f"{tip}\t{ref}\n{self.base}\t{neighbor}\n"
+                            origin = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                            self.assertEqual(origin.heads, {ref: tip, neighbor: self.base})
                     if case == "unique":
                         _ = self.git(self.origin, "update-ref", "-d", ref, tip)
                     continue
