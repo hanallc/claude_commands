@@ -35,6 +35,15 @@ class LaunchEnvironmentTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.proc)})))
         _ = self.enterContext(isolated_staff_file(Path(directory) / "staff.json", {}))
 
+    def test_main_home_resume_skips_the_account_question_and_clears_the_numbered_home(self) -> None:
+        home = self.proc.parent
+        environment = pane_launch.ImplicitClaudeHome(home).environment({
+            "CLAUDE_CONFIG_DIR": str(home / ".claude2"),
+            "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "0",
+        })
+        self.assertEqual(environment["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"], "1")
+        self.assertNotIn("CLAUDE_CONFIG_DIR", environment)
+
     def test_native_launch_translates_its_saved_folder(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         old = root / "former"

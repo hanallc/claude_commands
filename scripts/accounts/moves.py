@@ -1623,6 +1623,7 @@ class MemberMoveFailed:
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
     stopped: bool = False
     failure_kind: MoveFailureKind = MoveFailureKind.OTHER
+    turn_pending: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2630,15 +2631,19 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     if state == "waiting" and isinstance(holder := fields.get("holder"), str) and holder:
         return MoveMemberProgress(member, MemberWaiting(_progress_time(fields.get("started")), holder, destination),
                                   kind, source_account, step_times=step_times, waited_for=waited_for)
+    message = next((item for item in MoveResumeMessage if item.value == fields.get("resume_message")), None)
+    command = fields.get("resume_command", "")
+    if not isinstance(command, str):
+        raise ValueError("invalid resume command")
     if state == "moving":
         return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination,
                                                        fields.get("stopped") is True), kind, source_account,
-                                  step_times=step_times, waited_for=waited_for)
+                                  step_times=step_times, waited_for=waited_for,
+                                  resume_message=message, resume_command=command)
     elapsed = fields.get("elapsed")
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
-    message = next((item for item in MoveResumeMessage if item.value == fields.get("resume_message")), None)
     late = None
     if "late_resume" in fields:
         saved = _json_object(fields["late_resume"])
@@ -2646,9 +2651,6 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         if not isinstance(identity, str) or not isinstance(move_id, str) or not isinstance(text, str):
             raise ValueError("invalid late resume")
         late = LateResume(identity, move_id, text)
-    command = fields.get("resume_command", "")
-    if not isinstance(command, str):
-        raise ValueError("invalid resume command")
     result: MemberMoved | MemberAlreadyOnTarget | MemberMoveFailed
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
         result = MemberMoved(ended, duration, "task" if holder == "operation" else holder,
@@ -2661,7 +2663,7 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
             result = MemberRetainedOnAccount(ended, duration, failure, destination, account=account)
         else:
             result = MemberMoveFailed(ended, duration, failure, destination, stopped=fields.get("stopped") is True,
-                                      failure_kind=_read_failure_kind(fields, reason))
+                                      failure_kind=_read_failure_kind(fields, reason), turn_pending=fields.get("turn_pending") is True)
     else:
         raise ValueError("invalid move member state")
     return MoveMemberProgress(member, result, kind, source_account, step_times=step_times,
@@ -2699,6 +2701,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         return fields | {"state": "already on target"}
     if isinstance(state, MemberRetainedOnAccount):
         fields["retained_account"] = state.account
+    if state.turn_pending:
+        fields["turn_pending"] = True
     return fields | {"state": "failed", "reason": move_failure_reason(state.reason),
                      "stopped": state.stopped, "failure_kind": state.failure_kind.value}
 
@@ -3117,6 +3121,7 @@ class ClaudeMoveTarget:
 def _recoverable_claude_account(row: MoveMemberProgress) -> str | None:
     state = row.state
     if (row.kind is not MoveMemberKind.REQUEST and (isinstance(state, MemberMoveFailed)
+            and not state.turn_pending
             or isinstance(state, MemberMoved) and row.late_resume is not None)
             and not isinstance(state, MemberRetainedOnAccount)
             and isinstance(state.target, str) and state.target.startswith("claude")):

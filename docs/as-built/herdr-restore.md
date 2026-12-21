@@ -174,6 +174,13 @@ Invalid producer settings exclude each producer and produce one warning per oper
 
 Each producer has its own tab in the configured `producer_workspace`, normally `producers`.
 Resume uses its current conversation, the current producer profile, and family account.
+
+Upkeep first checks whether Claude copied the conversation in the same staffed pane.
+The foreground process must match the saved process ID and start time.
+The Claude registry must list the previous ID in `formerNames[].sessionId` and supply a new `sessionId`.
+Upkeep records the new ID in staff and reports it to Herdr.
+It leaves the same process running.
+
 Upkeep checks the current conversation and its account folder before it takes a row lock.
 It skips the lock and the pane scans when one live process matches the configured family and the recorded folder.
 Pending starts, admission records, and unconfirmed opening prompts still require the shared resume path.

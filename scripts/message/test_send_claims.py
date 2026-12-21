@@ -50,7 +50,7 @@ class SendTests(SendFixture):
         with (mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               mock.patch.object(review_hold, "start_kept_delivery", side_effect=starts.append),
               redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+            self.assertEqual(send.deliver_kept(member.id), send.KeptBatchRetry(send.EXIT["failed"]))
         self.assertIn("the director's session is not live", errors.getvalue())
         # The mark returns after the unlock, so the run starts no new run of its own.
         self.assertEqual(starts, [])

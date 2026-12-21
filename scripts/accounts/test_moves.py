@@ -1207,6 +1207,17 @@ class MoveRegistryTests(unittest.TestCase):
                 self.assertIsInstance(session_records.session_liveness(self.identity),
                                       session_records.SessionLivenessUnknown)
 
+    def test_live_process_cannot_prove_a_missing_turn(self) -> None:
+        now = datetime.now(timezone.utc)
+        failure = moves.MemberMoveFailed(now, timedelta(), "No turn.", "claude6", turn_pending=True)
+        member = moves.MoveMemberProgress(moves.MoveMember(self.identity, "alpha"), failure, moves.MoveMemberKind.NATIVE)
+        progress = moves.MoveProgress("b" * 32, "sessions", "claude6", "", moves.MoveInitiator.HAND, now, (member,))
+        moves.finish_move_progress(moves.TrackedMove(progress, moves.ClaimOwner(21, "move process"), now))
+        with patch.object(moves, "_live_claude_targets", side_effect=lambda wanted: wanted):
+            visible, = moves.read_move_progress()
+        self.assertEqual(visible.members[0].state, failure)
+        self.assertEqual(visible.moved_count, 0)
+
     def test_a_proved_target_repairs_a_saved_failure(self) -> None:
         now = datetime(2026, 12, 2, tzinfo=timezone.utc)
         failure = moves.MemberMoveFailed(now, timedelta(seconds=1), "session registry unreadable", "claude6")
@@ -3580,6 +3591,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             self.assertEqual((destination, target), (pane, identity))
             continuations.append(message)
 
+        _ = scope.enter_context(patch.object(client, "run", return_value=""))
         _ = scope.enter_context(patch.object(client, "run_in_pane", side_effect=run_in_pane))
         _ = scope.enter_context(patch.object(client, "submit_opening_prompt", side_effect=prompt))
         _ = scope.enter_context(patch.object(client, "prompt", side_effect=codex_prompt))

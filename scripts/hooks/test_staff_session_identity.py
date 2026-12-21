@@ -21,9 +21,12 @@ from scripts.message import review_hold, sessions
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.statusline import adhoc_items
-from scripts.herdr import pane_launch
+from scripts.herdr import herdr, pane_launch, pane_reader
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
-from scripts.agents import pane_record, remote
+from scripts.agents import pane_record, remote, stop_resume
+from scripts.agents.launch_names import LaunchNames
+from scripts.lib import models_registry
+from scripts.maintenance import herdr_upkeep
 
 
 @dataclass
@@ -88,6 +91,91 @@ class StaffSessionIdentityTests(StaffTestCase):
               mock.patch.object(os, "getppid", return_value=pid),
               mock.patch.object(staff, "runtime_id", return_value=self.fixture.new_id)):
             record_start()
+
+    def copy_registry(self, row: staff.StaffRow) -> Path:
+        pane = self.fixture.environment["HERDR_PANE_ID"]
+        self.write_json(self.fixture.panes, {pane: {**self.fixture.launch, "staff_id": row.id}})
+        pid = os.getpid()
+        proof = ClaudeForegroundSocket("agents", pane, pid)
+        _ = self.enterContext(proof.installed(self.root / "copy-processes"))
+        _ = self.enterContext(mock.patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"))
+        return self.session_record(self.fixture.new_id, row.name).rename(sessions.sessions_dir() / f"{pid}.json")
+
+    def record_copy(self, path: Path, previous: str) -> None:
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record["formerNames"] = [{"name": "old label", "until": 1, "sessionId": previous}]
+        self.write_json(path, record)
+
+    def test_upkeep_recognizes_a_copied_producer_in_the_same_process(self) -> None:
+        producer = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree("natedev", self.root))
+        row = staff.set_home(producer.id, staff.SessionHome(Path(self.fixture.environment["CLAUDE_CONFIG_DIR"])))
+        path = self.copy_registry(row)
+        self.record_copy(path, self.fixture.sibling.current_session)
+        settings = models_registry.LaunchSettings("claude", "opus", "max", "")
+        with (mock.patch.object(models_registry, "producer_launch_settings", return_value=settings),
+              mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              mock.patch.object(herdr.Herdr, "run", return_value="") as report):
+            self.assertFalse(herdr_upkeep._already_running(row))  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(staff.by_id(row.id), row)
+            self.record_copy(path, row.current_session)
+            self.assertTrue(herdr_upkeep._already_running(row))  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(staff.by_id(row.id), replace(row, current_session=staff.native_id(self.fixture.new_id)))
+            report.assert_called_once_with("pane", "report-agent-session", "w1:p1", "--source", "herdr:claude",
+                                           "--agent", "claude", "--agent-session-id", self.fixture.new_id)
+
+    def test_resume_checks_the_copied_session_instead_of_starting_the_old_one(self) -> None:
+        row = self.fixture.worker
+        self.record_copy(self.copy_registry(row), row.current_session)
+        client = herdr.Herdr("agents")
+        up = stop_resume.ClaudeUp(self.fixture.new_id, "w1:p1", "claude3", pid=os.getpid())
+        with (mock.patch.object(herdr.Herdr, "run", return_value=""),
+              mock.patch.object(stop_resume, "_resume_once", return_value=up) as check):
+            _ = stop_resume._resume_from_names(  # pyright: ignore[reportPrivateUsage]
+                row.id, LaunchNames.read(), why="resume", to=None, requester="", keep_workers=True, client=client)
+        check.assert_called_once_with(self.fixture.new_id, why="resume", to=None, requester="",
+                                      names=LaunchNames.read(), keep_workers=True, client=client)
+
+    def test_move_leaves_an_account_screen_without_a_copy_option_alone(self) -> None:
+        with mock.patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"):
+            client = herdr.Herdr("agents")
+        up = stop_resume.ClaudeUp(self.fixture.worker.current_session, "w1:p1", "claude3")
+        screen = "This session belongs to another account\n❯ Exit Claude Code\n  Change login"
+        with (mock.patch.object(client, "run", return_value=screen) as read,
+              mock.patch.object(client, "send_keys") as keys):
+            self.assertEqual(stop_resume._continue_account_copy(client, up), up)  # pyright: ignore[reportPrivateUsage]
+        read.assert_called_once_with("pane", "read", up.pane_id, "--source", "visible")
+        keys.assert_not_called()
+
+    def test_move_selects_copy_and_follows_the_new_conversation(self) -> None:
+        row = staff.set_home(self.fixture.worker.id, staff.SessionHome(Path(self.fixture.environment["CLAUDE_CONFIG_DIR"])))
+        path = self.copy_registry(row)
+        client = herdr.Herdr("agents")
+        up = stop_resume.ClaudeUp(row.current_session, "w1:p1", "claude3", pid=os.getpid())
+        question = "This session belongs to another account"
+        screen = f"""{question}
+Started as    another account
+Logged in as  <login>
+❯ Exit Claude Code
+  Change login
+  Copy to <login> and continue
+enter to confirm · esc to exit"""
+
+        def copy(pane: str, *keys: str, target: str, expected_text: str) -> None:
+            self.assertEqual((pane, target, expected_text), (up.pane_id, row.current_session, question))
+            self.assertEqual(keys, ("down", "down", "enter"))
+            self.record_copy(path, target)
+
+        with (mock.patch.object(stop_resume, "resume", return_value=up) as resume,
+              mock.patch.object(stop_resume, "_resume_liveness", return_value=sessions.LiveSessionProcess(os.getpid())),
+              mock.patch.object(stop_resume, "_check_stay", return_value=""),
+              mock.patch.object(herdr.Herdr, "run", return_value=screen),
+              mock.patch.object(client, "send_keys", side_effect=copy) as keys):
+            result = stop_resume._resume_move(  # pyright: ignore[reportPrivateUsage]
+                up.session_id, up.account, "", "account move", 0.0, client, float("inf"))
+        resume.assert_called_once()
+        keys.assert_called_once()
+        self.assertEqual(result, replace(up, session_id=self.fixture.new_id))
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=staff.native_id(self.fixture.new_id)))
 
     def test_outer_staffed_clear_changes_only_staff_and_keeps_retained_launch_bytes(self) -> None:
         before = self.staff_file.read_bytes()

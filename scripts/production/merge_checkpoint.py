@@ -5882,9 +5882,10 @@ def _requested_return(group: merge_group_record.GroupRecord) -> land_queue.Batch
     """The first pending member that the line asks the group to return, between two steps (group 8, Dec 12).
 
     A group that stopped at adding_entries also returns it (group 52, Dec 13).
+    A group with no plan returns it before its first test run (List 5821).
     """
-    if group.step not in (merge_group_record.Step.GATING, merge_group_record.Step.PLANNING,
-                          merge_group_record.Step.ADDING_ENTRIES) or group.plan is None:
+    if group.step not in (merge_group_record.Step.CLAIMED, merge_group_record.Step.GATING,
+                          merge_group_record.Step.PLANNING, merge_group_record.Step.ADDING_ENTRIES):
         return None
     rows = land_queue.return_requests(group)
     returned = {entry.row for entry in group.returns}
@@ -6127,7 +6128,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 group = _resume_group_base(batch, group, upstream, _group_main(batch.production), changed_inputs=True)
                 batch = _with_member_items(batch, group)
         plan = group.plan
-        if plan is None and group.counts.pending:
+        if plan is None and group.counts.pending and group.step is not merge_group_record.Step.RETURNING:
             if group.step is not merge_group_record.Step.GATING:
                 group = group.begin(merge_group_record.Step.GATING)
             group = _run_group_gate(batch, group)
@@ -6138,11 +6139,11 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
             group = _publish_group_part(batch, group, action)
             _exec_next_group_part(group.group_id)
             continue
-        if plan is not None and (group.step is merge_group_record.Step.RETURNING or any(
+        if group.step is merge_group_record.Step.RETURNING or plan is not None and any(
                 decision.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE,
                                      merge_bisect.Outcome.HELD_WITH_ANCESTOR)
                 and any(member.outcome is merge_bisect.Outcome.PENDING
-                        for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided)):
+                        for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided):
             try:
                 with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
                     input_return = next((entry for entry in group.returns if entry.row == group.row and entry.input_refusal),
@@ -6154,7 +6155,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 upstream = fetch_gate_base(batch.production, "return")
                 group = _resume_group_base(batch, group, upstream, _group_main(batch.production))
                 continue
-            if group.plan != plan:
+            if plan is None or group.plan != plan:
                 continue
         if plan is None or plan.stop is merge_bisect.Hold.DONE:
             if group.counts.pending:

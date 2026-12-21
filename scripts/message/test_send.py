@@ -4241,7 +4241,7 @@ class SendTests(SendFixture):
 
     def test_director_group_records_three_unconfirmed_copies_without_a_push(self) -> None:
         at = self.director_batch()
-        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3\nreceipt_scan_max_seconds=30")
         self.assertEqual(self.send_director("Original report.").outcome, "kept")
         key = review_hold.BatchRecipientKey.director("recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
@@ -4489,13 +4489,16 @@ class SendTests(SendFixture):
         write_text_atomic(request, payload)
         pending, _ = review_hold.release_request(review_hold.kept_command(third))
         elapsed = 0.0
+        expired = Event()
 
         def finish_request(identity: staff.StaffId) -> int:
             nonlocal elapsed
             if identity == first:
                 elapsed = 7.0
+                expired.set()
                 return send.EXIT["failed"]
             if identity == second:
+                self.assertTrue(expired.wait(2))
                 review_hold.start_kept_delivery(third)
                 self.assertTrue(pending.exists())
             else:
@@ -4518,7 +4521,7 @@ class SendTests(SendFixture):
                   mock.patch.object(subprocess, "Popen", side_effect=confirm) as launch,
                   mock.patch.object(os, "dup2", side_effect=AssertionError("unexpected fallback"))):
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
-            self.assertEqual(deliver.call_args_list, [mock.call(first), mock.call(second)])
+            self.assertCountEqual(deliver.call_args_list, [mock.call(first), mock.call(second)])
             launch.assert_called_once()
             self.assertEqual(launch.call_args.kwargs["stdin"], lock.fileno())
             self.assertEqual(launch.call_args.args[0][-2:], ["release-worker", "confirm"])
@@ -5048,7 +5051,7 @@ class SendTests(SendFixture):
             for _ in range(2):
                 self.assertEqual(send.drain_release_requests(folder, deferred=deferred), set())
         self.assertEqual(errors.getvalue().count("cannot read the request"), 1)
-        scan.assert_called_once_with(None, respect_deadlines=True, pending={request})
+        scan.assert_called_once_with(None, respect_deadlines=True, pending={request}, collect_into=None)
         self.assertEqual(request.read_text(), '["deliver-kept", "recipient"]')
         self.assertFalse(list(folder.glob("*.invalid")))
         with (mock.patch.object(time, "monotonic", return_value=deferred[request].deadline),
