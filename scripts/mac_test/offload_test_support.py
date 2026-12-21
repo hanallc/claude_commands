@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from scripts.build_queue import execution_identity
+from scripts.agents import remote
+from scripts.build_queue import admission_client, execution_identity
+from scripts.copies import copies
 from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -21,9 +23,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+import warnings
 from pathlib import Path
 from typing import ClassVar, Literal, NotRequired, Protocol, TextIO, TypedDict, cast, override
 from unittest.mock import patch
@@ -50,7 +54,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, private_provider_evidence
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_hold import owning_session as session_owner
-from scripts.mac_test import claim_state
+from scripts.mac_test import claim_state, command_capture
 
 SCRIPT = Path(__file__).with_name("offload.py")
 
@@ -61,6 +65,33 @@ FILTER = "package(hana) & (test(a) | test(b))"
 WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 
 OFFLOAD_CLEANUP_SECS = 5
+
+
+# Import the lazy dependencies that tests patch before a claim or release.
+CLAIM_MODULES = {module: vars(module).copy() for name, module in sys.modules.copy().items()
+                 if name.startswith("scripts.") or module in (os, subprocess, time, fcntl, remote, admission_client, copies)}
+CLAIM_METHODS = tuple(
+    (owner, name, vars(owner).get(name))
+    for owner, names in (
+        (offload.ProcessController, ("capture", "capture_copy", "stream_mac_run", "complete_claim")),
+        (subprocess.Popen, ("communicate",)),
+        (os.environ, ("clear", "update")),
+    )
+    for name in names
+)
+
+
+def claim_command_main() -> int:
+    """Restore the command bindings in the child. Keep the environment from forked_main."""
+    for module, attributes in CLAIM_MODULES.items():
+        vars(module).update(attributes)
+    for owner, name, method in CLAIM_METHODS:
+        if method is not None:
+            setattr(owner, name, method)
+        elif name in vars(owner):
+            # Remove a test override of an inherited method.
+            delattr(owner, name)
+    return mac_test.main()
 
 
 def claim_action(arguments: Sequence[str]) -> str | None:
@@ -86,7 +117,7 @@ class ClaimChild:
             stdout = files.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
             stderr = files.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
             streams = GroupStreams(stdin, stdout, stderr, cast(tuple[int, ...], options.get("pass_fds", ())))
-            leader = forked_main(mac_test.main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
+            leader = forked_main(claim_command_main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
             child = ClaimChild(leader, stdout, stderr, options.get("text") is True)
             cleanup = files.pop_all()
             if case is not None:
@@ -131,6 +162,44 @@ class ClaimChild:
             return self.stdout.buffer.read(), self.stderr.buffer.read()
 
 
+class ClaimProcesses:
+    """Keep one real start per action across all launchers of the test class."""
+
+    def __init__(self, case: OffloadCommandFixture, admission: AdmissionFixture) -> None:
+        self.case: OffloadCommandFixture = case
+        self.admission: AdmissionFixture = admission
+        self.parent: int = os.getpid()
+        self.launch: Callable[..., object] = subprocess.Popen
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(subprocess, name))
+
+    def Popen(self, arguments: Sequence[str], **options: object) -> object:
+        launch = cast(Callable[..., object], subprocess.Popen)
+        action = claim_action(arguments)
+        if action is None or launch is not self.launch:
+            return launch(arguments, **options)
+
+        mark = self.case.private_tools() / f"{action}-started"
+        child = os.getpid() != self.parent
+        if not mark.exists() or (child and threading.active_count() != 1):
+            process = launch(arguments, **options)
+            mark.touch()
+            return process
+        if child:
+            # Only the parent has an admission loop.
+            return ClaimChild.fork(arguments, options)
+
+        with self.admission.loop_turn():
+            # The admission loop pauses between turns. Keep the parent fork warning out of the command output.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", r"This process \(pid=\d+\) is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.$",
+                    DeprecationWarning, module=r"scripts\.lib\.fork_test_support$",
+                )
+                return ClaimChild.fork(arguments, options, self.case)
+
+
 def fixture_kind(verb: str) -> placement.CommandKind:
     """The command kind of a fixture verb; each placement request sends one (List 2760)."""
     for kind in placement.STEP_COMMAND_KINDS:
@@ -149,7 +218,6 @@ import os
 from pathlib import Path
 import shlex
 import sys
-from unittest.mock import patch
 
 from scripts.agents import remote
 from scripts.mac_test import mac_queue_worker
@@ -164,10 +232,10 @@ def record_checkout(path, text, **kwargs):
     if path == Path.home() / record:
         (fixture / "fixed-checkout").write_text(text)
 
-with patch.object(remote, "this_machine", return_value=machine), \
-     patch.object(mac_queue_worker, "write_text_atomic", side_effect=record_checkout):
-    status = mac_queue_worker.main(["hold-offload-folder", machine, repository, unit, str(record)])
-    sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
+remote.this_machine = lambda: machine
+mac_queue_worker.write_text_atomic = record_checkout
+status = mac_queue_worker.main(["hold-offload-folder", machine, repository, unit, str(record)])
+sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
 '''
 
 OFFLOAD_COMMAND_STUB = r'''
@@ -732,6 +800,9 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
     def start_admission(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.25)
+        processes = ClaimProcesses(self, admission)
+        for module in (offload, command_capture):
+            _ = self.enterContext(patch.object(module, "subprocess", processes))
 
         def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
             directory = (self.state_directory if key.destination.provider == "mac" else

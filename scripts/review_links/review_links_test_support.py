@@ -1,5 +1,6 @@
 """Shared fixtures for the review page and HTTP server."""
 from __future__ import annotations
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, delivery_state, investigation,
@@ -1774,6 +1775,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
         self.assertIn(words, message)
 
+    def assert_closed_studio_question(self, arguments: tuple[object, ...], row: list_page.ListRecord, words: str) -> None:
+        """The owner gets the words of a question that closed before its delivery."""
+        recipient, sender, message = cast(tuple[str, str, str], arguments)
+        self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
+        self.assertIn(words, message)
+        self.assertIn("This question no longer accepts a reply.", message)
+        self.assertNotIn("answer-question", message)
+
     def save_studio_question_for_recovery(self, case: ReviewPageFixture, key: str,
                                           row: list_page.ListRecord, action: Literal["question", "answer"],
                                           words: str) -> change_page.MessageDelivery:
@@ -1825,7 +1834,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             restarted = change_page.DeliveryStatus(case.status.root)
             if mode == "new-alert":
                 change_page.recover_question_answers(restarted)
-                sent.assert_not_called()
+                sent.assert_called_once()
+                self.assert_closed_studio_question(sent.call_args.args, row, first_words)
                 alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
                 self.assertIn(first_words, alert["message"])
                 self.assertIn("This question no longer accepts a reply.", alert["message"])
@@ -1835,10 +1845,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 team = fixture_member("showrunner", name="alert-team")
                 with patch.object(change_page, "studio_alert_targets", return_value=(team.id,)):
                     change_page.recover_pending(restarted)
-                sent.assert_called_once()
-                self.assertEqual(sent.call_args.args[:2], (team.id, change_page.SENDER))
-                self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
-                message = cast(str, sent.call_args.args[2])
+                alert_call, question_call = sent.call_args_list
+                self.assert_closed_studio_question(question_call.args, row, first_words)
+                self.assertEqual(alert_call.args[:2], (team.id, change_page.SENDER))
+                self.assertEqual(alert_call.kwargs["purpose"], "alert")
+                message = cast(str, alert_call.args[2])
                 self.assertIn(first_words, message)
                 self.assertIn("This question no longer accepts a reply.", message)
                 self.assertNotIn("answer-question", message)
@@ -2072,7 +2083,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD, "Content-Type": "application/x-www-form-urlencoded"})
 
     def open_for_you_browser(self, *, from_navigation: bool = False) -> Callable[[str], None]:
-        """Open the For you frame and return a browser assertion runner."""
+        """Open the Needs me rows of the Studio and return a browser assertion runner."""
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         _ = self.enterContext(patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""}))
         browser = shared_chrome(self)
@@ -2081,26 +2092,31 @@ class ReviewLinksServerFixture(unittest.TestCase):
             reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, browser.session)
             self.assertNotIn("exceptionDetails", reply, reply)
 
-        browser.navigate(f"http://127.0.0.1:{self.port}/console/?page={'settings' if from_navigation else 'for-you'}")
+        place = "?page=settings" if from_navigation else FOR_YOU_QUERY
+        browser.navigate(f"http://127.0.0.1:{self.port}/console/{place}")
         evaluate(r"""
 (async()=>{
-window.entry=document.querySelector('[data-page=for-you]');
+window.entry=document.querySelector('[data-page=studio]');
+window.badge=entry.querySelector('[data-studio-count]');
+window.badgeCount=()=>badge.hidden ? '0' : badge.textContent;
 window.check=(ok,message)=>{if(!ok) throw new Error(message);};
-window.until=async predicate=>{
- const end=performance.now()+5000;
+window.until=async(predicate,ms=5000)=>{
+ const end=performance.now()+ms;
  while(!predicate()){
   check(performance.now()<end,'The frame did not update.');
   await new Promise(resolve=>requestAnimationFrame(resolve));
  }
 };
-if(!document.querySelector('[data-console-page=for-you]')){
- await until(()=>!entry.hidden);
- window.previousBadgeLabel=entry.getAttribute('aria-label');
- entry.click();
+if(!document.querySelector('[data-console-page=studio]:not([hidden])')){
+ await until(()=>!badge.hidden);
+ window.previousBadgeStale=entry.hasAttribute('data-stale');
+ // The Needs me link opens the Studio at its Needs me rows.
+ document.querySelector('[data-mobile-page=studio]').click();
 }
-window.actionFrame=document.querySelector('[data-console-page=for-you]');
+window.actionFrame=document.querySelector('[data-console-page=studio]');
 window.page=()=>actionFrame.contentDocument;
-await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readyState==='complete');
+window.stops=()=>page().querySelector('[data-stops-now]');
+await until(()=>page()?.readyState==='complete' && page().querySelector('[data-stops-now]'),15000);
 })();
 """)
         return evaluate

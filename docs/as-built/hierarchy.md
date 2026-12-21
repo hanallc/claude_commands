@@ -27,7 +27,9 @@ Top-level showrunners are peers. A child showrunner retains its own production, 
 Its staff parent identifies the receiving showrunner. The user can speak directly to either showrunner.
 Each showrunner starts its own workers. The hierarchy has no central worker allocator.
 Directors and showrunners coordinate planned implementation through workers.
-Review assignments use read-only access.
+Unit and showrunner reviews use read-only access.
+A producer's Codex reviewer can send staff messages and edit only the files in the saved job's list of writable paths.
+See `docs/direct/ad_hoc_design_roles.md`.
 
 The [production format](../production_format.md) defines production documents and role contracts.
 The [role and name contract](roles-and-names.md) separates organizational role, assignment role, and displayed job.

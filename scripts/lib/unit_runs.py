@@ -398,21 +398,17 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
     if dependencies is not None:
         dependencies(staff.record_path())
         dependencies(run / STATE_FILE)
-    admission = import_module("scripts.production.worker_admission")
-    missing_owner = cast(type[ValueError], admission.RunOwnerUnavailable)
     try:
         snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
         try:
             fields = read_run_fields(run)
         except json.JSONDecodeError as error:
             raise ValueError(f"{run / STATE_FILE}: {error}") from error
-        if isinstance(recorded_run_owner(fields, snapshot), RunOwnerRetired):
-            return ""
-        find_parent = cast(Callable[..., staff.StaffRow], admission.parent)
-        return find_parent(snapshot, run=run).current_session
-    except missing_owner as error:
-        if _has_resumable_workers(run, record=record):
-            report_anomaly(f"anomaly: {run}: {error}")
+        owner = recorded_run_owner(fields, snapshot)
+        if isinstance(owner, staff.StaffRow):
+            return owner.current_session
+        if isinstance(owner, RunOwnerUnrecorded) and _has_resumable_workers(run, fields, snapshot):
+            report_anomaly(f"anomaly: {run}: this run has no owner because {STATE_FILE} names no staff row")
         return ""
     except (OSError, ValueError) as error:
         report_anomaly(f"anomaly: {run}: {error}")
@@ -439,18 +435,9 @@ def run_folders(root_override: str | Path | None = None, *, strict: bool = False
     return list(folders.values())
 
 
-def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffAtUse) -> bool:
-    from scripts.production import staff
+def _has_resumable_workers(run: Path, state: dict[str, object], snapshot: staff.StaffSnapshot) -> bool:
     from scripts.production.development_roles import base_kind
 
-    def read_record(path: Path) -> dict[str, object]:
-        try:
-            raw = cast(object, json.loads(path.read_text()))
-        except (OSError, UnicodeError, ValueError):
-            return {}
-        return cast(dict[str, object], raw) if isinstance(raw, dict) else {}
-
-    state = read_record(run / STATE_FILE)
     if state.get("status") == "ended":
         return False
     names: set[str] = set()
@@ -461,15 +448,18 @@ def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffA
         try:
             if path.read_text().strip() in ("implementing", "running"):
                 return True
-        except OSError:
+        except (OSError, UnicodeError):
+            # A saved picture can have "_status" in its name.
             continue
     if not names:
         return False
-    snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
+    def read_state(_path: Path) -> dict[str, object]:
+        return state
+
     recorder = import_module("scripts.direct.progress_history")
-    read_dispatch = cast(Callable[[staff.StaffId, Path], object], recorder.active_dispatch)
+    read_dispatch = cast(Callable[..., object], recorder.active_dispatch)
     active_dispatch_type = cast(type[object], recorder.ActiveDispatch)
-    return any(isinstance(read_dispatch(row.id, run), active_dispatch_type)
+    return any(isinstance(read_dispatch(row.id, run, read=read_state), active_dispatch_type)
                for row in snapshot.rows if base_kind(row.kind) == "worker" and row.name in names)
 
 

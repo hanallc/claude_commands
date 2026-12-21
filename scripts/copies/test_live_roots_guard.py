@@ -174,7 +174,7 @@ with fake_cargo_output_roots():
     assert not workspace.exists()
     assert gate.exists()
     clone = copies.clone(source, task='gate:private-proof', word='proof')
-    assert clone.is_relative_to(root / 'scratch')
+    assert clone.parent == root / 'build'
     assert (clone / 'source.txt').read_text() == 'source\\n'
     with scratch.removal_lock(clone) as free:
         assert free

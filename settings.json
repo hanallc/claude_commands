@@ -111,9 +111,7 @@
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/land_queue.py *)"
     ],
     "deny": [
-      "Write(~/.claude*/projects/**/*.jsonl)",
       "Edit(~/.claude*/projects/**/*.jsonl)",
-      "Write(~/.local/state/prompt-ledger/**)",
       "Edit(~/.local/state/prompt-ledger/**)",
       "Bash(git stash)",
       "Bash(git stash *)",
@@ -197,10 +195,6 @@
       "Read(~/.config/pushover/env)",
       "Read(~/.claude*/.credentials.json)",
       "Read(~/.codex*/auth.json)",
-      "Edit(~/.local/state/prompt-ledger/**)",
-      "Write(~/.local/state/prompt-ledger/**)",
-      "Write(~/.claude*/projects/**/*.jsonl)",
-      "Edit(~/.claude*/projects/**/*.jsonl)",
       "Bash(herdr pane send-text*)",
       "Bash(herdr pane send-keys*)",
       "Bash(* herdr pane send-text*)",

@@ -256,7 +256,7 @@ class PageQuestionTests(unittest.TestCase):
         change_page.deliver(retry, self.status)
         self.assertEqual(len(self.sent), 1)
 
-    def test_recovery_skips_a_started_send_with_or_without_a_receipt(self) -> None:
+    def test_recovery_sends_a_started_question_again_with_the_same_message_id(self) -> None:
         store = image_store.ImageQuestionStore(self.status.root / image_store.IMAGES_FOLDER)
         for number, accepted in enumerate((False, True)):
             with self.subTest(accepted=accepted):
@@ -282,9 +282,9 @@ class PageQuestionTests(unittest.TestCase):
                 with patch.object(change_page, "send_question", return_value=outcome) as send:
                     change_page.recover_review_messages(self.status)
                     change_page.recover_review_messages(self.status)
-                send.assert_not_called()
-                self.assertEqual(self.attempt(first), started)
-                self.assertEqual(self.effective(first), delivery_state.QuestionSendState.UNKNOWN)
+                send.assert_called_once_with(started.recipient_id, started.message, started.message_id)
+                self.assertEqual(self.attempt(first).attempt_id, started.attempt_id)
+                self.assertEqual(self.effective(first), delivery_state.QuestionSendState.SENT)
                 self.assertEqual([question.question_id for question in store.questions(item)], ["Q1"])
 
     def test_stale_job_cannot_replace_the_new_result(self) -> None:

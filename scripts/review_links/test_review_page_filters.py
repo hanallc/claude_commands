@@ -99,6 +99,10 @@ class ReviewPageTests(ReviewPageFixture):
             for page, card in (('Review', snapshot.body(row.key).decode()),
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(requester=row.requester_reference, page=page):
+                    if page == 'For you':
+                        self.assertIn(f'<div class="stop-owner">{expected}</div><div class="stop-producer"></div>', card)
+                        self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
+                        continue
                     self.assertEqual(card.count('<dt>Requester</dt>'), 1)
                     self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
                     self.assertNotIn('<dt>Unit</dt>', card)
@@ -124,6 +128,10 @@ class ReviewPageTests(ReviewPageFixture):
             for page, card in (('Review', snapshot.body(row.key).decode()),
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(role=role, page=page):
+                    if page == 'For you':
+                        self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
+                                      re.sub('<(?!/p>)[^>]+>', '', card))
+                        continue
                     fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
                     self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],
                                      [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
@@ -246,7 +254,7 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_for_you_navigation_and_review_actions_keep_the_review_draft(self) -> None:
+    def test_needs_me_count_and_review_actions_keep_the_review_draft(self) -> None:
         self.use_legacy_change_index()
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
@@ -285,7 +293,7 @@ window.fetch=async(_url,options)=>options?.method==='POST'
 const sendProbe=fetch;
 window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resolve(Response.json(NOTIFIER)) :
  String(url).endsWith('/console/news') ? Promise.resolve(Response.json({new:[]})) : sendProbe(url,options);
-</script>""".replace('NOTIFIER', json.dumps(payload).replace('</', '<\\/')), 1)
+</script>""".replace('NOTIFIER', json.dumps({**payload, 'go_count': 0, 'needs_me_count': 0}).replace('</', '<\\/')), 1)
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -342,12 +350,12 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(draft,'the draft field');
   draft().value=words;
   draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
-  const entry=nav('for-you');
-  await until(()=>entry && !entry.hidden,'the For you entry');
-  check(entry.querySelector('[data-for-you-count]').textContent==='2' && entry.hasAttribute('data-stale'),
+  const entry=nav('studio'),badge=entry.querySelector('[data-studio-count]');
+  await until(()=>!badge.hidden,'the Needs me count');
+  check(badge.textContent==='2' && entry.hasAttribute('data-stale'),
         'The badge shows the known count when a source fails.');
   entry.click();
-  check(frame.hidden && document.querySelector('[data-console-page=for-you]'),'For you opens its own frame.');
+  check(frame.hidden && !document.querySelector('[data-console-page=studio]').hidden,'The Studio opens in its own frame.');
   nav('review').click();
   check(review()===original && draft()?.value===words,'The console keeps the Review document and draft.');
   const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];
@@ -509,9 +517,10 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
             change_page.deliver(delivery, self.status)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
-        send.assert_called_once()
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
         alert.assert_called_once()
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertEqual(len(errors.getvalue().splitlines()), 3)
         self.assertIn("Offline", errors.getvalue())
         self.assertIn("Disk full", errors.getvalue())
         snapshot = review_page.build_snapshot(self.root)
@@ -3603,13 +3612,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                         self.assertEqual(sends_before_recovery, 1)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
-                self.assertEqual(original_sends, sends_before_recovery)
+                # Each start sends the question again. The team gets one alert.
+                self.assertEqual(original_sends, 3 if action == "question" else sends_before_recovery)
                 alerts = [(target, message) for target, _, message in self.fixture.messages if words in message]
                 self.assertEqual(len(alerts), 1)
                 target, message = alerts[0]
                 self.assertEqual(target, "page-owner")
                 self.assertIn('Last error: fixture recipient offline', message)
-                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
+                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict,
+                                      change_page.DeliveryIntent if action == "question" else change_page.NoDelivery)
 
     @legacy_question_store()
     def test_recovery_reuses_the_send_key_when_the_result_write_fails(self) -> None:
@@ -3667,7 +3678,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                                 self.assertEqual(replayed.attempt, delivery.attempt)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 send_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
-                self.assertEqual(seen, [send_key] if case == "response" else [send_key] * 2)
+                self.assertEqual(seen, [send_key] * 2)
                 if case == "investigation":
                     self.assertEqual(sum(words in message for message in sent.values()), 1)
                 self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
@@ -3707,7 +3718,6 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     change_page.recover_pending(self.status)
                     change_page.recover_pending(self.status)
                     self.assertEqual(len(self.fixture.messages), 1)
-                    self.assertIn(change_page.UNSENT_QUESTION, self.fixture.messages[0][2])
                     self.assertIn(words, self.fixture.messages[0][2])
                     self.assertEqual(self.status.slots(check.page, row).question,
                                      replace(pending, delivery=change_page.NoDelivery()))

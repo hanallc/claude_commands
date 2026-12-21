@@ -2318,87 +2318,6 @@ unittest.main(module=None)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 
-class PhaseDataTests(RunDataCase):
-    phase: Path = Path()
-    bulk: Path = Path()
-    kind: removal_approval.RemovalKind = removal_approval.RemovalKind.ENDED_PHASE_DATA
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        run = self.unit / "live"
-        _ = self.run_owner(run, LIVE_SESSION)
-        self.phase = run / "phases" / "closed"
-        self.bulk = self.phase / "bulk"
-        _ = write(self.bulk / "trace")
-        _ = write(self.phase / "notes")
-
-    def test_only_bulk_gets_the_ended_phase_kind(self) -> None:
-        self.recent(self.phase / "notes")
-        _ = write(self.phase.parents[1] / "tmp" / "scratch")
-        result = self.sweep()
-        self.assertEqual([row["path"] for row in result.review if Path(row["path"]).is_relative_to(self.phase)],
-                         [str(self.bulk)])
-        row = self.plan.rows[self.bulk]
-        self.assertEqual(row.reason, tmp_sweep.ENDED_PHASE_DATA_REASON)
-        self.assertIs(sweep.row_kind(row), self.kind)
-        self.assertIs(sweep.row_kind(self.plan.rows[self.phase.parents[1] / "tmp/scratch"]),
-                      removal_approval.RemovalKind.SCRATCH)
-        self.assertTrue((self.bulk / "trace").exists())
-
-    def test_phase_data_keep_reasons(self) -> None:
-        state = self.phase.parents[1] / unit_runs.STATE_FILE
-        fields = cast(dict[str, object], json.loads(state.read_text()))
-        _ = state.write_text(json.dumps({**fields, "open_phases": [{"id": "open"}]}))
-        phases = self.phase.parent
-        _ = write(phases / "open/bulk/trace")
-        _ = write(self.bulk / "KEEP", "need this trace")
-        self.recent(write(phases / "fresh/bulk/trace"))
-        busy = write(phases / "busy/bulk/trace")
-        fake_process(self.proc, 104, fds=(str(busy),))
-        repo = write(phases / "git/bulk/repo/new").parent
-        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
-        result = self.sweep()
-        for name, reason in (("open", tmp_sweep.PHASE_OPEN), ("closed", "bulk/KEEP: need this trace"),
-                             ("fresh", tmp_sweep.RECENT), ("git", tmp_sweep.GitWork.UNSAVED.value),
-                             ("busy", tmp_sweep.IN_USE)):
-            bulk = phases / name / "bulk"
-            self.assertNotIn(bulk, self.plan.rows)
-            self.assertTrue(any(path.startswith(str(bulk)) for path in result.kept[reason]), result.kept)
-
-    def test_phase_proof_requires_three_lists_with_phase_output(self) -> None:
-        self.check_proof(self.kind, self.bulk)
-
-    def test_phase_data_removal_requires_proof_and_approval(self) -> None:
-        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=remove\n")
-        with mock.patch.object(build_folders, "remove_build_folder", side_effect=AssertionError("early removal")):
-            self.assertIn("ended-phase-data proof record", tmp_sweep.summary(self.sweep()))
-            self.assertIn(self.bulk, self.plan.rows)
-            record = tmp_sweep.ENDED_PHASE_DATA_RULE.path()
-            record.parent.mkdir(parents=True, exist_ok=True)
-            _ = record.write_text(json.dumps({"removal_lists": [f"tmp_sweep-{name}.jsonl" for name in "abc"]}))
-            self.assertIn("waits for nate's approval", tmp_sweep.summary(self.sweep()))
-            self.assertIn(self.bulk, self.plan.rows)
-        self.assertTrue((self.bulk / "trace").exists())
-        _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
-        result = self.sweep()
-        self.assertFalse(self.bulk.exists(), (result.kept, result.failed))
-        self.assertTrue((self.phase / "notes").is_file())
-
-    def test_keep_marker_after_listing_stops_removal(self) -> None:
-        entry = next(item for item in tmp_sweep.judge_entries(self.roots(), self.now, str(self.proc))
-                     if isinstance(item, tmp_sweep.EndedPhaseData))
-        _ = write(self.bulk / "KEEP", "check this trace")
-        with (mock.patch.object(removal_proof.RemovalProof, "proved", return_value=True),
-              mock.patch.object(removal_approval, "approval_fault", return_value="")):
-            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), self.roots())
-        self.assertIn("KEEP", reason)
-        self.assertTrue((self.bulk / "trace").is_file())
-
-    def test_phase_data_removal_in_bubblewrap(self) -> None:
-        self.check_bubblewrap("test_phase_data_removal_requires_proof_and_approval")
-
-
 class RetiredRunTests(RunDataCase):
     kind: removal_approval.RemovalKind = removal_approval.RemovalKind.RETIRED_UNIT_RUN
 
@@ -2482,7 +2401,7 @@ class NoApprovalTests(RunDataCase):
     def test_remove_mode_only_lists_each_kind_with_no_approval(self) -> None:
         live = self.unit / "live"
         _ = self.run_owner(live, LIVE_SESSION)
-        bulk = write(live / "phases/closed/bulk/trace").parent
+        closed = write(live / "phases/closed/bulk/trace").parent.parent
         retired = self.unit / "retired"
         _ = write(retired / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: fixture_runtime_id("retired")}))
         scratch_entry = write(live / "tmp/scratch")
@@ -2491,10 +2410,10 @@ class NoApprovalTests(RunDataCase):
               mock.patch.object(build_folders, "remove_build_folder", side_effect=AssertionError("removal with no approval"))):
             result = self.sweep()
         self.assertEqual({path: sweep.row_kind(row) for path, row in self.plan.rows.items()}, {
-            bulk: removal_approval.RemovalKind.ENDED_PHASE_DATA, retired: removal_approval.RemovalKind.RETIRED_UNIT_RUN,
+            closed: removal_approval.RemovalKind.SCRATCH, retired: removal_approval.RemovalKind.RETIRED_UNIT_RUN,
             scratch_entry: removal_approval.RemovalKind.SCRATCH})
         self.assertEqual(result.failed, [])
-        self.assertTrue(all(path.exists() for path in (bulk, retired, scratch_entry)))
+        self.assertTrue(all(path.exists() for path in (closed, retired, scratch_entry)))
 
 
 class EndedWorkTests(RunDataCase):
@@ -2581,12 +2500,26 @@ class EndedWorkTests(RunDataCase):
                                     for path in result.kept[ended_work.WorkKeepReason.RECORD_UNREADABLE.value]))
                 self.assertIn(str(folder), errors.getvalue())
 
-    def test_a_folder_with_no_record_gets_no_whole_folder_row(self) -> None:
-        folder = self.work("old")
-        (folder / work_record.FILE).unlink()
+    def test_a_folder_with_no_record_gets_only_a_scratch_row(self) -> None:
+        folder, noted, traced = (self.work(name) for name in ("old", "noted", "traced"))
+        _ = write(noted / "KEEP", "need these notes")
+        _ = write(traced / "bulk/KEEP", "need this trace")
+        for path in (folder, noted, traced):
+            (path / work_record.FILE).unlink()
+        result = self.sweep()
+        self.assertEqual({path: sweep.row_kind(row) for path, row in self.plan.rows.items()},
+                         {folder: removal_approval.RemovalKind.SCRATCH})
+        self.assertEqual(result.kept["KEEP: need these notes"], [str(noted)])
+        self.assertEqual(result.kept["bulk/KEEP: need this trace"], [str(traced)])
+
+    def test_a_kept_folder_with_a_record_gets_no_row_from_another_rule(self) -> None:
+        # The phase is closed and idle, so the closed phase rule accepts each of these folders.
+        self.items = {"L3": ended_work.WorkKeepReason.ITEM_OPEN}
+        _ = self.work("delivered", item="L3")
+        _ = self.work("open", days=None)
+        _ = self.work("recent", days=1)
         _ = self.sweep()
-        self.assertNotIn(folder, self.plan.rows)
-        self.assertEqual(self.plan.rows[folder / "bulk"].reason, tmp_sweep.ENDED_PHASE_DATA_REASON)
+        self.assertEqual(self.plan.rows, {})
 
     def test_a_new_folder_name_changes_no_result(self) -> None:
         self.items = {"L7": self.days_ago(20), "L8": ended_work.WorkKeepReason.ITEM_OPEN}

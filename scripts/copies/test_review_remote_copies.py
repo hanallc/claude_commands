@@ -36,14 +36,14 @@ from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import activate_fixture_receive, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lint import sweep, tmp_sweep
-from scripts.lib import build_folders, conf, file_lock, scratch
+from scripts.lib import build_folders, conf, copy_record, file_lock, scratch
 from scripts.lib import process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.fork_command_test_support import shell_request
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture, write_private_build_roots
 from scripts.mac_test import eligibility, offload
 from scripts.mac_test import mac_test, claim_state
 from scripts.mac_test import floor_claims
@@ -575,14 +575,37 @@ class RemoteEntryTests(unittest.TestCase):
         self.assertEqual(copies.owned_remote_mirrors("alpha"), [mirror])
 
     def test_local_session_clone_check_and_removal_use_no_ssh(self) -> None:
-        session_root = self.root / "session"
-        session_root.mkdir()
+        build = self.root / "protected/build"
+        build.mkdir(parents=True)
+        settings = conf.path("build_folders")
+        write_private_build_roots(settings, build)
+        self.addCleanup(build.parent.chmod, build.parent.stat().st_mode)
+        build.parent.chmod(0o555)
+        (self.root / "session").mkdir()
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "11111111-1111-4111-8111-111111111111"}):
             tree = copies.clone(self.source, "gate:local-removal", "clone", owner="alpha",
                                 repository="repository", session="clone-session", register_mirror=True)
-        self.assertEqual(tree.parent.parent, session_root)
+        self.assertEqual(tree.parent, copy_record.build_root())
         mirror, = copies.owned_remote_mirrors("alpha")
         self.assertEqual(mirror.host, "localhost")
+        root_link = self.root / "linked-build"
+        root_link.symlink_to(build, target_is_directory=True)
+        parent_link = self.root / "linked-parent"
+        parent_link.symlink_to(build.parent, target_is_directory=True)
+        outer = floor_claims.mirror_parent_lock_path(tree)
+        self.assertEqual(outer.parent, build)
+        # Hold only the outer lock so the sibling lock cannot cause the refusal.
+        with outer.open("r+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for root in (build, root_link, parent_link / build.name):
+                with self.subTest(root=root):
+                    write_private_build_roots(settings, root)
+                    alias = root / tree.name
+                    self.assertEqual(floor_claims.mirror_parent_lock_path(alias), outer)
+                    args = mirror_arguments(replace(mirror, path=str(alias)), "mirror-remove")
+                    with self.assertRaises(copies.MirrorClaimRefused):
+                        _ = copies.mirror_remove(args)
+        write_private_build_roots(settings, build)
         run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         read_claims = floor_claims.claim_reader_reply
         checked: list[bool] = []
