@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from itertools import chain
 from pathlib import Path
-from threading import get_ident
+from threading import Lock, get_ident
 from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
@@ -1716,6 +1716,7 @@ def machine() -> str:
 
 release_clock: Callable[[], datetime] = now
 release_log_directory: Callable[[], Path] = message_state_directory
+release_log_lock = Lock()
 _lost_release_rows = 0
 
 
@@ -1746,10 +1747,12 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
         entry["outcome"] = "measured"
     directory = release_log_directory()
     try:
-        try:
-            repeat_guard.append_jsonl(directory / "log.jsonl", entry)
-        except BlockingIOError:
-            repeat_guard.append_jsonl(directory / "log.jsonl", entry)
+        # A sibling thread can hold the file lock through both nonblocking attempts.
+        with release_log_lock:
+            try:
+                repeat_guard.append_jsonl(directory / "log.jsonl", entry)
+            except BlockingIOError:
+                repeat_guard.append_jsonl(directory / "log.jsonl", entry)
     except OSError as error:
         _lost_release_rows += 1
         repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
