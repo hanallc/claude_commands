@@ -4926,12 +4926,11 @@ if sys.argv[2] == "producer":
     fcntl.flock(state, fcntl.LOCK_EX)
 with open(sys.argv[1], "a") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
-    print(json.dumps({"to": sys.argv[4]}), file=log)
+    print(json.dumps({"to": sys.argv[4]}), file=log, flush=True)
     print("locked", flush=True)
     sys.stdin.read()
 """
         path = self.root / "log.jsonl"
-        flock = fcntl.flock
         expected: list[str] = []
         for recipient in ("message", "release", "producer"):
             first = f"before {recipient}"
@@ -4941,23 +4940,15 @@ with open(sys.argv[1], "a") as log:
                 assert child.stdout is not None
                 self.assertEqual(child.stdout.readline(), "locked\n")
 
-                def release_on_contention(handle: int | TextIO, operation: int) -> None:
-                    try:
-                        flock(handle, operation)
-                    except BlockingIOError:
-                        _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
-                        raise
-
-                with mock.patch.object(fcntl, "flock", new=release_on_contention):
-                    if recipient == "release":
-                        send.log_release_wait(recipient, "producer-batch:example", "busy", send.now().timestamp())
-                    elif recipient == "producer":
-                        message = send.Message(recipient, "send.py", "Producer group", "body", "producer-batch:example")
-                        with review_hold.producer_release(), review_hold.pause_lock(self.staff_rows["recipient"].id):
-                            send.log(message, send.Result("kept", "Delivery remains unconfirmed."), send.now())
-                    else:
-                        message = send.Message(recipient, "fixture", "Preview", "body", None)
-                        send.log(message, send.Result("sent", "Delivered."), send.now())
+                if recipient == "release":
+                    send.log_release_wait(recipient, "producer-batch:example", "busy", send.now().timestamp())
+                elif recipient == "producer":
+                    message = send.Message(recipient, "send.py", "Producer group", "body", "producer-batch:example")
+                    with review_hold.producer_release(), review_hold.pause_lock(self.staff_rows["recipient"].id):
+                        send.log(message, send.Result("kept", "Delivery remains unconfirmed."), send.now())
+                else:
+                    message = send.Message(recipient, "fixture", "Preview", "body", None)
+                    send.log(message, send.Result("sent", "Delivered."), send.now())
             expected.extend((first, recipient))
             self.assertEqual([row["to"] for row in self.log()], expected)
 

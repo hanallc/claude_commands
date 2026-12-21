@@ -37,8 +37,6 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import write_locked_atomic
 
 NOTICE_SENDER = "send-repeat-guard"
-LOG_LOCK_WAIT_SECONDS = 0.1
-LOG_LOCK_RETRY_SECONDS = 0.001
 
 
 @dataclass(frozen=True)
@@ -566,23 +564,18 @@ def record_event(root: Path, attempt: Attempt, outcome: str) -> None:
     append_jsonl(root / "transports.jsonl", entry)
 
 
+def write_jsonl_row(descriptor: int, entry: object) -> None:
+    """Write one complete row in one call on a descriptor with O_APPEND."""
+    row = (json.dumps(entry) + "\n").encode("utf-8")
+    if os.write(descriptor, row) != len(row):
+        raise OSError("Incomplete write to the message log")
+
+
 def append_jsonl(path: Path, entry: object, *, durable: bool = False) -> None:
-    """Give concurrent writers time to finish without letting a stalled writer stop delivery."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        deadline = time.perf_counter() + LOG_LOCK_WAIT_SECONDS
-        while True:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                remaining = deadline - time.perf_counter()
-                if remaining <= 0:
-                    raise
-                time.sleep(min(LOG_LOCK_RETRY_SECONDS, remaining))
-        _ = handle.write(json.dumps(entry) + "\n")
+    with path.open("ab", buffering=0) as handle:
+        write_jsonl_row(handle.fileno(), entry)
         if durable:
-            handle.flush()
             os.fsync(handle.fileno())
 
 

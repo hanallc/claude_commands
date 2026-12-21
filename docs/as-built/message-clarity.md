@@ -254,9 +254,8 @@ Postmaster uses `error_retention_days` in `config/postmaster.conf` for archives 
 Postmaster removes expired files on rotation, fallback, or a status check.
 Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
 Send holds the batch state lock during the release event write.
-The normal write costs one file status check and one append.
-Send retries a busy journal lock for up to 100 ms for an ordinary append.
-During rotation, Send tries the journal lock once without waiting.
+Journal writers share a lock and check that the open file is still the current journal.
+Rotation needs an exclusive lock. Neither operation waits for the lock.
 A busy message log does not block this journal.
 If rotation or the append fails, Send saves the event under `message/batch-events/*.json` and checks the archive for expired files.
 Send reports the separate file or both write errors. The timing records do not control delivery.
@@ -867,8 +866,8 @@ The caller reads no configuration file.
 The check and event workers use Python `-I -S` to skip site hooks.
 They load local modules from the checkout that contains the worker.
 The worker reads policy and state, takes nonblocking state locks, and publishes state.
-All message log writers retry a busy file lock for up to 100 ms per row.
-If the lock stays busy, the caller handles the write error.
+Send writes each message log row with one `os.write` on a file open with `O_APPEND`.
+Neither Send nor `escalate.py` takes a file lock to append to `log.jsonl`.
 Errors, busy locks, corrupt state, and timeouts admit the message and print a diagnostic.
 Person and phone exemptions precede worker launch.
 Lock identity is independent of reloadable capacity.

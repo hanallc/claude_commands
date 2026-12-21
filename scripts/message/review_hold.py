@@ -2473,7 +2473,13 @@ def batch_event(directory: Path, key: str, event: str, recipient: str, *,
                         archive.mkdir(parents=True, exist_ok=True)
                         _ = journal.rename(archive / (uuid4().hex + ".jsonl"))
                 postmaster.prune_batch_events(directory)
-        repeat_guard.append_jsonl(journal, row)
+        directory.mkdir(parents=True, exist_ok=True)
+        with journal.open("ab", buffering=0) as current:
+            # A rotation can move the open file before this writer takes the shared lock.
+            fcntl.flock(current, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(current.fileno()), journal.stat()):
+                raise OSError("The batch journal changed during rotation")
+            repeat_guard.write_jsonl_row(current.fileno(), row)
     except OSError as error:
         path = archive / (uuid4().hex + ".json")
         try:
