@@ -809,6 +809,9 @@ A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
 A director stop cancels the verified owning pass even if the worker parked for the result.
+The recorder writes `canceled` to the assignment status file and the pass history.
+The turn hook keeps the staff row even when the assignment requests `end_worker`.
+The default roster hides closed workers. Use `roster.py --all` to see them.
 Parking saves confirmation in each pending run record after the pane closes.
 A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
 A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.

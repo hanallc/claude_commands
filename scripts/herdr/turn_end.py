@@ -690,7 +690,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             # Reuse can save the flag while the pane is still open.
             completion = replace(completion, pane_closed=False)
             with redirect_stderr(io.StringIO()) as errors:
-                if delivery.actions.end_worker:
+                if delivery.actions.end_worker and completion.outcome != TurnOutcome.STOPPED:
                     ended = worker.end(parent.id, name, lock=hold, retire=False)
                     closed = worker_panes.Closed() if ended == worker.ExitCode.OK else worker_panes.Kept(
                         errors.getvalue().strip() or f"worker end returned {ended}")
@@ -748,7 +748,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         if worker_lifecycle.read_json_object(pending).get("instance") == instance:
             pending.unlink(missing_ok=True)
         if isinstance(pane, worker_panes.CloseCompletedPane):
-            _remove_completed_restart(row, delivery)
+            _remove_completed_restart(row, delivery, completion)
     return outcome
 
 
@@ -756,9 +756,10 @@ def _deliver_completion_diagnostics(run: Path, instance: str) -> None:
     _ = pass_notices.deliver_diagnostics(run, instance)
 
 
-def _remove_completed_restart(row: staff.StaffRow, delivery: pass_recorder.DispatchDelivery) -> None:
+def _remove_completed_restart(row: staff.StaffRow, delivery: pass_recorder.DispatchDelivery,
+                              completion: progress_history.HookCompletion) -> None:
     shutdown_record.forget([str(row.id)])
-    if delivery.actions.end_worker:
+    if delivery.actions.end_worker and completion.outcome != TurnOutcome.STOPPED:
         _ = staff.retire(row.id)
 
 
@@ -842,7 +843,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         _retry_saved_done_notice(run, row.name, instance)
     if completion.finished:
         if isinstance(pane, worker_panes.CloseCompletedPane) and isinstance(state, worker_panes.ClosedWorker):
-            _remove_completed_restart(row, delivery)
+            _remove_completed_restart(row, delivery, completion)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     if isinstance(pane, worker_panes.ReuseCompletedPane):
         late = f"late result of pass {instance} in run {recorder_state.run_id(run)}"
@@ -1812,7 +1813,7 @@ def _handle_locked(event: WorkerEvent,
                 if needs_verification:
                     pending_path.unlink(missing_ok=True)
                 if isinstance(state, worker_panes.ClosedWorker):
-                    _remove_completed_restart(row, delivery)
+                    _remove_completed_restart(row, delivery, receipt)
                 return ignore_turn("the hook completion is already finished")
             notice_handled_here = True
             return _finish_completion(row, parent, run, passed, instance, delivery, receipt, state)
