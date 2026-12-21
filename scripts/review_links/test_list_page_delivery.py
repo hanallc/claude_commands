@@ -1203,10 +1203,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         with patch.object(change_page, "send_question", return_value=question_outcome("skipped")) as send:
             change_page.recover_review_messages(reopened)
             list_page.deliver(list_page.submit(root, fields, reopened))
-        send.assert_not_called()
+        send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
         self.assertFalse(reopened.has_deferred_studio_notices())
         saved = change_page.read_question_attempt(path)
-        self.assertIs(saved.state, delivery_state.QuestionSendState.UNKNOWN)
+        self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(saved.attempt_id, claimed.attempt_id)
         self.assertEqual(list_records.load(MORTY.id, item.id), current)
 
@@ -1236,8 +1236,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                          "attempt": attempt_lock}
 
                 reopened = change_page.DeliveryStatus(root)
-                with (patch.object(change_page, "send_question") as send,
-                      patch.object(reopened, "alert_studio_failure") as alert):
+                with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
                     with file_lock.exclusive(locks[held]):
                         change_page.recover_review_messages(reopened)
                         send.assert_not_called()
@@ -1245,12 +1244,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         self.assertEqual(change_page.read_question_attempt(path), sending)
                     change_page.recover_deferred_studio_notices(reopened)
                     send.assert_not_called()
-                    change_page.recover_review_messages(reopened)
-                send.assert_not_called()
-                alert.assert_called_once()
+                    change_page.resend_questions(reopened)
+                send.assert_called_once_with(claimed.recipient_id, claimed.message, claimed.message_id)
                 self.assertFalse(reopened.has_deferred_studio_notices())
                 saved = change_page.read_question_attempt(path)
-                self.assertIs(saved.state, delivery_state.QuestionSendState.FAILED)
+                self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(saved.attempt_id, claimed.attempt_id)
 
     def test_startup_reports_a_question_lock_error_once(self) -> None:
@@ -1640,11 +1638,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                 with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
                     change_page.recover_review_messages(status)
-                    send.assert_not_called()
-                final_state = state.FAILED if previous_state is state.READY else previous_state
+                    self.assertEqual(send.call_count, int(previous_state is state.READY))
+                final_state = state.SENT if previous_state is state.READY else previous_state
                 self.assertEqual(change_page.read_question_attempt(path).state, final_state)
                 saved = list_page.saved_action_state(MORTY.id, item.id, status=status)
-                self.assertEqual(saved["waiting_for_answer"], "false" if previous_state is state.READY else "true")
+                self.assertEqual(saved["waiting_for_answer"], "true")
                 if producer_state != "keeper":
                     self.assertEqual(edited.questions[0].recipient,
                                      question_record.KeeperForUnavailableProducer(MORTY.id, DWIGHT.id))
@@ -1886,12 +1884,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         _ = delivery.job.release()
                         change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
                 delivered = change_page.read_question_attempt(path)
-                if mode == "direct":
-                    send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
-                    self.assertIs(delivered.state, delivery_state.QuestionSendState.SENT)
-                else:
-                    send.assert_not_called()
-                    self.assertIs(delivered.state, delivery_state.QuestionSendState.FAILED)
+                send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
+                self.assertIs(delivered.state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(delivered.message_id, claimed.message_id)
                 fields = delivery_state.read_fields(path)
                 attempt = cast(dict[str, object], fields["question_attempt"])
