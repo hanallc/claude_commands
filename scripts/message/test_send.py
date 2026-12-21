@@ -6014,24 +6014,42 @@ class SendTests(SendFixture):
             self.assertEqual([(message.summary, addresses[message.to]) for message in self.relayed],
                              [(title, f"session:{current}") for title in ("Question", "Group", "Announcement")])
 
-    def test_release_retries_until_the_transcript_arrives(self) -> None:
+    def test_release_retries_an_incomplete_search_and_reports_a_missing_transcript(self) -> None:
         self.session("recipient", "Reader")
-        previous = staff.native_id(str(uuid4()))
         member = self.staff_rows["recipient"]
         folder = review_hold.release_inbox()
         with (folder / "owner").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = staff.native_id(str(uuid4()))
             review_hold.request_unread_delivery(member.id, previous)
-            for _ in range(5):
-                _ = send.drain_release_requests(folder)
             source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            projects = self.root / ".claude2/projects"
+            projects.parent.mkdir()
+            projects.symlink_to(projects)
+            with redirect_stderr(io.StringIO()) as errors:
+                for _ in range(5):
+                    _ = send.drain_release_requests(folder)
+            projects.unlink()
+            source = projects / "private" / source.name
             source.parent.mkdir(parents=True)
             text = ('<cross-session-message from-name="relay/Writer">\nRecovered\nSender native id: unavailable'
                     f'\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n</cross-session-message>')
             write_text_atomic(source, json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
             _ = send.drain_release_requests(folder)
             _ = send.drain_release_requests(folder)
-            self.assertEqual([m.summary for m in self.relayed], ["Recovered"])
+            with self.subTest(case="incomplete search"):
+                self.assertEqual([m.summary for m in self.relayed], ["Recovered"])
+            with self.subTest(case="repeated failure"):
+                self.assertEqual(errors.getvalue().count(str(projects)), 1)
+            missing = staff.native_id(str(uuid4()))
+            review_hold.request_unread_delivery(member.id, missing)
+            with redirect_stderr(io.StringIO()):
+                for _ in range(3):
+                    _ = send.drain_release_requests(folder)
+            pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertEqual([missing in item["text"] for item in pending], [True])
 
     def test_release_reads_late_messages_after_the_previous_process_exits(self) -> None:
         previous = str(uuid4())
@@ -6051,17 +6069,23 @@ class SendTests(SendFixture):
         with (folder / "owner").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             review_hold.request_unread_delivery(member.id, staff.native_id(previous))
-            with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as child:
+            def register(child: subprocess.Popen[bytes]) -> None:
                 write_text_atomic(self.root / "sessions" / f"{child.pid}.json", json.dumps({
                     "pid": child.pid, "procStart": sessions.process_start(child.pid), "sessionId": previous,
                     "name": "Old", "updatedAt": 1, "messagingSocketPath": str(self.root / "old.sock")}))
-                early = append("Early")
-                _ = send.drain_release_requests(folder)
-                _ = append("Late")
+
+            with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as second:
+                with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as first:
+                    register(first)
+                    early = append("Early")
+                    _ = send.drain_release_requests(folder)
+                    register(second)
                 _ = send.drain_release_requests(folder)
                 self.assertEqual([m.summary for m in self.relayed], ["Early"])
                 write_text_atomic(source.with_name("recipient.jsonl"),
                                   json.dumps({"type": "user", "message": {"content": early}}))
+                _ = append("Late")
+                _ = send.drain_release_requests(folder)
                 self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(member.id))), [])
             _ = send.drain_release_requests(folder)
             _ = send.drain_release_requests(folder)
@@ -6080,6 +6104,7 @@ class SendTests(SendFixture):
 
         consumed, absorbed, popped, first, copied, second, queued = map(
             peer, ("Read", "Absorbed", "Popped", "First", "Copied", "Second", "Queued"))
+        legacy_copy = copied.replace("\nSent: 09:12 +07", "")
         with old.open("w") as stream:
             print(json.dumps({"type": "user", "message": {"content": consumed}}), file=stream)
             for operation, content in (("enqueue", consumed), ("dequeue", ""), ("enqueue", first),
@@ -6093,7 +6118,7 @@ class SendTests(SendFixture):
                     event["reason"] = "absorbed_mid_turn"
                 print(json.dumps(event), file=stream)
         write_text_atomic(current, json.dumps({"type": "attachment", "attachment": {"type": "queued_command", "prompt": queued}}) + "\n"
-                          + json.dumps({"type": "user", "message": {"content": copied}}) + "\n"
+                          + json.dumps({"type": "user", "message": {"content": legacy_copy}}) + "\n"
                           + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": queued}))
         folder = review_hold.release_inbox()
         request, payload = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])

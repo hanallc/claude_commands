@@ -3302,6 +3302,9 @@ class StaffTests(StaffCommandTestCase):
                                                    home=staff.SessionHome(self.root / ".codex2"))
             _ = staff.publish_owner(switched, staff.native_id(fixture_runtime_id("return")), "claude", "natedev",
                                     started_at=at + timedelta(seconds=3))
+            legacy = fixture_member("producer", name="legacy", doc=staff.LiveDoc("natedev", self.root / "legacy.md"))
+            _ = staff.set_home(legacy.id, staff.SessionHome(self.root / ".codex2"))
+            _ = staff.update_current_session(legacy.current_session, staff.native_id(fixture_runtime_id("legacy-next")))
             self.assertCountEqual([cast(object, json.loads(path.read_text())) for path in inbox.glob("*.json")],
                                   [["deliver-kept", row.id, "--unread", row.current_session]
                                    for row in (producer, moved, first, second)])
