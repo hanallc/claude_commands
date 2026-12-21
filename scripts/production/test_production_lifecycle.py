@@ -1615,6 +1615,13 @@ esac
 
     def test_wrap_releases_reservation_from_unit_worktree_through_python_wrapper(self) -> None:
         self.merged_units()
+        berth = self.root / "bin/cargo-berth"
+        receipt = json.dumps({"verb": "release", "status": "integrated", "reservations": ["alpha-reservation"],
+                              "payload": {"kind": "release", "data": {"reservation_id": "alpha-reservation",
+                                          "status": "released", "disposition": {"kind": "integrated"}}}})
+        self.write(berth, berth.read_text().replace('if [ "$1" = board ]; then',
+                   f"""if [ "$1" = release ]; then echo '{receipt}'; fi
+    if [ "$1" = board ]; then"""))
         scopes = [{"kind": "file", "path": "alpha.txt"}]
         alpha = {"reservation_id": "alpha-reservation", "target": "refs/heads/production",
                  "holder": {"worktree_root": str(self.alpha), "branch": "alpha-branch"},
@@ -1649,16 +1656,18 @@ esac
             "output_contract_version": 1, "verb": "board", "status": "ledger_unreadable",
             "message": "journal is unreadable", "payload": {"kind": "no_facts"}}))
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (journal is unreadable)", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (journal is unreadable)", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_reports_an_empty_board_and_releases_nothing(self) -> None:
         self.merged_units()
         self.write(self.state / "reservations.json", "")
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (cargo-berth returned no board (exit 4))", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (cargo-berth returned no board (exit 4))", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_reports_a_malformed_board_and_releases_nothing(self) -> None:
@@ -1666,8 +1675,9 @@ esac
         self.write(self.state / "reservations.json", "{not-json")
         self.write(self.state / "board-exit", "0")
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_an_unconfigured_repository_releases_nothing_without_a_skip(self) -> None:

@@ -11,13 +11,14 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Callable, cast
+from typing import Callable, cast, override
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.in_process_test_support import call_main
 from scripts.buildlog.store import host_name
 from scripts.lib import (
@@ -53,6 +54,14 @@ with rename.hold_copy_allocations() if "--same-process" in sys.argv else nullcon
 
 
 class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        tools = self.root / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        self.environment["PATH"] = str(tools) + os.pathsep + self.environment["PATH"]
+
     def test_make_checks_the_callers_current_staff_name(self) -> None:
         self.layout_fixture()
         source = self.migration_main()
@@ -491,6 +500,19 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertIn(f"kept for a manual removal list: {tree} (worktrees, the checkout is selected for removal)",
                       result.stderr)
         self.assertTrue(tree.is_dir())
+
+    def test_remove_keeps_the_checkout_when_release_fails(self) -> None:
+        from scripts.direct.test_phase_reservation import busy_checkout_ledger
+
+        self.layout_fixture()
+        tree = self.make_layout("demo", "probe")
+        self.environment["PATH"] = busy_checkout_ledger(self.root, tree, self.environment)
+        head = self.git(tree, "rev-parse", "HEAD")
+        result = self.command(self.repository, [sys.executable, str(WORKTREES), "remove", str(tree)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fixture-claim: fixture ledger busy", result.stderr)
+        self.assertNotIn("kept for a manual removal list", result.stderr)
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), head)
 
     def test_remove_lists_no_output_folder_that_is_gone(self) -> None:
         self.layout_fixture()

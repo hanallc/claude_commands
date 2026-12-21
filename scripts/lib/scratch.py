@@ -3059,6 +3059,11 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 return recovery
             if dry_run:
                 return RemovedCopy()
+            if isinstance(git, GitDirectory) and git.checkout.git_dir.parent == git.checkout.common_dir / "worktrees":
+                try:
+                    _release_worktree(path)
+                except ScratchError as error:
+                    return KeptFolder(path, str(error))
             if isinstance(record, copy_record.Registered):
                 trust_folder = record.fields.get("claude_trust_folder")
                 if isinstance(trust_folder, str):
@@ -3192,6 +3197,21 @@ def remove_with_cargo_output(path: Path, *, prepare_staged: Callable[[], None] |
     remove_marked(path, prepare_staged=prepare_staged)
 
 
+def _release_worktree(path: Path) -> None:
+    """Berth needs the original checkout before staging or deletion."""
+    from scripts.direct import phase_reservation
+    from scripts.production import staff
+
+    try:
+        try:
+            snapshot = staff.snapshot()
+        except staff.StaffAbsent:
+            snapshot = staff.StaffSnapshot(())
+        _ = phase_reservation.release_before_removal(path, path, snapshot)
+    except phase_reservation.StateRefused as error:
+        raise ScratchError(str(error)) from error
+
+
 def _remove_worktree_registration(path: Path, checkout: git_files.Checkout) -> None:
     with build_folders.child_publication_descriptors((path, checkout.git_dir)) as descriptors:
         _ = subprocess.run(["git", "--git-dir", str(checkout.common_dir), "worktree", "remove",
@@ -3223,6 +3243,8 @@ def remove(source: Path) -> None:
             if not directory:
                 os.unlink(source.name, dir_fd=parent.directory)
                 return
+            if isinstance(git, GitDirectory):
+                _release_worktree(source)
             build_folders.CheckedRemovalTree(source, parent, info).remove(metadata_last=(copy_record.RECORD,))
             if isinstance(git, GitDirectory) and not os.path.lexists(source):
                 _remove_worktree_registration(source, git.checkout)
