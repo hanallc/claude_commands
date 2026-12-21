@@ -3232,7 +3232,6 @@ class SendTests(SendFixture):
     def test_repeat_window_is_per_key_and_recipient(self) -> None:
         self.session("other", "other")
         self.assertEqual(self.send("--key", "k", "--repeat-minutes", "30", "--text", "one").outcome, "sent")
-        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
         skipped = self.send("--key", "k", "--repeat-minutes", "30", "--text", "two")
         self.assertEqual(skipped.outcome, "skipped")
         self.assertEqual(send.send(local_options(["--to", "other", "--key", "k", "--repeat-minutes", "30",
@@ -3242,6 +3241,9 @@ class SendTests(SendFixture):
             self.assertEqual(self.send("--key", "k", "--repeat-minutes", "30", "--text", "four").outcome, "sent")
         self.assertEqual([entry["outcome"] for entry in self.log()], ["sent", "skipped", "sent", "sent"])
         self.assertEqual(set(self.claims("k")), {"staff:bogus", "staff:other"})
+        self.assertEqual(self.send("--key", "report", "--recipient-key", "stable-recipient",
+                                   "--repeat-minutes", "30", "--text", "Report ready.").outcome, "sent")
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
 
     def test_legacy_direct_relay_reclaims_a_stopped_sender(self) -> None:
         pid = os.getpid()
