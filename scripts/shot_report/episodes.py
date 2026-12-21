@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import pickle
 import os
 import re
 import tempfile
 import sys
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from heapq import merge
 from pathlib import Path
-from typing import Literal, TextIO, cast
+from typing import BinaryIO, Literal, TextIO, cast
 
+from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.shot_report.transcripts import (AttemptCountInferredFromImages, ExactAttemptCountFromOrderedCaptures,
-                          EpisodeEvents, ExactOrderedCaptureAttempts, FailedCapture, MeasuredHanaShotDuration, NamedCaptureView,
+                          CACHE_FORMAT_VERSION, EpisodeEvents, RecordWindows, ExactOrderedCaptureAttempts, FailedCapture, MeasuredHanaShotDuration, NamedCaptureView,
                           SelectedCaptureTarget, SuccessfulCapture, ToolCall, TranscriptToolEvent,
                           parsed_tool_event_category, release_cache_pages)
 
@@ -60,7 +64,7 @@ class _StoredEpisodeGaps:
     start: datetime
     end: datetime
     calls: list[ToolCall]
-    events: EpisodeEvents
+    events: EpisodeEvents | RecordWindows
 
     def __iter__(self) -> Iterator[AttributedEpisodeGap]:
         return _episode_gaps(self.start, self.end, self.calls, self.events)
@@ -193,7 +197,7 @@ def _index_tool_events(tool_events: Iterable[TranscriptToolEvent]) -> ToolEvents
 def split_episodes(
     calls: Iterable[ToolCall], gap_seconds: int,
     counted_sources: set[str] | frozenset[str] = DEFAULT_SOURCES,
-    tool_events: Iterable[TranscriptToolEvent] | EpisodeEvents = (),
+    tool_events: Iterable[TranscriptToolEvent] | EpisodeEvents | RecordWindows = (),
 ) -> list[Episode]:
     """Group calls within one transcript using the previous result time."""
     by_transcript: dict[tuple[str, str], list[ToolCall]] = {}
@@ -204,7 +208,7 @@ def split_episodes(
             continue
         by_transcript.setdefault((call.transcript_path, call.session_id), []).append(call)
 
-    events_by_transcript = tool_events if isinstance(tool_events, EpisodeEvents) else _index_tool_events(tool_events)
+    events_by_transcript = tool_events if isinstance(tool_events, EpisodeEvents | RecordWindows) else _index_tool_events(tool_events)
     result: list[Episode] = []
     for transcript_calls in by_transcript.values():
         transcript_calls.sort(key=lambda call: (call.start, call.end))
@@ -226,7 +230,7 @@ def split_episodes(
 
 
 def _episode(calls: list[ToolCall], gap_seconds: int,
-             events_by_transcript: ToolEventsByTranscript | EpisodeEvents) -> Episode | None:
+             events_by_transcript: ToolEventsByTranscript | EpisodeEvents | RecordWindows) -> Episode | None:
     shots = [call for call in calls if call.kind == "shot"]
     if not shots:
         return None
@@ -339,9 +343,9 @@ def _tool_category(event: TranscriptToolEvent, call_match: EpisodeCallMatch,
 
 
 def _matching_tool_events(start: datetime, end: datetime, calls: list[ToolCall],
-                          index: ToolEventsByTranscript | EpisodeEvents) -> Iterator[TranscriptToolEvent]:
+                          index: ToolEventsByTranscript | EpisodeEvents | RecordWindows) -> Iterator[TranscriptToolEvent]:
     first = calls[0]
-    if isinstance(index, EpisodeEvents):
+    if isinstance(index, EpisodeEvents | RecordWindows):
         yield from index.between(first.session_id, start, end)
         return
     window = index.get((first.source_host, first.transcript_path, first.session_id))
@@ -355,7 +359,7 @@ def _matching_tool_events(start: datetime, end: datetime, calls: list[ToolCall],
 
 
 def _ordered_events(start: datetime, end: datetime, calls: list[ToolCall],
-                    index: ToolEventsByTranscript | EpisodeEvents) -> Iterator[TranscriptToolEvent]:
+                    index: ToolEventsByTranscript | EpisodeEvents | RecordWindows) -> Iterator[TranscriptToolEvent]:
     # A tool result and its call share a start time. Prefer the result at that time.
     pending = {_call_key(call) for call in calls}
     def observed() -> Iterator[TranscriptToolEvent]:
@@ -380,14 +384,14 @@ def _ordered_events(start: datetime, end: datetime, calls: list[ToolCall],
 
 
 def _episode_timeline(start: datetime, end: datetime, calls: list[ToolCall],
-                      events_by_transcript: ToolEventsByTranscript | EpisodeEvents) -> EpisodeTimeline:
-    if isinstance(events_by_transcript, EpisodeEvents):
+                      events_by_transcript: ToolEventsByTranscript | EpisodeEvents | RecordWindows) -> EpisodeTimeline:
+    if isinstance(events_by_transcript, EpisodeEvents | RecordWindows):
         return EpisodeTimeline(_StoredEpisodeGaps(start, end, calls, events_by_transcript))
     return EpisodeTimeline(tuple(_episode_gaps(start, end, calls, events_by_transcript)))
 
 
 def _episode_gaps(start: datetime, end: datetime, calls: list[ToolCall],
-                  events_by_transcript: ToolEventsByTranscript | EpisodeEvents) -> Iterator[AttributedEpisodeGap]:
+                  events_by_transcript: ToolEventsByTranscript | EpisodeEvents | RecordWindows) -> Iterator[AttributedEpisodeGap]:
     if end <= start:
         return
     calls_by_key = {_call_key(call): call for call in calls}
@@ -486,44 +490,178 @@ def write_episodes(path: Path, episodes: Iterable[Episode]) -> None:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as target:
             for episode in episodes:
-                record: dict[str, object] = {
-                    "split": episode.split,
-                    "agent": episode.agent,
-                    "project": episode.project,
-                    "method": episode.method,
-                    "source": sorted(episode.source),
-                    "start": episode.start.isoformat(),
-                    "end": episode.end.isoformat(),
-                    "screenshot_count": episode.screenshot_count,
-                    "image_count": episode.image_count,
-                    "hana_shot_call_count": episode.hana_shot_call_count,
-                    "other_call_count": episode.other_call_count,
-                    "transcript_path": episode.transcript_path,
-                    "session_id": episode.session_id,
-                    "source_host": episode.source_host,
-                    "kept_shot_state": _evidence_name(episode.kept_shot),
-                    "attempt_count_evidence_state": type(episode.attempt_count_evidence).__name__,
-                }
-                if isinstance(episode.timeline, EpisodeTimeline):
-                    record["timeline"] = None
-                if isinstance(episode.kept_shot, (OneCitedShot, SeveralCitedShots)):
-                    record["attempts_before_first_kept_shot"] = episode.kept_shot.attempts_before_first_kept_shot
-                if isinstance(episode.kept_shot, SeveralCitedShots):
-                    record["cited_attempt_count"] = episode.kept_shot.cited_attempt_count
-                _ = target.write("{")
-                for position, key in enumerate(sorted(record)):
-                    if position:
-                        _ = target.write(", ")
-                    _ = target.write(json.dumps(key) + ": ")
-                    if key == "timeline" and isinstance(episode.timeline, EpisodeTimeline):
-                        _write_timeline(target, episode.timeline)
-                    else:
-                        _ = target.write(json.dumps(record[key], sort_keys=True))
-                _ = target.write("}\n")
+                _write_episode(target, episode)
         os.replace(temp_name, path)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
+
+
+def _write_episode(target: TextIO, episode: Episode) -> None:
+    record: dict[str, object] = {
+        "split": episode.split,
+        "agent": episode.agent,
+        "project": episode.project,
+        "method": episode.method,
+        "source": sorted(episode.source),
+        "start": episode.start.isoformat(),
+        "end": episode.end.isoformat(),
+        "screenshot_count": episode.screenshot_count,
+        "image_count": episode.image_count,
+        "hana_shot_call_count": episode.hana_shot_call_count,
+        "other_call_count": episode.other_call_count,
+        "transcript_path": episode.transcript_path,
+        "session_id": episode.session_id,
+        "source_host": episode.source_host,
+        "kept_shot_state": _evidence_name(episode.kept_shot),
+        "attempt_count_evidence_state": type(episode.attempt_count_evidence).__name__,
+    }
+    if isinstance(episode.timeline, EpisodeTimeline):
+        record["timeline"] = None
+    if isinstance(episode.kept_shot, (OneCitedShot, SeveralCitedShots)):
+        record["attempts_before_first_kept_shot"] = episode.kept_shot.attempts_before_first_kept_shot
+    if isinstance(episode.kept_shot, SeveralCitedShots):
+        record["cited_attempt_count"] = episode.kept_shot.cited_attempt_count
+    _ = target.write("{")
+    for position, key in enumerate(sorted(record)):
+        if position:
+            _ = target.write(", ")
+        _ = target.write(json.dumps(key) + ": ")
+        if key == "timeline" and isinstance(episode.timeline, EpisodeTimeline):
+            _write_timeline(target, episode.timeline)
+        else:
+            _ = target.write(json.dumps(record[key], sort_keys=True))
+    _ = target.write("}\n")
+
+
+_SPLITS = (300, 900)
+_SEED_SOURCES = frozenset(("mcp_brp", "hana_shot"))
+_EPISODE_VERSION = 1
+
+
+@dataclass(frozen=True)
+class _WrittenEpisode:
+    summary: Episode
+    offset: int
+    length: int
+
+
+@dataclass(frozen=True)
+class _TranscriptEpisodes:
+    key: bytes
+    rows: list[_WrittenEpisode]
+    seed: list[Episode]
+
+
+@dataclass(frozen=True)
+class _EpisodeIndex:
+    output: tuple[int, int, int, int]
+    records: dict[str, _TranscriptEpisodes]
+
+
+def _output_identity(path: Path) -> tuple[int, int, int, int]:
+    state = path.stat()
+    return state.st_dev, state.st_ino, state.st_size, state.st_ctime_ns
+
+
+def _previous_index(path: Path, index: Path) -> dict[str, _TranscriptEpisodes]:
+    try:
+        data = index.read_bytes()
+        if hashlib.sha256(data[32:]).digest() == data[:32]:
+            saved = cast(object, pickle.loads(data[32:]))
+            if isinstance(saved, _EpisodeIndex) and saved.output == _output_identity(path):
+                return saved.records
+    except (OSError, ValueError, EOFError, ImportError, AttributeError, pickle.UnpicklingError):
+        pass
+    return {}
+
+
+def _episode_key(events: EpisodeEvents, group: list[ToolCall], counted: set[str]) -> bytes:
+    # Only a source that occurs in this transcript can change its split.
+    inputs = (_EPISODE_VERSION, CACHE_FORMAT_VERSION, events.path.name, events.signature,
+              events.transcript, events.agent, events.host, _SPLITS, sorted(_SEED_SOURCES),
+              sorted(counted.intersection(call.source for call in group)))
+    digest = hashlib.sha256(repr(inputs).encode())
+    for call in group:
+        # Include the result of timing, citation and project attribution across transcripts.
+        digest.update(repr(call).encode())
+    return digest.digest()
+
+
+def _write_record(target: TextIO, key: bytes, events: EpisodeEvents, group: list[ToolCall],
+                  counted: set[str]) -> _TranscriptEpisodes:
+    rows: list[_WrittenEpisode] = []
+    with events.windows() as windows:
+        for gap in _SPLITS:
+            for episode in split_episodes(group, gap, counted, windows):
+                offset = target.tell()
+                _write_episode(target, episode)
+                rows.append(_WrittenEpisode(replace(episode, timeline=TimelineUnavailable()), offset, target.tell() - offset))
+        # The baseline uses only durations. It never consumes a timeline.
+        seed = [call for call in group if call.agent == "Claude" and call.source in (*_SEED_SOURCES, "brp")]
+        baseline = [replace(episode, timeline=TimelineUnavailable())
+                    for episode in split_episodes(seed, _SPLITS[0], _SEED_SOURCES, windows)]
+    return _TranscriptEpisodes(key, rows, baseline)
+
+
+def _publish_rows(path: Path, rows: list[_WrittenEpisode], changed: set[str], fresh: BinaryIO) -> None:
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as target, ExitStack() as stack:
+            previous = stack.enter_context(path.open("rb")) if path.exists() else fresh
+            flushed = 0
+            for row in rows:
+                source = fresh if row.summary.transcript_path in changed else previous
+                _ = source.seek(row.offset)
+                remaining = row.length
+                while remaining:
+                    chunk = source.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        raise OSError("incomplete episode record")
+                    _ = target.write(chunk)
+                    remaining -= len(chunk)
+                    if sys.platform == "linux" and target.tell() - flushed >= 8 * 1024 * 1024:
+                        target.flush()
+                        os.fdatasync(target.fileno())
+                        release_cache_pages(target.fileno())
+                        release_cache_pages(source.fileno(), source.tell())
+                        flushed = target.tell()
+        os.replace(temp_name, path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
+
+
+def write_scan_episodes(path: Path, groups: dict[str, list[ToolCall]], counted: set[str],
+                        events: dict[str, EpisodeEvents]) -> tuple[list[Episode], list[Episode]]:
+    """Reuse ranges of the last complete report. Stage only the records that changed."""
+    index = path.with_suffix(".index")
+    previous = _previous_index(path, index)
+    current: dict[str, _TranscriptEpisodes] = {}
+    changed: set[str] = set()
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=path.parent) as fresh:
+        for name, group in groups.items():
+            if not any(call.kind == "shot" and call.source in counted for call in group):
+                continue
+            key = _episode_key(events[name], group, counted)
+            record = previous.get(name)
+            if record is None or record.key != key:
+                changed.add(name)
+                record = _write_record(fresh, key, events[name], group, counted)
+            current[name] = record
+        rows = [row for record in current.values() for row in record.rows]
+        rows.sort(key=lambda row: (row.summary.split, row.summary.start, row.summary.transcript_path))
+        if changed or previous.keys() != current.keys() or not previous:
+            fresh.flush()
+            _publish_rows(path, rows, changed, cast(BinaryIO, fresh.buffer))
+            for record in current.values():
+                record.rows.clear()
+            offset = 0
+            for row in rows:
+                current[row.summary.transcript_path].rows.append(replace(row, offset=offset))
+                offset += row.length
+            data = pickle.dumps(_EpisodeIndex(_output_identity(path), current), protocol=5)
+            write_bytes_atomic(index, hashlib.sha256(data).digest() + data)
+    return [row.summary for row in rows], [episode for record in current.values() for episode in record.seed]
 
 
 def read_episodes(path: Path) -> list[Episode]:

@@ -868,6 +868,13 @@ class TranscriptTest(unittest.TestCase):
             write_episodes(output, split_episodes(result, 300, tool_events=result.event_records[str(path)]))
             self.assertEqual(read_episodes(output), split_episodes(full, 300, tool_events=full.tool_events))
 
+            events = result.event_records[str(path)]
+            with events.windows() as windows:
+                for split in (300, 900):
+                    with self.subTest(split=split):
+                        write_episodes(output, split_episodes(result, split, tool_events=windows))
+                        self.assertEqual(read_episodes(output), split_episodes(full, split, tool_events=full.tool_events))
+
     def test_cache_version_and_damage_trigger_cold_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

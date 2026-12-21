@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import sqlite3
+from itertools import batched, groupby
 from contextlib import ExitStack, closing, contextmanager
 import json
 import ast
@@ -532,6 +533,8 @@ class TranscriptCheckpoint:
     record: str
     has_calls: bool
     signature: tuple[int, int, int, int]
+    # Older checkpoints keep the calls only in the parser record.
+    report: TranscriptEvidence | None = None
 
 
 @dataclass
@@ -576,6 +579,13 @@ def _signature(path: Path) -> tuple[int, int, int, int]:
     return state.st_size, state.st_ctime_ns, events.st_size, events.st_ctime_ns
 
 
+def _release_large_write(target: BinaryIO) -> None:
+    if sys.platform == "linux" and target.tell() >= 1024 * 1024:
+        target.flush()
+        os.fdatasync(target.fileno())
+        release_cache_pages(target.fileno())
+
+
 class _RecordWriter:
     """Keep parser state separate from the ordered event index."""
 
@@ -606,10 +616,11 @@ class _RecordWriter:
             script.selected_content.clear()
         with self.path.open("wb") as target:
             pickle.dump(replace(entry, evidence=replace(entry.evidence, tool_events=[])), target, protocol=5)
+            _release_large_write(target)
         self.flush()
         return TranscriptCheckpoint(entry.device, entry.inode, entry.observed_size, entry.modified_ns,
                                     entry.cursor, entry.candidate, self.path.name, bool(entry.evidence.calls),
-                                    _signature(self.path))
+                                    _signature(self.path), replace(entry.evidence, tool_events=[]) if entry.evidence.calls else None)
 
 
 @contextmanager
@@ -643,6 +654,16 @@ class EpisodeEvents:
     agent: Agent
     host: str
 
+    @property
+    def signature(self) -> tuple[int, int, int, int]:
+        return _signature(self.path)
+
+    @contextmanager
+    def windows(self) -> Generator[RecordWindows]:
+        """Read SQLite once. Keep only one record's ordered blocks for overlapping splits."""
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, dir=str(self.path.parent)) as spool:
+            yield RecordWindows(self.all_events(), spool)
+
     def between(self, session: str, start: datetime, end: datetime) -> Iterator[TranscriptToolEvent]:
         yield from self._read("WHERE session=? AND begin<? AND (finish>? OR pending=1)",
                               (session, _time_key(end), _time_key(start)))
@@ -657,10 +678,7 @@ class EpisodeEvents:
                      + condition + " ORDER BY session,begin,finish,name,tool")
             rows = cast(Iterable[tuple[str, str, str, str, ParsedToolEventCategory, int, str, int]],
                         db.execute(query, params))
-            for number, (begin, finish, session, name, category, failed, tool, pending) in enumerate(rows):
-                if (number + 1) % 65_536 == 0:
-                    with path.open("rb") as source:
-                        release_cache_pages(source.fileno())
+            for begin, finish, session, name, category, failed, tool, pending in rows:
                 yield TranscriptToolEvent(datetime.fromisoformat(begin), datetime.fromisoformat(finish),
                                           session, self.transcript, self.agent, name, category, bool(failed),
                                           self.host, tool, bool(pending))
@@ -668,9 +686,48 @@ class EpisodeEvents:
             release_cache_pages(source.fileno())
 
 
+@dataclass(frozen=True)
+class _EventBlock:
+    first: datetime
+    latest_end: datetime
+    offset: int
+
+
+class RecordWindows:
+    """Index bounded blocks by session. A pending event can affect every later window."""
+
+    def __init__(self, events: Iterator[TranscriptToolEvent], spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
+        self.spool: tempfile.SpooledTemporaryFile[bytes] = spool
+        self.sessions: dict[str, list[_EventBlock]] = {}
+        for session, group in groupby(events, key=lambda event: event.session_id):
+            blocks = self.sessions[session] = []
+            for batch in batched(group, 512):
+                latest = max(event.end for event in batch)
+                if any(event.unfinished for event in batch):
+                    latest = datetime.max.replace(tzinfo=latest.tzinfo)
+                blocks.append(_EventBlock(batch[0].start, latest, spool.tell()))
+                pickle.dump(batch, spool, protocol=5)
+
+    def between(self, session: str, start: datetime, end: datetime) -> Iterator[TranscriptToolEvent]:
+        for block in self.sessions.get(session, ()):
+            if block.first >= end:
+                break
+            if block.latest_end <= start:
+                continue
+            _ = self.spool.seek(block.offset)
+            batch = cast(tuple[TranscriptToolEvent, ...], pickle.load(self.spool))
+            for event in batch:
+                if event.start >= end:
+                    return
+                if event.unfinished or event.end > start:
+                    yield event
+
+
 def _restore(path: Path) -> CachedTranscriptEvidence:
     with path.open("rb") as source:
-        return cast(CachedTranscriptEvidence, pickle.load(source))
+        entry = cast(CachedTranscriptEvidence, pickle.load(source))
+        release_cache_pages(source.fileno())
+        return entry
 
 
 class _LegacyReader(Protocol):
@@ -782,6 +839,7 @@ def _load_cache(cache: PersistentScanCache, roots: tuple[str, str],
         with cache.path.open("rb") as source:
             legacy = b"CachedScanEvidence" in source.peek(128)[:128]
             value = _migrate(cache, source) if legacy else cast(object, pickle.load(source))
+            release_cache_pages(source.fileno())
         if (isinstance(value, ScanIndex) and value.format_version == CACHE_FORMAT_VERSION
                 and value.roots == roots and value.scratchpad_roots == scratchpad_roots):
             if legacy:
@@ -798,6 +856,7 @@ def _save_cache(cache: PersistentScanCache, evidence: ScanIndex) -> None:
     try:
         with os.fdopen(descriptor, "wb") as target:
             pickle.dump(evidence, target, protocol=pickle.HIGHEST_PROTOCOL)
+            _release_large_write(target)
         os.replace(name, cache.path)
     finally:
         if os.path.exists(name):
@@ -2688,25 +2747,30 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
                 bytes_read += count
                 changed = True
     records = [record for timing in saved.timings.values() for record in timing.records]
-    if changed:
-        _save_cache(cache, saved)
-        for obsolete in previous - {item.record for item in saved.files.values()}:
-            (directory / obsolete).unlink(missing_ok=True)
-            (directory / obsolete).with_suffix(".events").unlink(missing_ok=True)
     evidence: list[TranscriptEvidence] = []
     event_records: dict[str, EpisodeEvents] = {}
     for name, item in saved.files.items():
         if not (item.has_calls or (item.candidate and not defer_events)):
             continue
         record = directory / item.record
-        entry = _restore(record)
+        report = item.report
+        if report is None:
+            report = _restore(record).evidence
+            if item.has_calls:
+                saved.files[name] = replace(item, report=report)
+                changed = True
         logical = str(uncompressed_path(Path(name)))
-        events = EpisodeEvents(record, logical, entry.agent, entry.source_host)
+        events = EpisodeEvents(record, logical, inventory[name][0], source_host)
         if defer_events:
             event_records[logical] = events
         else:
-            entry.evidence.tool_events.extend(events.all_events())
-        evidence.append(entry.evidence)
+            report = replace(report, tool_events=list(events.all_events()))
+        evidence.append(report)
+    if changed:
+        _save_cache(cache, saved)
+        for obsolete in previous - {item.record for item in saved.files.values()}:
+            (directory / obsolete).unlink(missing_ok=True)
+            (directory / obsolete).with_suffix(".events").unlink(missing_ok=True)
     calls = _joined_calls(evidence, records)
     candidate_count = sum(item.candidate for item in saved.files.values())
     result = TranscriptScan(calls, candidate_count, bytes_read, records, _joined_tool_events(evidence))

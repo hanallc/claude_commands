@@ -7,6 +7,7 @@ import base64
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ from contextlib import AbstractContextManager
 from typing import BinaryIO, ClassVar, NotRequired, TypedDict, cast, override
 from unittest import mock
 
-from scripts.shot_report import shot_report as report_module
+from scripts.shot_report import shot_report as report_module, transcripts
 from scripts.shot_report.changes import MeasurementChange, ProductChange, append_change, read_changes, write_changes
 from scripts.shot_report.episodes import (
     GAP_CATEGORIES, EpisodeTimeline, LegacyEvidenceUnavailable, NoObservablePath, NoneCited,
@@ -252,6 +253,72 @@ class ShotReportTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read_records(), self.records)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, claude, codex = root / "state", root / "claude", root / "codex"
+            first, second = claude / "first.jsonl", claude / "second.jsonl"
+            start = datetime.fromisoformat("2026-10-01T00:00:00+00:00")
+            _write_duration_fixture(first, start, 12)
+            _write_duration_fixture(second, start + timedelta(minutes=1), 8)
+
+            def append_grim(path: Path, count: int) -> None:
+                with path.open("a") as target:
+                    for number in range(count):
+                        stamp = start + timedelta(minutes=20 + number)
+                        shot = _timeline_part(stamp, path.stem, "assistant", {
+                            "type": "tool_use", "id": str(number), "name": "Bash",
+                            "input": {"command": "grim /tmp/view.png"},
+                        })
+                        done = _timeline_part(stamp + timedelta(seconds=5), path.stem, "user", {
+                            "type": "tool_result", "tool_use_id": str(number), "content": "done",
+                        })
+                        _ = target.write(json.dumps(shot) + "\n" + json.dumps(done) + "\n")
+
+            append_grim(first, 1)
+            timing = root / "timings.jsonl"
+            source = AvailableTimingSource(timing, "natedev")
+            _ = report_module.scan(state, claude, codex, source)
+            output = state / "episodes.jsonl"
+            before = output.read_bytes()
+            reads: list[str] = []
+            read = transcripts.EpisodeEvents.all_events
+
+            def track(events: transcripts.EpisodeEvents):
+                reads.append(events.transcript)
+                return read(events)
+
+            third = claude / "third.jsonl"
+            for change, expected in (("unchanged", []), ("transcript", [str(first)]), ("timing", [str(second)]),
+                                     ("counted", [str(first), str(third)])):
+                with self.subTest(change=change):
+                    if change == "transcript":
+                        replacement = root / first.name
+                        _write_duration_fixture(replacement, start, 15)
+                        append_grim(replacement, 1)
+                        _ = replacement.replace(first)
+                    elif change == "counted":
+                        append_grim(third, 10)
+                    elif change == "timing":
+                        _ = timing.write_text(json.dumps({
+                            "time": (start + timedelta(seconds=85)).isoformat(),
+                            "session": {"state": "present", "value": "second"},
+                            "status": "success", "exit_code": 0, "invocation_kind": "shot", "total_ms": 5000,
+                            "attempts": [{"status": "success", "image_paths": ["/tmp/first.png"]}],
+                        }) + "\n")
+                    reads.clear()
+                    with (mock.patch.object(transcripts.EpisodeEvents, "all_events", track),
+                          mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect):
+                        _ = report_module.scan(state, claude, codex, source)
+                    self.assertCountEqual(reads, expected)
+                    opens = [call for call in connect.call_args_list if call.kwargs.get("uri")]
+                    self.assertEqual(len(opens), len(expected))
+                    fresh = root / change
+                    _ = report_module.scan(fresh, claude, codex, source)
+                    after = output.read_bytes()
+                    self.assertEqual(after, (fresh / "episodes.jsonl").read_bytes())
+                    self.assertEqual(after == before, change == "unchanged")
+                    before = after
 
     def test_episode_sources_round_trip_as_sorted_json_lists(self) -> None:
         stored = read_episodes(self.state_dir / "episodes.jsonl")
