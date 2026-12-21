@@ -13986,6 +13986,16 @@ def release_owner(key: review_hold.BatchRecipientKey) -> str:
     return key.value
 
 
+@dataclass(frozen=True)
+class ScannedRelease:
+    """A scan can find work that has no request file."""
+    key: tuple[str, str]
+    run: Callable[[], None]
+
+    def __call__(self) -> None:
+        self.run()
+
+
 ReleaseGroups = dict[str, list[Callable[[], None]]]
 
 
@@ -14013,7 +14023,7 @@ def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
 
     # Keep requests for busy recipients on disk. Read them again when their turn ends.
     active: dict[str, Future[None]] = {}
-    blocked: set[str] = set()
+    blocked: dict[str, dict[tuple[str, str], ScannedRelease]] = {}
     reader, writer = socket.socketpair()
     with reader, writer, ThreadPoolExecutor() as pool:
         writer.setblocking(False)
@@ -14025,30 +14035,36 @@ def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
         while groups or active:
             for owner, tasks in groups.items():
                 if owner in active:
-                    blocked.add(owner)
+                    saved = blocked.setdefault(owner, {})
+                    for task in tasks:
+                        if isinstance(task, ScannedRelease):
+                            saved[task.key] = task
                     continue
                 job = pool.submit(copy_context().run, release, tasks)
                 active[owner] = job
                 job.add_done_callback(notify)
             groups = {}
-            if time.monotonic() >= expires:
-                for job in active.values():
-                    job.result()
-                break
-            ready, _, _ = select.select([wake, reader.fileno()], [], [])
+            ready, _, _ = select.select([wake, reader.fileno()] if time.monotonic() < expires else [reader.fileno()], [], [])
             if reader.fileno() in ready:
                 _ = reader.recv(65536)
                 for owner, job in tuple(active.items()):
                     if job.done():
                         job.result()
                         del active[owner]
-            if time.monotonic() >= expires:
-                continue
-            if wake in ready:
-                _ = os.read(wake, 65536)
-            if wake in ready or blocked.difference(active):
-                blocked.clear()
+            free = blocked.keys() - active.keys()
+            if time.monotonic() < expires and (wake in ready or free):
+                if wake in ready:
+                    _ = os.read(wake, 65536)
                 groups = collect()
+            for owner in free:
+                saved = blocked.pop(owner)
+                tasks = groups.setdefault(owner, [])
+                for task in tasks:
+                    if isinstance(task, ScannedRelease):
+                        _ = saved.pop(task.key, None)
+                tasks.extend(saved.values())
+                if not tasks:
+                    del groups[owner]
 
 
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
@@ -14056,6 +14072,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
                             collect_into: ReleaseGroups | None = None) -> dict[staff.StaffId, float]:
     groups: ReleaseGroups = {} if collect_into is None else collect_into
     mailboxes: set[staff.StaffId] = set()
+
     def recover(identity: staff.StaffId) -> None:
         _ = take_kept_request(identity)
         release_kept(identity, retries)
@@ -14064,7 +14081,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
         identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
         if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
             continue
-        groups.setdefault(identity, []).append(partial(recover, identity))
+        groups.setdefault(identity, []).append(ScannedRelease(("recover", identity), partial(recover, identity)))
     # A direct scan has no wake pipe. Recover replies before scanning their destination queues.
     if collect_into is None and groups:
         run_release_groups(groups)
@@ -14103,9 +14120,9 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
     for identity in sorted(mailboxes):
         if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
             continue
-        groups.setdefault(identity, []).append(partial(mailbox, identity))
+        groups.setdefault(identity, []).append(ScannedRelease(("mailbox", identity), partial(mailbox, identity)))
     for key in review_hold.batches_without_timers():
-        groups.setdefault(release_owner(key), []).append(partial(batch, key))
+        groups.setdefault(release_owner(key), []).append(ScannedRelease(("batch", key.value), partial(batch, key)))
     if collect_into is None:
         run_release_groups(groups)
     return notices

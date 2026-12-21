@@ -127,6 +127,8 @@ The worker groups startup tasks and inbox requests by recipient. Director groups
 Each recipient keeps its request order. Different recipients share a thread pool with the Python default worker limit.
 The worker reads the wake pipe during delivery. A free thread can start a new recipient immediately.
 Requests for a busy recipient stay on disk until its current delivery ends.
+The worker also keeps one task per mailbox or batch that a scan finds without a request file.
+These tasks run when the recipient becomes free.
 Each conversation wait lasts up to `director_batch_retry_seconds`.
 The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
