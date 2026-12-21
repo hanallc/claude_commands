@@ -294,20 +294,23 @@ def assigned_gpu_cost(trials: Sequence[str], *, completed: bool = False) -> str:
                         if row.placement_claim in trials or isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id in trials]
         booked_attempts = {row.attempt for row in bookings}
         launch_attempts: dict[str, str] = {}
-        for trial in trials:
-            folder = aws_config.gpu_trial_root() / trial
-            launches = list((folder / 'boxes').glob('**/launch.json'))
-            if (folder / 'launch.json').is_file():
-                launches.append(folder / 'launch.json')
-            for launch in launches:
-                request = ledger.mapping(cast(object, json.loads(launch.with_name('request.json').read_text())))
-                attempt = ledger.text(request, 'attempt')
-                if attempt not in booked_attempts:
-                    raise ValueError('missing ledger row for GPU attempt ' + attempt)
-                launch_attempts[attempt] = ''
-                if launch.parent == folder:
-                    record = ledger.mapping(cast(object, json.loads(launch.read_text())))
-                    launch_attempts[attempt] = ledger.text(ledger.mapping(record['arguments']), 'InstanceType')
+        with cancellation.deferred_stops():
+            for trial in trials:
+                cancellation.check()
+                folder = aws_config.gpu_trial_root() / trial
+                launches = list((folder / 'boxes').glob('**/launch.json'))
+                if (folder / 'launch.json').is_file():
+                    launches.append(folder / 'launch.json')
+                for launch in launches:
+                    cancellation.check()
+                    request = ledger.mapping(cast(object, json.loads(launch.with_name('request.json').read_text())))
+                    attempt = ledger.text(request, 'attempt')
+                    if attempt not in booked_attempts:
+                        raise ValueError('missing ledger row for GPU attempt ' + attempt)
+                    launch_attempts[attempt] = ''
+                    if launch.parent == folder:
+                        record = ledger.mapping(cast(object, json.loads(launch.read_text())))
+                        launch_attempts[attempt] = ledger.text(ledger.mapping(record['arguments']), 'InstanceType')
 
         boxes = [replace(row, instance_type=launch_attempts[row.attempt])
                  if isinstance(row.state, ledger.GateLaunchPending) and launch_attempts.get(row.attempt) else row
