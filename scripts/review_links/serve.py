@@ -6495,7 +6495,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.alert_recovery: threading.Thread | None = None
         self.next_fault_retry: float = 0.0
         self.question_resend: threading.Thread | None = None
-        self.next_question_resend: float = time.monotonic() + settings.number("unrouted_alert_retry_seconds")
+        self.next_question_resend: float = 0.0
         self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
