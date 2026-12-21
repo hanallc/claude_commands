@@ -187,6 +187,16 @@ The page checks the report every `page.poll_seconds` seconds.
 `cache_seconds` sets the maximum age for capacity and triggers a new walk for an old report.
 `measure.timeout_seconds` limits the time the page waits for a walk.
 
+## list_copy.conf
+
+`scripts/list_copy/list_copy.py` reads this file. `docs/as-built/list-copy.md` describes the sealed copy.
+Each `store.<name>` row copies one file or folder of the List to the same path in the box.
+A store with no row is missing in the box. Add the row in the change that adds the store.
+`leave_out.<name>` lists the patterns that the copy of a store leaves out.
+Each `checkout.<name>` row makes an empty Git checkout, then its worktrees as `<branch>:<path>`.
+`library_address` is the one address that the box browser answers, from a file.
+The `proof_` rows name the staff that the proof uses and the places that the box must not reach.
+
 ## machines.conf
 
 `aliases` lists the workstation SSH aliases.
