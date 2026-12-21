@@ -1089,6 +1089,10 @@ The folder uses task `gate:aws-routing-proof`.
 The next `up` removes a folder left by a dead run.
 Its `default` development shell uses the host tools.
 
+Only the Cargo test box reads `cargo_test.debug_info` in `cloud_gate.conf`.
+The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0` for nextest.
+Set `on` to keep the project profile.
+
 Paired trials use the installed scaler service and the existing `cloud_gate.conf` settings.
 Run `python3 -m scripts.aws_target.aws_trial --base <ref> --changed <ref> --modules <folder>/<file.py> --rounds 3`.
 Both refs must exist in pushed public history for `~/.claude`.

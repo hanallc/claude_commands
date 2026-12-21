@@ -713,8 +713,13 @@ def cleanup_folder(folder: Path, worker: GateWorker) -> bool:
     return complete
 
 
+def python_gate(request: dict[str, object]) -> bool:
+    return request.get('task') not in ('paired', 'cargo')
+
+
 def discard_source_archive(folder: Path) -> None:
     try:
+        (folder / 'cargo' / gate_source.SOURCE_ARCHIVE).unlink(missing_ok=True)
         (folder / gate_source.SOURCE_ARCHIVE).unlink(missing_ok=True)
     except OSError as error:
         print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)
@@ -1887,8 +1892,8 @@ class GateWorker:
 
         @cache
         def history_limit(vcpus: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
-            if request.get('task') == 'paired':
-                return gate_record.NoGateTimeLimit('paired trial')
+            if not python_gate(request):
+                return gate_record.NoGateTimeLimit(str(request['task']) + ' trial')
             if request.get('named_modules') is True:
                 return gate_record.NoGateTimeLimit('named modules')
             targeted = mode == gate_routes.SuiteMode.TARGETED.value and not request.get('full', False)
@@ -1982,7 +1987,7 @@ class GateWorker:
                     record_deadline(variants[offset:launch_end])
                     break
                 budget = history_limit(vcpus)
-                use_slow_history = not (paired or request.get('named_modules') is True)
+                use_slow_history = python_gate(request) and request.get('named_modules') is not True
                 slow = slow_history(vcpus) if use_slow_history and self.clock() < expires else {}
                 if self.clock() >= expires:
                     skipped_for_time = True
@@ -2039,6 +2044,9 @@ class GateWorker:
                 if private_source:
                     links['source'] = url('GET', gate_source.object_key(request))
                     links['source_sha256'] = gate_source.archive_sha256(gate_source.archive_path(folder, request))
+                    if request.get('task') == 'cargo':
+                        links['cargo_source'] = url('GET', gate_source.cargo_key(request))
+                        links['cargo_sha256'] = gate_source.archive_sha256(folder / 'cargo' / gate_source.SOURCE_ARCHIVE)
                 elif request['source_key']:
                     links['source'] = url('GET', ledger.text(request, 'source_key'))
                 if request.get('task') == 'paired':
@@ -2252,7 +2260,7 @@ class GateWorker:
             return CloudDeclined(NO_REGIONAL_SPOT_CAPACITY)
 
         estimate_factor = 1.0
-        if not paired and request.get('named_modules') is not True:
+        if python_gate(request) and request.get('named_modules') is not True:
             percent = conf.read_or_repository('cloud_gate', missing_keys_from_repository=True).number(
                 ESTIMATE_HEADROOM_PERCENT_KEY)
             estimate_factor += percent / 100
@@ -2277,6 +2285,8 @@ class GateWorker:
         uploads: list[tuple[str, Path]] = []
         if request.get('source_form') == gate_source.SOURCE_FORM:
             uploads.append((gate_source.object_key(request), gate_source.archive_path(folder, request)))
+            if request.get('task') == 'cargo':
+                uploads.append((gate_source.cargo_key(request), folder / 'cargo' / gate_source.SOURCE_ARCHIVE))
         elif request['source_key']:
             uploads.append((ledger.text(request, 'source_key'), folder / 'source.bundle'))
         uploads += [('requests/' + attempt + '.json', folder / 'request.json'),
@@ -2301,7 +2311,7 @@ class GateWorker:
                     if isinstance(permission, CloudDeclined):
                         return permission
                 with self._cli_timing.step('module_seconds'):
-                    seconds = recorded_module_seconds(cast(list[str], request['modules']))
+                    seconds = recorded_module_seconds(cast(list[str], request['modules'])) if request.get('task') != 'cargo' else {}
                 if seconds:
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
@@ -2329,7 +2339,7 @@ class GateWorker:
                       ) -> Generator[_GateAttemptCliTimings]:
         timing = _GateAttemptCliTimings(self.book, request, self.clock, saved)
         self.spot = request_spot_retry(request)
-        self.kept_modules = len(kept_passes(request)) if request.get('task') != 'paired' else 0
+        self.kept_modules = len(kept_passes(request)) if python_gate(request) else 0
         self.price_read_evidence = ()
         self.dropped_offer_evidence.clear()
         self.launch_unknown = None
@@ -2499,7 +2509,7 @@ class GateWorker:
         cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
             stage='launch', region=self.box_region, zone=self.box_zone))
         self.publish_use()
-        if not float(str(launch.get('gate_time_limit_s', 0))) and request.get('task') != 'paired':
+        if not float(str(launch.get('gate_time_limit_s', 0))) and python_gate(request):
             print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
 
     def observe_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
@@ -2665,7 +2675,7 @@ class GateWorker:
                         self.publish_log(folder)
                 if limit > 0 and result.get('history_limit_stopped') is True:
                     record_history_limit_stop(request, launch)
-                elif not paired and ledger.mapping(result['gate']).get('time_limit_report'):
+                elif python_gate(request) and ledger.mapping(result['gate']).get('time_limit_report'):
                     record_lifetime_stop(request, 'box stopped with a final result')
                 return poll.completed()
             poll.s3_outage.reset()
@@ -2771,6 +2781,9 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
         return
     if row.get('log_error'):
         raise LogUploadFailed('The final log upload failed')
+    if request.get('task') == 'cargo':
+        gate_box.validate_cargo_result(row, request)
+        return
     run = gate_box.decode_run(row['gate'])
     if row.get('verdict') != ('pass' if run.passed else 'fail'):
         raise ValueError('The result has no complete verdict and log')

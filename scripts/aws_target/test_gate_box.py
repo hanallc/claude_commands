@@ -575,6 +575,11 @@ curl() {
             script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertLessEqual(len(script.encode()), 16384)
         _, script = unpack_boot_script(script)
+        cargo = gate_box.user_data({**links, 'cargo_source': 'https://fixture.invalid/source/cargo.pack',
+                                    'source_sha256': 'a' * 64, 'cargo_sha256': 'b' * 64, 'image_tools': 'true'},
+                                   'fixture-revision', 20, 5, 1800)
+        self.assertLessEqual(len(cargo.encode()), 16384)
+        self.assertIn('ln -sf "$(command -v id)" /usr/bin/id', unpack_boot_script(cargo)[1])
         self.assertIn('--on-calendar=@1800000000', script)
         self.assertIn('shutdown -h now', script)
         self.assertRegex(script, r'while sleep 5(?:;| &&)')

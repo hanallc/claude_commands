@@ -368,6 +368,42 @@ Omit both `--trial-instance-type` options to remove the temporary types.
 scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources --trial-instance-types-only
 ```
 
+## Cargo tests on a CPU box
+
+Run a trial with the nextest arguments last.
+
+```sh
+scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
+  --cpu-trial-id TRIAL --cpu-box-type c7a.4xlarge --nextest --workspace
+```
+
+The controller sends separate Git packs for the guest and the local cargo-liner commit.
+The box checks both checksums, commits and trees. The commit needs no remote branch.
+The box installs the minimal Rust toolchain and the components from `rust-toolchain.toml`.
+In parallel, it downloads the caller's cargo-nextest version and gets system libraries with `nix develop`.
+It checks the version and runs `cargo fetch --locked`.
+The box removes signed links, known credential values and credential assignments before it writes to `gate.log`.
+It cannot identify unknown secrets without a label.
+It keeps preparation output when a command reaches the memory or time limit.
+It leaves out a single output record longer than 64 KiB, so a partial secret cannot reach the log.
+One `cargo nextest run` tests the selection in private folders.
+Only the box reads `cargo_test.debug_info` in `cloud_gate.conf`.
+The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0`. Set `on` to keep the project profile.
+
+A pass requires nextest evidence for the selected tests.
+A failed test gives `fail`.
+For a build failure, the box checks Cargo JSON diagnostics against each failed crate.
+It reports a build failure as `fail` only for `E0308` and `E0425` with primary locations in each failed crate's Rust source.
+A procedural macro fault, a build script fault or a stopped compiler gives `error`.
+An unclear compiler failure, a resource fault, a preparation fault or a lost box gives `error`.
+The report gives the exit code, totals and counts per crate for passed, failed and skipped tests.
+It includes preparation, build and test times, peak memory and the CPU trial cost.
+The CPU trial uses the AWS switch, the daily limit and the $2 limit per trial ID.
+The box checks the combined memory of parallel commands and their children.
+It stops all descendants when a command ends or reaches a limit.
+It reserves time for the result before shutdown.
+A Spot price above about $0.157 per hour puts a run of about 180 seconds above $0.01.
+
 ## Paired speed trials
 
 Run `python3 -m scripts.aws_target.aws_trial --base <ref> --changed <ref> --modules <folder>/<file.py> --rounds 3`.

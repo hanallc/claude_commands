@@ -367,6 +367,7 @@ TEST_CONFIG_DEFAULTS = {
         "change_record_alert_recipient=change-record-alerts\n"
     ),
     "cloud_gate.conf": (
+        "cargo_test.debug_info=off\n"
         "execution_transport=hana-gpu\n"
         "gpu_setup_dry_run_retry_timeout_s=30\n"
         "gpu_setup_dry_run_retry_interval_s=5\n"

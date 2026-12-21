@@ -3202,6 +3202,37 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('X-Amz-Signature=', saved)
         self.assertNotIn('UserData', saved)
 
+    def test_cargo_box_checks_the_result_and_settles_the_booking(self) -> None:
+        self.current_files_fixture()
+        for attempt in ('passed', 'wrong-tree', 'lost'):
+            with self.subTest(attempt=attempt):
+                folder = self.root / attempt
+                (folder / 'cargo').mkdir(parents=True)
+                task = {**self.request, 'task': 'cargo', 'attempt': attempt, 'cargo_commit': 'local',
+                        'cargo_tree': 'tree', 'arguments': ['--workspace'], 'nextest_version': '0.9.143', 'modules': []}
+                cloud_gate.save(folder / 'request.json', task)
+                for source in (folder, folder / 'cargo'):
+                    _ = (source / gate_source.SOURCE_ARCHIVE).write_bytes(b'pack')
+                fake = FakeGateAws()
+                fake.result = {**task, 'verdict': 'pass', 'exit_code': 0, 'passed': 1, 'failed': 0, 'skipped': 0,
+                               'crates': {'one': dict(passed=1, failed=0, skipped=0)}, 'memory_peak_bytes': 1,
+                               'gate_s': 3, 'preparation_s': 1, 'build_s': 1, 'test_s': 1}
+                if attempt == 'wrong-tree':
+                    fake.result['cargo_tree'] = 'other'
+                if attempt == 'lost':
+                    fake.has_result = False
+                    fake.state = 'terminated'
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=fake), self.book,
+                    self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+                outcome = worker.execute(folder, task, self.deployment)
+                self.assertEqual(outcome['status'], 'complete' if attempt == 'passed' else 'machine-lost', outcome)
+                self.assertTrue(fake.terminated)
+                self.assertTrue(any(gate_source.cargo_key(task) in args for args in fake.commands))
+                self.assertIn(gate_source.cargo_key(task), unpack_boot_script(ledger.text(fake.launches[0], 'UserData'))[1])
+                self.assertIsInstance(next(row.state for row in self.book.read_snapshot().gate_reservations
+                                           if row.attempt == attempt), ledger.GateTerminated)
+                self.assertFalse((folder / 'cargo' / gate_source.SOURCE_ARCHIVE).exists())
+
     def test_current_files_launch_refuses_while_teardown_has_the_lock(self) -> None:
         self.current_files_fixture()
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
