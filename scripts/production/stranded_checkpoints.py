@@ -315,8 +315,13 @@ class MergeEvidence:
 
         require_checkpoint_commit(repo, commit, deadline)
         if repo not in self.fetched_main:
-            self.fetched_main[repo] = False
-            refresh_main(repo, deadline)
+            try:
+                refresh_main(repo, deadline)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                raise
+            except (OSError, ValueError):
+                self.fetched_main[repo] = False
+                raise
             self.fetched_main[repo] = True
         for branch in merge_branches():
             ref = f"refs/remotes/origin/{branch}"
@@ -324,12 +329,13 @@ class MergeEvidence:
                 continue
             key = repo, ref
             if key not in self.fetched_branches:
-                self.fetched_branches[key] = False
                 try:
                     _ = _git(repo, ["fetch", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}"], deadline)
                     self.fetched_branches[key] = True
-                except (OSError, ValueError, subprocess.TimeoutExpired):
-                    continue
+                except TimeoutError:
+                    raise
+                except (OSError, ValueError):
+                    self.fetched_branches[key] = False
             if self.fetched_branches[key] and contains(repo, commit, ref, deadline, local_only=True):
                 return True
         return False

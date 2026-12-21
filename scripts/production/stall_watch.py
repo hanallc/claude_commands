@@ -2527,7 +2527,9 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             if owner.id not in branches:
                 try:
                     name = read_production(owner, record=members).merge_branch
-                except (ProductionRefusal, staff.StaffRefused, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                except TimeoutError:
+                    raise
+                except (ProductionRefusal, staff.StaffRefused, OSError, ValueError, RuntimeError):
                     continue
                 branches[owner.id] = name.removeprefix("refs/heads/")
             if branch := branches[owner.id]:
@@ -2561,11 +2563,13 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
                 closures.append(record)
             elif record.reported is None and not carried:
                 deliveries.append(record)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            continue
         except stranded_checkpoints.CheckpointScopeUnavailable as error:
             if not scope_unavailable:
                 checkpoint_diagnostic(str(error))
             scope_unavailable = True
-        except (*checkpoint_store.CHECKPOINT_ERRORS, subprocess.TimeoutExpired, RuntimeError, TypeError) as error:
+        except (*checkpoint_store.CHECKPOINT_ERRORS, RuntimeError, TypeError) as error:
             checkpoint_diagnostic(f"{record.phase} {commit}: {error}")
     if scope_unavailable:
         return []
@@ -2622,7 +2626,9 @@ def checkpoint_production_owners(checkpoint: checkpoint_store.Checkpoint, member
         try:
             checkout = resolve_saved_path(read_production(runner, record=members).checkout)
             target = stranded_checkpoints.repository_identity(checkout, deadline)
-        except (ProductionRefusal, staff.StaffRefused, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        except TimeoutError:
+            raise
+        except (ProductionRefusal, staff.StaffRefused, OSError, ValueError, RuntimeError):
             continue
         if source.common_dir == target.common_dir:
             same_checkout.append(runner)
