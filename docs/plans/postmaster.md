@@ -537,4 +537,4 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase waittest — release log rows of two recipients are not lost (List 5857)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-waittest-r1 0b3db76c3a, main 8ef48ad90c): log_release_wait writes under one lock; the test gives each thread its own clock.
-2. One write path for every message log row is in phase waittest2.
+2. Second row (phase waittest2, postmaster-waittest2-r3 c2f9e3dc40) is on main d76c4ea928: each message log row is one os.write to an O_APPEND file with no lock and no time limit; a short write is completed and a broken row boundary repaired.
