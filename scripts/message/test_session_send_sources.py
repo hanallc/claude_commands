@@ -11,7 +11,6 @@ import unittest
 from scripts.lib.code_kind import is_test_code
 
 
-SCRIPTS = Path(__file__).resolve().parents[1]
 SENDER_MODULE = "scripts.message.send"
 WRAPPER_MODULE = "scripts.message.session_send"
 SENDER_PATH = "message/send.py"
@@ -149,9 +148,12 @@ def checked_options(argument: ast.expr, bindings: dict[str, ast.expr], imports: 
     return False
 
 
-def python_sender_bypasses(source: str, *, batch_release: bool = False, path: Path | None = None) -> list[int]:
+def python_sender_bypasses(source: str, tree: ast.Module | None = None, *,
+                           batch_release: bool = False, path: Path | None = None) -> list[int]:
     bindings: dict[str, ast.expr] = {"__file__": ast.Constant(value=str(path))} if path is not None else {}
-    return sorted(set(scan_scope(ast.parse(source), {"session_send": WRAPPER_MODULE}, bindings,
+    if tree is None:
+        tree = ast.parse(source)
+    return sorted(set(scan_scope(tree, {"session_send": WRAPPER_MODULE}, bindings,
                                  batch_release=batch_release)))
 
 
@@ -213,23 +215,20 @@ def shell_sender_bypasses(source: str, *, notifier: bool = False) -> list[int]:
             and not (notifier and match[1].rstrip(")") in SHELL_CONTROL_COMMANDS)]
 
 
-class SessionSendTests(unittest.TestCase):
-    def test_scripts_use_the_shared_sender(self) -> None:
-        bypasses: list[str] = []
-        for path in sorted(SCRIPTS.rglob("*")):
-            if path.suffix not in {".py", ".sh", ".zsh"} or is_test_code(path):
-                continue
-            relative = path.relative_to(SCRIPTS).as_posix()
-            if relative in {"message/send.py", "message/session_send.py"} or not path.is_file():
-                continue
-            source = path.read_text()
-            if not any(word in source for word in ("send.py", "scripts.message", "session_send")):
-                continue
-            lines = (python_sender_bypasses(source, batch_release=relative == "message/review_hold.py", path=path)
-                     if path.suffix == ".py" else shell_sender_bypasses(source, notifier=relative == "message/notifier.sh"))
-            bypasses.extend(f"{relative}:{line}" for line in lines)
-        self.assertEqual(bypasses, [], "Use the shared sender in scripts")
+def scans_sender(path: Path, relative: str) -> bool:
+    return (path.suffix in {".py", ".sh", ".zsh"} and not is_test_code(path)
+            and relative not in {"message/send.py", "message/session_send.py"} and path.is_file())
 
+
+def sender_bypasses(path: Path, relative: str, source: str, tree: ast.Module | None = None) -> list[str]:
+    if not any(word in source for word in ("send.py", "scripts.message", "session_send")):
+        return []
+    lines = (python_sender_bypasses(source, tree, batch_release=relative == "message/review_hold.py", path=path)
+             if path.suffix == ".py" else shell_sender_bypasses(source, notifier=relative == "message/notifier.sh"))
+    return [f"{relative}:{line}" for line in lines]
+
+
+class SessionSendTests(unittest.TestCase):
     def test_source_check_finds_command_aliases_and_module_invocations(self) -> None:
         source = (
             'from scripts.message import session_send as wrapper, send as sender\n'

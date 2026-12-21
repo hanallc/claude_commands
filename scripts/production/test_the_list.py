@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -60,6 +61,7 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+LIST_ROW_EXAMPLES = Path(__file__).with_name("fixtures") / "list_rows"
 LIST_CACHE_SETTINGS = "# whole: 1..\ndetail_cache_bytes=16777216\n# whole: 1..\nprojection_cache_rows=8192\n"
 
 
@@ -356,6 +358,49 @@ class TheListTests(unittest.TestCase):
                 _ = the_list.refresh_list_projections()
             self.assertFalse(cache.current(pending))
             self.assertEqual(cache.read("").body, b"")
+
+    def saved_example_rows(self) -> dict[str, dict[str, object]]:
+        """Save the rows of the example records, and read them without the file stamps."""
+        folder = list_records.folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        records = sorted(LIST_ROW_EXAMPLES.glob("*.md"))
+        for record in records:
+            _ = shutil.copyfile(record, folder / record.name)
+        self.assertFalse(the_list.refresh_list_projections().unindexed)
+        rows: dict[str, dict[str, object]] = {}
+        for record in records:
+            entry = the_list._projection_path(folder, record.stem)  # pyright: ignore[reportPrivateUsage]
+            row = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+            del row["stamp"], row["allowance_stamp"]
+            rows[record.stem] = row
+        return rows
+
+    def test_a_changed_row_needs_a_new_row_version(self) -> None:
+        """List 5838: the saved rows kept an old unread mark because the row rule changed without a new version."""
+        example = LIST_ROW_EXAMPLES / "rows.json"
+        rows = json.dumps(self.saved_example_rows(), ensure_ascii=False, indent=1) + "\n"
+        self.maxDiff = None
+        order = "Add 1 to _LIST_PROJECTION_VERSION in the_list.py, so that each saved row is made again."
+        self.assertEqual(rows, example.read_text(),
+                         f"\nThe saved List rows changed. {order} Then put this text in {example}:\n{rows}")
+
+    def test_a_row_from_an_older_version_is_made_again(self) -> None:
+        rows = self.saved_example_rows()
+        folder = list_records.folder(MORTY.id)
+        entry = the_list._projection_path(folder, "L103")  # pyright: ignore[reportPrivateUsage]
+        saved = cast(dict[str, dict[str, object]], json.loads(zlib.decompress(entry.read_bytes())))
+        self.assertEqual(saved["fields"]["unread_since"], "")
+        version = the_list._LIST_PROJECTION_VERSION  # pyright: ignore[reportPrivateUsage]
+        old = {**saved, "version": version - 1,
+               "fields": {**saved["fields"], "unread_since": START.isoformat()}}
+        _ = entry.write_bytes(zlib.compress(json.dumps(old).encode()))
+        the_list._decoded_projections.clear()  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(the_list.list_projections().unindexed)
+        scan = the_list.refresh_list_projections()
+        self.assertFalse(scan.unindexed)
+        self.assertEqual({row.number: row.summary.unread_since for row in scan.rows}[103],
+                         list_records.NoTimestamp.UNSET)
+        self.assertEqual(self.saved_example_rows(), rows)
 
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()

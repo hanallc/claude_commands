@@ -452,6 +452,9 @@ It waits for the requested model after `/model`.
 It waits for the requested model and effort after `/effort`.
 Both checks use the same pane deadline.
 The command reports an unconfirmed change if the footer does not match by the deadline.
+A failed update fails only its own session. The command then checks that session again.
+A session that is proved stopped is not a failure. It uses the new default at its next start.
+A live or unknown session keeps its failure.
 The command prints `100 percent` only after the default save and all required pane updates succeed.
 
 ### Consumers

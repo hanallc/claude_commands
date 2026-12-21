@@ -201,7 +201,8 @@ class ListPageDeliveryTests(ListPageFixture):
         root = self.root / "reviews"
         body = self.render_card_fixture(root, include_counts=False).decode()
         row = body.split('<tr class="list-row">', 1)[1].split("</tr>", 1)[0]
-        self.assertIn(f"Try {repair_url}.", row)
+        self.assertIn('<td data-label="Next step">—</td>', row)
+        self.assertNotIn(repair_url, row)
         self.assertNotIn("<a ", row)
         self.assertIn('<h3>How to try</h3><p>Try <a class="item-url"', body)
         self.assertIn(f'href="{repair_url}" target="_blank" rel="noopener"', body)
@@ -404,6 +405,7 @@ class ListPageDeliveryTests(ListPageFixture):
   }
  };
  show('delivered');
+ check(row.querySelector('[data-label="Next step"]').textContent==='—','The row leaves the check in the panel.');
  const text='The last choice is missing.', words=form.elements.words;
  words.value=text;words.dispatchEvent(new Event('input'));
  const first=submit('not works');
@@ -415,9 +417,9 @@ class ListPageDeliveryTests(ListPageFixture):
  await until(()=>recordDetails(row)?.querySelector('[data-feedback-form]'),'Working did not open the saved card.');
  const detail=recordDetails(row),nextStep=detail.querySelector('.list-field-next_step');
  const nextStepCell=row.querySelector('[data-label="Next step"]');
- check(nextStep?.textContent==='Next stepdwight repairs it again','The card says who repairs it again.');
+ check(!nextStep,'The card does not repeat the repair step.');
  check(nextStepCell.textContent==='dwight repairs it again','The row says who repairs it again.');
- check([nextStep,nextStepCell].every(field=>field.querySelector('.staff-name')?.textContent==='dwight'),
+ check(nextStepCell.querySelector('.staff-name')?.textContent==='dwight',
   'The next step uses the producer role color.');
  check(detail.querySelector('.list-field-latest_status p')?.textContent==='Not fixed: '+text,
   'The latest status shows the repair feedback.');

@@ -415,12 +415,15 @@ class _FolderHistory:
     folders: tuple[Path, ...]
     tips: frozenset[str] | None
 
-    def matches(self, stamps: dict[Path, FileStamp], tips: frozenset[str] | None) -> bool:
-        """Allow ref metadata to change only if Git sees the same tips."""
-        if tips is None or tips != self.tips:
+    def still_true(self, stamps: dict[Path, FileStamp], tips: frozenset[str] | None,
+                   repository: Path, relative: str) -> bool:
+        """Tell if only refs moved and no added or dropped commit changes the document."""
+        if tips is None or self.tips is None:
             return False
-        return all(_is_ref_input(path) or self.stamps.get(path) == stamps.get(path)
-                   for path in self.stamps.keys() | stamps.keys())
+        if not all(_is_ref_input(path) or self.stamps.get(path) == stamps.get(path)
+                   for path in self.stamps.keys() | stamps.keys()):
+            return False
+        return _same_document_commits(repository, relative, self.tips, tips)
 
 
 _history_cache: OrderedDict[tuple[Path, _HistoryRefs], _FolderHistory] = OrderedDict()
@@ -647,6 +650,15 @@ def _touching_commits(repository: Path, relative: str, include: Iterable[str], e
     return bool(result.stdout.strip())
 
 
+def _same_document_commits(repository: Path, relative: str, before: frozenset[str], after: frozenset[str]) -> bool:
+    """Tell if both sets of ref tips reach the same changes to the document. An unclear result is False."""
+    try:
+        return before == after or not (_touching_commits(repository, relative, after, before)
+                                       or _touching_commits(repository, relative, before, after))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _is_ref_input(path: Path) -> bool:
     return path.name in ("HEAD", "packed-refs", "worktrees") or not {"refs", "reftable"}.isdisjoint(path.parts)
 
@@ -672,8 +684,7 @@ def _derive_history(sources: list[Path] | None, paths: Iterable[Path], folders: 
         # A ref move adds or drops commits; commits that do not change the document leave its log the same.
         if tips is not None and all(_is_ref_input(path) for path in moved):
             now = _ref_tips(repository, history_scope)
-            if now is not None and not (_touching_commits(repository, relative, now, tips)
-                                        or _touching_commits(repository, relative, tips, now)):
+            if now is not None and _same_document_commits(repository, relative, tips, now):
                 return True
         return read() == folders
 
@@ -751,13 +762,11 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
         raise OSError(f"Cannot track Git history with overrides for {doc}.")
     # Read the ref tips before the log, so a ref that moves during the log reads as a change.
     tips = _history_tips(sources, doc.parent, history_scope, cache=bool(history_limit and stamps))
-    try:
+    # The log reads the full history, so a busy machine can stop it at the time limit. Most ref moves need no log.
+    if cached is not None and stamps and cached.still_true(stamps, tips, doc.parent, doc.name):
+        folders: tuple[Path, ...] | None = cached.folders
+    else:
         folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
-    except GitHistoryUnreadable as error:
-        if cached is None or not stamps or not cached.matches(stamps, tips) or not _stamps_match(stamps):
-            raise
-        print(f"kept history used for {doc}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
-        folders = cached.folders
     if folders is None:
         return
     if stamps:
