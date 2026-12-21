@@ -4227,13 +4227,9 @@ class Ledger:
         version = expected = 0
         updates: object = None
         if self._ticket_writer is not None:
-            result = _decision(self._ticket_writer, "sync", str(self.repo), tip, style_branch, ensure)
+            result = self._ticket_decision("sync", str(self.repo), tip, style_branch, ensure)
             if result is None:
                 return
-            if isinstance(result, dict):
-                failure = cast(dict[str, object], result)
-                raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], failure["git"])),
-                                    cast(int, failure["status"]), str(failure["stderr"]))
             commit, style_branch, expected, version, updates = cast(tuple[str, str | None, int, int, object], result)
         else:
             commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
@@ -6298,9 +6294,12 @@ class Ledger:
                         reservation: tuple[str, str] = ("", "")) -> bool:
         """Check state, repeats and predecessor order from ledger rows, before any Git proof."""
         if self._ticket_writer is not None:
-            result = _decision(self._ticket_writer, "pipeline-state", ticket["id"], target, commit, branch, reservation)
-            if ticket["state"] == target or result:
-                return bool(result)
+            if target == "checkpointed":
+                return bool(_decision(self._ticket_writer, "checkpoint", {"arrived": [ticket["id"], commit, reservation]}))
+            if target != "merged":
+                raise LedgerError(f"{ticket['id']}: unexpected arrival check for {target}")
+            if _decision(self._ticket_writer, "pipeline-merged", ticket["id"]):
+                return True
         else:
             state = ticket["state"]
             if state == target:
@@ -6368,7 +6367,7 @@ class Ledger:
                       "base": peer["base"], "checkpoint": peer["checkpoint"]}
                      for peer in self.ticket_open(ticket["unit"]))
 
-    def _assignment_read(self, action: str, *inputs: object) -> object:
+    def _ticket_decision(self, action: str, *inputs: object) -> object:
         assert self._ticket_writer is not None
         result = _decision(self._ticket_writer, action, *inputs)
         if isinstance(result, dict):
@@ -6401,16 +6400,16 @@ class Ledger:
             if self._ticket_writer is not None and target == "assigned":
                 bulk = self.unit_row(ticket["unit"]).kind == "showrunner"
                 args = (str(self.repo), id, branch, bulk)
-                result = self._assignment_read("pipeline-assign", *args, None, locked)
+                result = self._ticket_decision("pipeline-assign", *args, None, locked)
                 if result is None:
-                    result = self._assignment_read("pipeline-assign", *args, self._ticket_capacity(ticket["unit"]), locked)
+                    result = self._ticket_decision("pipeline-assign", *args, self._ticket_capacity(ticket["unit"]), locked)
                 if result is True:
                     _ = self.open_ticket_reservation(ticket)
                     return True
                 assignment_tip, predecessors = cast(tuple[str, dict[str, str | None]], result)
                 return False
             if self._ticket_writer is not None and target == "dropped":
-                return bool(self._assignment_read("pipeline-drop", id,
+                return bool(self._ticket_decision("pipeline-drop", id,
                             required_state if isinstance(required_state, str) else None,
                             required_owner.batch if isinstance(required_owner, BatchOwner) else None))
             if isinstance(required_state, str) and ticket["state"] != required_state:
@@ -6820,7 +6819,7 @@ class Ledger:
         """Remember the assigned branch's start before publishing its first phase."""
         ticket = self._ticket(id)
         if self._ticket_writer is not None:
-            stored, base = cast(tuple[bool, str], self._assignment_read("pipeline-base", id, False, str(self.repo)))
+            stored, base = cast(tuple[bool, str], self._ticket_decision("pipeline-base", id, False, str(self.repo)))
             if stored:
                 return base
         else:
@@ -6832,7 +6831,7 @@ class Ledger:
         with self._write_transaction(immediate=True):
             ticket = self._ticket(id)
             if self._ticket_writer is not None:
-                _, stored = cast(tuple[bool, str], self._assignment_read("pipeline-base", id, True, str(self.repo)))
+                _, stored = cast(tuple[bool, str], self._ticket_decision("pipeline-base", id, True, str(self.repo)))
                 if stored:
                     return stored
             else:
@@ -7832,7 +7831,7 @@ class Ledger:
     def ticket_drop_batch(self, id: str, owner: BatchOwner) -> None:
         """Release only this intent's claim, rechecking ownership under the transition write lock."""
         if self._ticket_writer is not None:
-            if not self._assignment_read("pipeline-batch", id, owner.batch):
+            if not self._ticket_decision("pipeline-batch", id, owner.batch):
                 return
         else:
             exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
