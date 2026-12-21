@@ -270,9 +270,12 @@ They use the showrunners account until the first producers selection.
 The `producer` row in `[roles]` sets the producer default.
 
 Claude normally resumes on the new account with the same session ID.
+Herdr sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` when it resumes a standalone staff session on the main Claude home.
+This also covers sessions that last ran on a numbered account.
 After a move resumes Claude, the move reads the visible pane once.
 The move uses a fallback only when Claude still shows “This session belongs to another account”.
-It selects “Copy to <account> and continue” by number.
+It sends Down once per option from the cursor to “Copy to <account> and continue”.
+It sends Enter to confirm.
 Herdr checks the target session and protects unsaved input before it sends the key.
 The move checks the Claude registry for the new session ID without waiting for the copy.
 Later move and resume checks can also detect a manual copy.

@@ -21,15 +21,16 @@ from scripts.message import sessions
 from scripts.production import staff
 
 
-def rebind_copy(row: staff.StaffRow) -> staff.StaffRow:
+def rebind_copy(row: staff.StaffRow, *, entries: Mapping[str, pane_record.PaneLaunch] | None = None) -> staff.StaffRow:
     """Follow a Claude copy only in the same staffed pane and process."""
     from scripts.herdr import herdr
 
     host = herdr.shared_session()
-    try:
-        entries = pane_record.read_strict(host)
-    except (OSError, ValueError):
-        return row
+    if entries is None:
+        try:
+            entries = pane_record.read_strict(host)
+        except (OSError, ValueError):
+            return row
     entry = max((item for item in entries.values() if item.get("staff_id") == row.id),
                 key=lambda item: item["written_at"], default=None)
     if entry is None or entry.get("ended"):

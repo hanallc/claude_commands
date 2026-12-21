@@ -4540,11 +4540,18 @@ def _continue_account_copy(client: herdr.Herdr, result: ClaudeUp) -> ClaudeUp:
         screen = herdr.plain_screen(client.run("pane", "read", result.pane_id, "--source", "visible"))
         if question not in screen:
             return result
-        menu = screen.rpartition(question)[2]
-        choice = re.search(r"(?m)^\s*[❯›>]?\s*([1-9])\.\s+Copy to .+ and continue\s*$", menu)
-        if choice is None:
+        menu = screen.rpartition(question)[2].partition("enter to confirm")[0]
+        _, cursor, options = menu.partition("❯")
+        if not cursor:
             return result
-        client.send_keys(result.pane_id, choice[1], target=result.session_id, expected_text=question)
+        lines = (line.strip() for line in options.splitlines() if line.strip())
+        for steps, option in enumerate(lines):
+            if re.fullmatch(r"(?:\d+\.\s+)?Copy to .+ and continue", option):
+                break
+        else:
+            return result
+        client.send_keys(result.pane_id, *("down",) * steps, "enter",
+                         target=result.session_id, expected_text=question)
         row = staff.initial_snapshot().by_current_session(result.session_id)
         if row is not None:
             return replace(result, session_id=staff_session_identity.rebind_copy(row).current_session)
@@ -4907,7 +4914,7 @@ def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapp
             owner = member.staff_row(staff.initial_snapshot())
             if owner is None:
                 return StopFailed(member.reference, "staff member is unavailable")
-            owner = staff_session_identity.rebind_copy(owner)
+            owner = staff_session_identity.rebind_copy(owner, entries=batch.launch_entries)
             identity = str(owner.current_session)
         if batch.needs_transferred_claim() and not _owns_detached_request(identity, batch.request_id):
             if not user_command or not moves.hand_move_is_queued(identity, batch.request_id):

@@ -139,7 +139,7 @@ class StaffSessionIdentityTests(StaffTestCase):
         with mock.patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"):
             client = herdr.Herdr("agents")
         up = stop_resume.ClaudeUp(self.fixture.worker.current_session, "w1:p1", "claude3")
-        screen = "This session belongs to another account\n❯ 1. Exit Claude Code\n  2. Change login"
+        screen = "This session belongs to another account\n❯ Exit Claude Code\n  Change login"
         with (mock.patch.object(client, "run", return_value=screen) as read,
               mock.patch.object(client, "send_keys") as keys):
             self.assertEqual(stop_resume._continue_account_copy(client, up), up)  # pyright: ignore[reportPrivateUsage]
@@ -152,10 +152,17 @@ class StaffSessionIdentityTests(StaffTestCase):
         client = herdr.Herdr("agents")
         up = stop_resume.ClaudeUp(row.current_session, "w1:p1", "claude3", pid=os.getpid())
         question = "This session belongs to another account"
-        screen = f"{question}\n❯ 1. Exit Claude Code\n  2. Change login\n  3. Copy to fixture and continue"
+        screen = f"""{question}
+Started as    another account
+Logged in as  <login>
+❯ Exit Claude Code
+  Change login
+  Copy to <login> and continue
+enter to confirm · esc to exit"""
 
-        def copy(pane: str, key: str, *, target: str, expected_text: str) -> None:
-            self.assertEqual((pane, key, target, expected_text), (up.pane_id, "3", row.current_session, question))
+        def copy(pane: str, *keys: str, target: str, expected_text: str) -> None:
+            self.assertEqual((pane, target, expected_text), (up.pane_id, row.current_session, question))
+            self.assertEqual(keys, ("down", "down", "enter"))
             self.record_copy(path, target)
 
         with (mock.patch.object(stop_resume, "resume", return_value=up) as resume,
