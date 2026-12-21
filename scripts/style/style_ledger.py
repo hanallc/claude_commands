@@ -10161,6 +10161,12 @@ class Ledger:
             self.git_cache.read_blobs(wanted)
             cached = self.git_cache.contents
             contents = ((blob, cached[blob]) for blob in wanted)
+        elif wanted and self._maintaining_findings and self._ticket_writer is not None:
+            # The batch checks each object ID. Only cached and untracked sources need a separate check.
+            fresh = {blob: data for blob, data in blob_contents(self.repo, wanted, report_missing=True)
+                     if isinstance(data, bytes)}
+            self._judgment_objects.update(dict.fromkeys(fresh, True))
+            contents = fresh.items()
         else:
             contents = blob_contents(self.repo, wanted) if wanted else ()
         if self._maintaining_findings:
