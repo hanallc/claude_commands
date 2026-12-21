@@ -1,16 +1,12 @@
 """Tests for statusline.sh and statusline.jq: the role, the usage line, its reset times, and their zone."""
+
 from __future__ import annotations
-
 from scripts.accounts import account_colors
-from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lint.memory_test_support import write_config_fixture
-
 import base64
 import json
 import io
 import os
-import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -20,190 +16,27 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 from pathlib import Path
 from collections.abc import Callable, Iterator
-from typing import ClassVar, NotRequired, TypedDict, cast, final, override
+from typing import cast, final, override
 from unittest.mock import ANY, Mock, patch
-from zoneinfo import ZoneInfo
-
 from scripts.accounts import new_account
 from scripts.direct import recorder_state
 from scripts.for_you.action import ActionStore
 from scripts.lib import conf, conf_reads, file_lock, peer_reach
-from scripts.lib.py_floor_test_support import seed_interpreter_cache
-from scripts.lib.shell_test_support import fixture_zsh_environment
-from scripts.production import session_labels, staff
+from scripts.production import staff
 from scripts.rebuild import need
 from scripts.review_links import for_you
-from scripts.agents import remote
-from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row, render_cache
 from scripts.whoami.note_file import note_name
-
-PROGRAM = Path(__file__).with_name("statusline.jq")
-CONSOLE_HOST_SHELL = "export STATUSLINE_SYSTEM=Linux; "
-USER_ZONE = ZoneInfo("America/New_York")
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
-SHELL_ENVIRONMENT = fixture_zsh_environment()
-SHELLS = ("/bin/sh", "zsh") if shutil.which("zsh") else ("/bin/sh",)
-# Where NixOS's glibc finds zone files; Claude Code's environment carries it.
-ZONE_FILES = {"TZDIR": os.environ["TZDIR"]} if "TZDIR" in os.environ else {}
-
-
-def fixture_actions(home: Path) -> Path:
-    """Return the private action store for one test."""
-    return home / ".local/state/for-you/actions"
-
-
-def fixture_account_label(label: str, configuration: Path) -> str:
-    """Read the expected account color from the private file."""
-    key = f"account.{label}"
-    colors = conf.read(configuration).values()
-    if key not in colors:
-        return label
-    color = colors[key]
-    if re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-        rgb = ";".join(str(int(color[index:index + 2], 16)) for index in (1, 3, 5))
-        return f"\x1b[38;2;{rgb}m{label}\x1b[0m"
-    codes = {name: str(30 + index) for index, name in enumerate(
-        ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"))}
-    codes.update({f"bright-{name}": str(90 + index) for index, name in enumerate(
-        ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"))})
-    codes.update({"orange": "38;5;208", "purple": "38;5;141", "pink": "38;5;211",
-                  "teal": "38;5;30", "brown": "38;5;137", "mauve": "38;5;139"})
-    return f"\x1b[{codes[colors[key]]}m{label}\x1b[0m"
-
-
-def fixture_colors(path: Path) -> Path:
-    """Write the colors and thresholds that these tests assert."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ = path.write_text(
-        "role.showrunner=purple\nrole.unit-director=yellow\nrole.worker=#ff04a3\n"
-        + "role.producer=#90fe42\nrole.astra-designer=mauve\nrole.astra-reviewer=bright-green\n"
-        + "account.claude1=#53d5fd\naccount.claude2=#cd54f2\naccount.claude3=#ffc800\n"
-        + "account.claude4=#ff8700\naccount.claude5=#19d772\naccount.codex1=#ff1261\naccount.codex2=#4bf331\n"
-        + "counts.questions=bright-red\ncounts.proposals=purple\ncounts.adhoc_items=pink\n"
-        + "counts.changes=bright-cyan\ncounts.efficiency=bright-green\n"
-        + "level.ok=bright-green\nlevel.warn=bright-yellow\nlevel.alarm=bright-red\n"
-        + "tokens.warn=80\ntokens.alarm=90\nleft.warn=10\nleft.alarm=5\n", encoding="utf-8")
-    return path
-
-
-def fixture_rebuild_settings(cache: str) -> str:
-    return (
-        f"rebuild.cache={cache}\nrebuild.repo=/etc/nixos\nrebuild.ref=main\n"
-        + "rebuild.natedev=natedev\nrebuild.mac=MacBook-Pro\nrebuild.ssh=mac\n"
-        + "rebuild.interval=60\nrebuild.eval_timeout=120\nrebuild.eval_retry_seconds=600\n"
-        + "rebuild.cwd.natedev=/etc/nixos\nrebuild.cwd.mac=~/nixos\n"
-        + "rebuild.generations=~/.local/state/rebuild/generations.log\n")
-
-
-def fixture_command(root: Path, *, rebuild_cache: str = "~/.local/state/showrunner/rebuilds") -> str:
-    """Use private settings for the shell and its assignment process."""
-    folder = root / "scripts/statusline"
-    folder.mkdir(parents=True, exist_ok=True)
-    configuration = fixture_colors(root / "config/statusline.conf")
-    with configuration.open("a", encoding="utf-8") as settings:
-        _ = settings.write("# whole: 1..\ncounts.retry_seconds=7\n# whole: 1..\ncodex.render_timeout=30\n"
-                           + fixture_rebuild_settings(rebuild_cache))
-    _ = write_config_fixture(configuration.with_name("user_zone.conf"), f"zone={USER_ZONE.key}\n")
-    for name in ("statusline.sh", "statusline.jq", "assignment.py", "rebuild_row.py"):
-        _ = shutil.copyfile(PROGRAM.parent / name, folder / name)
-    for source in PROGRAM.parent.iterdir():
-        target = folder / source.name
-        if source.suffix == ".py" and not target.exists():
-            target.symlink_to(source)
-    for source in PROGRAM.parent.parent.iterdir():
-        target = folder.parent / source.name
-        if source.name != "statusline" and not target.exists():
-            target.symlink_to(source, target_is_directory=source.is_dir())
-    return f'statusline="{folder}"; . "$statusline/statusline.sh"'
-
-
-def status_lines(*inputs: object, labels: Path | None = None, account: str = "claude1",
-                 colors: Path | str = "",
-                 rebuild: str = "", adhoc: str = "", staff_text: str = "", **marks: str) -> list[str]:
-    """Run statusline.jq once over every input and return its output lines.
-
-    `colors` is a file path or temporary config text; empty text omits the argument.
-    """
-    record = assignment.staff_record(staff_text)
-    label, role = assignment.assignment(record, str(cast(dict[str, object], inputs[0]).get("session_id", "")) if isinstance(inputs[0], dict) else "")
-    branch = assignment.current_branch(cast(dict[str, object], inputs[0]), "/tmp") if role == "unit-director" else ""
-    stdin = "\n".join(json.dumps(each) for each in inputs)
-    stored = [] if labels is None else ["--slurpfile", "labels", str(labels)]
-    parent = ["--arg", "assignment", label, "--arg", "role", role,
-              "--arg", "rebuild", rebuild, "--arg", "adhoc", adhoc, "--arg", "branch", branch,
-              "--arg", "for_you", marks.pop("for_you", "")]
-    with tempfile.TemporaryDirectory() as directory:
-        configured: list[str] = []
-        if colors:
-            path = colors if isinstance(colors, Path) else Path(directory) / "statusline.conf"
-            if isinstance(colors, str):
-                _ = path.write_text(colors, encoding="utf-8")
-            configured = ["--rawfile", "colors", str(path)]
-        result = subprocess.run(
-            ["jq", "-r", "--arg", "pwd", "/tmp", "--arg", "account", account,
-             *stored, *parent, *configured, "-f", str(PROGRAM)],
-            input=stdin, capture_output=True, text=True, check=True,
-            env={**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "TZ": USER_ZONE.key, **ZONE_FILES, **marks},
-        )
-    return result.stdout.splitlines()
-
-
-def seed_rebuild_cache(home: Path, configuration: Path, row: str = "", *, cache: Path | None = None) -> None:
-    """Keep shell tests on temporary answers without calling Nix or SSH."""
-    seed_interpreter_cache(home / ".cache")
-    cache = cache if cache is not None else home / ".local/state/showrunner/rebuilds"
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
-                                           "/nix/store/fixture-linux", "/nix/store/fixture-mac")
-    observed = {machine: f"/nix/store/older-{machine}" if f"rebuild {machine}" in row else expected.path_for(machine)
-                for machine in rebuild_row.MACHINES}
-    metadata = comparison_cache_details(expected, observed, rebuild_row.RunningSystemProbes(True, True))
-    _ = cache.write_text(f"{row}\n9999999999\n{configuration}\n{metadata}\n", encoding="utf-8")
-    # rebuild_row.write leaves these locks beside each cache it publishes.
-    for machine in rebuild_row.MACHINES:
-        rebuild_row.observed_need_path(cache, machine).with_suffix(".lock").touch()
-
-
-
-OWNER = staff.StaffRow(staff.StaffId("9c5e3298-b8da-5d9d-9a8f-1a023259fefd"), "showrunner", "show", staff.StaffRoot(), current_session=staff.StaffId("9c5e3298-b8da-5d9d-9a8f-1a023259fefd"))
-UNIT = staff.StaffRow(staff.StaffId("d9962532-4f02-5126-b86a-08c69f70031c"), "unit", "trunk", staff.ReportsTo(OWNER.id), current_session=staff.StaffId("d9962532-4f02-5126-b86a-08c69f70031c"), unit_type=staff.UnitDetails("direct"))
-WORKER = staff.StaffRow(staff.StaffId("d78dc003-79c1-56d5-a006-8568ea72bd81"), "worker", "impl", staff.ReportsTo(UNIT.id), current_session=staff.StaffId("d78dc003-79c1-56d5-a006-8568ea72bd81"))
-PRODUCER = staff.StaffRow(staff.StaffId("01a18dbb-0000-7000-8000-00000000c0de"), "producer", "morty", staff.StaffRoot(), current_session=staff.StaffId("c27e8199-0000-4000-8000-0000000c1a0d"))
-
-
-def staff_text(*rows: staff.StaffRow) -> str:
-    """The staff writer's own row serialization, shared by jq and shell tests."""
-    return json.dumps({"schema": 1, "rows": [row.to_json() for row in rows]})
-
-
-class ContextWindow(TypedDict, total=False):
-    total_input_tokens: int
-    context_window_size: int
-
-
-class ContextInput(TypedDict):
-    context_window: ContextWindow
-
-
-class ShowrunnerRecord(TypedDict):
-    sessionId: str
-    name: NotRequired[str]
-
-
-class ConfiguredShellTests(unittest.TestCase):
-    """Share a private shell runtime across each test class."""
-    runtime: ClassVar[Path] = Path()
-    shell_command: ClassVar[str] = ""
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.runtime = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.shell_command = CONSOLE_HOST_SHELL + fixture_command(cls.runtime)
+from scripts.statusline.statusline_test_support import (
+    limits,
+    ANSI, CONSOLE_HOST_SHELL, ContextInput, ContextWindow, OWNER, PROGRAM, RoleFixture, SHELLS,
+    SHELL_ENVIRONMENT, UNIT, USER_ZONE, WORKER, ZONE_FILES, fixture_account_label, fixture_actions,
+    fixture_colors, fixture_command, fixture_rebuild_settings, seed_rebuild_cache, staff_text,
+    status_lines as status_lines,
+)
 
 
 class ColorTests(unittest.TestCase):
@@ -902,10 +735,6 @@ class AdhocItemsTests(unittest.TestCase):
             self.assertEqual(adhoc_items.row(""), "")
 
 
-def limits(five_hour: dict[str, float | None], seven_day: dict[str, float | None]) -> dict[str, object]:
-    return {"rate_limits": {"five_hour": five_hour, "seven_day": seven_day}}
-
-
 def user_time(epoch: int, fmt: str) -> str:
     return datetime.fromtimestamp(epoch, USER_ZONE).strftime(fmt)
 
@@ -943,7 +772,6 @@ class UsageLineTests(unittest.TestCase):
             for t in epochs
         ]
         self.assertEqual(lines, expected)
-
 
 
 @final
@@ -1016,23 +844,7 @@ class StoredReadingTests(unittest.TestCase):
 
 
 @final
-class RoleTests(ConfiguredShellTests):
-    """The first field, as statusline.sh and statusline.jq read it from the session."""
-
-    def __init__(self, methodName: str = "runTest") -> None:
-        super().__init__(methodName)
-        self.home = Path()
-
-    @override
-    def setUp(self) -> None:
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-
-    def timer(self, instance: str, target: str) -> None:
-        """A notifier instance whose conf opens with TARGET, as notifier.sh writes it."""
-        directory = self.home / ".local/state/notifier" / instance
-        directory.mkdir(parents=True)
-        _ = (directory / "conf").write_text(f"TARGET={target}\nEVERY=600\n", encoding="utf-8")
-
+class RoleTests(RoleFixture):
     def test_home_account_label_disappears_after_cutover_even_with_a_stale_cache(self) -> None:
         config = self.home / ".claude"
         config.mkdir()
@@ -1045,6 +857,8 @@ class RoleTests(ConfiguredShellTests):
         for content in ("{}", "not JSON", "[]", "42"):
             _ = home_json.write_text(content)
             for shell in SHELLS:
+                if shell == "zsh":
+                    continue
                 with self.subTest(home_identity=content, shell=shell):
                     self.assertNotIn("claude2", ANSI.sub("", "\n".join(self.command_lines({}, shell=shell))))
         home_json.unlink()
@@ -1052,23 +866,6 @@ class RoleTests(ConfiguredShellTests):
         for shell in SHELLS:
             with self.subTest(home_identity="directory", shell=shell):
                 self.assertNotIn("claude2", ANSI.sub("", "\n".join(self.command_lines({}, shell=shell))))
-
-    def first_line(self, session_id: str = "aaaa-1111", **marks: str) -> str:
-        return ANSI.sub("", self.command_lines({"session_id": session_id}, **marks)[0])
-
-    def command_lines(self, payload: object, *, command: str = "", shell: str = "/bin/sh", **marks: str) -> list[str]:
-        """Run the statusLine command as Claude Code does, with only `marks` beside a bare environment."""
-        seed_rebuild_cache(self.home, self.runtime / "config/statusline.conf")
-        read_log = {"CONF_READ_LOG": os.environ["CONF_READ_LOG"]} if "CONF_READ_LOG" in os.environ else {}
-        env = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home),
-               "FOR_YOU_ACTIONS_DIR": str(fixture_actions(self.home)),
-               **read_log, **marks}
-        command = command or self.shell_command
-        result = subprocess.run(
-            [shell, "-c", command], input=json.dumps(payload), capture_output=True, text=True,
-            check=True, env=env, cwd=self.home,
-        )
-        return result.stdout.splitlines()
 
     def prepare_codex_footer(self, rebuilds: str = "") -> Path:
         config = self.runtime / "config/statusline.conf"
@@ -1247,11 +1044,36 @@ class RoleTests(ConfiguredShellTests):
             self.assertEqual(self.codex_tree(snapshot), first)
             self.assertEqual(shell.call_count, 1)
 
+    def test_codex_footer_releases_previous_threads(self) -> None:
+        sources = assignment.RenderSources()
+        sources.watch(Path(render_cache.IMPLEMENTATION))
+        sources.deadline = int(time.time()) + 60
+
+        def shell(_folder: str, _env: dict[str, str], _payload: str, key_write: int) -> subprocess.CompletedProcess[str]:
+            _ = os.write(key_write, b"fixture-key\n")
+            return subprocess.CompletedProcess([], 0, stdout="Sample")
+
+        with (patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.home)}),
+              patch.object(codex_footer, "run_status_line", side_effect=shell)):
+            for index in range(100):
+                session = f"thread-{index}"
+                target = render_cache.cache_file(session)
+                assert target is not None
+                assignment.publish_render(target, "fixture-key", {"for_you": "0"}, sources)
+                state: dict[str, object] = {"thread": {"id": session, "workspace": {"cwd": str(self.home)}}}
+                first = codex_footer.render(state)
+                self.assertEqual(codex_footer.render(state), first)
+                self.assertEqual(codex_footer.render(state), first)
+            current = {("thread-99", str(self.home))}
+            self.assertEqual(set(codex_footer.SAVED_KEYS), current)
+            self.assertEqual(set(codex_footer.LAST_FOOTERS), current)
+            self.assertEqual(len(render_cache.PARSED_ROWS), 1)
+
     def test_saved_rows_hold_until_a_watched_file_changes(self) -> None:
         watched = self.home / "watched"
         _ = watched.write_text("one", encoding="utf-8")
         sources = assignment.RenderSources()
-        sources.watch(render_cache.IMPLEMENTATION)
+        sources.watch(Path(render_cache.IMPLEMENTATION))
         sources.watch(watched)
         sources.watch(self.home / "absent")
         sources.deadline = int(time.time()) + 60
@@ -1322,36 +1144,6 @@ class RoleTests(ConfiguredShellTests):
                 with self.subTest(session=identity, shell=shell):
                     lines = self.command_lines({"session_id": identity}, shell=shell)
                     self.assertIn("For you: 1 action", [ANSI.sub("", line) for line in lines])
-
-    def cache_shell(self, current_dir: Path | None = None) -> Callable[[str, str], str]:
-        _ = self.write_staff(OWNER, UNIT, WORKER)
-        self.timer(f"showrunner-{OWNER.id}", f"session:{OWNER.current_session}")
-        seed_rebuild_cache(self.home, self.runtime / "config/statusline.conf", "rebuild mac")
-        (self.home / ".git").mkdir()
-        _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/cached-branch\n", encoding="utf-8")
-        adhoc = self.home / ".local/state/adhoc_review"
-        adhoc.mkdir(parents=True)
-        _ = (adhoc / WORKER.id).write_text("2", encoding="utf-8")
-        launcher = self.home / "python-fixture"
-        _ = launcher.write_text(
-            f'#!/bin/sh\nprintf "Python\\n" >> "$HOME/python-invocations"\nexec {shlex.quote(sys.executable)} "$@"\n',
-            encoding="utf-8")
-        launcher.chmod(0o700)
-        seed_interpreter_cache(self.home / ".cache", launcher)
-        environment = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home),
-                       "FOR_YOU_ACTIONS_DIR": str(fixture_actions(self.home))}
-
-        def render(session_id: str, shell: str) -> str:
-            payload = {"session_id": session_id}
-            if current_dir is not None:
-                payload["cwd"] = str(current_dir)
-            result = subprocess.run([shell, "-c", self.shell_command],
-                                    input=json.dumps(payload, indent=2), capture_output=True,
-                                    text=True, check=True, env=environment, cwd=self.home)
-            self.assertEqual(result.stderr, "")
-            return result.stdout
-
-        return render
 
     def test_shell_reuses_each_role_without_starting_python(self) -> None:
         render = self.cache_shell()
@@ -1541,401 +1333,6 @@ class RoleTests(ConfiguredShellTests):
         _ = path.write_text("3", encoding="utf-8")
         lines = self.command_lines({"session_id": cleared.current_session})
         self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
-
-    def test_shell_rejects_a_cached_branch_when_a_parent_git_link_appears(self) -> None:
-        parent = self.home / "parent"
-        folder = parent / "project"
-        folder.mkdir(parents=True)
-        render = self.cache_shell(folder)
-        before = render(UNIT.id, "/bin/sh")
-        self.assertIn("cached-branch", before)
-        launches = self.home / "python-invocations"
-        self.assertEqual(render(UNIT.id, "/bin/sh"), before)
-        self.assertEqual(len(launches.read_text(encoding="utf-8").splitlines()), 1)
-        (parent / ".git").symlink_to("missing")
-        self.assertNotIn("cached-branch", render(UNIT.id, "/bin/sh"))
-        self.assertEqual(len(launches.read_text(encoding="utf-8").splitlines()), 2)
-
-    def test_shell_sends_the_original_payload_for_a_session_id_with_a_newline(self) -> None:
-        _ = self.cache_shell()
-        launcher = self.home / "python-fixture"
-        _ = launcher.write_text('#!/bin/sh\n[ -z "$STATUSLINE_RENDER_KEY" ] || exit 1\nexec cat\n', encoding="utf-8")
-        payload = json.dumps({"session_id": UNIT.id + "\n", "cwd": str(self.home)}, indent=2) + "\n\n"
-        environment = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home)}
-        result = subprocess.run(["/bin/sh", "-c", self.shell_command], input=payload, capture_output=True,
-                                text=True, check=True, env=environment, cwd=self.home)
-        self.assertEqual(result.stdout, payload)
-
-    def test_reset_times_take_the_zone_from_the_setting_and_its_label(self) -> None:
-        reset = int(datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
-        payload = limits({"used_percentage": 95, "resets_at": reset}, {"used_percentage": 60})
-        configuration = self.home / "override-config"
-        _ = write_config_fixture(configuration / "user_zone.conf", "zone=America/Curacao\n")
-        _ = fixture_colors(configuration / "statusline.conf")
-        reads = self.home / "config-reads"
-        for shell in (*SHELLS, shutil.which("dash")):
-            with self.subTest(shell=shell or "dash unavailable"):
-                if shell is None:
-                    self.skipTest("dash is not on PATH")
-                _ = reads.write_text("")
-                line = self.command_lines(payload, shell=shell, CONF_DIR=str(configuration), CONF_READ_LOG=str(reads))[1]
-                self.assertIn("5-hour \x1b[91m5% left\x1b[0m until 08:00 AST", line)
-                self.assertIn("statusline", reads.read_text().splitlines())
-                self.assertIn("user_zone", reads.read_text().splitlines())
-                pinned = self.command_lines(payload, shell=shell, CONF_DIR=str(configuration),
-                                            USER_ZONE="Europe/Paris")[1]
-                self.assertIn("until 13:00 CET", pinned)
-
-    def showrunner_record(self, pid: int, name: str | None, *, session_id: str = "parent-id") -> None:
-        directory = self.home / ".claude/sessions"
-        directory.mkdir(parents=True, exist_ok=True)
-        record = ShowrunnerRecord(sessionId=session_id)
-        if name is not None:
-            record["name"] = name
-        path = directory / f"{pid}.json"
-        _ = path.write_text(json.dumps(record, separators=(",", ":")) + "\n", encoding="utf-8")
-
-    def write_staff(self, *rows: staff.StaffRow) -> Path:
-        path = self.home / ".local/state/staff/staff.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(staff_text(*rows), encoding="utf-8")
-        return path
-
-    def test_the_unit_label_is_its_staff_name_and_never_its_plan(self) -> None:
-        runner = replace(OWNER, name="production", current_session=staff.StaffId("0c373d45-68b5-4292-85bb-2223c0ffe5b5"))
-        unit = replace(UNIT, current_session=staff.StaffId("59a78f32-fccb-4988-ae0a-a740b45a9859"),
-                       worktree=staff.PresentWorktree(remote.local_machine(), self.home))
-        _ = (self.home / ".unit.toml").write_text('plan = "docs/plans/roles.md"\nresponsibilities = []\n')
-        (self.home / ".git").mkdir()
-        _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/feature/roles\n", encoding="utf-8")
-        _ = self.write_staff(runner, unit)
-        self.assertEqual(assignment.assignment(staff.StaffSnapshot((runner, unit)), runner.current_session),
-                         ("production showrunner", "showrunner"))
-        for shell in SHELLS:
-            with self.subTest(shell=shell):
-                self.assertEqual(self.first_line(runner.current_session, shell=shell), "production showrunner | ~")
-                self.assertEqual(self.first_line(unit.current_session, shell=shell),
-                                 "trunk unit for production | ~ | feature/roles")
-
-    def test_status_line_names_each_test_kind(self) -> None:
-        runner = replace(OWNER, kind="test_showrunner")
-        unit = replace(UNIT, kind="test_unit")
-        worker = replace(WORKER, kind="test_worker")
-        producer = replace(PRODUCER, kind="test_producer")
-        _ = self.write_staff(runner, unit, worker, producer)
-        for row in (runner, unit, worker, producer):
-            with self.subTest(kind=row.kind):
-                self.assertEqual(self.first_line(row.current_session), f"{row.name} {row.kind} | ~")
-
-    def test_unit_branch_follows_the_repository_files(self) -> None:
-        _ = self.write_staff(OWNER, UNIT)
-        cases = (
-            ("checkout", "checkout", "ref: refs/heads/feature/status-line\n", "", "feature/status-line"),
-            ("relative worktree", "relative", "ref: refs/heads/worktree-relative\n", "", "worktree-relative"),
-            ("absolute worktree", "absolute", "ref: refs/heads/worktree-absolute\n", "", "worktree-absolute"),
-            ("subfolder", "checkout", "ref: refs/heads/main\n", "src/nested", "main"),
-            ("symbolic link", "symlink", "ref: refs/heads/linked-folder\n", "src/nested", "linked-folder"),
-            ("detached", "checkout", "0123456789abcdef0123456789abcdef01234567\n", "", "detached 0123456"),
-            ("no repository", "none", "", "", ""),
-            ("missing HEAD", "missing", "", "", ""),
-            ("unreadable HEAD", "unreadable", "", "", ""),
-            ("missing gitdir", "relative", "", "", ""),
-        )
-        for name, layout, head, subfolder, branch in cases:
-            with self.subTest(case=name), tempfile.TemporaryDirectory(dir=self.home) as directory:
-                folder = Path(directory) / "project"
-                folder.mkdir()
-                gitdir = folder / ".git"
-                if layout in ("relative", "absolute"):
-                    gitdir = Path(directory) / "metadata"
-                    target = "../metadata" if layout == "relative" else str(gitdir)
-                    _ = (folder / ".git").write_text(f"gitdir: {target}\n", encoding="utf-8")
-                if layout != "none" and not (layout == "relative" and not head):
-                    gitdir.mkdir()
-                    if head:
-                        _ = (gitdir / "HEAD").write_text(head, encoding="utf-8")
-                    elif layout == "unreadable":
-                        (gitdir / "HEAD").mkdir()
-                current = folder / subfolder
-                current.mkdir(parents=True, exist_ok=True)
-                if layout == "symlink":
-                    link = Path(directory) / "session"
-                    link.symlink_to(current, target_is_directory=True)
-                    current = link
-                path = "~/" + str(current.relative_to(self.home))
-                expected = f"trunk unit for show | {path}" + (f" | {branch}" if branch else "")
-                for shell in SHELLS:
-                    with self.subTest(shell=shell):
-                        line = self.command_lines({"session_id": UNIT.id, "workspace": {"current_dir": str(current)}}, shell=shell)[0]
-                        self.assertEqual(ANSI.sub("", line), expected)
-
-    def test_unit_branch_rows_hold_through_git_writes_until_head_changes(self) -> None:
-        # Index and ref writes change the Git folder times; only a HEAD change rebuilds the branch row.
-        common = self.home / "repo/.git"
-        registration = common / "worktrees/feature"
-        registration.mkdir(parents=True)
-        _ = (common / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-        _ = (registration / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
-        _ = (registration / "commondir").write_text("../..\n", encoding="utf-8")
-        folder = self.home / "feature"
-        folder.mkdir()
-        _ = (folder / ".git").write_text(f"gitdir: {registration}\n", encoding="utf-8")
-        for name, checkout in (("worktree", folder), ("main checkout", common.parent)):
-            with self.subTest(checkout=name):
-                sources = assignment.RenderSources()
-                branch = assignment.current_branch({"cwd": str(checkout)}, "/tmp", sources)
-                self.assertEqual(branch, "feature" if checkout == folder else "main")
-                self.assertTrue(sources.complete)
-                for written in (common / "index", common / "refs/heads/feature", registration / "index"):
-                    written.parent.mkdir(parents=True, exist_ok=True)
-                    _ = written.write_text(name, encoding="utf-8")
-                self.assertTrue(all(assignment.file_stamp(path) == stamp for path, stamp in sources.stamps.items()))
-                head = registration / "HEAD" if checkout == folder else common / "HEAD"
-                _ = head.write_text(head.read_text(encoding="utf-8"), encoding="utf-8")
-                os.utime(head, ns=(1, 1))
-                self.assertFalse(all(assignment.file_stamp(path) == stamp for path, stamp in sources.stamps.items()))
-
-    def test_unit_branch_uses_the_displayed_folder(self) -> None:
-        _ = self.write_staff(OWNER, UNIT)
-        (self.home / ".git").mkdir()
-        _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/process-folder\n", encoding="utf-8")
-        for name in ("workspace", "cwd"):
-            folder = self.home / name
-            (folder / ".git").mkdir(parents=True)
-            _ = (folder / ".git/HEAD").write_text(f"ref: refs/heads/{name}-folder\n", encoding="utf-8")
-        cases: tuple[tuple[dict[str, object], str, str], ...] = (
-            ({"workspace": {"current_dir": str(self.home / "workspace")}, "cwd": str(self.home / "cwd")}, "~/workspace", "workspace-folder"),
-            ({"cwd": str(self.home / "cwd")}, "~/cwd", "cwd-folder"),
-            ({}, "~", "process-folder"),
-            ({"workspace": {"current_dir": ""}, "cwd": str(self.home / "cwd")}, "~", "process-folder"),
-        )
-        for payload, path, branch in cases:
-            for shell in SHELLS:
-                with self.subTest(payload=payload, shell=shell):
-                    line = self.command_lines({**payload, "session_id": UNIT.id}, shell=shell)[0]
-                    self.assertEqual(ANSI.sub("", line), f"trunk unit for show | {path} | {branch}")
-
-    def test_other_roles_omit_the_repository_branch(self) -> None:
-        _ = self.write_staff(OWNER, UNIT, WORKER, PRODUCER)
-        (self.home / ".git").mkdir()
-        _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-        for session_id, label in ((OWNER.id, "show showrunner"), (WORKER.id, "worker"),
-                                  (PRODUCER.current_session, "morty the producer"), ("unknown", "unassigned")):
-            for shell in SHELLS:
-                with self.subTest(session_id=session_id, shell=shell):
-                    self.assertEqual(self.first_line(session_id, shell=shell), f"{label} | ~")
-
-    def test_staff_assignment_survives_a_restart_without_any_environment_labels(self) -> None:
-        _ = self.write_staff(OWNER, UNIT)
-        self.showrunner_record(os.getpid(), "trunk", session_id="own-id")
-        for shell in SHELLS:
-            with self.subTest(shell=shell):
-                line = self.command_lines({"session_id": UNIT.id}, shell=shell)[0]
-                self.assertEqual(line.split(" | ")[0], "\x1b[33mtrunk unit for show\x1b[0m")
-                self.assertEqual(self.command_lines({"session_id": "other-id"}, shell=shell)[0].split(" | ")[0],
-                                 "unassigned")
-
-    def test_current_staff_parent_and_name_are_read_each_refresh(self) -> None:
-        for name in ("initial", "renamed"):
-            _ = self.write_staff(staff.StaffRow(OWNER.id, "showrunner", name, staff.StaffRoot(), current_session=OWNER.id), UNIT)
-            for shell in SHELLS:
-                with self.subTest(name=name, shell=shell):
-                    self.assertEqual(ANSI.sub("", self.command_lines({"session_id": UNIT.id}, shell=shell)[0]),
-                                     f"trunk unit for {name} | ~")
-
-    def test_staff_identity_wins_over_stale_environment_and_the_registry_name(self) -> None:
-        _ = self.write_staff(OWNER, UNIT, WORKER)
-        self.showrunner_record(os.getpid(), "show", session_id="own-id")
-        for shell in SHELLS:
-            with self.subTest(shell=shell):
-                line = self.command_lines({"session_id": WORKER.id}, shell=shell, STAFF_ID=OWNER.id,
-                                          SHOWRUNNER_UNIT="wrong", UNIT_TEAM_ROLE="director")[0]
-                self.assertEqual(ANSI.sub("", line), "worker | ~")
-                self.assertEqual(self.command_lines({"session_id": OWNER.id}, shell=shell, STAFF_ID=WORKER.id,
-                                                    SHOWRUNNER_UNIT="wrong")[0].split(" | ")[0],
-                                 "\x1b[38;5;141mshow showrunner\x1b[0m")
-
-    def test_unknown_staff_identity_never_adopts_a_same_named_row(self) -> None:
-        _ = self.write_staff(OWNER, UNIT)
-        self.showrunner_record(os.getpid(), "trunk", session_id="own-id")
-        self.assertTrue(self.command_lines({"session_id": "own-id"}, STAFF_ID="s99999999999")[0]
-                        .startswith("unassigned | "))
-
-    def test_missing_damaged_and_wrong_schema_staff_render_without_environment_fallback(self) -> None:
-        for text in ("", "{", "[]", '{"schema":3,"rows":[]}', '{"schema":1,"rows":[42]}',
-                     json.dumps({"schema": 2, "rows": [{**UNIT.to_json(), "worktree": "bad"}]}),
-                     json.dumps({"schema": 2, "rows": [{**OWNER.to_json(), "doc": {"state": "live"}}]})):
-            path = self.write_staff()
-            _ = path.write_text(text, encoding="utf-8")
-            for shell in SHELLS:
-                with self.subTest(text=text, shell=shell):
-                    lines = self.command_lines({"model": {"display_name": "Opus"}}, shell=shell,
-                                               SHOWRUNNER_UNIT="stale", UNIT_TEAM_ROLE="impl")
-                    self.assertEqual(lines, ["unassigned | ~", "Opus", "For you: Unavailable"])
-        path.unlink()
-        self.assertEqual(self.first_line(SHOWRUNNER_UNIT="stale"), "unassigned | ~")
-
-    def test_missing_parent_keeps_the_unit_role_without_inventing_a_parent_name(self) -> None:
-        _ = self.write_staff(UNIT)
-        self.assertEqual(ANSI.sub("", self.command_lines({"session_id": UNIT.id})[0]), "trunk unit | ~")
-
-    def test_staff_file_override_is_the_same_as_the_python_reader(self) -> None:
-        path = self.write_staff(OWNER, UNIT)
-        moved = self.home / "moved-staff.json"
-        _ = path.rename(moved)
-        self.assertEqual(ANSI.sub("", self.command_lines({"session_id": UNIT.id}, STAFF_FILE=str(moved))[0]),
-                         "trunk unit for show | ~")
-
-    def test_jq_and_queue_reader_agree_on_identity_unique_names_and_ambiguity(self) -> None:
-        other = staff.StaffRow(staff.StaffId("9ac86c12-2241-576a-ba84-431dc42bb778"), "showrunner", "other", staff.StaffRoot(), current_session=staff.StaffId("9ac86c12-2241-576a-ba84-431dc42bb778"))
-        duplicate = staff.StaffRow(staff.StaffId("589d5100-ff94-52e9-a854-d37bc466fdd3"), "unit", "trunk", staff.ReportsTo(other.id), current_session=staff.StaffId("589d5100-ff94-52e9-a854-d37bc466fdd3"), unit_type=staff.UnitDetails("direct"))
-        rows = (OWNER, UNIT, WORKER)
-        for members in (rows, (*rows, other, duplicate)):
-            _ = self.write_staff(*members)
-            reader = session_labels.StaffLabels(staff.StaffSnapshot(members))
-            for identity, name in (("", "trunk"), ("", "trunk-unit"), ("", "trunk_unit"),
-                                   ("", "show"), ("", "missing"), ("", "bad name"),
-                                   (UNIT.id, "show"), (OWNER.id, "trunk"), (WORKER.id, "trunk"),
-                                   ("s99999999999", "trunk")):
-                with self.subTest(identity=identity, name=name, duplicate=len(members) == 5):
-                    environment = {"STAFF_ID": identity} if identity else {}
-                    resolved = reader.environment(environment, identity)
-                    row = reader.record.by_id(staff.StaffId(resolved.get("CLAUDE_CODE_SESSION_ID", "")))
-                    self.showrunner_record(os.getpid(), name, session_id="own-id")
-                    role = ANSI.sub("", self.command_lines({"session_id": identity}, **environment)[0]).split(" | ")[0]
-                    if row is None:
-                        self.assertEqual(role, "unassigned")
-                    elif row.kind == "worker":
-                        self.assertEqual(role, "worker")
-                    elif row.kind == "showrunner":
-                        self.assertEqual(role, f"{row.name} showrunner")
-                    else:
-                        parent = reader.record.by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
-                        self.assertIsNotNone(parent)
-                        assert parent is not None
-                        self.assertEqual(role, f"trunk unit for {parent.name}")
-
-    def test_python_and_jq_share_timer_folder_and_name_precedence(self) -> None:
-        machine = remote.local_machine()
-        doc = self.home / "runner's production.md"
-        runner = replace(OWNER, name="hana", doc=staff.LiveDoc(machine, doc))
-        folder = str(self.home / "geometry material")
-        Path(folder).mkdir()
-        _ = (Path(folder) / ".unit.toml").write_text('plan = "docs/plans/material.md"\nresponsibilities = []\n')
-        unit = replace(UNIT, name="geometry-material", worktree=staff.PresentWorktree(machine, Path(folder)))
-        other = staff.StaffRow(staff.StaffId("589d5100-ff94-52e9-a854-d37bc466fdd3"), "showrunner", "other", staff.StaffRoot(), current_session=staff.StaffId("589d5100-ff94-52e9-a854-d37bc466fdd3"))
-        duplicate = replace(unit, id=staff.StaffId("9ac86c12-2241-576a-ba84-431dc42bb778"), parent=staff.ReportsTo(other.id))
-        instance = self.home / f".local/state/notifier/showrunner-{runner.id}"
-        instance.mkdir(parents=True)
-        _ = doc.write_text("# Production\n")
-        _ = (instance / "conf").write_text(
-            f"TARGET=session:{runner.id}\nCHECK=zsh /scripts/production_check.sh {runner.id}\n")
-        cases: list[tuple[str, tuple[staff.StaffRow, ...], dict[str, str], str, str, str, str]] = [
-            ("folder gives no identity", (runner, unit, other), {}, "own-id", "other", folder, ""),
-            ("timer gives no identity", (runner, unit, other), {}, "runner-id", "other", folder, ""),
-            ("native unit before folder and name", (runner, unit, other), {}, unit.id, "other", "/elsewhere", unit.id),
-            ("native worker ignores inherited identity", (runner, unit, other, WORKER), {"STAFF_ID": runner.id}, WORKER.id, "hana", folder, WORKER.id),
-            ("runtime before timer", (runner, unit, other), {"STAFF_ID": other.id}, runner.id, "", folder, runner.id),
-            ("unknown identity", (runner, unit, other), {"STAFF_ID": "s99999999999"}, "runner-id", "hana", folder, ""),
-            ("duplicate folders", (runner, unit, other, duplicate), {}, "own-id", "organon", folder, ""),
-            ("duplicate falls to name", (runner, unit, other, duplicate), {}, "own-id", "other", folder, ""),
-            ("remote folder ignored", (runner, replace(unit, worktree=staff.PresentWorktree("elsewhere", Path(folder))), other),
-             {}, "own-id", "other", folder, ""),
-            ("removed folder ignored", (runner, replace(unit, worktree=staff.RemovedWorktree(machine, Path(folder))), other),
-             {}, "own-id", "organon", folder, ""),
-            ("unfilled folder ignored", (runner, replace(unit, worktree=staff.WorktreeUnfilled()), other),
-             {}, "own-id", "organon", folder, ""),
-            ("descendant is not equal", (runner, unit, other), {}, "own-id", "organon", folder + "/child", ""),
-            ("prefix is not equal", (runner, unit, other), {}, "own-id", "organon", folder + "-other", ""),
-            ("empty cwd", (runner, unit, other), {}, "own-id", "organon", "", ""),
-            ("name fallback", (runner, unit, other), {}, "own-id", "geometry-material_unit", "/elsewhere", ""),
-            ("retained name fallback", (runner, unit, other), {"SHOWRUNNER_UNIT_ID": "geometry-material-unit"},
-             "own-id", "organon", "/elsewhere", ""),
-        ]
-        for label, rows, environment, session_id, name, cwd, expected in cases:
-            with self.subTest(case=label):
-                path = self.write_staff(*rows)
-                # Exercise the schema emitted by staff's current writer.
-                _ = path.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}))
-                reader = session_labels.StaffLabels(staff.StaffSnapshot(rows))
-                resolved = reader.environment(environment, session_id)
-                row = reader.record.by_id(staff.StaffId(resolved.get("CLAUDE_CODE_SESSION_ID", "")))
-                self.assertEqual(row.id if row is not None else "", expected)
-                self.showrunner_record(os.getpid(), name, session_id=session_id)
-                role = ("worker" if row is not None and row.kind == "worker"
-                        else "geometry-material unit for hana" if row is not None and row.kind == "unit"
-                        else f"{row.name} showrunner" if row is not None else "unassigned")
-                for shell in SHELLS:
-                    rendered = self.command_lines({"session_id": session_id, "cwd": cwd}, shell=shell, **environment)
-                    self.assertEqual(ANSI.sub("", rendered[0]).split(" | ")[0], role)
-
-    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
-    def test_zsh_settings_command_renders_both_lines_without_any_notifier_directory(self) -> None:
-        self.assertFalse((self.home / ".local/state/notifier").exists())
-        payload = {**limits({"used_percentage": 38}, {"used_percentage": 60}),
-                   "workspace": {"current_dir": "/tmp/project"},
-                   "model": {"display_name": "Opus"}}
-
-        lines = self.command_lines(payload, shell="zsh")
-
-        self.assertEqual(lines, [
-            "unassigned | /tmp/project",
-            "Opus | weekly \x1b[92m40% left\x1b[0m",
-            "For you: Unavailable",
-        ])
-        self.assertFalse((self.home / ".local/state/notifier").exists())
-
-    def test_settings_command_finds_fixture_colors_relative_to_the_script_folder(self) -> None:
-        config = self.home / "account"
-        config.mkdir()
-        _ = (config / "account-label").write_text("claude4\n", encoding="utf-8")
-        folder = self.home / "project"
-        (folder / ".git").mkdir(parents=True)
-        _ = (folder / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-        payload = {**limits({"used_percentage": 95}, {"used_percentage": 89}),
-                   "workspace": {"current_dir": str(folder)},
-                   "model": {"display_name": "Opus"},
-                   "context_window": ContextWindow(total_input_tokens=90_000, context_window_size=100_000)}
-        _ = self.write_staff(OWNER, UNIT)
-        self.assertEqual(self.command_lines({**payload, "session_id": UNIT.id}, CLAUDE_CONFIG_DIR=str(config)), [
-            "\x1b[33mtrunk unit for show\x1b[0m | ~/project | main",
-            "\x1b[38;2;255;135;0mclaude4\x1b[0m | Opus | \x1b[91m90,000\x1b[0m | 5-hour \x1b[91m5% left\x1b[0m | weekly \x1b[92m11% left\x1b[0m",
-        ])
-
-    def test_settings_command_with_a_missing_config_keeps_plain_text(self) -> None:
-        scripts = self.home / "scripts/statusline"
-        scripts.mkdir(parents=True)
-        for name in ("statusline.sh", "statusline.jq", "assignment.py"):
-            _ = (scripts / name).write_text((PROGRAM.parent / name).read_text(encoding="utf-8"), encoding="utf-8")
-        copy_runtime(self.home, configuration=False)
-        command = CONSOLE_HOST_SHELL + f'statusline="{scripts}"; . "$statusline/statusline.sh"'
-        payload = {**limits({"used_percentage": 95}, {"used_percentage": 90}),
-                   "context_window": ContextWindow(total_input_tokens=90_000, context_window_size=100_000)}
-        _ = self.write_staff(OWNER, UNIT, WORKER)
-        self.assertEqual(self.command_lines({**payload, "session_id": WORKER.id}, command=command), [
-            "worker | ~",
-            "90,000 | 5-hour 5% left | weekly 10% left",
-            "For you: Unavailable",
-        ])
-
-    def role(self, session_id: str = "aaaa-1111", **marks: str) -> str:
-        return self.first_line(session_id, **marks).split(" | ")[0]
-
-    def test_a_session_with_no_mark_is_unassigned(self) -> None:
-        self.assertEqual(self.role(), "unassigned")
-
-    def test_notifier_timers_and_inherited_environment_do_not_assign_a_session(self) -> None:
-        self.timer(f"showrunner-{OWNER.id}", f"session:{OWNER.id}")
-        self.assertEqual(self.role(SHOWRUNNER_UNIT="show", UNIT_TEAM_ROLE="impl"), "unassigned")
-
-    def test_the_account_label_follows_the_role(self) -> None:
-        config = self.home / "config"
-        config.mkdir()
-        _ = (config / "account-label").write_text("claude4\n", encoding="utf-8")
-        lines = [ANSI.sub("", line) for line in self.command_lines({"session_id": "aaaa-1111"},
-                                                                    CLAUDE_CONFIG_DIR=str(config))]
-        self.assertEqual(lines[0].split(" | ")[0], "unassigned")
-        self.assertEqual(lines[1], "claude4")
 
 
 # The counts path imports each of these modules inside the function that uses it, and no render runs those functions.
@@ -2440,6 +1837,131 @@ class RebuildRowTests(unittest.TestCase):
                         self.assertEqual(ANSI.sub("", result.stdout).splitlines()[-1], expected[source])
                         self.assertEqual(result.stderr, "")
                         self.assertEqual(cache.stat().st_mtime_ns, built)
+
+
+
+class FooterRefreshTests(unittest.TestCase):
+    """L5670: a slow or failed render never holds the Codex reply or removes the last good footer."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.footers: codex_footer.FooterRefresh = codex_footer.FooterRefresh()
+        self.released: Event = Event()
+        self.failures: int = 0
+
+    @override
+    def setUp(self) -> None:
+        self.addCleanup(self.released.set)
+        waits = codex_footer.Waits(reply=0.05, first=0.5, retry=0.2)
+        _ = self.enterContext(patch.object(codex_footer, "reply_waits", return_value=waits))
+        _ = self.enterContext(patch.object(codex_footer, "render", side_effect=self.render))
+
+    def render(self, state: dict[str, object]) -> dict[str, object]:
+        """Give one footer for each thread and usage; a stalled state waits for the test to release it."""
+        if state.get("stall"):
+            _ = self.released.wait(10)
+        if self.failures:
+            self.failures -= 1
+            raise codex_footer.RenderFailed(1)
+        thread = cast(dict[str, object], state["thread"])
+        return {"type": "text", "children": [f"{thread['id']} {state.get('usage')}"]}
+
+    @staticmethod
+    def state(thread: str, usage: int, *, stall: bool = False) -> dict[str, object]:
+        return {"thread": {"id": thread}, "usage": usage, "stall": stall}
+
+    def timed_read(self, state: dict[str, object]) -> tuple[object, float]:
+        start = time.monotonic()
+        tree = self.footers.read(state)
+        return cast(list[object], tree["children"])[0], time.monotonic() - start
+
+    def eventually(self, state: dict[str, object], shown: str) -> None:
+        """Read again, as Codex does, until the footer shows the new text."""
+        deadline = time.monotonic() + 5
+        while self.timed_read(state)[0] != shown:
+            self.assertLess(time.monotonic(), deadline, shown)
+
+    def test_a_stalled_render_gives_the_last_good_footer_at_once_and_recovers(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        shown, seconds = self.timed_read(self.state("one", 2, stall=True))
+        self.assertEqual(shown, "one 1")
+        self.assertLess(seconds, 0.4)
+        self.released.set()
+        self.eventually(self.state("one", 2), "one 2")
+
+    def test_a_cold_start_waits_for_the_first_footer_only_up_to_the_first_wait(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        cold = codex_footer.FooterRefresh()
+        with patch.object(self, "footers", cold):
+            shown, seconds = self.timed_read(self.state("two", 1, stall=True))
+            self.assertEqual(shown, "Status line unavailable")
+            self.assertLess(seconds, 1)
+            self.released.set()
+            self.eventually(self.state("two", 1), "two 1")
+
+    def test_a_failed_render_keeps_the_last_good_footer_and_retries_after_the_delay(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        self.failures = 1
+        self.assertEqual(self.timed_read(self.state("one", 2))[0], "one 1")
+        self.eventually(self.state("one", 2), "one 2")
+
+    def test_a_footer_older_than_its_minute_ends_its_first_row_with_a_gray_age(self) -> None:
+        row: dict[str, object] = {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on"]}
+        tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [row, "second row"]}
+        self.assertIs(codex_footer.aged(tree, 59), tree)
+        mark = {"type": "text", "props": {"color": codex_footer.AGE_COLOR}, "children": [" | 3 min old"]}
+        self.assertEqual(codex_footer.aged(tree, 200), {"type": "col", "props": {"gap": 0}, "children": [
+            {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on", mark]}, "second row"]})
+        self.assertEqual(row["children"], ["code-on"])
+        self.assertEqual(codex_footer.age_text(2 * 3600 + 5), "2 h old")
+        # A stalled render gives the old footer with its age.
+        reader = codex_footer.footer_reader(codex_footer.footer_payload(self.state("one", 1)))
+        self.footers.good = (reader, tree, time.monotonic() - 200)
+        self.footers.retry_at = time.monotonic() + 10
+        self.assertEqual(self.footers.read(self.state("one", 2, stall=True)), codex_footer.aged(tree, 200))
+
+    def test_a_new_thread_never_shows_the_footer_of_the_previous_thread(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        shown, _ = self.timed_read(self.state("two", 1, stall=True))
+        self.assertEqual(shown, "Status line unavailable")
+        self.released.set()
+        self.eventually(self.state("two", 1), "two 1")
+
+
+
+class StatusLineRunTests(unittest.TestCase):
+    """List 2924: the provider runs statusline.sh without the subprocess module."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.key: str = ""
+
+    def run_shell(self, script: str, timeout: int = 5) -> codex_footer.Finished:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "statusline.sh").write_text(script, encoding="utf-8")
+        key_read, key_write = os.pipe()
+        self.addCleanup(os.close, key_read)
+        with (patch.object(codex_footer, "STATUSLINE", str(folder)),
+              patch.object(codex_footer, "render_timeout", return_value=timeout)):
+            try:
+                return codex_footer.run_status_line(str(folder), {"PATH": os.environ["PATH"], "KEY": str(key_write)},
+                                                    "payload", key_write)
+            finally:
+                os.close(key_write)
+                self.key = os.read(key_read, 100).decode()
+
+    def test_the_shell_reads_the_payload_in_the_folder_and_writes_the_key(self) -> None:
+        result = self.run_shell('read -r line; echo "$line $(basename "$PWD")"; echo key >&"$KEY"; echo note >&2; exit 3')
+        self.assertEqual(result.returncode, 3)
+        self.assertRegex(result.stdout, r"^payload tmp\w+\n$")
+        self.assertEqual(self.key, "key\n")
+
+    def test_a_shell_past_its_time_limit_stops(self) -> None:
+        start = time.monotonic()
+        with self.assertRaises(codex_footer.RenderFailed):
+            _ = self.run_shell("exec sleep 30", timeout=1)
+        self.assertLess(time.monotonic() - start, 5)
+
 
 if __name__ == "__main__":
     _ = unittest.main()

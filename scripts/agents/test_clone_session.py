@@ -8,6 +8,7 @@ from functools import cached_property
 import io
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Literal, cast, final, override
@@ -23,7 +24,7 @@ from scripts.message import codex_daemon, process_identity, roster, send, sessio
 from scripts.message.codex_test_support import write_codex_account
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
-from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account
+from scripts.production.staff_test_support import fixture_list_producer, StaffTestCase, create_staff_launch_claude_account
 from scripts.review_links import review_submissions
 
 SOURCE = "019b3a40-4250-7000-8000-000000000201"
@@ -469,6 +470,10 @@ class CloneCommandTests(StaffTestCase):
         launch.assert_called_once()
 
     def test_producer_clone_rename_keeps_its_session_and_source(self) -> None:
+        # The List producer fixture writes page.list.owner, so it needs a private copy of the configuration.
+        settings = shutil.copytree(conf.directory(), self.root / "clone-config")
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {"CONF_DIR": str(settings)})))
+        _ = fixture_list_producer()
         _, clone = self.clone_producer()
         with patch.object(shutdown, "rename_repair_displays", return_value=True) as displays:
             diagnostic = io.StringIO()
@@ -493,8 +498,8 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(broadcast.main(["--here", "--from", "nate", "--producers", "Review update."]), 0)
         message = "Review update.\n\nSent directly to producers on this machine; do not pass it on."
         self.assertCountEqual(deliver.call_args_list, [
-            call(f"session:{producer.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
-            call(f"session:{clone.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
+            call(f"session:{producer.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here", "--broadcast-notice", ANY),
+            call(f"session:{clone.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here", "--broadcast-notice", ANY),
         ])
 
     def test_new_item_offers_a_producer_clone(self) -> None:

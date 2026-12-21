@@ -103,6 +103,13 @@ class CheckpointGateTests(unittest.TestCase):
         self.assertEqual(checkpoint_gate.red_names(command, output), names)
         self.assertEqual(checkpoint_gate.only_tests(command, names), [*command, "--module", "lib/test_gate.py"])
 
+    def test_fail_fast_marks_only_a_gate_command_in_a_fail_fast_run(self) -> None:
+        other = ["./verify.sh", "test", "demo"]
+        self.assertEqual(checkpoint_gate.fail_fast_command(list(GATE)), list(GATE))
+        with checkpoint_gate.fail_fast_run():
+            self.assertEqual(checkpoint_gate.fail_fast_command(list(GATE)), [*GATE, "--fail-fast"])
+            self.assertEqual(checkpoint_gate.fail_fast_command(other), other)
+
     def test_batch_probe_keeps_the_outside_daily_limit_words(self) -> None:
         words = "nate: linus merge runs may break the cap"
         gate = ["env", "HERDR_BIN=/nonexistent/herdr", *GATE[:2], "--checkout", ".", "--tests-only"]
@@ -285,6 +292,33 @@ class CheckpointGateTests(unittest.TestCase):
                   return_value=subprocess.CompletedProcess(GATE, 0, "", "")) as run):
             _ = checkpoint_gate.run_test_command(list(GATE), folder)
         run.assert_called_once_with(list(GATE), cwd=folder, capture_output=True, text=True, check=False, pass_fds=())
+
+    def test_a_held_first_step_goes_to_the_first_verify_command_only(self) -> None:
+        folder = Path("/fixture")
+        command = ["verify.sh", "test", "hana"]
+        events: list[str] = []
+
+        class Holder:
+            def adopted(self) -> None:
+                events.append("adopted")
+
+            def returned(self) -> None:
+                events.append("returned")
+
+        holder = Holder()
+        handoff = checkpoint_gate.FirstStepHandoff({"BUILDLOG_FIRST_STEP_ASSIGNMENT": "/fixture/assignment.json"},
+                                                   holder)
+        completed = subprocess.CompletedProcess(command, 0, "", "")
+        with (mock.patch.dict(os.environ, {}, clear=True), checkpoint_gate.first_step_handoff(handoff),
+              mock.patch.object(subprocess, "run", return_value=completed) as run):
+            _ = checkpoint_gate.run_test_command(command, folder)
+            _ = checkpoint_gate.run_test_command(command, folder)
+        self.assertIs(handoff.state, checkpoint_gate.HandoffState.TAKEN)
+        self.assertEqual(events, ["adopted", "returned"])
+        first, second = (cast(dict[str, str], call.kwargs["env"]) if "env" in call.kwargs else {}
+                         for call in run.call_args_list)
+        self.assertEqual(first, {"BUILDLOG_FIRST_STEP_ASSIGNMENT": "/fixture/assignment.json"})
+        self.assertNotIn("BUILDLOG_FIRST_STEP_ASSIGNMENT", second)
 
     def test_gate_step_arguments_do_not_select_a_supervisor(self) -> None:
         folder = Path("/fixture")
@@ -536,6 +570,25 @@ class CheckpointPackageTests(unittest.TestCase):
                     mock.call(["bash", fixture.verify, "test", "beta"], cwd=beta, capture_output=True, text=True,
                               check=False, pass_fds=()),
                 ])
+
+    def test_nested_workspace_selects_the_enclosing_package(self) -> None:
+        fixture = PackageStepFixture(self)
+        _ = fixture.write_package("crates/cargo-style")
+        path = fixture.write_package("crates/cargo-style/src/ticket/extension")
+        folder = fixture.production.checkout / "crates/cargo-style/src/ticket/extension"
+        _ = (folder / "Cargo.toml").write_text('[package]\nname = "cargo-style-ticket"\nversion = "0.1.0"\n[workspace]\n')
+
+        steps = fixture.select_steps(path)
+        self.assertEqual([step.label for step in steps], [
+            "package alpha", "package beta", "package cargo-style", "package gamma"])
+
+    def test_nested_workspace_without_an_enclosing_package_keeps_its_step(self) -> None:
+        fixture = PackageStepFixture(self)
+        path = fixture.write_package("crates/solo")
+        with (fixture.production.checkout / "crates/solo/Cargo.toml").open("a") as manifest:
+            _ = manifest.write("[workspace]\n")
+        self.assertEqual(fixture.select_steps(path), [*fixture.steps, checkpoint_gate.CheckpointTestStep(
+            "package solo", ["bash", fixture.verify, "test", "solo"], fixture.production.checkout / "crates/solo")])
 
     def test_vendored_workspace_uses_its_own_verify_call(self) -> None:
         fixture = PackageStepFixture(self)
@@ -958,10 +1011,12 @@ class BatchProbeTests(GateSuitesFixture):
                         signal_descendant(int(pid_file.read_text()), signal.SIGTERM)
 
     def check_configured_merge_commands(self, *, under_parent: bool) -> None:
+        base = ("", "base")
+        checkpoint = (self.checkpoint, "checkpoint\n")
         configured = (
-            "env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py",
-            "env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py",
-            "~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py",
+            ("env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py", (base,)),
+            ("env HERDR_BIN=/nonexistent/herdr ~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py", (base, checkpoint)),
+            ("~/.claude/scripts/lib/py ~/.claude/scripts/production/gate.py", (checkpoint,)),
         )
         install = Path(self.environment["HOME"]) / ".claude"
         install.mkdir()
@@ -1023,7 +1078,7 @@ class BatchProbeTests(GateSuitesFixture):
                 self.assertEqual(requests, [expected_request])
                 grants.clear()
                 requests.clear()
-            for prefix in configured:
+            for prefix, revisions in configured:
                 field = f"- **Merge tests:** `{prefix} --checkout . --tests-only`"
                 command, = merge_checkpoint.parse_merge_tests([field], self.checkout)
                 step = checkpoint_gate.CheckpointTestStep("merge test 1", list(command), self.checkout)
@@ -1031,7 +1086,7 @@ class BatchProbeTests(GateSuitesFixture):
                 probe = checkpoint_gate.batch_module_command(red, self.checkout, self.checkout)
                 self.assertEqual(probe, [*command, "--module", module])
                 batch = self.make_probe_batch(red, pinned_main)
-                for row, expected in (("", "base"), (self.checkpoint, "checkpoint\n")):
+                for row, expected in revisions:
                     with self.subTest(prefix=prefix, row=row):
                         observed.unlink(missing_ok=True)
                         result, = merge_checkpoint.run_batch_probes(batch, (row,))
@@ -1067,9 +1122,9 @@ class BatchProbeTests(GateSuitesFixture):
             self.assertEqual(slot.source, self.checkout)
         self.assert_gate_released()
         log = self.state / "probe.log"
-        self.assertEqual(log.read_text().count("PROBE_EXIT=0\n"), 6)
+        self.assertEqual(log.read_text().count("PROBE_EXIT=0\n"), 4)
         self.assertEqual([event["module"] for event in self.module_events() if event["event"] == "start"],
-                         ["test_first.py"] * 6)
+                         ["test_first.py"] * 4)
 
 
 @final

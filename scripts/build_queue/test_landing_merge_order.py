@@ -22,8 +22,9 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, only_ad
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.lint import memory_admit as gate
-from scripts.production import landing_waits, staff
-from scripts.production.land_runs import NATEMERGE_STAFF_ID
+from scripts.production import land_runs, landing_waits, staff
+
+MERGE_ID = staff.StaffId("00000000-0000-4000-8000-0000000000e1")
 
 
 class LandingMergeOrderTests(unittest.TestCase):
@@ -42,14 +43,15 @@ class LandingMergeOrderTests(unittest.TestCase):
             "GATE_STATE_DIR": str(self.merge_state), "VERIFY_PROC_ROOT": str(self.fixture.proc.path),
         }))
         members = staff.StaffSnapshot((
-            staff.StaffRow(NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
+            staff.StaffRow(MERGE_ID, "producer", "natemerge", staff.StaffRoot(),
                            current_session=staff.StaffId("merge-session")),
-            staff.StaffRow(staff.StaffId("gate"), "worker", "gate", staff.ReportsTo(NATEMERGE_STAFF_ID),
+            staff.StaffRow(staff.StaffId("gate"), "worker", "gate", staff.ReportsTo(MERGE_ID),
                            current_session=staff.StaffId("gate-session")),
             staff.StaffRow(staff.StaffId("trial"), "producer", "natemerge", staff.StaffRoot(),
                            current_session=staff.StaffId("trial-session")),
         ))
         _ = self.enterContext(patch.object(staff, "local_snapshot", return_value=members))
+        _ = self.enterContext(patch.object(land_runs, "merge_staff_id", return_value=MERGE_ID))
         _ = self.fixture.occupy_host()
         self.fixture.free(0)
 

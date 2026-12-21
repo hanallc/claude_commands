@@ -393,6 +393,19 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         _ = self.enterContext(isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env))
 
+    def save_fixture(self, name: str) -> Path:
+        """Save a private copy of the prepared repositories and their local state."""
+        snapshot = Path(tempfile.mkdtemp(prefix=name, dir=self.root.parent)) / "case"
+        _ = subprocess.run(["cp", "-a", "--", self.root, snapshot], check=True, timeout=TEST_HANG_GUARD_SECS)
+        return snapshot
+
+    def restore_fixture(self, snapshot: Path) -> None:
+        """Restore the original absolute paths that Git stores for linked worktrees."""
+        with suppress(FileNotFoundError):
+            shutil.rmtree(self.root)
+        _ = subprocess.run(["cp", "-a", "--", snapshot, self.root], check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.bind_fixture(self.root)
+
     def bind_fixture(self, root: Path) -> None:
         self.root = root
         self.origin = self.root / "origin.git"

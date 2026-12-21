@@ -48,7 +48,7 @@ During the first scan, add media patterns to `.gitignore` in `bob/`, `brain/`, `
 Use case-insensitive extension patterns such as `*.[pP][nN][gG]` at every depth within each folder.
 Use the same pattern for `avif bmp gif heic heif ico jpeg jpg png svg tif tiff webp`.
 Use it for `aac aiff flac m4a m4v mkv mov mp3 mp4 ogg opus wav webm`.
-Make `producer:add` (`add_producer`) write the same media rules in each new producer folder's `.gitignore`.
+Make `agents add-producer` (`add_producer`) write the same media rules in each new producer folder's `.gitignore`.
 Keep existing tracked media in Git. The save selects only text paths in every folder.
 
 ## One Git writer

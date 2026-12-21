@@ -1,0 +1,187 @@
+"""Run fast-track commands against private Git origins and checked tool replies."""
+from __future__ import annotations
+
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast, final
+from unittest.mock import patch
+import hashlib
+import io
+import json
+import unittest
+
+from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import checkpoint_gate, fast_track, merge_checkpoint
+from scripts.production.checkpoint_run_test_support import FastTrackFixture
+from scripts.production.cli_fixture import process_boundary
+
+
+@final
+class FastTrackTests(FastTrackFixture):
+    @process_boundary
+    def test_gate_tripwire_markers_prevent_the_push(self) -> None:
+        path = "scripts/sample/test_added.py"
+        for marker, detail in (("build-tool-calls.jsonl", "a test started real cargo"),
+                               ("live-memory-reads.jsonl", "a test read live memory")):
+            with self.subTest(marker=marker):
+                record = '["/fixture/cargo", "build"]\n' if marker.startswith("build") else '{}\n'
+                self.write(self.unit, path, "import os\nfrom pathlib import Path\nimport unittest\n"
+                    + "\nclass Fixture(unittest.TestCase):\n    def test_marker(self) -> None:\n"
+                    + f"        Path(os.environ['TMPDIR'], {marker!r}).write_text({record!r})\n")
+                result = self.fast_track(path)
+                self.assert_refused(result, detail)
+
+    def test_origin_main_move_reapplies_and_rechecks_outside_the_push_lock(self) -> None:
+        self.change_module()
+        concurrent = self.move_main_during_check()
+        result = self.fast_track()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
+        self.assertEqual(self.git("merge-base", "--is-ancestor", concurrent, tip, cwd=self.origin), "")
+        self.assertEqual(self.git("show", f"{tip}:concurrent.txt", cwd=self.origin), "another fix")
+        checks = self.observations("check")
+        self.assertEqual(len(checks), 2, checks)
+        self.assertFalse(any(row["lock_held"] for row in checks))
+        self.assertEqual(len(self.records()), 1)
+
+    def test_push_attempt_limit_stops_after_the_configured_number_of_checks(self) -> None:
+        self.change_module()
+        self.settings["max_push_attempts"] = 1
+        self.save_config()
+        concurrent = self.move_main_during_check()
+        result = self.fast_track()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), concurrent)
+        self.assertEqual(len(self.observations("check")), 1)
+        self.assertEqual(self.records(), [])
+
+    @process_boundary
+    def test_aws_module_time_limit_stops_the_import_process_group(self) -> None:
+        _ = write_config_fixture(self.config.parent / "cloud_gate.conf", "module_time_limit_s=5\n")
+        pid_file = self.root / "check-descendant.pid"
+        self.env["FAST_TRACK_DESCENDANT_PID"] = str(pid_file)
+        # The alarm is longer than the test deadline.
+        self.env["FAST_TRACK_FIXTURE_ALARM_SECS"] = str(2 * TEST_HANG_GUARD_SECS)
+        path = "scripts/sample/hang.py"
+        self.write(self.unit, path, '''import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+child = subprocess.Popen(
+    [sys.executable, "-c", "import os, signal; signal.alarm(int(os.environ[\\\"FAST_TRACK_FIXTURE_ALARM_SECS\\\"])); signal.pause()"])
+Path(os.environ["FAST_TRACK_DESCENDANT_PID"]).write_text(str(child.pid))
+signal.alarm(int(os.environ["FAST_TRACK_FIXTURE_ALARM_SECS"]))
+signal.pause()
+''')
+        result = self.fast_track(path)
+        self.assert_refused(result, "still running after 5 s, the module time limit")
+        self.assert_check_process_exited(pid_file)
+
+    def test_reruns_after_restore_or_promotion_failure_do_not_push_twice(self) -> None:
+        self.enable_promotion()
+        self.change_module()
+        # The Mac pull cannot fail a promotion now (nate, Dec 11), so the fixture stops the promotion itself.
+        stop = checkpoint_gate.Stop("promote", "failed", "fixture promotion failure", "rerun")
+        with patch.object(merge_checkpoint, "promote_targets", side_effect=stop):
+            first = self.fast_track()
+        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
+        self.assertNotEqual(tip, self.initial)
+        self.assertEqual(len(self.records()), 1)
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                retry = self.fast_track()
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertIn(f"already on main at {tip[:7]}", retry.stdout)
+                self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), tip)
+                self.assertEqual(len(self.records()), 1)
+        self.assertEqual(len(self.observations("check")), 1)
+
+    def test_pending_outputs_the_pushed_diff_and_review_marks_only_named_snapshot_rows(self) -> None:
+        self.change_module()
+        pushed = self.fast_track()
+        self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
+        row, = self.records()
+        pending = self.command("--pending", "--unit", "alpha")
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        self.assertIn(str(row["commit"]), pending.stdout)
+        self.assertIn('VALUE = "after"', pending.stdout)
+        self.assertIn("diff --git", pending.stdout)
+        self.assertRegex(pending.stdout, r"(?m)^#+ .+")
+        foreign = {**row, "unit": "beta", "commit": self.initial,
+                   "patch_sha256": hashlib.sha256(b"foreign").hexdigest()}
+        later = {**row, "commit": self.initial, "patch_sha256": hashlib.sha256(b"later").hexdigest()}
+        with (self.records_dir / "records.jsonl").open("a") as output:
+            _ = output.write(json.dumps(foreign) + "\n" + json.dumps(later) + "\n")
+        marked = self.command("--mark-reviewed", "--unit", "alpha", "--pass", "7d/1/contract",
+                              "--commit", str(row["commit"]))
+        self.assertEqual(marked.returncode, 0, marked.stdout + marked.stderr)
+        rows = self.records()
+        self.assertEqual((rows[0]["review"], rows[0]["review_pass"]), ("reviewed", "7d/1/contract"))
+        self.assertEqual([entry["review"] for entry in rows[1:]], ["pending", "pending"])
+        pending = self.command("--pending", "--unit", "no-such")
+        self.assertEqual((pending.returncode, pending.stdout), (0, ""))
+
+
+class FastTrackTakeBackTests(unittest.TestCase):
+    """List 2607 (Opus read point 4): the record goes only after its entries are off their items."""
+
+    def test_a_failed_take_back_keeps_the_record_and_a_good_one_discards_it(self) -> None:
+        from scripts.production import change_review, delivery_store, production_doc
+
+        commit = "a" * 40
+        doc = Path("/fixture/production.md")
+        for failure in (True, False):
+            output, errors = io.StringIO(), io.StringIO()
+            with (self.subTest(failure=failure),
+                  patch.object(production_doc, "read_production", return_value=SimpleNamespace(doc=doc)),
+                  patch.object(change_review, "remove_changes", return_value=["keeper/C1"],
+                               side_effect=change_review.ChangeReviewError("list locked") if failure else None) as remove,
+                  patch.object(delivery_store, "discard") as discard,
+                  redirect_stdout(output), redirect_stderr(errors)):
+                fast_track.take_back(commit, "fixture")
+                remove.assert_called_once_with(commit, doc)
+                if failure:
+                    discard.assert_not_called()
+                    self.assertIn("its record stays: list locked", errors.getvalue())
+                else:
+                    discard.assert_called_once_with(commit, commit)
+                    self.assertIn("taken off: keeper/C1", output.getvalue())
+
+    def test_a_push_that_never_reached_main_is_taken_back_once_main_moves(self) -> None:
+        """List 2607 tip 4: after a failed main read kept the entries, the next reconcile takes them back once."""
+        commit, repo, path = "c" * 40, Path("/unit"), Path("/attempts/one.json")
+        row = {"unit": "alpha", "repo": str(repo), "commit": commit, "time": "2026-12-10T00:00:00+00:00"}
+        attempt = cast(fast_track.PushAttempt, cast(object, {"restore": {"record": row}, "base": "b" * 40,
+                                                              "publication": "prepared", "production": "fixture"}))
+        runner = fast_track.GitRunner()
+        with (patch.object(fast_track, "attempts", return_value=[(path, attempt)]),
+              patch.object(fast_track, "read_attempt", return_value=attempt),
+              patch.object(fast_track, "record_lock", return_value=nullcontext()),
+              patch.object(fast_track, "fetch_main"), patch.object(fast_track, "save_attempt"),
+              patch.object(fast_track, "is_on_main", return_value=False),
+              patch.object(runner, "git", return_value="d" * 40 + "\n"),
+              patch.object(fast_track, "take_back") as take_back):
+            for _ in range(2):
+                _ = fast_track.reconcile(runner, repo, "alpha", settings_read=cast(conf.ConfigRead, cast(object, None)))
+        take_back.assert_called_once_with(commit, "fixture")
+        self.assertEqual(attempt["publication"], "not_published")
+
+    def test_a_main_that_cannot_be_read_keeps_the_entries(self) -> None:
+        """Opus read tip 2c, point 2: the push can be on main when its reply was lost, so a failed read takes nothing back."""
+        def failed(*_arguments: object) -> str:
+            raise OSError("network down")
+
+        runner = SimpleNamespace(git=failed)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertTrue(fast_track.landed_after_all(cast(fast_track.GitRunner, cast(object, runner)), Path("/copy"), "b" * 40))
+        self.assertIn("its entries and record stay: network down", errors.getvalue())
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

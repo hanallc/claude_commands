@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -37,7 +36,7 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_events,
     review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
@@ -64,8 +63,6 @@ BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
 LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
-REVIEW_SAVE_BUG_TITLE = "Review save failed"
-REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:
@@ -75,7 +72,7 @@ def is_draft_id(value: object) -> bool:
 def submission_title(words: str, *, word_cut: bool = False) -> str:
     """The title of a New item: its first line with words, at most 120 characters.
 
-    With word_cut (a Bug or an Enhancement, List 2495), a longer line is cut at its last full word
+    With word_cut (a Bug, an Enhancement or a Feature, List 2495), a longer line is cut at its last full word
     and ends with an ellipsis. Other kinds keep the first 120 characters.
     """
     line = next(line.strip() for line in words.splitlines() if line.strip())
@@ -85,66 +82,6 @@ def submission_title(words: str, *, word_cut: bool = False) -> str:
     cut = line[:119] if line[119].isspace() else line[:119].rpartition(" ")[0] or line[:119]
     # A cut with only punctuation keeps the characters.
     return (cut.rstrip(" ,;:-") or line[:119].rstrip()) + "…"
-
-
-@dataclass(frozen=True)
-class ReviewSaveFailure:
-    page: str
-    card: str
-    reason: str
-    words: str
-    attempt: str
-    title: str = REVIEW_SAVE_BUG_TITLE
-
-    @property
-    def cause(self) -> str:
-        reason = json.dumps(self.reason, ensure_ascii=False)
-        return f"{self.title}\n\nPage: {self.page}\nRefusal: {reason}\n"
-
-    def record_words(self) -> str:
-        return f"{self.cause}Card: {self.card}\n\nYour words\n\n{self.words}"
-
-    def repeat_line(self) -> str:
-        card, words = (json.dumps(value, ensure_ascii=False) for value in (self.card, self.words))
-        return f"Save {self.attempt}: Card {card}. Your words {words}."
-
-
-@dataclass(frozen=True)
-class _AutomaticSaveBugRequest(NewItemRequest):
-    """Keep the exact words of a failed Review save in a Bug."""
-
-
-def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
-                         members: staff.StaffSnapshot) -> investigation.Investigation:
-    """File or recover the native Bug under the owner lock."""
-    request_id = f"r1-{failure.attempt}-bug-{owner}"
-    cause = failure.cause
-    attempt_log = f"Save {failure.attempt}: "
-    matching: list[investigation.Investigation] = []
-    with investigation.recipient_locks(owner):
-        for path in investigation.review_record_paths(owner, strict=True):
-            header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [failure.title]:
-                continue
-            record = investigation.read_review_record(path)
-            if (not isinstance(record.submission, ReviewSubmission)
-                    or not record.question.startswith(f"{failure.title}\n\nPage: ")):
-                continue
-            if record.submission.request_id == request_id or any(
-                    event.words.startswith(attempt_log) for event in record.log):
-                return record
-            if record.state == investigation.InvestigationState.OPEN and record.question.startswith(cause):
-                matching.append(record)
-        if matching:
-            record = matching[0]
-            investigation.record_review_log(owner, record.id, failure.repeat_line())
-            return record
-        request = _AutomaticSaveBugRequest(request_id, SubmissionKind.BUG, owner, failure.record_words(),
-                                           NoEvidence(), page="review",
-                                           page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        record = submit(request, members=members).record
-        assert isinstance(record, investigation.Investigation)
-        return record
 
 
 @dataclass(frozen=True)
@@ -1316,6 +1253,11 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     """Find the request by its native identity, using the receipt as a hint."""
     paths = _hint_paths(address, hint)
     owner = hint.owner if paths and isinstance(hint, NativeSubmissionDestination) else address.recipient_id
+    if (paths and isinstance(hint, NativeSubmissionDestination) and address.kind == SubmissionKind.QUESTION
+            and hint.path.parent.name == "unallocated-list" and not hint.path.exists()):
+        current = update_registration.numbered_question(owner, hint.id, request_id=address.request_id)
+        if current is not None:
+            paths = (current.path, *paths)
     unreadable: OSError | None = None
     for path in paths:
         try:
@@ -1559,7 +1501,11 @@ class NoListFiling:
 
 def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
     """Read the saved List filing route or the assignee that still needs a route."""
-    folder = _request_folder(saved.request_id)
+    return request_filing_route(saved.request_id)
+
+
+def request_filing_route(request_id: str) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
+    folder = _request_folder(request_id)
     try:
         routing = (folder / "list-filing.json").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -1568,7 +1514,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         return NoListFiling()
     fields = cast(object, json.loads(routing))
     if not isinstance(fields, dict):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     values = cast(dict[str, object], fields)
     if isinstance(values.get("skipped"), str):
         return NoListFiling()
@@ -1581,7 +1527,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
             unit, source = values.get("unit"), values.get("source")
             if not (isinstance(owner, str) and isinstance(producer, str)
                     and isinstance(unit, str) and isinstance(source, str)):
-                raise OSError(f"Invalid List route for request {saved.request_id}.")
+                raise OSError(f"Invalid List route for request {request_id}.")
             return ListFilingUnavailable(reason, PendingProducerFiling(
                 staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
@@ -1591,7 +1537,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     unit, source = values.get("unit"), values.get("source")
     if not (isinstance(keeper, str) and isinstance(owner, str) and isinstance(producer, str)
             and isinstance(unit, str) and isinstance(source, str)):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     route = ListFilingRoute(keeper=staff.StaffId(keeper), owner=staff.StaffId(owner), producer=staff.StaffId(producer),
                            unit=unit, source=source)
     if isinstance(author, str):
@@ -1599,7 +1545,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     if "unit_id" in values:
         unit_id = values["unit_id"]
         if not isinstance(unit_id, str) or not unit_id:
-            raise OSError(f"Invalid List unit ID for request {saved.request_id}.")
+            raise OSError(f"Invalid List unit ID for request {request_id}.")
         route["unit_id"] = staff.StaffId(unit_id)
     return route
 
@@ -2240,6 +2186,20 @@ def _locked_legacy_list_target(folder: Path, members: staff.StaffSnapshot | None
             yield item
 
 
+def filed_list_submission(draft_id: str, recipient: staff.StaffId) -> SavedSubmission | None:
+    """Read the native item for a published draft receipt without repairing or claiming the draft."""
+    folder = _request_folder(draft_id)
+    filing = _draft_filing(folder, repair_index=False)
+    if not isinstance(filing, FiledDraft):
+        return None
+    receipt = filing.destination
+    if (not isinstance(receipt, NativeSubmissionDestination) or receipt.recipient_id != recipient
+            or _request_folder(receipt.request_id) != folder):
+        return None
+    located = locate_native_submission(receipt.address, receipt, search_stores=False)
+    return located.saved() if isinstance(located, LocatedSubmission) else None
+
+
 def _is_earlier_native_draft(folder: Path, destination: NativeSubmissionDestination) -> bool:
     return not destination.request_id.startswith(folder.name + "-")
 
@@ -2310,7 +2270,7 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
 
 def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                          deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
-    """Retry the unconfirmed notices from the published receipt."""
+    """Send each unconfirmed notice from the published receipt once."""
     folder = _attachment_root(root) / draft_id.value
     receipt = folder / "receipt.json"
     with exclusive(folder / ".notices.lock", wait=False) as lock:
@@ -2319,20 +2279,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
         saved = _read_location_hint(folder, receipt_only=True)
         if not isinstance(saved, ListItemDestination) or not saved.pending_notices:
             return
-        settings = conf.read("review_links")
-        tries = settings.whole("delivery_tries")
-        pause = settings.number("delivery_pause_seconds")
-        for attempt in range(tries):
-            if not saved.pending_notices:
-                return
-            if attempt and pause:
-                time.sleep(pause)
-            for notice in saved.pending_notices:
-                if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
-                    saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
-                    _write_location(receipt, saved)
-        if saved.pending_notices:
-            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
+        for notice in saved.pending_notices:
+            if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
+                saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
+                _write_location(receipt, saved)
+        for missed in saved.pending_notices:
+            delivery_stops.record(1, f"New item notice {draft_id.value}:{missed.role}", 1)
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
@@ -2815,8 +2767,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         elif command.words is new_item_dialog.FilingWords.FILER:
             raise SubmissionConflict("The command filer has no current owner proof.")
         nate_requested = command.words is new_item_dialog.FilingWords.NATE
-    words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested))
+    words = new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested)
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
@@ -2976,7 +2927,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                        page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
                                        reply_proof=proof, notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
-            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed == "enhancement")
+            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed in new_item_dialog.REPORT_LIST_KINDS)
             destinations: list[NativeSubmissionDestination] = []
             staging_started = False
 
@@ -3344,7 +3295,8 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
                 save = proposal_issue.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
             case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
                 save = investigation.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
-        with scoped_submission(scoped, members=members) as current:
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(reply_token)))
+        with exclusive(question_record.lock_path(path, reference)), scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()

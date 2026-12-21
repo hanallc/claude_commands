@@ -4,19 +4,20 @@ from __future__ import annotations
 import json
 import os
 import stat
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 
 from scripts.agents import remote
+from scripts.lib import git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder
 from scripts.lib.file_lock import exclusive
 from scripts.lib.git_exclude import ExcludeRefused, require_untracked_ignored
-from scripts.production import session_staff, staff
+from scripts.production import development_roles, session_staff, staff, unit_names
 from scripts.production.production_doc import (
-    LegacyProduction, Production, ProductionDocument, Refusal, read_new_production,
+    LegacyProduction, Production, ProductionDocument, Refusal, read_new_production, read_production,
 )
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.record_store import state_root
@@ -187,56 +188,6 @@ def _parse_receipt(raw: object, source: Path) -> AdmissionReceipt:
         _parse_binding(pending.get("destination"), machine, source)))
 
 
-def _new_inventory(identities: frozenset[staff.StaffId]) -> dict[str, dict[str, object]]:
-    entries: dict[str, dict[str, object]] = {}
-    record = staff.snapshot()
-    for identity in sorted(identities):
-        row = record.by_id(identity)
-        if row is None or row.kind != "showrunner":
-            raise Refusal(f"{identity}: expected an existing showrunner staff ID")
-        if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
-            raise Refusal(f"{identity}: expected a local live document")
-        production = read_new_production(row.doc.path, row.name, log=row.showrunner_log)
-        if not isinstance(production.enrolled_main, LegacyProduction):
-            raise Refusal(f"{identity}: expected a legacy production")
-        entries[identity] = AdmissionReceipt(production.doc, row.doc.machine, "rollout inventory").fields()
-    return entries
-
-
-def _rollout_inventory_path() -> Path:
-    return admission_folder() / "rollout-inventory.json"
-
-
-def capture_rollout_inventory(identities: Sequence[str]) -> Path:
-    """Freeze the existing legacy documents and publish their receipts."""
-    ids = frozenset(staff.native_id(identity) for identity in identities)
-    if not ids:
-        raise Refusal("name the existing legacy staff IDs")
-    path = _rollout_inventory_path()
-    try:
-        saved = path.read_bytes()
-    except FileNotFoundError:
-        entries = _new_inventory(ids)
-        _ = create_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
-        saved = path.read_bytes()
-    raw = cast(object, json.loads(saved))
-    if not isinstance(raw, dict):
-        raise Refusal(f"{path}: expected a rollout inventory")
-    entries = cast(dict[str, object], raw)
-    if entries.keys() != ids:
-        raise Refusal(f"{path}: the rollout inventory already names a fixed list of staff IDs")
-    receipts = {identity: _parse_receipt(entries[identity], path) for identity in ids}
-    for identity, receipt in receipts.items():
-        if receipt.basis != "rollout inventory" or receipt != AdmissionReceipt(receipt.document, receipt.machine, receipt.basis):
-            raise Refusal(f"{path}: expected a legacy admission")
-        with _locked_receipt(identity) as target:
-            if not create_text_atomic(target, json.dumps(receipt.fields()) + "\n"):
-                existing = _parse_receipt(cast(object, json.loads(target.read_bytes())), target)
-                if AdmissionReceipt(existing.document, existing.machine, existing.basis) != receipt:
-                    raise Refusal(f"{target}: already records another admission")
-    return path
-
-
 def _receipt_path(identity: staff.StaffId) -> Path:
     return admission_folder() / f"{staff.native_id(identity)}.json"
 
@@ -308,6 +259,42 @@ def require_document_receipt(identity: staff.StaffId) -> None:
     _ = _parse_receipt(cast(object, json.loads(_read_required_receipt(path))), path)
 
 
+def unit_git_dir(production: Production) -> Path:
+    try:
+        return git_files.at(production.checkout).git_dir
+    except git_files.NotACheckout:
+        return production.checkout / ".git"
+    except git_files.UnreadableGitFiles as error:
+        raise Refusal(f"invalid Git directory: {error}") from error
+
+
+def pilot_intent_locator(parent: staff.StaffId, unit: str) -> Path:
+    return staff.record_path().with_name("pilot-launch-intents") / parent / f"{unit}.json"
+
+
+def _preserve_pilot_intents(parent: staff.StaffRow) -> None:
+    """Keep older pilot intents reachable when the production document moves."""
+    if not development_roles.is_test_kind(parent.kind):
+        return
+    folder = unit_git_dir(read_production(parent)) / "add-unit-intents" / parent.id
+    try:
+        paths = list(folder.iterdir())
+    except FileNotFoundError:
+        return
+    for path in paths:
+        if path.suffix != ".json" or not unit_names.NAME.fullmatch(path.stem):
+            continue
+        try:
+            fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+        if "pilot_publication" not in fields:
+            continue
+        locator = pilot_intent_locator(parent.id, path.stem)
+        locator.parent.mkdir(parents=True, exist_ok=True)
+        _ = create_text_atomic(locator, str(path) + "\n")
+
+
 def prepare_document_rebind(row: staff.StaffRow, destination: DocumentBinding) -> None:
     """Record the change before moving the document.
 
@@ -332,6 +319,7 @@ def prepare_document_rebind(row: staff.StaffRow, destination: DocumentBinding) -
                 if canonical_document_path(source.path) != pending.source_path:
                     raise staff.StaffRefused(f"{source.path}: the source path changed during the move")
                 _require_regular_document(pending.source_path)
+                _preserve_pilot_intents(row)
             else:
                 _require_moved_file(pending)
             return
@@ -344,6 +332,7 @@ def prepare_document_rebind(row: staff.StaffRow, destination: DocumentBinding) -
             return
         if destination.path != source_path and os.path.lexists(destination.path):
             raise staff.StaffRefused(f"{destination.path}: the destination already exists")
+        _preserve_pilot_intents(row)
         pending = PendingDocumentRebind(source, source_path, destination)
         _write_receipt(path, saved, replace(receipt, pending=pending))
 
@@ -404,9 +393,6 @@ def verify_document_change(identity: staff.StaffId, source: DocumentBinding,
             paths = receipt.paths()
             if isinstance(destination, staff.WrappedDoc) and destination_path == source_path and source_path in paths:
                 return
-            if (isinstance(source, staff.LiveDoc) and isinstance(destination, staff.LiveDoc)
-                    and len(paths) == 2 and {source_path, destination_path} == set(paths)):
-                return
     except (OSError, ValueError, Refusal) as error:
         raise staff.StaffRefused(f"{identity}: cannot verify the document change: {error}") from error
     raise staff.StaffRefused(f"{identity}: an admitted document change requires a prepared move")
@@ -416,11 +402,9 @@ def _admit(production: Production, machine: str, path: Path) -> AdmissionReceipt
     try:
         saved = path.read_bytes()
     except FileNotFoundError:
-        if isinstance(production.enrolled_main, LegacyProduction) and not _rollout_inventory_path().exists():
-            command = f"production_lifecycle.py capture-admission-inventory --staff-id {production.owner.id}"
-            raise Refusal(f"{production.doc}: this showrunner has no admission receipt. Record the existing legacy "
-                          + f"productions once, at the approval terminal: {command}, "
-                          + "with one --staff-id for each existing legacy production") from None
+        if isinstance(production.enrolled_main, LegacyProduction):
+            raise Refusal(f"{production.doc}: this showrunner has no admission receipt. "
+                          + f"New productions require {MERGE_CHECKOUT_FIELD}.") from None
         before = production.doc.read_bytes()
         document = read_new_production(production.doc, production.name, log=production.owner.showrunner_log)
         require_new_document(document)
@@ -448,19 +432,3 @@ def require_admission(production: Production) -> None:
     with _locked_receipt(production.owner.id) as path:
         _ = _admit(production, binding.machine, path)
 
-
-def record_verified_move(production: Production, destination: Path) -> None:
-    """Record the verified destination and retain the source for rollback."""
-    binding = _local_document(production)
-    with _locked_receipt(production.owner.id) as path:
-        receipt = _admit(production, binding.machine, path)
-        if receipt.basis != "rollout inventory":
-            raise Refusal(f"{production.doc}: the move requires a legacy admission")
-        if isinstance(receipt.moved_document, Path) and receipt.current_path(receipt.moved_document) == destination:
-            return
-        if isinstance(receipt.moved_document, Path):
-            raise Refusal(f"{production.doc}: the receipt already names {receipt.moved_document}")
-        before = path.read_bytes()
-        if _parse_receipt(cast(object, json.loads(before)), path) != receipt:
-            raise Refusal(f"{path}: the receipt changed during the move")
-        _write_receipt(path, before, replace(receipt, moved_document=destination))

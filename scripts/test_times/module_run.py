@@ -424,7 +424,7 @@ class RepositoryReadAudit:
 # so the module has no record and a selection keeps it.
 #
 # The record costs about 14% of the test CPU, so only a module run with RECORD_USED_READS=1 records.
-# The AWS merge gate sets it until the first green merge gate of the day (bob, List 643, Dec 1).
+# The AWS merge gate sets it until the first green merge gate of the day (the producer, List 643, Dec 1).
 
 USED_READS_LOG: Final = "USED_READS_LOG"
 RECORD_USED_READS: Final = "RECORD_USED_READS"

@@ -33,7 +33,7 @@ Every partial B rule also has a C read in its own family.
 
 ## Style units
 
-Launch each style unit with `production/add_unit.py --unit-type style --plan <unit plan>`.
+Launch each style unit with `production/add_unit.py <unit> <unit plan> --unit-type style`.
 Staff selects `/unit:style` for launch, restart, and compaction.
 The director reads `commands/unit/style.md` and the contracts in `docs/direct/style_unit.md`.
 
@@ -253,8 +253,12 @@ and possible path-attribute owners; a conservative overlap also waits. It uses
 the same protected build inputs as refill.
 
 Standing plans carry `> **Standing:** style_plan.py` and live under
-`docs/style-production/units/`. Git-exclude them: the ledger is their record,
-and checkpoint and shrink never commit or shrink them. Keep production
+`docs/style-production/units/`. Git-exclude them.
+The ledger stores tickets, checkpoints and pinned rule texts.
+It omits the plan head (`Delegation Context`) and hand-written phases.
+Keep a copy of both with the production.
+The cargo-liner production keeps its copy in hanadocs at `showrunners/cargo-liner/style.md`.
+Checkpoint never commits these plans. Shrink skips them. Keep production
 instructions and plans out of `docs/style/` and `docs/<member>/style/`, which
 `rules.load_rules` reads as local rules.
 `add_unit.py` copies the standing plan from the integration checkout into the unit worktree.

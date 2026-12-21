@@ -28,7 +28,7 @@ from scripts.production.development_roles import base_kind  # noqa: E402
 from scripts.herdr import pane_launch  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.lib import agent_program, unit_runs  # noqa: E402
-from scripts.message import morty_identity, sessions  # noqa: E402
+from scripts.message import list_keeper_identity, sessions  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
 
@@ -150,33 +150,73 @@ class UnprovedCodexPaneThread:
 
 
 @dataclass(frozen=True)
+class UnreportedCodexPane:
+    """Herdr reports a fresh Codex launch or a pane that has disappeared."""
+
+    place: HerdrPlace
+    reason: str
+    missing: bool
+
+    def may_belong_to(self, worker: staff.StaffRow, sources: _MemberSources, pid: int,
+                      environment: Mapping[str, str]) -> bool:
+        from scripts.herdr import pane_reader
+
+        references = (worker.id, worker.current_session)
+        panes = (self.place.pane, environment.get("HERDR_PANE_ID", self.place.pane))
+        if environment.get("CODEX_THREAD_ID") in references or any(
+            launch.get("pane_id") in panes and not launch.get("ended")
+            and (pane_launch.reference_id(launch) in references or launch.get("session_id") in references)
+            for launch in sources.launches
+        ):
+            return True
+        if not self.missing:
+            return False
+        # The pane can close between the process scan and the Herdr read.
+        try:
+            identity = pane_reader.codex_launch_identity(pid, "")
+        except (FileNotFoundError, ProcessLookupError):
+            from scripts.message import process_table
+
+            return pid in process_table.snapshot()
+        if isinstance(identity, pane_reader.CodexLaunchIdentityUnknown):
+            return True
+        return not isinstance(identity, pane_reader.StartingCodexPane) and identity.id in references
+
+
+@dataclass(frozen=True)
 class NoStandaloneCodexThread:
     """The process outside Herdr reports no conversation."""
+
+
+type PaneForeground = (pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty
+                       | pane_reader.UnknownPaneOwner | UnreportedCodexPane)
 
 
 class CodexProcessThreads:
     """Read each pane's Codex proof once during a report."""
 
     def __init__(self) -> None:
-        self.panes: dict[HerdrPlace, pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner] = {}
-        self.conversations: dict[HerdrPlace, herdr.ProvedMatch[str] | pane_reader.UnknownPaneOwner] = {}
+        self.panes: dict[HerdrPlace, PaneForeground] = {}
+        self.conversations: dict[HerdrPlace, herdr.ProvedMatch[str] | UnreportedCodexPane | pane_reader.UnknownPaneOwner] = {}
 
     @cached_property
-    def morty(self) -> morty_identity.MortyHolder | morty_identity.NoMortyHolder:
+    def list_keeper(self) -> list_keeper_identity.KeeperHolder | list_keeper_identity.NoKeeperHolder:
         """One staff read serves every process of a report."""
-        return morty_identity.holder()
+        return list_keeper_identity.holder()
 
-    def _foreground(self, place: HerdrPlace) -> pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner:
+    def _foreground(self, place: HerdrPlace) -> PaneForeground:
         from scripts.herdr import pane_reader, herdr
 
         try:
             result = herdr.Herdr(place.session).result("pane", "process-info", "--pane", place.pane)
             return pane_reader.pane_foreground(place, pane_reader.json_object(result.get("process_info"), "Codex pane process info"))
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if isinstance(error, herdr_types.HerdrFailure) and error.code == "pane_not_found":
+                return UnreportedCodexPane(place, str(error), missing=True)
             return pane_reader.UnknownPaneOwner(place, str(error))
 
     def _pane_thread(self, place: HerdrPlace, owner: pane_reader.ProvedCodexForeground
-                     ) -> herdr.ProvedMatch[str] | pane_reader.UnknownPaneOwner:
+                     ) -> herdr.ProvedMatch[str] | UnreportedCodexPane | pane_reader.UnknownPaneOwner:
         from scripts.herdr import pane_reader, herdr
 
         try:
@@ -184,11 +224,15 @@ class CodexProcessThreads:
             pane = pane_reader.json_object(result.get("pane"), "Codex pane")
             native = pane_reader.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
             return herdr.ProvedMatch(native.current_identity)
+        except pane_reader.CodexPaneStarting as error:
+            return UnreportedCodexPane(place, unit_lookup.codex_launch_reason(error), missing=False)
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if isinstance(error, herdr_types.HerdrFailure) and error.code == "pane_not_found":
+                return UnreportedCodexPane(place, str(error), missing=True)
             return pane_reader.UnknownPaneOwner(place, str(error))
 
     def thread(self, pid: int, environment: Mapping[str, str]
-               ) -> herdr.CheckedPane[str] | UnprovedCodexPaneThread | NoStandaloneCodexThread:
+               ) -> herdr.CheckedPane[str] | UnreportedCodexPane | UnprovedCodexPaneThread | NoStandaloneCodexThread:
         from scripts.herdr import pane_reader, herdr
 
         place = pane_reader.process_placement(pid, environment=environment)
@@ -203,7 +247,7 @@ class CodexProcessThreads:
         if place not in self.panes:
             self.panes[place] = self._foreground(place)
         owner = self.panes[place]
-        if isinstance(owner, (pane_reader.ObservedEmpty, pane_reader.UnknownPaneOwner)):
+        if isinstance(owner, (pane_reader.ObservedEmpty, pane_reader.UnknownPaneOwner, UnreportedCodexPane)):
             return owner
         if owner.pid != pid:
             return herdr.ProvedOtherOwner(owner)
@@ -225,7 +269,7 @@ class CodexProcessThreads:
             except (OSError, ValueError, herdr_types.HerdrFailure):
                 pass
         return session_staff.ReportProcessIdentity(
-            native, bool(native) and self.morty == morty_identity.MortyHolder(staff.StaffId(native)))
+            native, bool(native) and self.list_keeper == list_keeper_identity.KeeperHolder(staff.StaffId(native)))
 
 
 @dataclass(frozen=True)
@@ -276,7 +320,7 @@ class _WorkerSources:
 
     def __init__(self, record: staff.StaffSnapshot, sources: _MemberSources,
                  *,
-                 dependencies: staff.RecordInputs | None = None) -> None:
+                 dependencies: staff.RecordInputs | None = None, stopping: staff.StaffRow | None = None) -> None:
         self.record: staff.StaffSnapshot = record
         self.dependencies: staff.RecordInputs = dependencies if dependencies is not None else staff.RecordInputs(set(record.inputs))
         self.inputs: set[str] = self.dependencies.paths
@@ -322,11 +366,15 @@ class _WorkerSources:
                 match threads.thread(process.pid, environment):
                     case herdr.ProvedOtherOwner() | pane_reader.ObservedEmpty():
                         continue
+                    case UnreportedCodexPane() as pane_state:
+                        _problem(f"Codex process {process.pid}", pane_state.reason, pid=process.pid)
+                        if stopping is None or pane_state.may_belong_to(stopping, sources, process.pid, environment):
+                            self.codex_scan_incomplete = True
                     case pane_reader.UnknownPaneOwner(reason=reason) | UnprovedCodexPaneThread(reason=reason):
                         self.codex_scan_incomplete = True
                         _problem(f"Codex process {process.pid}", reason, pid=process.pid)
                     case herdr.ProvedMatch(owner=native):
-                        if (not session_staff.report_process(process.pid, native).is_morty
+                        if (not session_staff.report_process(process.pid, native).is_list_keeper
                                 and record.by_current_session(native) is not None):
                             self.native_running[native] = {"codex": native}
                     case NoStandaloneCodexThread():
@@ -380,11 +428,11 @@ class WorkerEvidence:
 
 
 def observe_workers(record: staff.StaffSnapshot, sources: _MemberSources, *,
-                    current_only: bool = False) -> WorkerEvidence:
+                    current_only: bool = False, stopping: staff.StaffRow | None = None) -> WorkerEvidence:
     """Expose the shared scanner without dropping missing rows or acquiring a lock."""
     errors = io.StringIO()
     with redirect_stderr(errors):
-        scan = _WorkerSources(record, sources)
+        scan = _WorkerSources(record, sources, stopping=stopping)
         observed = scan.collect(current_only=current_only)
     if scan.claude_registry_incomplete:
         _ = errors.write("Claude session registry is incomplete\n")
@@ -448,8 +496,8 @@ def live() -> dict[str, object]:
     for identity in unregistered:
         _problem(identity, "current native session has no staff row; identity publication is incomplete")
     incomplete = bool(unregistered or pane_problems) or scan.claude_registry_incomplete or scan.codex_scan_incomplete
-    for root in unit_runs.run_roots(os.environ.get("ROSTER_RUN_ROOT")):
-        for run in sorted({path.parent for path in root.glob("*/*.pending.json")}):
+    for run in unit_runs.run_folders(os.environ.get("ROSTER_RUN_ROOT")):
+        if any(run.glob("*.pending.json")):
             publications = pending_publication_evidence(run)
             for diagnostic in publications.diagnostics:
                 incomplete = True
@@ -535,10 +583,10 @@ def cli_live() -> int:
 
 def require_worker_stopped(record: staff.StaffSnapshot, identity: staff.StaffId) -> None:
     """Refuse removal while worker or peer evidence still names the native id."""
-    evidence = observe_workers(record, session_staff.member_sources(), current_only=True)
+    member = record.by_id(identity)
+    evidence = observe_workers(record, session_staff.member_sources(), current_only=True, stopping=member)
     for diagnostic in evidence.diagnostics:
         print(f"anomaly: {diagnostic}", file=sys.stderr)
-    member = record.by_id(identity)
     current_session = member.current_session if member is not None else identity
     if identity in evidence.identities or any(
         not isinstance(worker.identity, BackendUnavailable)

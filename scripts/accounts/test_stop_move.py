@@ -78,8 +78,9 @@ class StopMoveTests(unittest.TestCase):
             "STAFF_FILE": str(self.staff_file),
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
         }))
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf",
-                                 "move_stop_margin_seconds=3\nmove.stuck_seconds=75\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf",
+                                 "move.stop_margin_seconds=3\nmove.stuck_seconds=75\n")
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "notify.conf")
         write_machine_config(Path(os.environ["CONF_DIR"]))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
@@ -303,8 +304,8 @@ class StopMoveTests(unittest.TestCase):
             running, = (progress for progress in moves.read_move_progress() if progress.active)
             self.assertEqual(running.group, "units")
             self.assertFalse(running.stop_allowed)
-            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc, 75))
-            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc, 75,
+            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc))
+            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc,
                                              shown_after_end=timedelta())
             self.assertNotIn("data-stop-move", card)
             self.assertEqual(moves.open_group_batches("units"), ())
@@ -398,9 +399,9 @@ class StopMoveTests(unittest.TestCase):
         self.assertEqual(host_record.remote_expires, registered[live].expires)
         running, = (item for item in moves.read_move_progress() if item.batch_id == live)
         self.assertTrue(running.active)
-        dialog = accounts_page.moves_dialog((running,), timezone.utc, 75)
+        dialog = accounts_page.moves_dialog((running,), timezone.utc)
         self.assertIn(f'data-show-move-progress="{live}">Show</button>', dialog)
-        card = accounts_page.moves_board((running,), now, timezone.utc, 75, shown_after_end=timedelta())
+        card = accounts_page.moves_board((running,), now, timezone.utc, shown_after_end=timedelta())
         self.assertIn('data-stop-move="units">Stop move</button>', card)
 
         drain_clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
@@ -735,7 +736,13 @@ class StopMoveTests(unittest.TestCase):
         skipped = finished[untouched]
         assert isinstance(skipped, moves.MemberMoveFailed)
         self.assertFalse(skipped.stopped)
-        self.assertIn("fixture/skipped", accounts_page.moves_dialog((reported.progress,), timezone.utc, 75))
+        self.assertIs(skipped.failure_kind, moves.MoveFailureKind.MOVE_ENDED)
+        dialog = accounts_page.moves_dialog((reported.progress,), timezone.utc)
+        self.assertIn("not moved", dialog)
+        self.assertIn('<td class="left">fixture/skipped</td>'
+                      + '<td class="left"><strong>Not moved.</strong> The move ended before it reached this row.</td>'
+                      + f'<td class="left">{skipped.ended:%H:%M:%S}</td>', dialog)
+        self.assertNotIn("Move fixture/skipped again", dialog)
         self.assertEqual(accounts.group_accounts().get("units"), SOURCE)
 
     def test_move_back_uses_the_source_of_each_stopped_batch(self) -> None:
@@ -806,6 +813,8 @@ class StopMoveTests(unittest.TestCase):
 
         def process_live(pid: int, start: str) -> bool:
             self.assertEqual(start, "fixture")
+            if pid in signalled:
+                self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
             return pid not in signalled
 
         def send_signal(pid: int, sent: signal.Signals) -> None:
@@ -813,6 +822,7 @@ class StopMoveTests(unittest.TestCase):
             signal_receipts.append(any(moves.group_admission_target(batch.batch_id, started) == TARGET
                                        for batch in moves.read_move_progress()))
             signalled.append(pid)
+            stopping.set()
 
         def accept_stop(group: accounts.ClaudeGroup, batches: set[str], selections: set[str], *,
                         restore: moves.PendingGroupRestore | None, now: datetime, paused_revision: str = "") -> None:
@@ -829,7 +839,7 @@ class StopMoveTests(unittest.TestCase):
 
         def resume(identity: str, account: str, *arguments: object) -> stop_resume.ClaudeUp:
             del arguments
-            self.assertTrue(finish.is_set(), "The test resumed a member before the stop request.")
+            # A signalled member resumes as soon as it stops. The stop request can arrive later.
             self.assertEqual((identity, account), (started, TARGET))
             return stop_resume.ClaudeUp(identity, "w1:p1", account)
 

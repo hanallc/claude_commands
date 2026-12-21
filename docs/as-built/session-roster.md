@@ -53,6 +53,9 @@ An explicit address prefix names the supplier.
 Without a prefix, a declaration that contains the word `peer` leaves the supplier unresolved.
 For other supplier declarations, the recorder uses the run's showrunner when available.
 A direct reply or a verified postmaster forward from the named supplier ends a supplier wait.
+For a relay, the recorder checks the native sender ID against the supplier's current session.
+It checks each message in a group or a batch of kept messages.
+The run's staff ID identifies the director after a session change.
 Typed input or a verified user relay from the showrunner ends a user wait.
 The prompt hook removes `turn_wait.json` when it ends either wait.
 Unit waits leave phase pause time and ETA unchanged.
@@ -65,7 +68,6 @@ Unit waits leave phase pause time and ETA unchanged.
 | Run heartbeats | `<run>/heartbeat.log` | a run is live if written within `unit_runs.LIVE_HEARTBEAT_SECS` (600 s) |
 | Staff worker rows | `staff.json`, through `staff.local_snapshot()`: rows of kind `worker` under the run's director whose backend reads `ClaudeBackend`. A running registry record counts as Claude evidence when no transcript exists yet | Claude workers |
 | Staff workers | Staff membership and backend evidence | Fixed staff id, current native session and pane state |
-| Held role store | `~/.local/state/astra/design-roles/<design id>/design.json` | Held Astra role lifecycle and staff reference |
 | Review state | `<run>/<worker>_status[_<lens>]`, `<run>/<worker>_pid[_<lens>]` | running blind reviewers |
 | Codex account daemons | each account home from `agent_accounts.codex_homes`, at `<home>/app-server-control/app-server-control.sock` (`ROSTER_CODEX_SOCKET` replaces the list for tests) | loaded threads: native id, cwd, status, owning daemon |
 | Process table | `ps -eo pid=,ppid=,comm=,args=` (`PROCESS_TABLE_PS`) | Codex exec processes and reviewer descendants |
@@ -73,7 +75,6 @@ Unit waits leave phase pause time and ETA unchanged.
 The roster reads staff membership and pane evidence.
 
 The worker command preserves staff identity when it closes a worker.
-The held assignment launcher retains its thread and allocation helpers until round 2b.
 The roster uses the staff row's current native session.
 Each roster name comes from the staff row that owns the native session.
 A native session without a staff row has an empty roster name.
@@ -106,14 +107,6 @@ Codex rows:
   Closed workers use an unrecorded assignment without a slot or launch-file lookup.
   `session_staff.worker_directory` supplies the working directory.
   Staff parents supply the director and showrunner relationships.
-- **Held Astra role.** `_durable_roles` lists opened roles that have not ended.
-  Staff supplies the current thread, worker name, role parent, and owned checkout path.
-  The role store supplies lifecycle and checkout ownership.
-  Independent checkouts retain their stored paths.
-  A missing backend prints an anomaly and skips that role.
-  The row uses `astra-designer` or `astra-reviewer` and cannot receive direct messages.
-  The holder adds pending messages through `design_roles.py`.
-  The [held-role design](long-lived-workers.md#lasting-roles) defines its authority.
 - **Blind reviewer.** `<worker>_status[_<lens>]` reads `reviewing` with a live `<worker>_pid[_<lens>]`.
   A `codex exec` descendant supplies kind `codex`.
   Otherwise, a `claude` descendant supplies kind `claude`.
@@ -121,7 +114,7 @@ Codex rows:
   A known native registry identity supplies its current staff name.
   Other reviewers have an empty name.
   The assignment shows `review`.
-- **freestanding** — each daemon thread that is not a worker's or held role's thread (such a thread is listed once, as the worker or held role).
+- **Freestanding.** The roster lists each daemon thread once. Worker threads appear under their workers.
   A native Codex pane uses its reported session when available.
   Without a report, `native_pane_process(...).current_identity` supplies its thread.
   An unreadable process keeps the pane visible without a messaging address.
@@ -129,13 +122,12 @@ Codex rows:
 
 ### Domain types (`roster.py`)
 
-- `RosterEntry` (frozen): `machine`, `kind` (`claude` | `codex`), `role` (`showrunner` | `unit director` | `worker` | `astra-designer` | `astra-reviewer` | `freestanding`), `name`, `status`, `reach`, `cwd`, `showrunner`, `director`, `assignment`, `thread`, `session`, `account` (`AccountLabel`, `AccountUnread`, or `AccountAttributionUnavailable`).
+- `RosterEntry` (frozen): `machine`, `kind` (`claude` | `codex`), `role` (`showrunner` | `unit director` | `worker` | `producer` | `session` | `freestanding` | a test kind), `name`, `status`, `reach`, `cwd`, `showrunner`, `director`, `assignment`, `thread`, `session`, `account` (`AccountLabel`, `AccountUnread`, or `AccountAttributionUnavailable`).
 - `reach: Messageable(address) | CannotReceiveMessages(reason)`.
   - Claude: `session:<id>` with a messaging socket, else `CannotReceiveMessages("no messaging socket")`.
   - Codex worker: `worker:<parent>/<worker name>` uses the current native session and pane evidence.
   - Daemon session: `codex:<thread id>`.
   - Blind reviewer: `CannotReceiveMessages("blind reviewer")`.
-  - Held Astra role: `CannotReceiveMessages("held role; its holder adds pending messages to an authorized assignment")`.
 - `ShowrunnerRelationship = RunsProduction | UnderShowrunner | ProductionWithoutRunningShowrunner | NoShowrunner`; `DirectorRelationship = DirectsUnit | UnderDirector | NoDirector`; `Assignment = WorkerAssignment | NotAWorker`.
 - `thread: CodexThread | NoCodexThread` (staff current session or daemon thread); `session: ClaudeSession | NoClaudeSession` (the Claude identity, kept even without a socket).
 - Link addresses, text nesting, sort and `--of` use `_session_address(entry)` on `session`, so a socketless unit director still owns its workers.
@@ -225,6 +217,8 @@ Durable-role warnings print once on stderr with `warning:`. JSON and snapshots c
 
 ### `send.py`: one recipient
 
+`KEPT` confirms that Send saved the message. A later release can still need a receipt.
+
 ```
 send.py --to NAME|uds:<path>|session:<id>|worker:<parent>/<worker>|codex:<thread>
         [--from NAME] [--summary TEXT] [--key KEY [--repeat-minutes N]]
@@ -288,17 +282,23 @@ The hook never sends a message. Successes, socket misses, and unrelated failures
 
 Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" --here ...` with the text on stdin. `remote()` reads the outcome word from the last stdout line there, prefixing the detail `on <host>: `; a run that prints no outcome line (usage errors, `cannot take messages`, ambiguity, `no roster session has address`, which go to stderr) returns `FAILED: ssh <host>: <reason>`. Action flags are forwarded only for `--to user`.
 
-Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`). Once Review has made `message/review-asks.jsonl`, a Review Ask entry also goes to that file under the same lock (see [review-links.md](review-links.md)):
+Send prints an outcome header and logs the full text in `$XDG_STATE_HOME/message/log.jsonl` (default directory `~/.local/state/message`).
+After Review creates `message/review-asks.jsonl`, Send also logs Review Asks there under the same lock (see [review-links.md](review-links.md)).
+Exclude rows with `kept_event` or the outcome `measured` when you count send outcomes. Count each send attempt separately.
+Send logs `Release inbox wait` and `Release worker past lifetime` as `measured`. These rows record timing and contain no message.
 
 | Line | Exit | Meaning |
 |---|---|---|
 | `SENT: <how>` | 0 | delivered; the outbox path reports `postmaster; verbatim` or `postmaster; NOT VERBATIM`, then `session:<id>` |
 | `SKIPPED: <why>` | 0 | key acknowledged, or inside its repeat window |
+| `KEPT: <why>` | 0 | Send saved the message for a batch, a pause continuation, a retry or a reader notice. This does not confirm delivery to the original recipient. |
+| `PENDING: <why>` | 5 | A previous send still needs confirmation |
+| `RETRY: <why>` | 6 | Another send holds the key |
 | `QUEUED: <why>` | 1 | a Claude recipient or staff member without a live transport; kept under its native session id |
 | `REFUSED: <why>` | 2 | `pushover.py` refused before sending; nothing kept |
 | `HELD: <why>` | 4 | a user push not sent: it failed review (revise and resend), or another sender's claim on a legacy hold is live |
 | `REPLACED: <why>` | 0 | a newer version replaced this user push; nothing was sent |
-| `FAILED: <why>` | 3 | not delivered, not kept: an unresolved dead socket, a Codex recipient, the user, or ssh |
+| `FAILED: <why>` | 3 | The sender could neither deliver nor keep the message. |
 
 The `--to user` outcomes in full, including `SENT: … rewritten:` and `sent despite failed review:`, are in `docs/as-built/message-clarity.md`.
 
@@ -318,11 +318,14 @@ The relay runs `command claude -p` with Sonnet, auto mode, and only the `SendMes
 It disables MCP, slash commands, and settings sources and removes inherited `CLAUDE_*` variables.
 For a unit, showrunner, producer, or worker, the relay reads the sender's staff role and the current role map.
 The relay uses the workers account while its Claude route is active.
-The relay uses the existing caller account selection when the role has no account or the sender has no staff role.
+The relay uses the caller account when the role has no account.
+A sender without a staff role uses the caller account if `CLAUDE_CONFIG_DIR` names one.
+Otherwise, the relay uses the showrunners account from the local role map.
+On the Mac, it reads the saved map without SSH.
 An announcement relay uses the staff snapshot from the send.
-If staff cannot be read, a Claude announcement relay uses the caller account selection.
+If the staff read fails, a Claude announcement relay follows the rule for senders without a staff role.
 A verified Codex worker can receive the announcement through its native thread.
-If a staff sender falls back to the default home, the relay checks credit for the numbered account that matches its login.
+Before a relay uses the default home, it checks credit for the numbered account that matches the login.
 An account refusal returns `REFUSED` before the relay starts and creates no queue entry.
 The queue saves the sender's fixed staff ID when it identifies a staff role.
 Socket queue recovery uses that ID to find the sender's current role.
@@ -356,7 +359,23 @@ A session can inherit this variable. The check does not prove that `remote()` su
 Code under the same account can set that environment. The mark is not authentication.
 See [message-clarity.md](message-clarity.md#sender-identity) for the stamp and queue rules.
 
-Before execing Claude, the relay's launcher uses `relay_identity.publish_relay_identity` to publish `STATE/relay_senders/<pid>.identity` and then the plain sender file `STATE/relay_senders/<pid>`, through the shared atomic-file writer. The identity file binds that sender to the process start and, on Linux, the boot ID. The shared `process_identity.process_start` reads the platform process identity; `sessions.process_start` exports the same reader for existing callers. Exec preserves both the process start and the PID used in Claude's `cc-socks/<pid>.sock` address. `live_relay_identity` is the shared check for session exclusion and miss recovery. Missing, unreadable, legacy or mismatched lifetime metadata cannot prove a live relay. The plain sender file remains available through `read_relay_sender` after the process exits, for dead-socket replies. A reply to a missing socket, or a delivery connect returning `ENOENT` or `ECONNREFUSED`, checks that sender through the supplied staff snapshot. A staff sender uses its current session. A non-staff sender uses the registry. Send and drain use the same resolver; no extra connect probes a live socket. No record or no live named recipient produces a failed result and a stderr line naming the socket and sender. The queue boundary rejects raw sockets without a live session; sends carry the session ID found at their queue decision so a later session exit cannot create a raw socket queue.
+The relay launcher saves the sender name in `STATE/relay_senders/<pid>`.
+It stores the native address, publication time, process start and Linux boot ID in `<pid>.identity`.
+The sender removes the identity file after the relay exits.
+A reply goes first to the verified live relay.
+If the relay socket is unavailable, the sender checks the current staff session for the saved name.
+Only then can a verified native sender address supply a destination.
+An unreadable registry delays delivery and preserves a known conversation address.
+
+The sender keeps unresolved replies in `STATE/unresolved-replies` and arms a timer for each reply.
+The timer first checks after 60 seconds.
+The worker moves a resolved reply to the destination queue.
+At the first check after 15 minutes, it moves an unresolved reply to `STATE/undelivered-replies`.
+It sends the replier one notice with the original text and instructions to send it again.
+An interruption during timer setup uses the same notice and archive.
+The release worker checks replies without a timer at startup.
+A failed replacement check keeps the reply. Each definite delivery failure counts toward the copy limit.
+At the limit, the worker archives the reply and sends the replier one notice with its text.
 
 `send.py drain-sockets` recovers raw `uds__*.sock.jsonl` queue files under a separate `.drain-sockets.lock`, so its relays do not block normal sends. It delivers each message in a recent file (newest entry under 24 hours old) to the live session, marked `Stuck message from <original time>:`. A saved relay sender takes precedence over queued recipient metadata. Each stable recovery ID gets a flushed and fsynced attempt in `STATE/socket-recovery-attempts.jsonl` before relay, then a durable result in `STATE/log.jsonl` before the queue checkpoint. The message log keeps one row per result; attempts do not count as messages. A rerun skips confirmed sends and retries known failures without a second queued copy. An attempt with no result is archived without resending, reports `UNCONFIRMED: stuck reply from <time> to <name> may have arrived; archived, not resent`, and exits 3 once. Its archive checkpoint preserves other unsent entries, and a retry reuses an identical archive instead of copying it. Unresolved or unreadable files stay in place with a report naming the file (exit 3); the drain continues with other files. Files at least 24 hours old move intact to `STATE/socket-queue-archive/`; one line reports the count and oldest and newest message times. Archive names never replace an existing file. `UNCONFIRMED` and `SENT` lines are printed and flushed before removing the queue entry; a rerun may repeat the report without sending again. The old-file summary (`archiving <n> socket queue files: …`) is printed and flushed before any of its files move, so an interrupted move cannot hide the count; a rerun names only the files still to move. `pending` keeps its existing print-and-clear behavior.
 
@@ -468,9 +487,49 @@ The key file replacement syncs its content and directory before the next step st
 | `relay-unconfirmed` | The relay started or completed a recipient write without confirmed acceptance. This stage prevents another send with the same key. |
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
-For an unconfirmed agent relay, each retry checks for a receipt without another relay.
-Review uses `delivery_tries` from `review_links.conf`, including the first send.
-Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
+For an unconfirmed Claude socket write, the recipient queue keeps the first relay receipt with the message.
+This includes account move prompts and messages without keys.
+Older workers preserve the `receipt_message` row for a worker that can check the receipt.
+The sender saves the mailbox marker after the queue write. It starts the worker after it releases the locks.
+Each relay submission has a unique delivery ID in the Sent line.
+The receipt records that ID, the conversation, the start time and the encoded body hash.
+Only an uncertain write needs a transcript search.
+The worker reads the live transcript backwards to the send time. A compressed archive gives no proof.
+The release worker checks each receipt separately. A matching later user entry confirms delivery.
+If one transcript entry matches several old receipts without delivery IDs, the worker marks all those receipts as ambiguous.
+Each message stays in recovery. A later retry cannot use that entry as proof.
+For a confirmed receipt, the worker logs a `sent` event and removes the copy.
+For a move, the retry timer allows `receipt_scan_max_seconds` for the session to resume.
+Other sends keep their normal retry schedule.
+If the receipt is missing, the worker keeps one delay notice until the send path accepts it.
+The transcript scan can use one third of the remaining release time.
+If the scan times out, delivery remains unconfirmed.
+The worker retries the message before it sends the notice.
+If the retry succeeds, the notice reports success.
+If the retry uses the available time, the sender queue keeps the notice for the next release.
+For ordinary messages without a receipt, the worker tries the delay notice once.
+If the sender cannot receive the notice or a lock blocks it, the recovery reader takes the notice.
+The first write counts toward `delivery_copy_limit` (default three).
+If the sender has no address, the notice goes to the duty holder.
+At the limit, the director or the recovery reader takes the message.
+A `kept` event records that transfer. It does not confirm delivery to the original recipient.
+For a pending postmaster claim, the release timer checks the result by entry ID with or without a message key.
+The ten-minute cleanup preserves each pending watch, claim and result until the worker handles the receipt.
+The worker checks for a matching receipt before it applies the `receipt_scan_max_seconds` deadline.
+At the deadline, the reader keeps the unresolved message. The worker logs `kept` and removes the watch and timer.
+If the watch disappears, the worker stops the timer. The original reader notice remains in effect.
+A late delivery receipt adds a final `sent` event. The check never sends another copy.
+A peer receipt can confirm delivery after a reader receives a notice.
+The log marks these updates with `kept_event`. They do not add send attempts or Review Asks.
+
+For an unconfirmed agent relay with a pending key claim, each retry checks for a receipt without another relay.
+Review calls `send.py` once per recipient.
+For Review, `send.py` counts unconfirmed relay attempts up to `delivery_tries` in `review_links.conf`.
+The default is three attempts, including the first send.
+`send.py` does not retry an ordinary failure.
+The Review server alerts the showrunner after an ordinary failure or when the relay reaches the limit.
+A `KEPT` or `QUEUED` result needs no failure alert.
+For other unconfirmed relays, `result_push_retries` in `detached_runs.conf` limits retries after the first send.
 The sender counts an older claim without a count as one send.
 At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.
 Receipt queries do not use a try.
@@ -529,12 +588,21 @@ The unit director runs this on natedev, from main, since the session loads `~/.c
 
 **Log checks for step 2**
 
-`STATE/log.jsonl` keeps its fields (`time`, `machine`, `from`, `to`, `key`, `summary`, `text`, `outcome`, `detail`); a local Claude branch adds `via` (`postmaster`, `relay` or `queue`), `postmaster` (`delivered`, a miss reason or `unresolved`) and `seconds` (monotonic elapsed branch time rounded to three decimals). A `session:` address with no live registry record is queued without any send and logged as `via: queue`, `postmaster: unresolved`. `via: relay` always means a relay ran. Other transports and skipped messages have none of these fields. The `seconds` value includes any relay fallback. Replies are recorded separately under `replies/`.
+`STATE/log.jsonl` records `time`, `machine`, `from`, `to`, `key`, `summary`, `text`, `outcome` and `detail`.
+A local Claude send adds `via` (postmaster, relay or queue), `postmaster` (delivered, a miss reason or unresolved) and `seconds`.
+The elapsed time includes relay fallback. Send rounds it to three decimal places.
+For a session without a live registry record, Send logs `via: queue` and `postmaster: unresolved`.
+Only a relay attempt uses `via: relay`. Other transports and skipped sends omit these fields.
+Send stores replies separately under `replies/`.
+
+Use `kept_id` to trace one queue entry.
+Rows with `kept_event` record later checks and changes, including replacement, removal, handoff, delivery, parking and unconfirmed delivery.
+A producer release logs `kept` while the reservation or archive holds the bodies, even after a refusal.
 
 From the repo root, define `pm_rows` once; it selects today's local Claude rows using the user's zone, without computing the trial's results here:
 
 ```sh
-pm_rows() { ~/.claude/scripts/lib/py -c 'import datetime,json,os; from pathlib import Path; from scripts.lib.user_zone import user_zone; z=user_zone(); today=datetime.datetime.now(z).date(); p=Path(os.environ.get("XDG_STATE_HOME",str(Path.home()/".local/state")))/"message/log.jsonl"; rows=(json.loads(s) for s in p.read_text().splitlines() if s.strip()) if p.exists() else []; [print(json.dumps(r)) for r in rows if "via" in r and datetime.datetime.fromisoformat(r["time"]).astimezone(z).date()==today]'; }
+pm_rows() { ~/.claude/scripts/lib/py -c 'import datetime,json,os; from pathlib import Path; from scripts.lib.user_zone import user_zone; z=user_zone(); today=datetime.datetime.now(z).date(); p=Path(os.environ.get("XDG_STATE_HOME",str(Path.home()/".local/state")))/"message/log.jsonl"; rows=(json.loads(s) for s in p.read_text().splitlines() if s.strip()) if p.exists() else []; [print(json.dumps(r)) for r in rows if "kept_event" not in r and "via" in r and datetime.datetime.fromisoformat(r["time"]).astimezone(z).date()==today]'; }
 ```
 
 Each following line reads those rows without changing state. The delivery-share denominator includes `queue` rows as messages not delivered by the mod; the relay count includes only `via: relay`. Compare the daily relay count to the baseline of about 600 and the elapsed-time median to the relay baseline of 4.5 s; use the trial start timestamp to select the two-day interval for the final comparison.
@@ -587,12 +655,16 @@ Each evidence cell names the request id and the report, receive or transcript li
 ### `broadcast.py`: groups on both machines
 
 ```
-broadcast.py [--here] [--announcement] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
+broadcast.py [--here] [--announcement [--unpause]] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
              --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...
 ```
 
 `BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
 The group type stays separate from the roster's `Role` because flags overlap.
+`--unpause` is valid only with `--announcement`, and it refuses `--production` and `--of`. Before the send, `restart_stopped_directors` reads staff.
+It runs `agents resume <id>` for each current producer, showrunner and unit row with a `Paused`, `Exited` or `ResumePending` hold.
+The order is producers, then showrunners by owner depth, then units. Each row is read again first: a parent resume can resume its tree.
+The resume path forwards a Mac row to the Mac. A failed restart or staff read makes the command exit 1, and the send continues.
 An ordinary broadcast omits workers whose reach is `CannotReceiveMessages`.
 An announcement selects running sessions.
 It attempts a verified route even if the worker status or Codex session name is unknown.
@@ -833,7 +905,8 @@ Release recalculates the priority of a kept decision.
 
 - Live checks never message a real session: they use a scratch background Claude session, a private pane worker and a scratch daemon thread, all removed afterwards. The postmaster check uses throwaway recipients and leaves only the service session running for the trial. Listing real sessions is allowed.
 
-- `commands/message.md` and `codex/AGENTS-messaging.md` share roster discovery, outcome/recovery rules and `<HeldRoleMessages>` (a held Astra role takes no direct message; its text is queued for the holder's next authorized assignment, `docs/as-built/long-lived-workers.md#lasting-roles`). Only the Claude receiving rules describe postmaster; Codex recipients bypass it.
+- `commands/message.md` and `codex/AGENTS-messaging.md` describe roster discovery, delivery results and recovery.
+  Only Claude recipients use postmaster.
 
 ## Calibration / gotchas
 
@@ -857,6 +930,12 @@ Release recalculates the priority of a kept decision.
 - `uds:` is always this machine's socket, even with `--machine`.
 - A worker keeps its staff identity between turns. Current pane evidence determines whether it can receive a message.
 - Staff worker delivery resolves the observed pane and its holder.
+- A closed, stopped or unknown pane keeps the detached result in the worker queue. The timer stops at the retry deadline.
+- A director notice leaves the worker copy in the queue. A resume checks the staff ID, run ID and pass ID before delivery.
+- When the pass ends or changes, cleanup requires director acceptance. A failed handoff or unknown ownership keeps the result.
+- After a resume, the timer retries the retained result for one more period. Cancellation before submission does not confirm delivery.
+- At the deadline, the sender retries the handoff with the same receipt unless the director already accepted the result.
+- At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.
 - The ssh commands run `$HOME/.claude/scripts/...` on the other machine, its main checkout: a branch's changes reach it only once merged and pulled there. A `BROADCAST_SEND` set here is set there to the same path, and a path missing there fails the send there.
@@ -902,7 +981,7 @@ Release recalculates the priority of a kept decision.
 - An uncaught leaf hit is reported twice (the stub's error, then the cleanup's failure); assert the outcome, not a failure count.
 - A guard proof case defines its `ShutdownTestCase` subclass inside the test method and runs it into a `unittest.TestResult()`; a module-level subclass would be discovered and run on its own. `ShutdownTestCase` has no `test_*` methods, so importing `test_support.py` adds no tests.
 - `restart_support.alert_user` takes no scope and always reaches `DELIVER_MESSAGE`; a caller skips the call when the session record's `alerts` is `"none"`.
-- `test_shutdown_cli.py`'s child processes run outside the guard; neither reaches a leaf.
+- The child processes of `test_shutdown_cli*.py` run outside the guard. Neither process reaches a leaf.
 - `test_restart_support.py`'s fake sender reads stdin only where `send.py` reads it (a message send, not `retire` or `pending`), so a test fails when the real sender would block on an open stdin.
 
 **Instructions**

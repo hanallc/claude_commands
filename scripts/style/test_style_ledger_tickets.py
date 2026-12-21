@@ -725,8 +725,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = definition.path.write_text(definition.path.read_text() + "Changed body.\n")
             _ = ledger.withdraw_superseded({item.rule_id: item for item in rules.load_rules(self.repo)})
             self.assertEqual(self.ticket_row("3001"), ("checkpointed", str(session), "7"))
-            ledger.ticket_drop("3001")
-        # A crash here leaves the committed dropped state and its pending release intact.
+            # Stop after the ledger commits the drop and before the first release attempt.
+            with (mock.patch.object(style_ledger.Ledger, "_drop_ticket_phases", side_effect=OSError("interrupted")),
+                  self.assertRaisesRegex(OSError, "interrupted")):
+                ledger.ticket_drop("3001")
         self.assertEqual(self.ticket_row("3001"), ("dropped", str(session), "7"))
         self.write("README.md", "Move off the held checkpoint.\n")
         _ = self.commit("Reservation release must wait")

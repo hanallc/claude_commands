@@ -75,7 +75,7 @@ merge_branch.family=codex
 # agent: codex
 merge_branch.codex.model=gpt-test:medium
 
-# one of: default, fast, flex, pace
+# one of: default, fast, flex
 merge_branch.codex.service_tier=fast
 """
 
@@ -100,6 +100,7 @@ def write_session_retries_fixture(directory: Path) -> None:
 # Explicit fixture settings take precedence.
 TEST_CONFIG_DEFAULTS = {
     "accounts.conf": (
+        "# whole: 1..300\nmove.stop_margin_seconds=3\n"
         "usage_stale_minutes=10\n"
         "notes_directory=~/rust/hanadocs/agents\n"
         "quota_relay_timeout_seconds=30\n"
@@ -190,6 +191,8 @@ TEST_CONFIG_DEFAULTS = {
         "roots.session=~/session\n"
         "prefixes.verify-hold=verify-hold.{owner}.\n"
         "roots.scratch=/tmp/claude/scratch\n"
+        "roots.archive=~/build/archive\n"
+        "roots.archive.natedev=/build/archive\n"
         "roots.temporary=${TMPDIR}/builds\n"
         "patterns.editable={repository}-{owner}/{purpose}\n"
         "prefixes.verify-copy=verify-copy.{owner}.\n"
@@ -338,7 +341,6 @@ TEST_CONFIG_DEFAULTS = {
         "lanes.mac.case=1\n"
         "lanes.mac.peer=1\n"
         "lanes.mac-linux.claude_commands=1\n"
-        "lanes.exempt_unit=natemerge\n"
         "enabled.mac-linux=on\n"
         "hold_sender_timeout_seconds=30\n"
         "sync.connect_timeout_s=10\n"
@@ -497,13 +499,6 @@ TEST_CONFIG_DEFAULTS = {
         "owner.style=style\n"
         "owner.verify=verify\n"
     ),
-    "design_roles.conf": (
-        "host=natedev\n"
-        "new_open=true\n"
-        "# Interrupt a document job after this many minutes without transcript activity.\n"
-        "# whole: 1..\n"
-        "document_job_idle_limit_minutes=30\n"
-    ),
     "dev_shell.conf": (
         "timeout_s=30\n"
         "cache=.local/state/build-target/shells\n"
@@ -543,7 +538,7 @@ TEST_CONFIG_DEFAULTS = {
         "landing_branches=main builds natedev sdlc\n"
         "nightly_result_push=on\n"
         "type_checker_heap_mib=6144\n"
-        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config usage/test_collect_mac.py:scripts/usage aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.conf review_links/test_review_link.py:scripts/lib/py usage/test_collect_mac.py:scripts/lib/py\n"
+        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.conf review_links/test_review_link.py:scripts/lib/py\n"
         "live_state_checks=scripts.build_queue.admission_service\n"
     ),
     "hana_instances.conf": "stop_grace_seconds=5\n",
@@ -637,7 +632,6 @@ TEST_CONFIG_DEFAULTS = {
         "peer.connect_seconds=5\n"
         "peer.not_reached_seconds=60\n"
     ),
-    "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "memory_feed.conf": (
         "remote_memory_light=626a78\n"
         "output_folder=~/.local/share/review-links/h7uj5c\n"
@@ -714,6 +708,8 @@ TEST_CONFIG_DEFAULTS = {
         "e46c8ba2-9fde-4b71-b1ee-c1d87ad1f850=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a\n"
     ),
     "production.conf": (
+        "document_job_idle_limit_minutes=30\n"
+        "review_part_bytes=524288\n"
         "retire_term_wait_seconds=10\n"
         "retire_command_timeout_seconds=30\n"
         "mac_run_example_seconds=20\n"
@@ -795,7 +791,6 @@ TEST_CONFIG_DEFAULTS = {
     "shutdown.conf": (
         "stop_grace_seconds=2\n"
         "kill_grace_seconds=5\n"
-        "move_stop_margin_seconds=3\n"
         "start_seconds=20\n"
         "opening_prompt_seconds=30\n"
         "stay_seconds=10\n"
@@ -829,8 +824,6 @@ TEST_CONFIG_DEFAULTS = {
         "role.showrunner=#a379fd\n"
         "role.unit-director=#ffaf02\n"
         "role.producer=#90fe42\n"
-        "role.astra-designer=mauve\n"
-        "role.astra-reviewer=bright-green\n"
         "role.worker=#ff9898\n"
         "account.claude1=#53d5fd\n"
         "account.claude2=#d64fff\n"

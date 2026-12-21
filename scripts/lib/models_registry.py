@@ -5,6 +5,11 @@ try:
 except FileNotFoundError:
     pass
 
+# The CLI validator imports this module by name. Use the same catalog in both paths.
+if __name__ == "__main__":
+    from scripts.lib.models_registry import main as registry_main
+    raise SystemExit(registry_main())
+
 import argparse
 import fcntl
 import hashlib
@@ -15,13 +20,14 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
 from functools import partial
 from importlib import import_module
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict, cast, final
 
@@ -538,6 +544,16 @@ def _test_unit_profile_key(staff_id: str) -> str:
     return registry_rows.RoleKey("unit", (TEST_UNIT_PROFILE_SCOPE, staff_id), "model").encoded()
 
 
+def _test_showrunner_profile_key(staff_id: str) -> str:
+    return registry_rows.RoleKey("showrunner", (TEST_UNIT_PROFILE_SCOPE + staff_id,), "model").encoded()
+
+
+def showrunner_profile_read_keys(staff_id: str, named_key: str) -> tuple[str, ...]:
+    """Read the ID override first. Only an unclaimed name can supply a fallback."""
+    identity = _test_showrunner_profile_key(staff_id)
+    return (identity,) if named_key == identity else (identity, named_key)
+
+
 def _test_unit_prospective_key(parent: str, name: str) -> str:
     return registry_rows.RoleKey("unit", (TEST_UNIT_PROFILE_SCOPE + parent, name), "model").encoded()
 
@@ -563,10 +579,19 @@ def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tup
     if base_kind(row.kind) == "unit":
         parent = _unit_parent(record, row)
         unique = len(_unit_namesakes(record, row, record.rows)) == 1
-        if row.kind == "test_unit" and _live_unit_namesakes(record, row):
+        if row.kind == "test_unit" and (live := _live_unit_namesakes(record, row)):
+            if any((owner := record.parent_of(other)) is not None and owner.name == parent.name for other in live):
+                return (_test_unit_profile_key(row.id),)
             unique = False
         return _profile_keys("unit", row.name, parent.name, row.id, "", unique)[:-1]
+    if row.kind == "test_showrunner" and any(other.kind == "showrunner" and other.name == row.name
+                                             for other in record.rows):
+        return (_test_showrunner_profile_key(row.id),)
     return _profile_keys(base_kind(row.kind), row.name, "", row.id, "", True)[:-1]
+
+
+class _RegistryChanged(Exception):
+    """The reservation checks apply to an earlier registry revision."""
 
 
 def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
@@ -576,18 +601,24 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
     from scripts.production import staff
 
     path = registry_path()
-    try:
-        before = conf_reads.read_text(path)
-    except FileNotFoundError:
-        return
+    target = _publish_repository(path.resolve())
+    shared_registry = (isinstance(target, SharedRegistry) and path.resolve() == DEFAULT_PATH.resolve()
+                       and os.environ.get("MODELS_CONFIG_PUBLISH") != "0")
+
+    def revision() -> tuple[int, int, str]:
+        info = path.stat()
+        head = _git(target.repository, "rev-parse", "HEAD") if isinstance(target, SharedRegistry) else ""
+        return info.st_ino, info.st_ctime_ns, head
+
+    # A new pilot can reuse a named unit key.
+    previous: dict[tuple[str, str], str] = {}
 
     def candidates(text: str, record: staff.StaffSnapshot,
-                   reserved: Callable[[registry_rows.RoleKey, str], bool]) -> dict[tuple[str, str], str]:
+                   reserved: Callable[[registry_rows.RoleKey, str], bool], *, base: str = "") -> dict[tuple[str, str], str]:
         if record.completeness is not staff.StaffCompleteness.COMPLETE:
             raise ValueError("the staff record is incomplete")
         enrolled = record.all_rows
         enrolled_ids = {row.id for row in enrolled} | {row.current_session for row in enrolled}
-        enrolled_ids.update(record.design_workers.values())
         retired = () if members is None else tuple(
             row for row in members if is_test_kind(row.kind) and row.id not in enrolled_ids)
         retired_names = {(base_kind(row.kind), name) for row in retired for name in row.current_and_former_names}
@@ -601,14 +632,19 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                                  for name in row.current_and_former_names)
         worker_ids = (test_pins if members is None else {row.id for row in retired if row.kind == "test_worker"}) - enrolled_ids
         stale: dict[tuple[str, str], str] = {}
-        for location, row in registry_rows.rows(text).items():
+        rows = registry_rows.rows(base) | registry_rows.rows(text)
+        for location, row in rows.items():
             if row.section != "roles":
                 continue
             address = registry_rows.role_row_key(row)
             if address is None or address.setting != "model" or not address.components:
                 continue
             name = address.components[-1]
-            if address.role == "unit" and address.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
+            if address.role == "showrunner" and name.startswith(TEST_UNIT_PROFILE_SCOPE):
+                identity = staff.StaffId(name.removeprefix(TEST_UNIT_PROFILE_SCOPE))
+                if identity not in enrolled_ids and (members is None or any(row.id == identity for row in retired)):
+                    stale[location] = row.value
+            elif address.role == "unit" and address.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
                 if len(address.components) != 2:
                     continue
                 if members is None:
@@ -635,13 +671,13 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
                             and parent_name in parent.current_and_former_names
                             for member in retired):
                         continue
-                if not any(namesakes) and not (members is None and address.role == "unit"
-                                               and reserved(address, row.value)):
+                check_pilot = address.role == "unit" and (members is None or bool(attempted_heads))
+                if check_pilot and location in previous and previous[location] != row.value:
+                    continue
+                if not any(namesakes) and not (check_pilot and reserved(address, row.value)):
                     stale[location] = row.value
         return stale
 
-    authority = staff.authority_snapshot()
-    local_authority = staff.is_owner()
     checked_absent: set[tuple[registry_rows.RoleKey, str]] = set()
 
     def check_reservation(address: registry_rows.RoleKey, value: str) -> bool:
@@ -657,13 +693,16 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
     def keep_unchecked(address: registry_rows.RoleKey, value: str) -> bool:
         return (address, value) not in checked_absent
 
-    selected = candidates(before, authority, check_reservation)
-
     def remove(text: str, rows: Mapping[tuple[str, str], str]) -> str:
+        if not rows:
+            return text
         changes = [registry_rows.RowChange(section, key, "") for section, key in rows]
         return registry_rows.replay(text, changes, False)
 
     def edit_latest(latest: str) -> str:
+        # Release the publication locks before checking peer reservations again.
+        if revision() != original:
+            raise _RegistryChanged
         record = staff.local_snapshot() if local_authority else authority
         confirmed = candidates(latest, record, keep_unchecked)
         targets = selected.keys() & confirmed.keys()
@@ -671,13 +710,75 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             raise ValueError("a retired test model row changed before cleanup")
         return remove(latest, {location: selected[location] for location in targets})
 
-    latest = before
-    if selected:
-        saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
-                              edit_latest=edit_latest, publish_conditionally=True)
-        if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
-            raise OSError(saved.detail)
+    def committed_text(commit: str) -> str:
+        assert isinstance(target, SharedRegistry)
+        return _git(target.repository, "show", f"{commit}:{REGISTRY_PATH}", strip_output=False)
+
+    def confirm(commit: str) -> None:
+        nonlocal confirmed_commit
+        confirmed_commit = commit
+
+    def check_publication(saved: SavedRegistry) -> None:
+        if saved.publication == RegistryPublication.UNCONFIRMED:
+            raise OSError(saved.detail or "The registry could not confirm publication")
+        if saved.publication == RegistryPublication.DEFERRED:
+            if not saved.merge_will_publish:
+                raise OSError(saved.detail or "No merge will publish the registry changes")
+            if selected.keys() & registry_rows.rows(saved.text).keys():
+                raise OSError("The live registry still contains a selected profile")
+        if not shared_registry:
+            return
+        assert isinstance(target, SharedRegistry)
+        remote = committed_text(confirmed_commit or _fetch(target.repository, "main"))
+        # Check peer reservations only after the publication locks close.
+        outstanding = selected.keys() & registry_rows.rows(remote).keys()
+        outstanding.update(candidates(remote, authority, check_reservation))
+        if saved.publication == RegistryPublication.DEFERRED:
+            pending = {(row.section, row.key) for row in registry_rows.changes(committed_text("HEAD"), saved.text)
+                       if not row.replacement}
+            if outstanding - pending:
+                raise OSError("The merge cannot publish the removal. Retry after the merge")
+        elif outstanding:
+            raise _RegistryChanged
+        remaining_keys.update(key for section, key in registry_rows.role_values(remote) if section == "roles")
+
+    remaining_keys: set[str] = set()
+    attempted_heads: set[str] = set()
+    while True:
+        try:
+            original = revision()
+            before = conf_reads.read_text(path)
+        except FileNotFoundError:
+            if attempted_heads:
+                raise OSError("The model registry disappeared. Run agents prune-test-state.") from None
+            return
+        authority = staff.authority_snapshot()
+        local_authority = staff.is_owner()
+        checked_absent.clear()
+        confirmed_commit = ""
+        # Include pending deletions from a previous cleanup.
+        base = committed_text(original[2]) if shared_registry else ""
+        selected = candidates(before, authority, check_reservation, base=base)
+        # A conditional save fetches main and retries selection after a fast-forward.
+        if not selected and not shared_registry:
+            latest = before
+            break
+        # A local replacement can cancel cleanup. Only a new commit permits another save.
+        if original[2] in attempted_heads:
+            raise OSError("The model registry kept changing. Run agents prune-test-state.")
+        # Keep the rows available for a retry if no publisher takes the change.
+        if shared_registry and os.environ.get("MODELS_CONFIG_PUBLISH") == "later":
+            raise OSError("Set MODELS_CONFIG_PUBLISH=1 before you retry the cleanup")
+        try:
+            saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
+                                  edit_latest=edit_latest, publish_conditionally=True, confirm_revision=confirm)
+            check_publication(saved)
+        except _RegistryChanged:
+            attempted_heads.add(original[2])
+            previous.update(selected)
+            continue
         latest = saved.text
+        break
     if local_authority and authority.retired_test_model_keys:
         old_roles = registry_rows.role_values(before)
         roles = registry_rows.role_values(latest) if selected else old_roles
@@ -689,7 +790,7 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             if ("roles", key) in roles:
                 continue
             if key not in removed:
-                if ("roles", key) in old_roles:
+                if key in remaining_keys or ("roles", key) in old_roles:
                     continue
                 try:
                     address = registry_rows.parse_role_key(key)
@@ -711,6 +812,9 @@ def _named_profile_member(key: registry_rows.RoleKey, record: staff.StaffSnapsho
     if not key.components or key.encoded() in ROLE_DEFAULT_KEYS:
         return None
     name = key.components[-1]
+    if key.role == "showrunner" and name.startswith(TEST_UNIT_PROFILE_SCOPE):
+        row = record.by_id(staff.StaffId(name.removeprefix(TEST_UNIT_PROFILE_SCOPE)))
+        return row if row is not None and row.kind == "test_showrunner" else None
     if key.role == "unit" and key.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
         parent = key.components[0].removeprefix(TEST_UNIT_PROFILE_SCOPE)
         if not parent:
@@ -736,8 +840,6 @@ def _unowned_test_unit_address(key: registry_rows.RoleKey, record: staff.StaffSn
     if key.role != "unit" or len(key.components) != 2 or key.components[0].startswith(TEST_UNIT_PROFILE_SCOPE):
         return False
     parent_name, name = key.components
-    if any(row.kind == "showrunner" and row.name == parent_name for row in record.rows):
-        return False
     units = tuple(row for row in record.all_rows if base_kind(row.kind) == "unit" and row.name == name)
     if any((parent := record.parent_of(row)) is not None and parent.name == parent_name for row in units):
         return False
@@ -815,6 +917,8 @@ def resolve_profile_owner(role: str, selector: str,
                     _require_available_profile((address.encoded(),), test_member=True, test_destination_only=True)
         else:
             matches = [row for row in candidates if row.name == selector]
+            if kind == "showrunner":
+                matches = [row for row in matches if not is_test_kind(row.kind)] or matches
         if len(matches) > 1:
             descriptions = [f"{_unit_address(record, row) if kind == 'unit' else row.name} ({row.id})"
                             for row in matches]
@@ -845,6 +949,8 @@ def resolve_profile_owner(role: str, selector: str,
     keys = _profile_keys(kind, owner.name, parent_name, owner.id, task, unique_name)
     key = keys[-2] if kind == "unit" and unique_name else keys[0]
     legacy_unit_keys: tuple[str, ...] = ()
+    if owner.kind == "test_showrunner":
+        key = member_profile_keys(record, owner)[0]
     if owner.kind == "test_unit":
         assert parent is not None
         key = _test_unit_profile_key(owner.id)
@@ -891,17 +997,20 @@ def _owner_profile_keys(role: str, task: str, owner: ProfileOwner) -> tuple[str,
         if owner.isolated:
             return owner.key, "unit.model"
         return _profile_keys(role, owner.name, owner.parent, "", task, owner.unique_name)
+    if owner.kind == "test_showrunner":
+        return (*showrunner_profile_read_keys(owner.staff_id, owner.key), "showrunner.model")
     if owner.kind == "test_unit":
         return owner.key, *owner.legacy_unit_keys, "unit.model"
     return _profile_keys(role, owner.name, owner.parent, owner.staff_id, owner.task or task, owner.unique_name)
 
 
-def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase) -> ResolvedProfile:
+def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguration | RegistryEditBase, *,
+                          requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     """Resolve a profile with the owner's verified addresses and worker pass."""
     role = registry_rows.parse_role_key(owner.key).role
     keys = _owner_profile_keys(role, "", owner)
     _require_owned_profile_available(keys, owner)
-    return _resolve_profile_keys(keys, snapshot)
+    return _resolve_profile_keys(keys, snapshot, requested_family=requested_family)
 
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
@@ -913,6 +1022,13 @@ def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
     keys = _profile_keys(role, name, parent, staff_id, task, False)
     if kind == "test_unit" and staff_id:
         keys = (_test_unit_profile_key(staff_id), "unit.model")
+    if kind == "test_showrunner" and staff_id:
+        from scripts.production import staff
+
+        record = _profile_staff_snapshot()
+        member = record.by_id(staff.StaffId(staff_id))
+        if member is not None and member.kind == kind:
+            keys = (*showrunner_profile_read_keys(member.id, member_profile_keys(record, member)[0]), keys[-1])
     _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None)
     return _resolve_profile_keys(keys, snapshot, requested_family=requested_family)
 
@@ -977,6 +1093,14 @@ def _select_role_profile(keys: tuple[str, ...], saved: Mapping[str, str], family
 def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Arguments) -> str:
     """Resolve the profile and tier for one shell launch from its snapshot."""
     task = arguments.task
+    if arguments.resolve_task and task.startswith("cli.") and not arguments.role_key:
+        tool = task[4:]
+        if not tool or "." in tool:
+            return ""
+        family = arguments.family or cli_family(tool, configuration)
+        pair = _cli_value(f"{tool}.{family}.model", configuration, require_saved_key=True)
+        tier = _cli_tier(tool, configuration) if family == "codex" else ""
+        return _shell_fields(dict(task=task, family=family, pair=pair, tier=tier, key=""), arguments, configuration)
     default_key = (arguments.role_default_key
                    or next((key for key, name in ROLE_READ_TASKS.items() if name == task), ""))
     if arguments.role_key:
@@ -1001,12 +1125,31 @@ def _shell_role_profile(configuration: LaunchModelConfiguration, arguments: Argu
             keys = (selected_key, default_key)
     else:
         keys = (default_key,) if default_key else ()
+    if arguments.resolve_task and not keys:
+        return ""
     saved = _role_settings(configuration)
     profile, key, active_family = _select_role_profile(keys, saved, arguments.family or "assigned")
     family, pair = (profile.family, profile.model_pair()) if profile is not None else ("", "")
     tier = _profile_launch_tier(saved, keys)
     fields = {"task": task, "family": family, "active_family": active_family, "pair": pair, "key": key, "tier": tier}
-    return "".join(f"_role_profile_{name}={shlex.quote(value)}\n" for name, value in fields.items())
+    return _shell_fields(fields, arguments, configuration)
+
+
+def _worker_window(configuration: LaunchModelConfiguration, task: str) -> str:
+    section, _, name = task.partition(".")
+    kind = name if section == "direct" else f"astra-{name}" if section == "design_roles" else ""
+    return " ".join(compact_window_arguments("worker", configuration=configuration, worker_kind=kind))
+
+
+def _shell_fields(fields: Mapping[str, str], arguments: Arguments, configuration: LaunchModelConfiguration) -> str:
+    assignments = "".join(f"_role_profile_{name}={shlex.quote(value)}\n" for name, value in fields.items())
+    if arguments.worker_window and fields["family"] == "claude":
+        # Bash reports window errors only after it accepts the model and account.
+        with redirect_stderr(StringIO()) as diagnostics:
+            window = _worker_window(configuration, arguments.task)
+        assignments += f"worker_window={shlex.quote(window)}\nwindow_diagnostics={shlex.quote(diagnostics.getvalue())}\n"
+    return assignments
+
 
 
 class ProfileEditScope(NamedTuple):
@@ -1073,10 +1216,11 @@ def _owner_for_role_key(key: registry_rows.RoleKey) -> ProfileOwner:
     if key.role in ("designer", "reviewer") and key.components:
         return AdHocProfileOwner(encoded, key.components[0])
     record = staff.initial_snapshot()
-    if key.role == "unit" and key.components:
+    if key.components and (key.role == "unit" or key.role == "showrunner"
+                           and key.components[0].startswith(TEST_UNIT_PROFILE_SCOPE)):
         member = _named_profile_member(key, record)
         if member is None or not is_test_kind(member.kind):
-            raise ValueError(f"{encoded}: named unit profiles require a test role")
+            raise ValueError(f"{encoded}: named {key.role} profiles require a test role")
         selector = member.id
     elif key.components:
         selector = key.components[0]
@@ -1416,7 +1560,7 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
 
 def worker_launch_settings(role: str, family: Literal["claude", "codex", "assigned"] = "assigned", *,
                            configuration: LaunchModelConfiguration) -> LaunchSettings:
-    """Read the configured worker pass or held design role."""
+    """Read the configured worker pass or document role."""
     section, key = ("design_roles", role.removeprefix("astra-")) if role.startswith("astra-") else ("direct", role)
     return launch_settings(section, key, family, configuration=configuration)
 
@@ -1540,17 +1684,6 @@ def _edit_cli_family(family: Literal["claude", "codex"], configuration: LaunchMo
         print("main: waiting; the next merge or the notes timer adds this row")
 
 
-def worker_registry_tier(text: str) -> str:
-    """Return the worker default without a pass override."""
-    configuration = ConfigurationSources(registry_path(), text, registry_rows.configuration_rows(text))
-    return _worker_registry_tier(configuration)
-
-
-def _worker_registry_tier(configuration: ConfigurationSources) -> str:
-    setting = role_setting(configuration, "worker", "", "service_tier")
-    return setting.value if isinstance(setting, RoleSettingValue) else ""
-
-
 def codex_catalog_pins(configuration: LaunchModelConfiguration) -> Generator[tuple[str, str, str]]:
     """List the Codex models selected by the captured role and CLI settings."""
     rows = registry_rows.role_values(configuration.text)
@@ -1630,19 +1763,19 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
             recorded = ""
         if recorded and recorded != autocompact.AUTO:
             return ["--autocompact", recorded]
-    from scripts.production import staff
-
-    if role == "worker":
-        if not worker_kind and member is not None and isinstance(member.role, staff.KnownWorkerRole):
+    if role == "worker" and not worker_kind and member is not None:
+        from scripts.production import staff
+        if isinstance(member.role, staff.KnownWorkerRole):
             worker_kind = member.role.value
-        if worker_kind in ("astra-designer", "astra-reviewer"):
-            role = registry_rows.parse_role_address(_role_task(worker_kind, "")[0]).role
-            member, instance = None, ""
+    if role == "worker" and worker_kind in ("astra-designer", "astra-reviewer"):
+        role = registry_rows.parse_role_address(_role_task(worker_kind, "")[0]).role
+        member, instance = None, ""
     keys = (registry_rows.RoleKey(role, (), "model").encoded(),)
     if profile_owner is not None:
         keys = _owner_profile_keys(role, worker_kind, profile_owner)
     elif member is not None and base_kind(member.kind) != "worker":
-        if base_kind(member.kind) == "unit" and record is None:
+        from scripts.production import staff
+        if (base_kind(member.kind) == "unit" or member.kind == "test_showrunner") and record is None:
             record = staff.initial_snapshot()
         if record is not None and base_kind(member.kind) == "unit" and isinstance(member.parent, staff.ReportsTo):
             parent = _unit_parent(record, member)
@@ -1651,6 +1784,8 @@ def compact_window_arguments(role: registry_rows.RoleKind, *, session_id: str = 
             if member.kind == "test_unit":
                 keys = (_test_unit_profile_key(member.id),
                         *_test_unit_legacy_keys(record, member, parent, unique), keys[-1])
+        elif record is not None and member.kind == "test_showrunner":
+            keys = (*showrunner_profile_read_keys(member.id, member_profile_keys(record, member)[0]), keys[-1])
         else:
             keys = _profile_keys(role, member.name, "", "", "", True)
     else:
@@ -2003,7 +2138,7 @@ def _migration_selection(
     profile_keys: tuple[str, ...] = (), role: registry_rows.RoleKind | None = None,
 ) -> MigrationSelection:
     settings = _migration_resolved_launch(configuration, settings, claude_home)
-    tier = stored_tier if settings.kind == "claude" or stored_tier == "pace" else settings.service_tier
+    tier = stored_tier if settings.kind == "claude" else settings.service_tier
     window = (_setting_at_profile_keys(configuration, profile_keys, "compact_window") if profile_keys else
               role_setting(configuration, role, "", "compact_window") if role is not None else RoleSettingAbsent())
     return MigrationSelection(role_profile(settings.kind, settings.model, settings.effort), tier,
@@ -2500,6 +2635,7 @@ class SavedRegistry(NamedTuple):
     publication: RegistryPublication
     detail: str = ""
     receipt: PendingRegistryCommit | ConfirmedRegistryCommit = PendingRegistryCommit()
+    merge_will_publish: bool = False
 
     @property
     def commit_id(self) -> str | None:
@@ -2559,8 +2695,11 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     shared = isinstance(target, SharedRegistry) and path == DEFAULT_PATH.resolve()
     if (publish_conditionally and edit_latest is not None and shared and isinstance(target, SharedRegistry)
             and publish not in ("0", "later")):
-        return _save_conditional_registry(target, path, description, edit_latest, profile_operation=profile_operation,
-                                          confirm_revision=confirm_revision)
+        try:
+            return _save_conditional_registry(target, path, description, edit_latest,
+                                              profile_operation=profile_operation, confirm_revision=confirm_revision)
+        except _MergeRunning:
+            pass  # Save live below; the running merge publishes the rows.
     with ExitStack() as locks:
         lock = locks.enter_context(lock_path.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -2594,7 +2733,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     try:
         if main_push_lock.merge_running(target.repository):
             # Main must not move under a merge; its push publishes the rows.
-            return SavedRegistry(result, changed, RegistryPublication.DEFERRED, "the running merge adds the rows to main")
+            return SavedRegistry(result, changed, RegistryPublication.DEFERRED,
+                                 "the running merge adds the rows to main", merge_will_publish=True)
         with ExitStack() as locks:
             if _on_main(target):
                 locks.enter_context(main_push_lock.main_push_lock(target.repository))
@@ -2613,6 +2753,10 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(result, changed, RegistryPublication.UNCONFIRMED, " ".join(str(error).splitlines()))
     return SavedRegistry(result, changed, RegistryPublication.SHARED, receipt=publication.receipt)
+
+
+class _MergeRunning(Exception):
+    """A merge holds main: the edit is checked against the live registry and saved there."""
 
 
 def _save_conditional_registry(target: SharedRegistry, path: Path, description: str,
@@ -2640,6 +2784,8 @@ def _save_conditional_registry(target: SharedRegistry, path: Path, description: 
             if main_push_lock.merge_running(target.repository):
                 if pilot is not None:
                     return merge_pending()
+                if not profile_operation:
+                    raise _MergeRunning
                 return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                                      "retry the same edit after the running merge")
             result = _publish(target.repository, path, description, registry_rows.replay_pending,
@@ -2671,6 +2817,8 @@ class Arguments(argparse.Namespace):
     additive_catalog: bool = False
     launch: bool = False
     no_role_projection: bool = False
+    worker_window: bool = False
+    resolve_task: bool = False
     launch_configuration_stdin: bool = False
     edit: bool = False
     family: str = ""
@@ -2698,6 +2846,8 @@ def main() -> int:
         "cli-set-family",
         "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins",
         "migration-reconcile", "migration-reader-revision"))
+    _ = parser.add_argument("--worker-window", action="store_true", help=argparse.SUPPRESS)
+    _ = parser.add_argument("--resolve-task", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--launch", action="store_true")
     _ = parser.add_argument("--no-role-projection", action="store_true")
     _ = parser.add_argument("--launch-configuration-stdin", action="store_true")
@@ -2777,7 +2927,7 @@ def main() -> int:
                            else os.environ)
             configuration = LaunchModelConfiguration(*_snapshot(
                 environment, variable, arguments.registry, synchronize=arguments.launch))
-            resolve_role = (arguments.command == "role-profile" or bool(arguments.role_key)
+            resolve_role = (arguments.resolve_task or arguments.command == "role-profile" or bool(arguments.role_key)
                             or arguments.task in ROLE_READ_TASKS.values())
             profile = _shell_role_profile(configuration, arguments) if resolve_role else ""
             if arguments.launch:
@@ -2805,9 +2955,7 @@ def main() -> int:
         if arguments.command == "worker-window":
             configuration = LaunchModelConfiguration(*_snapshot(
                 os.environ, OPERATION_ENVIRONMENT[0], arguments.registry))
-            section, _, task = arguments.task.partition(".")
-            worker_kind = task if section == "direct" else f"astra-{task}" if section == "design_roles" else ""
-            print(" ".join(compact_window_arguments("worker", configuration=configuration, worker_kind=worker_kind)))
+            print(_worker_window(configuration, arguments.task))
             return 0
         if arguments.command == "shell":
             if arguments.edit:
@@ -2850,7 +2998,3 @@ def _print_cli_rows(arguments: Arguments, config: conf.ConfigRead) -> int:
                 raise conf.Unusable(value.reason)
             print(f"{task}={value.value}")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

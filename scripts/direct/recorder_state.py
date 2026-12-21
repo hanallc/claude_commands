@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 import json
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
+from scripts.lib import unit_runs
 from scripts.lib.recorder_snapshot import (
     STATE_FILENAME as STATE_FILENAME,
     OldRecorderState as OldRecorderState,
@@ -13,6 +19,68 @@ from scripts.lib.recorder_snapshot import (
 )
 
 OPEN_PHASES_KEY = "open_phases"
+# The folder name of each phase in a unit that has no run level.
+WORK_NAMES_KEY = "work_names"
+# A unit that has no run level keeps the state of each ended run here, with the run id as its name.
+ENDED_RUNS_DIR = "ended_runs"
+
+
+@dataclass(frozen=True)
+class RunNames:
+    """The names that the recorder saved for a run and its work folders."""
+
+    run_id: str
+    work: Mapping[str, str]
+
+
+@lru_cache(maxsize=256)
+def _recorded_names(path: Path, _modified: int, _size: int, _file: int) -> RunNames:
+    """Parse one version of a state file once. The board reads every open run."""
+    state = read_state(path)
+    value, raw = state.get("run_id"), state.get(WORK_NAMES_KEY)
+    names = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+    return RunNames(value if isinstance(value, str) and value else path.parent.name, MappingProxyType(
+        {phase: name for phase, name in names.items() if isinstance(name, str) and name}))
+
+
+def _names(run: Path) -> RunNames:
+    path = run / STATE_FILENAME
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        ended = _last_ended_run(run)
+        if ended is None:
+            return RunNames(run.name, MappingProxyType({}))
+        path, status = ended
+    return _recorded_names(path, status.st_mtime_ns, status.st_size, status.st_ino)
+
+
+def _last_ended_run(run: Path) -> tuple[Path, os.stat_result] | None:
+    """Find the state that a new start of this unit folder continues from."""
+    states = [(path, path.stat()) for path in (run / ENDED_RUNS_DIR).glob("*.json")]
+    return max(states, key=lambda state: state[1].st_mtime_ns, default=None)
+
+
+def set_ended_run_aside(run: Path) -> None:
+    """Move the state of the last run out of the way. One rename, so a stop leaves a readable state."""
+    folder = run / ENDED_RUNS_DIR
+    folder.mkdir(mode=0o700, exist_ok=True)
+    _ = (run / STATE_FILENAME).rename(folder / f"{run_id(run)}.json")
+
+
+def run_id(run: Path) -> str:
+    """Return the run id that the recorder saved, else the folder name."""
+    return _names(run).run_id
+
+
+def work_names(run: Path) -> Mapping[str, str]:
+    """Return the saved work folder name of each phase."""
+    return _names(run).work
+
+
+def run_events_path(run: Path) -> Path:
+    """Return the history file of the run that uses this folder."""
+    return unit_runs.history_root() / "runs" / f"{run_id(run)}.jsonl"
 
 
 def open_phases(state: dict[str, object]) -> list[dict[str, object]]:

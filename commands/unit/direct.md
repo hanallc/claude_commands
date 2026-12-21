@@ -26,9 +26,6 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - Free text amends or narrows the selected work.
 - `single` and `verbose` are mutually exclusive.
 
-<HeldAstraRoles>
-Read `~/.claude/docs/direct/held_astra_roles.md` in full when the run holds an Astra role.
-</HeldAstraRoles>
 
 After restart, compaction, move, or rename, apply <RestartTakeover/> before new dispatches.
 
@@ -53,7 +50,8 @@ State:
   dispatch. Owned by <EarlyReviewArm/>.
 - `APPLICATION_SMOKE_RESULT`: starts as `not_run`.
 - `FINDINGS`: the current phase's `findings.py` ledger.
-- `PHASE_DIR`: `${SESSION_DIR}/phases/<phase id>`, one per open phase, so a
+- `PHASE_DIR`: the folder that `progress_history.py work-folder --session-dir
+  "${SESSION_DIR}" --phase-id <id>` prints and makes, one per open phase, so a
   later phase running beside the current one keeps its own state. It holds that
   phase's reservation state, its `phase_baseline` and `progress_baseline_status`,
   its `files` list, its prompts, and every file its launchers write: each
@@ -101,7 +99,6 @@ it:
 | <NoWorkerMode/> | `docs/direct/no_worker_mode.md` | — |
 | <WorkerLaunchFailure/> | `docs/direct/launch_failure.md` | — |
 | <AuthorizationContract/> | `docs/direct/authorization.md` | — |
-| <HeldAstraRoles/> | `docs/direct/held_astra_roles.md` | — |
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` | — |
 | <CodexDispatchWait/> | `docs/direct/codex_dispatch_wait.md` | — |
 | <ProductionUnit/> | `docs/production_format.md` | — |
@@ -262,22 +259,23 @@ The closed list:
   Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
   Use `resumed --all` when all work continues.
-  File a For you question when a refusal stops work and you need Nate.
+  When a refusal stops work, send the block to your showrunner with `send.py --to <showrunner> --urgent`.
+  Name the refused action, the reason and the work that waits. Your showrunner unblocks you.
+  A refusal sends no user push: no `session.needs_go` and no `alert.blocked` (nate, 2026-12-20, List 5663).
+  Never retry a refused action or route around it (nate, 2026-10-05).
+  File a For you question only when your showrunner says that the action waits for Nate.
   Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
   Use `--question` for the decision Nate must make. End it with a question mark.
   Use `--action` for what the unit tried and `--why` for why it tried it.
   Put the exact command in backticks in an answer that asks Nate to run it.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
-  With no showrunner, report the action if auto mode refused it.
-  Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
-  Read the send rule in `send.py --help`.
-  If a List item needs a Go and you have no showrunner, have its producer open the Go ask with
+  Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+  It opens the root cause case and sends no push: the user gets nothing while work continues.
+  If you have no showrunner and a refusal stops work, file the For you question.
+  For a Go, have the item's producer open the ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
-  Then send `send.py --to user --text-id session.needs_go
-  --value "session=<session>" --value "item=N"`.
-  Use the number in place of `N`.
-  If the item has several Go boxes, add `--value "ask=<ask id>"`.
+  The ask waits in the Studio. Send no push for it.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one
   on its key is skipped: first `send.py retire --to user --from <sender> --key <key>`.
@@ -322,10 +320,15 @@ under that directory. This avoids half-applied durable-state writes.
 - A typed `verify.sh` call or `copies.py run` detaches by itself (List 1079).
   It returns at once, and its result arrives as your next message.
   A stop or move of your session does not end it. Never wrap it in another program; that call runs attached.
+- Run at most one test function directly, one at a time (List 286).
+  Run more tests through the queue with `copies.py run`.
+  `sitecustomize.py` refuses a second direct test in the same command or session.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
-- Saved run output (traces, captures, logs) stays under a few GB: read each run
-  and delete it before the next. No job frees disk space automatically;
-  build trial merges in your own worktree as usual.
+- Put saved run output (traces, captures, logs) in `${PHASE_DIR}/bulk/`.
+  Keep the output under a few GB. The sweep lists it when the phase ends.
+  To keep the output, write a reason in `bulk/KEEP`.
+  Keep prompts, replies and small notes beside `bulk/`. Use the run's `tmp/` for TMPDIR.
+  Build trial merges in your own worktree as usual.
   Ask natedev for room before a run that
   must keep more. Put this rule in every worker and helper prompt that saves
   output. User, 2026-10-04: 300 GB of traces cost 235 GiB of caches.
@@ -341,7 +344,7 @@ Applies to implementation, test, fix, and review assignments.
 5. Read the hook message and its reply file when the message resumes the director.
 6. Resolve `question` or `no DONE` under <LongLivedWorkers/> before changing the worker's role.
 
-Submission does not finish a pass or release a held role.
+Submission does not finish a pass.
 The hook records completion and runs the saved completion actions.
 It receives the Codex `Stop` event from `hooks.json` and the Claude `Stop` event from the launch line.
 No launcher shell waits for a worker.
@@ -361,9 +364,7 @@ To limit memory for the detached command, use this scope form.
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
 ```
 
-`start` checks for a live twin before it applies `config/detached_runs.conf` `live_run_limit` to that worker.
-At the limit, exit 4 starts nothing and names the live runs on stderr.
-Wait for a run's result as the next message, or put more files in one run.
+Each successful `start` creates a separate run, even for the same command and files.
 Exit 3 means the caller has no registered worker route; only that exit permits attached execution.
 
 For `herdr`, keep the pane and native session during detached work.
@@ -392,8 +393,8 @@ only to complete a report.
 - For a run in the memory queue, cancel its owning run as above. The queue
   drops dead callers on its next read. It has no separate cancel command;
   `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet
-  (`docs/plans/sdlc-run-cancel-design.md`); report any run you cannot cancel.
+  and one command for all run kinds are not built yet; report any run you
+  cannot cancel.
 </WorkerRuns>
 
 <WorkerLaunchFailure>
@@ -603,7 +604,9 @@ phase's gates pass. Follow its order through the next turn boundary.
 
 <PrepareSession>
 Run `bash ~/.claude/scripts/direct/prepare_session.sh` under
-<ToolingContract/>. Capture `SESSION_DIR` and set `WORKING_DIR`. The script also
+<ToolingContract/>. Capture `SESSION_DIR` and set `WORKING_DIR`.
+`SESSION_DIR` is `/session/<unit>/unit`, and each piece of work has its folder beside it.
+With an open run, the script prints the folder of that run. It also
 records the open run in the director's staff row.
 Run `end_session.sh` through <RunSummary/> or single-mode completion for every exit.
 

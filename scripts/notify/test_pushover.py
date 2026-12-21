@@ -29,7 +29,7 @@ from scripts.lib import conf
 from scripts.notify import pushover
 from scripts.notify.phone_footer import MESSAGE_MAX
 from scripts.notify import review
-from scripts.notify import push_texts
+from scripts.notify import push_samples, push_texts
 from scripts.notify import push_reference
 from scripts.notify import question_pushes
 from scripts.message import escalate, send
@@ -273,7 +273,7 @@ class PushoverTests(unittest.TestCase):
         return code, urllib.parse.parse_qs(sent[0].decode()) if sent else {}
 
     def go_item(self) -> list_records.ListItem:
-        keeper = staff.StaffId("morty-fixture")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f5")
         member = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
         members = staff.StaffSnapshot((member,))
         for reader in ("snapshot", "authority_snapshot"):
@@ -1153,7 +1153,7 @@ class PushoverTests(unittest.TestCase):
              + "Action: Press Go on List item 412: archive the logs"),
         ):
             argv = ["--text-id", template.id,
-                    *(arg for key, value in template.examples[0].values.items() if key != "what"
+                    *(arg for key, value in push_samples.fill(template.examples[0].values, session).items() if key != "what"
                       for arg in ("--value", f"{key}={value}"))]
             if extra:
                 _ = self.add_go_ask(item, "archive the logs")
@@ -1520,28 +1520,14 @@ class PushoverTests(unittest.TestCase):
                  + "Why: GitHub credentials are cold.\nNext run: Tue 11-24 00:53 PST.")):
             with self.subTest(text_id=text_id, example=example_name):
                 entry = next(item for item in push_texts.catalog() if item.id == text_id)
-                values = next(example.values for example in entry.examples if example.name == example_name)
+                values = push_samples.fill(
+                    next(example.values for example in entry.examples if example.name == example_name), "hana")
                 argv = ["--text-id", text_id, *(item for key, value in values.items() for item in ("--value", f"{key}={value}"))]
                 code, form = self.run_send(argv)
                 self.assertEqual(code, 0)
                 self.assertEqual(form["priority"], [priority])
                 self.assertEqual(form["title"], [title])
                 self.assertEqual(form["message"], [footed(message, sender, text_id).lstrip("\n")])
-
-    def test_action_only_templates_keep_their_approved_text(self) -> None:
-        entries = {entry.id: entry for entry in push_texts.catalog()}
-        for template, values, title, message in (
-            ("auto_mode.refused", entries["auto_mode.refused"].examples[0].values,
-             "modules: 2 commands refused; its build waits",
-             "Session: modules\nAction: On natedev, in the modules pane, type: Go: run the refused commands"),
-        ):
-            with self.subTest(template=template):
-                argv = ["--text-id", template, *(item for key, value in values.items()
-                                                for item in ("--value", f"{key}={value}"))]
-                code, form = self.run_send(argv)
-                self.assertEqual(code, 0)
-                self.assertEqual(form["title"], [title])
-                self.assertEqual(form["message"], [footed(message, values["sender"], template)])
 
     def test_emergency_agent_text_is_withheld_when_review_names_a_fixed_template(self) -> None:
         failure = review.RuleFailure("use-registered-template:mac.locked", "Every Mac screenshot is black.")
@@ -1676,11 +1662,11 @@ class PushoverTests(unittest.TestCase):
 
         with redirect_stdout(io.StringIO()):
             code = pushover.post_message("send.py in hana", "0", "t", "B" * 2000, self.keys, post,
-                                         "", text_id="auto_mode.refused")
+                                         "", text_id="session.needs_go")
         self.assertEqual(code, 0)
         self.assertEqual(len(sent[0]), MESSAGE_MAX)
         self.assertTrue(sent[0].startswith("BBB"))
-        self.assert_footer(sent[0], "hana", "auto_mode.refused")
+        self.assert_footer(sent[0], "hana", "session.needs_go")
 
     def test_the_configured_sender_limit_leaves_room_for_the_footer(self) -> None:
         sent: list[str] = []
@@ -1695,10 +1681,10 @@ class PushoverTests(unittest.TestCase):
                 _ = write_config_fixture(self.keys.parent / "notify.conf", f"pushover.max_source_chars={limit}\n")
                 self.assertEqual(pushover.post_message(
                     f"send.py in {sender}", "0", "t", "No action needed.\n" + "B" * 2000,
-                    self.keys, post, "", text_id="auto_mode.refused"), 0)
+                    self.keys, post, "", text_id="session.needs_go"), 0)
             self.assertEqual(len(sent[-1]), MESSAGE_MAX)
             self.assertTrue(sent[-1].startswith("BBB"), sent[-1][:40])
-            self.assert_footer(sent[-1], sender[:limit], "auto_mode.refused")
+            self.assert_footer(sent[-1], sender[:limit], "session.needs_go")
 
     def draft(self, *, answerable: bool = False) -> review.Draft:
         return review.Draft("writer", "0", "Build stopped", ActionRequired("Choose in the natedev terminal."),

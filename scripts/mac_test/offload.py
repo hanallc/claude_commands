@@ -124,7 +124,8 @@ class KnownTreeKey:
 
 @dataclass(frozen=True)
 class UnavailableTreeKey:
-    """The source tree key is unavailable."""
+    """The source tree key is unavailable; the reason says why."""
+    reason: str = "the key was not read"
 
 
 TreeKey = KnownTreeKey | UnavailableTreeKey
@@ -145,9 +146,8 @@ class TreeCopyFailed:
 
 
 def read_tree_key(directory: Path) -> TreeKey:
-    if key := treekey.tree_key(str(directory)):
-        return KnownTreeKey(key)
-    return UNAVAILABLE_TREE_KEY
+    key = treekey.read_tree_key(str(directory))
+    return UnavailableTreeKey(key.reason) if isinstance(key, treekey.KeyUnread) else KnownTreeKey(key)
 
 
 @dataclass(frozen=True)
@@ -1193,12 +1193,17 @@ class MacClaimIdle:
     """The probe checked all checkouts for the claim and found no process."""
 
 
+MAC_CLAUDE_HEAD_UNREAD = "unavailable"
+_MAC_CLAUDE_HEAD_PROBE = 'printf \'claude_head=%s\\n\' "$(git -C "$HOME/.claude" rev-parse --verify --quiet HEAD 2>/dev/null)"'
+
+
 @dataclass(frozen=True)
 class MacHostProbeSnapshot:
-    """Disk space and completed claim scans from one SSH command."""
+    """Disk space, completed claim scans and the ~/.claude commit of the Mac from one SSH command."""
 
     disk: ProbeSnapshot
     claims: dict[MacClaimProbe, MacMirrorProcess | MacClaimIdle]
+    claude_head: str = MAC_CLAUDE_HEAD_UNREAD
 
 
 @dataclass(frozen=True)
@@ -3001,8 +3006,8 @@ print("[/]" + re.sub(r"([.\[\]{}()*+?|^$\\])", r"\\\1", checkout[1:]))
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
                    claims: Sequence[MacClaimProbe], *, record_result: bool = True,
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
-    """Read disk space and scan both checkout paths in one SSH command."""
-    script = [_MAC_DISK_PROBE]
+    """Read disk space, the ~/.claude commit and both checkout paths in one SSH command."""
+    script = [_MAC_DISK_PROBE, _MAC_CLAUDE_HEAD_PROBE]
     timeout = config.probe_timeout_s
     if claims:
         if any(isinstance(claim.origin, SavedMacProbeOrigin) for claim in claims):
@@ -3069,7 +3074,9 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         scans[claim] = MacMirrorProcess(int(pid_text), start_time.strip())
-            return MacHostProbeSnapshot(disk, scans)
+            heads = [line.removeprefix("claude_head=") for line in result.stdout.splitlines()
+                     if line.startswith("claude_head=")]
+            return MacHostProbeSnapshot(disk, scans, heads[0] if heads and heads[0] else MAC_CLAUDE_HEAD_UNREAD)
     if record_result:
         return _record_probe_failure(target, _probe_failure_reason(result, timeout), config.unreachable_backoff_s)
     return UNAVAILABLE_PROBE
@@ -3350,8 +3357,10 @@ def copy_tree(
         identity = controller.claim_identity
         if not isinstance(identity, claim_state.ClaimIdentity):
             raise ValueError("a fixed source transfer needs an exact claim")
+        receipt = fixed_folder_record(identity, request.target, controller.claim_scope_key)
         receiver_setup = (dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
-                          + INHERIT_DISPATCH_FENCE)
+                          + INHERIT_DISPATCH_FENCE
+                          + f"export {floor_claims.FIXED_RECEIVE_RECEIPT}={remote_home_path(str(receipt.path))}\n")
     mirror = request_remote_folder(config, request, repository)
     try:
         with mirror_exclude_file(ignored) as exclude_path:
@@ -3394,9 +3403,13 @@ def copy_tree_with_key(
     if not copy_tree(controller, config, request, repository):
         return TreeCopyFailed(controller.copy_failure_detail, controller.copy_refusal)
     after = read_tree_key(request.source_root)
-    if isinstance(before, KnownTreeKey) and isinstance(after, KnownTreeKey) and before == after:
-        return CopiedTree(before)
-    return CopiedTree(UNAVAILABLE_TREE_KEY)
+    if not isinstance(before, KnownTreeKey):
+        return CopiedTree(UnavailableTreeKey(f"before the copy: {before.reason}"))
+    if not isinstance(after, KnownTreeKey):
+        return CopiedTree(UnavailableTreeKey(f"after the copy: {after.reason}"))
+    if before != after:
+        return CopiedTree(UnavailableTreeKey(f"the key changed during the copy from {before.value} to {after.value}"))
+    return CopiedTree(before)
 
 
 def nextest_words_with_skip(
@@ -4919,7 +4932,10 @@ def claimed_run(
             if isinstance(source, execution_identity.SourceKeyKnown) and (
                     not isinstance(copied.tree_key, KnownTreeKey) or copied.tree_key.value != source.key):
                 release_allowed = True
-                return DeclinedMacRun("source_changed", elapsed_seconds(started), "the copied source differs from the assignment")
+                copy_key = (f"copy key {copied.tree_key.value}" if isinstance(copied.tree_key, KnownTreeKey)
+                            else f"copy key unavailable, {copied.tree_key.reason}")
+                return DeclinedMacRun("source_changed", elapsed_seconds(started),
+                                      f"the copied source differs from the assignment: assignment key {source.key}, {copy_key}")
             identity = controller.claim_identity
             start = process_identity.process_start(os.getpid())
             if not isinstance(identity, claim_state.ClaimIdentity) or not isinstance(start, process_identity.Started):

@@ -43,13 +43,20 @@ from xml.parsers.expat import ExpatError
 
 from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import cancellation, conf, process_group, process_start, scratch
+from scripts.lib import cancellation, conf, process_group, process_start, process_stop, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 STRIP_SCENE_TOOL = Path("scripts/hana_shot/strip_scene.py")
+SCENE_HELP = (
+    "Start Hana with a copy of scene.hana.ron and the adjacent toolbox. "
+    "Remove cameras and the entire outermost assembly that owns each camera. "
+    "Keep other Screens, even those without Capture or Output members. "
+    "Disconnect Screen Capture and Output members before switching them off and clearing their devices and targets. "
+    "Remove Screen Capture and Output tools outside Screens with their descendants and cables."
+)
 # Hana writes these when it replaces a saved scene instead of loading it.
 SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
 # The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
@@ -3048,6 +3055,12 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
         )
 
 
+def warn_detached_launch() -> None:
+    if process_stop.DETACHED_SLICE_ENV in os.environ:
+        print("hana_shot: this Hana ends when the detached run ends. To keep Hana open, run launch from your session.",
+              file=sys.stderr)
+
+
 @contextmanager
 def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
@@ -3057,6 +3070,8 @@ def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str 
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     check_port(port, hana_shot_settings=hana_shot_settings)
+    if launch_first and not shutdown_after:
+        warn_detached_launch()
     with ExitStack() as shutdown_actions, ExitStack() as capture_cleanup:
         if isinstance(capture_session, Session):
             _ = capture_cleanup.callback(capture_session.close)
@@ -3599,6 +3614,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
 def command_launch(args: Arguments, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> int:
+    warn_detached_launch()
     state, _ = launch(args.port, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings)
     print(json.dumps(state))
     return 0
@@ -3648,7 +3664,7 @@ def add_run_flags(parser: argparse.ArgumentParser, port_required: bool = True) -
     _ = parser.add_argument("--remote", help="ssh host of a Hana whose --port is tunnelled here, such as natemccoy@mac")
     _ = parser.add_argument("--worktree")
     _ = parser.add_argument("--binary")
-    _ = parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
+    _ = parser.add_argument("--scene", type=Path, help=SCENE_HELP)
     _ = parser.add_argument("--purpose", default="", help="feature under test; required when launching Hana")
     _ = parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 
@@ -3715,7 +3731,7 @@ def arguments(argv: list[str], *,
     _ = launch_parser.add_argument("--port", type=int, required=True)
     _ = launch_parser.add_argument("--worktree")
     _ = launch_parser.add_argument("--binary")
-    _ = launch_parser.add_argument("--scene", type=Path, help="saved scene.hana.ron; Hana starts on a stripped copy and the toolbox beside it")
+    _ = launch_parser.add_argument("--scene", type=Path, help=SCENE_HELP)
     _ = launch_parser.add_argument("--purpose", default="", help="feature under test (required)")
     _ = launch_parser.add_argument("--owner", default="", help="unit director; defaults to the caller's unit name in staff")
 

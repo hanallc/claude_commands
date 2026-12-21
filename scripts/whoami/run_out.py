@@ -484,6 +484,7 @@ class RoleArrival:
     source: NumberedAccountLabel | UnknownMoveSource
     destination: NumberedAccountLabel
     at: datetime
+    restart_until: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -615,7 +616,7 @@ def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now
                     arrivals: Sequence[RoleArrival], departure: datetime | None = None) -> PageUsageRate:
     """Estimate the page rate from this account and the roles that moved onto it."""
     cutoff = now - lookback
-    recent = [arrival for arrival in arrivals if cutoff < arrival.at <= now]
+    recent = [arrival for arrival in arrivals if arrival.at <= now and cutoff < (arrival.restart_until or arrival.at)]
     stored = histories.get(label, [])
     if departure is not None and cutoff < departure <= now and all(move.at <= departure for move in recent):
         if not is_current_weekly_reading(current, now, current_reset) or current.at <= departure:
@@ -635,7 +636,7 @@ def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now
             return prior
         return observed_quota_rate(stored, current, now, lookback=lookback, last_rise_reach=last_rise_reach)
 
-    since = max(arrival.at for arrival in recent)
+    since = max(arrival.restart_until or arrival.at for arrival in recent)
     readings = [*stored, current] if isinstance(current, Reading) else stored
     partial = _partial_window_usage(readings, since, now)
     return PartialWindowRate(since, partial, lookback, prior) if isinstance(partial, ObservedUsage) else prior

@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -455,7 +456,7 @@ PAGE_SCRIPT_ERRORS = r"""<script>(() => {
 
 
 # Item 941: one icon and one color for each item type, for the List rows and the New item dialog.
-ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"),
+ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efbd63"), "feature": ("zap", "#78b8fa"),
                     "investigation": ("microscope", "#1cc1b5"), "proposal": ("lamp", "#ed7da9"),
                     "question": ("circle-help", "#af90ed"), "task": ("list-checks", "#4fd1d9")}
 
@@ -551,6 +552,11 @@ def typing_quiet_seconds() -> float:
         "page_typing_quiet_seconds", lambda value: float(conf.decimal(value)), default=2.0)
 
 
+def recent_render_times() -> deque[float]:
+    """Keep the last ten successful build times for the status line."""
+    return deque(maxlen=10)
+
+
 def rendered(content: bytes, started: float, read_at: float, *, sequence: int = 0) -> bytes:
     """Attach the measured server build time and the data read time."""
     facts = f'data-page-facts data-read-at="{read_at:.6f}" data-render-seconds="{time.perf_counter() - started:.6f}"'
@@ -571,6 +577,69 @@ ACTION_STATUS_SCRIPT = r'''function showActionFailure(status,message=''){
 }
 '''
 
+
+# List 587 (nate): a save that fails on a console page shows one Not saved line and sends the fault by itself.
+PAGE_SAVE_REPORT_PATH = "/console/page-save-report"
+# A refusal (4xx) is the answer to the request, so it shows its reason and sends no fault.
+# A fault (no answer, 5xx or an unreadable reply) also goes to the save-faults duty. A report that cannot reach
+# the server waits in this browser and goes at the next page load. A later good save clears the fault.
+PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PATH) + r''';
+const pageSaveReports='console-page-save-reports';
+// A page can wrap fetch for its own requests, so the fault report keeps the browser's own fetch.
+const pageSaveFetch=window.fetch.bind(window);
+class PageSaveRefusal extends Error{}
+function pendingPageSaves(){
+ try{const saved=JSON.parse(localStorage.getItem(pageSaveReports) || '{}');return saved && typeof saved==='object' ? saved : {};}
+ catch{return {};}
+}
+function keepPageSaves(saved){try{localStorage.setItem(pageSaveReports,JSON.stringify(saved));}catch{}}
+async function pageSaveReply(response){
+ let reply;
+ try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
+ if(response.ok) return reply;
+ const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
+ throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
+}
+async function reportPageSave(page,report){
+ keepPageSaves({...pendingPageSaves(),[page]:report});
+ const response=await pageSaveFetch(pageSaveReportPath,{method:'POST',signal:AbortSignal.timeout(10000),
+  body:new URLSearchParams({page,outcome:report.outcome,reason:report.reason,attempt:report.attempt})});
+ const reply=await response.json();
+ if(!response.ok) throw new Error(reply?.reason || 'HTTP '+response.status);
+ const current=pendingPageSaves();
+ if(current[page]?.attempt===report.attempt){
+  if(report.outcome==='saved') delete current[page]; else current[page]={...report,sent:true};
+  keepPageSaves(current);
+ }
+ return typeof reply?.save_fault==='string' ? reply.save_fault : '';
+}
+function newPageSaveAttempt(){
+ return Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+function pageSaveLine(error){
+ const reason=error?.message || String(error);
+ if(error instanceof PageSaveRefusal) return 'Not saved: '+reason;
+ return (typeof saveTimeoutWords==='function' ? saveTimeoutWords(error) : '') || 'Not saved: '+reason;
+}
+// The promise gives the full line, with the fault report notice, for a page that shows the line again later.
+async function showSaveFailure(status,page,error,line=pageSaveLine(error)){
+ showActionFailure(status,line);
+ if(error instanceof PageSaveRefusal) return line;
+ let shown;
+ try{
+  const notice=await reportPageSave(page,{outcome:'failed',reason:line,attempt:newPageSaveAttempt(),sent:false});
+  shown=notice ? line+' '+notice : line;
+ }catch{shown=line+' The fault report waits for the server.';}
+ if(status.textContent===line) showActionFailure(status,shown);
+ return shown;
+}
+function noteSaveSuccess(page){
+ if(pendingPageSaves()[page]) void reportPageSave(page,{outcome:'saved',reason:'',attempt:newPageSaveAttempt(),sent:false}).catch(()=>{});
+}
+for(const [page,report] of Object.entries(pendingPageSaves())){
+ if(report && !report.sent) void reportPageSave(page,report).catch(()=>{});
+}
+''')
 
 def template(source: str, text: str, page: str) -> str:
     """Fill the shared title, style and script in a static page template."""
@@ -937,7 +1006,7 @@ color:var(--ink-2);margin:0 0 20px;min-height:21px;background:var(--bg,Canvas)}
 font:15px/1.45 system-ui,sans-serif;color:var(--ink,CanvasText);
 border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:color-mix(in srgb,var(--warning) 8%,var(--card))}
 .page-warning b{color:var(--warning);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
-[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
+[data-send-pending],[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
 .page-status>span:not(:first-child):not(.page-status-announcement)::before{content:'·';margin:0 10px;color:var(--ink-3)}
@@ -1209,7 +1278,7 @@ bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener(
   !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
 }));
 document.addEventListener('click',event=>{
- const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
+ const link=event.target.closest('a[data-review-item-link]');
  if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
   event.shiftKey || event.altKey) return;
  event.preventDefault();
@@ -1549,6 +1618,7 @@ border:1px solid var(--border,#2d3748);border-radius:8px;background:var(--nav,#1
 box-shadow:0 4px 16px #0008;font:500 14px/20px system-ui,sans-serif;overflow:hidden;min-width:0}
 [data-send-undo][hidden]{display:none}
 [data-send-undo] span{min-width:0;overflow-wrap:anywhere}
+[data-report-receipt] span{white-space:pre-line}
 [data-send-undo] button{flex:none;padding:4px 10px;border:0;border-radius:4px;background:none;color:var(--accent,#c2d4ff);
 font:600 14px/20px system-ui,sans-serif;cursor:pointer}
 [data-send-undo] button:is(:hover,:focus-visible){background:#fff2}
@@ -1749,10 +1819,11 @@ function fadeSendToast(toast,duration){
 function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
+const SEND_MESSAGE_MS=3000;
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
- fadeSendToast(toast,3000).finished.then(remove,remove);
+ fadeSendToast(toast,SEND_MESSAGE_MS*message.split('\n').length).finished.then(remove,remove);
 }
 async function showImmediateReceipt(response,filedReceipt,isCurrent){
  if(!filedReceipt || !response.ok || !isCurrent()) return;
@@ -1762,7 +1833,7 @@ async function showImmediateReceipt(response,filedReceipt,isCurrent){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,undoLabel}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,onUndo,undoLabel}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
@@ -1813,7 +1884,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
      : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
    countdown.cancel();toast.hidden=false;
-   removalTimer=view.setTimeout(remove,3000);
+   removalTimer=view.setTimeout(remove,SEND_MESSAGE_MS);
   };
   const close=()=>{
    remove();
@@ -1832,7 +1903,10 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   if(!canUndo) return;
   const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
   button.addEventListener('click',async()=>{
-   button.disabled=true;countdown.pause();shrink.pause();
+   if(done || !button.parentNode) return;
+   countdown.cancel();shrink.cancel();
+   button.remove();bar.remove();
+   const rollback=onUndo?.();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
    for(let tries=0;tries<2 && !answer && !signal?.aborted;tries++){
@@ -1842,6 +1916,9 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    const result=saved || (resumable && answer?.ok) ? await answer?.json().catch(()=>null) : null;
    if(answer?.ok && (!(saved || resumable) || result?.outcome==='undone')){finish(true);return;}
    if(request.closed) return;
+   const failed=answer?.status===409 ? 'Too late to undo. Checking the result…' :
+    'Undo failed. The send can still leave.';
+   if(result?.outcome!=='undone') rollback?.(failed);
    if(saved){
     done=true;remove();
     reject(Object.assign(new Error(result?.reason || 'The Undo time could not be restored.'),
@@ -1856,7 +1933,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    done=true;
    removeUndo();countdown.cancel();
    if(answer?.status===409){
-    text.textContent='Too late to undo. Checking the result…';
+    text.textContent=failed;
     resolve((response,pending)=>{
      if(pending){
       if(!request.closed && toast.parentNode) text.textContent='Too late to undo. Saved. Delivery is pending.';
@@ -1866,15 +1943,14 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
     });
     return;
    }
-   const failed='Undo failed. The send can still leave.';
    text.textContent=failed;
-   const warning=pause(3000,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
+   const warning=pause(SEND_MESSAGE_MS,view).then(()=>{if(text.textContent===failed) toast.hidden=true;});
    resolve((response,pending)=>{if(!pending) return reportResult(response,false,warning);});
   });
  });
 }
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          undoText='',undoLabel,releaseOnPageHide=true,joinHold=false,...init}={},
+                          undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
@@ -1911,7 +1987,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
   const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
-  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,onUndo,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
@@ -1989,9 +2065,9 @@ heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);
 };
-heldFetch.showSaved=({hold,seconds,reason,undoLabel})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel,onUndo})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel,onUndo});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){
@@ -2034,9 +2110,11 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
- let held=false,motion;
+function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoPressed}={}){
+ let held=false,motion,preview;
  function setHeld(value,undoEnded=false){
+  preview?.removeAttribute('data-send-pending');
+  preview=null;
   if(held===value) return false;
   held=value;
   if(held && card.hasAttribute('data-list-item')){
@@ -2050,8 +2128,27 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false}={}){
   return true;
  }
  return {
-  post:(url,init,receiver,id)=>heldFetch(url,init,receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-   releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined),
+  get pending(){return held || Boolean(preview);},
+  preview:(node=card)=>{
+   preview=node;
+   node.setAttribute('data-send-pending','');
+  },
+  async post(url,init,receiver,id){
+   function onUndo(){
+    if(!hideDuringUndo) return undoPressed?.();
+    if(!setHeld(false)) return;
+    const rollback=undoPressed?.();
+    return ()=>{
+     if(releaseAtUndoEnd) changed?.(false,true);
+     else{
+      rollback?.();
+      setHeld(true);
+     }
+    };
+   }
+   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
+    releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined);
+  },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),
  };

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import cast
+from unittest import mock
 
 from scripts.astra import host_diagnostics  # noqa: E402
 from scripts.herdr import worker_panes
@@ -64,6 +65,19 @@ class HostDiagnosticsTests(unittest.TestCase):
         self.assertEqual(lines[0], "COMMAND PID TYPE MODE M PATH")
         self.assertIn([str(os.getpid()), "FLOCK", "WRITE"], [line.split()[1:4] for line in lines[1:]])
 
+    def test_list_locks_finds_a_held_lock_once_when_lslocks_omits_it(self) -> None:
+        pid = os.getpid()
+        with tempfile.NamedTemporaryFile(prefix="held lock ") as held, os.fdopen(os.dup(held.fileno())):
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with mock.patch.object(shutil, "which", return_value="lslocks"), mock.patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess(["lslocks"], 0, stdout="")
+            ) as run:
+                listed = host_diagnostics.list_locks({"pid": pid})
+            run.assert_called_once()
+            path = held.name.replace(" ", r"\x20")
+            rows = [line.split()[1:] for line in listed.splitlines() if line.endswith(path)]
+            self.assertEqual(rows, [[str(pid), "FLOCK", "WRITE", "0", path]])
+
     def test_the_server_answers_over_stdio(self) -> None:
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -86,9 +100,22 @@ class HostDiagnosticsTests(unittest.TestCase):
         self.assertIn(["--sandbox", "read-only"], pairs)
         self.assertIn(["--ask-for-approval", "never"], pairs)
         self.assertIn(["-c", host_diagnostics.codex_config()], pairs)
+        self.assertIn('default_tools_approval_mode="approve"', host_diagnostics.codex_config())
         self.assertTrue(host_diagnostics.codex_config().startswith("mcp_servers.host_diagnostics={command="))
         reviewer = worker_panes.launch_arguments(worker_panes.worker_policy(policy.settings), "", Path.cwd())
         self.assertNotIn(host_diagnostics.codex_config(), reviewer)
+
+    def test_every_astra_reviewer_launch_adds_the_server(self) -> None:
+        settings = worker_panes.astra_review_policy("gpt-6-astra", "xhigh").settings
+        with mock.patch.object(worker_panes, "role_launch_settings", return_value=settings):
+            unit_route = worker_panes.launch_policy("astra-reviewer")
+            code_reviewer = worker_panes.launch_policy("review")
+        arguments = worker_panes.launch_arguments(unit_route, "", Path.cwd())
+        pairs = [arguments[index:index + 2] for index in range(len(arguments) - 1)]
+        self.assertIn(["-c", host_diagnostics.codex_config()], pairs)
+        self.assertIn(["--sandbox", "read-only"], pairs)
+        self.assertNotIn(host_diagnostics.codex_config(),
+                         worker_panes.launch_arguments(code_reviewer, "", Path.cwd()))
 
 
 if __name__ == "__main__":

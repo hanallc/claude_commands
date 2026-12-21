@@ -5,7 +5,20 @@ description: Record an X11 window as MP4.
 1. `$ARGUMENTS` is `'<window title substring>' <seconds> [name]`; quote a substring that holds spaces. This command runs on Linux (natedev). The Mac (`screencapture -v` or avfoundation) waits for a real consumer there.
 2. Launch the app before recording and shut it down afterward. The window must exist or appear within 10 s. On natedev's Wayland session, launch it as an X11 client with `env -u WAYLAND_DISPLAY`, then start the recorder right after launch.
 3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/screen_record/screen_record.py --window '<substring>' --seconds <N> [--name <label>]`. Stdout contains the clip path on one line when a clip is kept. Exit 0 means recorded; 1 means it could not record; 2 means the request was refused; 3 means a limit stopped the recording.
-4. Specify a duration from 1 to 60 s. Ask the user when the task needs a longer clip. The outer timeout stops ffmpeg after the requested duration plus 15 s. `recording.max_bytes` in `config/screen_record.conf` sets the file cap. It ships at 500 MB. A refusal or stop names the limit it reached.
+4. Specify a duration from 1 to 60 s. Ask the user when the task needs a longer clip. Capture and scan each have the requested duration plus 15 s. Encoding has twice the requested duration plus 15 s. `recording.max_bytes` in `config/screen_record.conf` sets the file cap. It ships at 500 MB. A refusal or stop names the limit it reached.
+
+   Xwayland can return dark bands when the recorder reads the window before the GPU finishes the copy.
+   The recorder scans a temporary lossless MKV in the clip directory.
+   A lost pixel has a gray value below `scan.dark_level`.
+   The value must decrease by at least `scan.min_drop` from each adjacent frame.
+   The recorder marks a frame when one row has at least `scan.min_lost_pixels` lost pixels.
+   It repeats intact frames over the bands.
+   The stderr line gives the count and every replaced frame number, starting at zero.
+   A clean clip shows `0 torn frames replaced`.
+   If the file cap stops encoding, the line lists all torn frames in the original capture.
+   The size cap applies to the MP4 only.
+   The recorder deletes the MKV on success or failure. SIGKILL can leave the MKV in the clip directory.
+
 5. For Hana, choose a port for this launch, never the user's 15702. Build the binary first so launch does not compile. Its debug window title contains `debug <port>`. Run this as one Bash call:
 
    ```bash

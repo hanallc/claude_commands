@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -104,6 +105,10 @@ def ask_question(
             if question is None:
                 return change_page.NoMessageDelivery()
             recipient = question.recipient_id(keeper)
+            saved = list_question_target(keeper, item, recipient).saved(question)
+            view = change_page.question_delivery_view(status, saved)
+            if view.state is delivery_state.QuestionSendState.FAILED:
+                return change_page.NoMessageDelivery()
             delivery = _claim_question(the_list.ListQuestionStore(keeper, request, ask_recipient=recipient),
                                        item, question.words, recipient, status)
             with suppress(OSError):
@@ -139,11 +144,16 @@ def ask_question(
                 attempt = view.attempt
                 if isinstance(attempt, delivery_state.QuestionAttempt) and not prior.matches(attempt):
                     return change_page.NoMessageDelivery()
+                questions = the_list.ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
+                questions.save_request(item, request, pending)
                 if (isinstance(view, change_page.QuestionSendPermitted)
                         and view.state is delivery_state.QuestionSendState.FAILED
                         and isinstance(attempt, delivery_state.QuestionAttempt)):
                     return change_page.ready_and_claim_question(status, status.path(prior.page(), prior.source.row),
                                                                 attempt, prior)
+                if isinstance(attempt, delivery_state.QuestionAttempt):
+                    return change_page.question_envelope(prior.page(), attempt)
+                return change_page.NoMessageDelivery()
         source = None
         if legacy_source is not None:
             # TEMPORARY: removed in List 2973 phase 4
@@ -187,6 +197,61 @@ def ask_question(
         return delivery
 
 
+def work_questions(item: list_records.ListItem, key: str) -> tuple[question_record.Question, ...]:
+    return list_exchange.work_questions(item.questions, item.conversation, key)
+
+
+def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.StaffId,
+             words: str, status: change_page.DeliveryStatus, *,
+             attempt: str = "", replace_wait: bool = False, reserved_questions: tuple[str, ...] = ()
+             ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
+    """Save the question on its work item. Reuse an open request from the same card."""
+    words = words.strip()
+    if not words or not recipient:
+        raise question_record.AnswerRefused("Enter a question and select a recipient.")
+    try:
+        retry = False
+        previous = work_questions(list_records.load(keeper, identity), key) if replace_wait else ()
+        guarded = frozenset(q.question_id for q in previous if q.answer is None
+                            and (q.words != words or q.recipient_id(keeper) != recipient))
+        with the_list.lock_work_questions(keeper, identity, guarded) as locked:
+            item = list_records.load(keeper, identity)
+            if item.state is list_records.ItemState.CLOSED:
+                raise question_record.AnswerRefused("This List item is closed.")
+            prefix = list_exchange.work_prefix(key)
+            request = prefix + (hashlib.sha256(attempt.encode()).hexdigest() if attempt else secrets.token_hex(16))
+            prior = saved_question(item, request)
+            questions = work_questions(item, key)
+            repeated = next((question for question in questions if question.answer is None
+                             and question.words == words and question.recipient_id(keeper) == recipient), None)
+            receipt = list_records.PageRequest(request, "question", words)
+            if prior is None and isinstance(the_list.previous_page_request(item, receipt), list_records.QuestionRequestReceipt):
+                return change_page.NoMessageDelivery()
+            if prior is not None:
+                if prior.words != words or prior.intent is None or prior.intent.recipient != recipient:
+                    raise question_record.AnswerRefused("This question request has different words or a different recipient.")
+                message = prior
+            elif repeated is not None and item.conversation is not None:
+                message = next(entry for entry in item.conversation.messages if entry.local_question == repeated.question_id)
+                the_list.ListQuestionStore(keeper, receipt, ask_recipient=recipient).save_request(item, receipt, repeated)
+                retry = True
+            else:
+                supersedes = frozenset(q.question_id for q in questions if replace_wait and q.answer is None)
+                if not supersedes <= guarded:
+                    raise question_record.AnswerRefused("The open question changed. Check the item again.")
+                saved = the_list.save_message(
+                    keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                    words=words, request=request, recipient=recipient,
+                    supersedes=supersedes,
+                    notify=True, reserved_questions=reserved_questions, locked_store=locked)
+                if saved is None:
+                    raise question_record.AnswerRefused("The List cannot verify the earlier conversation.")
+                item, message = saved.item, saved.message
+    except (list_records.ListError, FileNotFoundError) as error:
+        raise question_record.AnswerRefused(str(error)) from error
+    return claim_saved_question(keeper, item, message, status, retry=retry)
+
+
 def saved_question(item: list_records.ListItem, request: str) -> list_exchange.Message | None:
     return next((message for message in item.conversation.messages
                  if message.request == request and message.local_question), None) if item.conversation else None
@@ -194,6 +259,7 @@ def saved_question(item: list_records.ListItem, request: str) -> list_exchange.M
 
 def claim_saved_question(
     keeper: staff.StaffId, item: list_records.ListItem, message: list_exchange.Message, status: change_page.DeliveryStatus,
+    *, retry: bool = False,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     intent = message.intent
     question = next((question for question in item.questions if question.question_id == message.local_question), None)
@@ -212,11 +278,16 @@ def claim_saved_question(
         if isinstance(previous, delivery_state.QuestionAttempt):
             if not saved.matches(previous):
                 return change_page.NoMessageDelivery()
-            if isinstance(view, change_page.QuestionSendPermitted) and not view.state is delivery_state.QuestionSendState.FAILED:
-                return change_page.ready_and_claim_question(status, path, previous, saved)
+            if isinstance(view, change_page.QuestionSendPermitted):
+                if view.state is not delivery_state.QuestionSendState.FAILED:
+                    return change_page.ready_and_claim_question(status, path, previous, saved)
+                if retry:
+                    fresh = delivery_state.QuestionAttempt(saved.source, saved.recipient, saved.message,
+                        previous.revision + 1, delivery_state.QuestionSendState.PREPARED, secrets.token_hex(32))
+                    change_page.advance_question_attempt(path, previous, fresh)
+                    return change_page.ready_and_claim_question(status, path, fresh, saved)
             return change_page.question_envelope(page, previous)
         if path.exists():
-            status.defer_question(path)
             return change_page.NoMessageDelivery()
         attempt = delivery_state.QuestionAttempt(
             saved.source, saved.recipient, saved.message, 1, delivery_state.QuestionSendState.PREPARED, intent.key)

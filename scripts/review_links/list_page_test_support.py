@@ -289,8 +289,7 @@ class ListPageFixture(unittest.TestCase):
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
             + "role.producer=#90fe42\nrole.worker=#ff0404\n")
         _ = write_config_fixture(config / "review_links.conf",
-            "# whole: 1..20\ndelivery_tries=3\n# range: 0..300\ndelivery_pause_seconds=0\n"
-            + "# whole: 1..20\nfeedback_rows=5\n# whole: 1..20\nreview_words_rows=4\n"
+            "# whole: 1..20\nfeedback_rows=5\n# whole: 1..20\nreview_words_rows=4\n"
             + "# whole: 1..1440\nlater_soon_minutes=60\n"
             + "later_morning=09:00\n"
             + "later_week_day=Monday\nlater_week_time=09:00\n"
@@ -374,21 +373,29 @@ class ListPageFixture(unittest.TestCase):
  const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const fetchPage=window.fetch;
  const titlePosts=[];
- let responseType,etag,requestedTag,requestedDelta,change;
+ let responseType,etag,requestedTag,requestedDelta,change,reportFirst;
+ const firstResponse=new Promise(resolve=>reportFirst=resolve);
  window.fetch=async(path,options)=>{
   if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
   const response=await fetchPage(path,options);
-  if(path===location.pathname && options?.method!=='POST'){
+  if(path===location.pathname && options?.method!=='POST' && !options?.headers?.['X-Studio-Rows']){
    responseType=response.headers.get('Content-Type');
    etag=response.headers.get('ETag');
    const headers=new Headers(options.headers);
    requestedTag=headers.get('If-None-Match');
    requestedDelta=headers.get(DELTA_HEADER);
    change=responseType===DELTA_MEDIA ? await response.clone().json() : null;
+   reportFirst(response.clone());
   }
   return response;
  };
  try{
+  check(!row(24),'The first response omits the last row.');
+  const bug=document.querySelector('[data-filter-row="type"] [data-filter-value="bug"]');
+  check(bug.dataset.filterCount==='1' && document.querySelector('[data-list-count]').textContent.startsWith('24 of 24'),
+   'The filters count all items before the other rows arrive.');
+  await wait(()=>row(24));
+  check(document.querySelectorAll('[data-list-item]').length===24,'All 24 rows arrive once.');
   const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
   card().querySelector('.list-toggle').click();
   await wait(words);
@@ -400,12 +407,24 @@ class ListPageFixture(unittest.TestCase):
   const top=headTop();
   check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
   const initial=document.querySelector('[data-list]');
+  const kept=row(4),original=row(3);
+  const nodes=()=>document.querySelectorAll('[data-list-item] *').length;
+  const initialNodes=nodes();
+  const initialTag=document.querySelector('[data-page-status]').dataset.studioEtag;
   refreshPage();
-  await wait(()=>!initial.isConnected);
+  const first=await firstResponse;
   await paint();
-  check(responseType.startsWith('text/html') && !requestedDelta && !requestedTag && etag,
-   'The first refresh reads a full page without a validator.');
+  check(first.status===304 && (await first.text())==='' && requestedDelta==='1' && requestedTag===initialTag && etag===initialTag,
+   'The first refresh validates the page without a body.');
+  check(initial.isConnected && original===row(3),'The unchanged response keeps the page.');
+  check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('?counts=1')),
+   'The first render needs no counts request.');
   const {titleRequest,titleToken}=card().dataset;
+  const tasks=[];
+  const observer=PerformanceObserver.supportedEntryTypes.includes('longtask') ?
+   new PerformanceObserver(list=>tasks.push(...list.getEntries())) : null;
+  observer?.observe({type:'longtask'});
+  const table=original.parentNode;
   let shown=etag;
   for(const [step,applied,number] of [
    ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
@@ -419,6 +438,9 @@ class ListPageFixture(unittest.TestCase):
    await paint();
    check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
     step+' receives a delta from the displayed ETag.');
+   const timing=document.querySelector('[data-status-render]');
+   check(timing.textContent==='render 0.07 s' && timing.title==='Median 5.15 s of the last 6 renders.',
+    step+' uses the delta header time and build history.');
    if(step==='remove') check(change?.removed.length===1 && change.removed[0].endsWith('/L'+number) && change.rows==='',
     'The removed row is the only change.');
    else check(change?.rows.match(/<tbody data-list-item/g)?.length===1 && change.rows.includes('data-number="'+number+'"'),
@@ -428,6 +450,14 @@ class ListPageFixture(unittest.TestCase):
    check(recordIsOpen(card()) && words()?.value==='Keep this Studio draft.' && document.activeElement===words(),
     step+' keeps the open card, draft and focus.');
    check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
+   check(row(4)===kept && !original.isConnected,step+' replaces only the changed rows.');
+   if(step==='change'){
+    tasks.push(...(observer?.takeRecords() ?? []));
+    observer?.disconnect();
+    check(tasks.every(task=>task.duration<=100),'No changed refresh task exceeds 100 ms.');
+    check(table===row(3).parentNode && initial.isConnected,'A title change keeps the table and the list in place.');
+    check(nodes()===initialNodes,'A title change keeps the node count stable.');
+   }
    shown=etag;
   }
   const filter=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
@@ -479,19 +509,22 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
+                                *, conditional: bool, seen: str) -> None:
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, conditional=conditional, seen=seen)
+                super().studio_response(page, delivery, request_started, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if content_type == studio_page.DELTA_MEDIA:
+                    headers[studio_page.RENDER_HEADER] = "0.07,5.15,6"
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
-                        and self.headers.get("Sec-Fetch-Mode") == "navigate"):
+                        and self.is_page_load()):
                     content = content.replace(b'</body>', probe + b'</body>')
                     prepared = b''
                 super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
@@ -535,7 +568,8 @@ class ListPageFixture(unittest.TestCase):
         with (patch.object(serve, "ReviewLinksHandler", Handler),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(serve.ReviewLinksServer, "list_review_version", return_value=""),
+              patch.object(serve.ReviewLinksServer, "list_review_records",
+                           return_value=list_page.LinkedReviewRead.FROM_DISK),
               patch.object(list_page, "recover_pending"),
               # The fixture controls when the background worker publishes a clock refresh.
               patch.object(studio_cache.StudioPageCache, "_warm_once", warm_clock),
@@ -1456,6 +1490,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             key = review_items.submission_review_key(sent)
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
+            response = snapshot.records[key]
+            self.assertEqual(response.type, review_items.ReviewType.RESPONSE)
+            self.assertEqual(response.state, review_items.ReviewState.OPEN)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
             card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         return page, card
@@ -1806,6 +1843,30 @@ window.fixtureRefreshList=async()=>{
         assert isinstance(action.delivery, change_page.MessageDelivery)
         status.record(action.delivery)
 
+    def seed_old_change_ask(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
+                            row: str, words: str) -> None:
+        """Keep the phase 4 migration tests on the previous record format."""
+        question = change_page.OpenQuestion("list-" + uuid4().hex[:8], words, change_page.NoDelivery())
+        with status.locked():
+            slots = status.slots(page, row)
+            change_page.retain_linked_exchange(status, page, change_page.answer_row(replace(page, rows=(row,)), row),
+                                               slots, page.production)
+            status.write_slots(page, row, replace(slots, question=question))
+        change_review.record_review_log(page.review_list, row, "question: " + words, page.production,
+                                        feedback_request_id=question.question_id)
+
+    def open_work_question(self, item: list_records.ListItem, row: str) -> question_record.Question:
+        saved = list_records.load(MORTY.id, item.id)
+        question, = [entry for entry in list_question_delivery.work_questions(saved, "sdlc/" + row)
+                     if entry.answer is None]
+        return question
+
+    def reply_to_work_question(self, item: list_records.ListItem, row: str, words: str) -> None:
+        question = self.open_work_question(item, row)
+        with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
+                                            "--question", question.question_id, "--text", words]), 0)
+
     def seed_linked_change_question(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus) -> None:
         words = 'Does the window stay open?'
         question = change_page.OpenQuestion('window-question', words, change_page.NoDelivery())
@@ -1897,7 +1958,7 @@ window.fixtureRefreshList=async()=>{
  const unknown=reply=>reply(Response.json({state:'read'}));
  const saved=reply=>reply(Response.json({words_saved:true}));
  const missing=reply=>reply(Response.json({outcome:'missing',reason:'The save was missing.',
-  bug:{label:'Bug 42',href:'/console/studio.html#item=morty%2FL42'}}));
+  save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
  const checkReports=async count=>{
   await paint();
   if(reports.length!==count) throw new Error('Expected '+count+' reports. Received '+reports.length+'.');
@@ -2781,7 +2842,7 @@ window.fixtureRefreshList=async()=>{
         lose_hold_result = scenario == "lost hold result"
         tell_after_failure = scenario == "tell"
         tell_words = "A separate Tell before the retry."
-        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={int(lose_hold_result)}\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={int(lose_hold_result)}\n")
         posted: list[dict[str, list[str]]] = []
         tells: list[str] = []
         accepted: set[tuple[staff.StaffId, str]] = set()
@@ -3196,7 +3257,6 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
         item = self.add("Keep the original priority request", number=1)
         second = self.add("Set a different priority", number=2)
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         complete = threading.Event()
         write_started = threading.Event()
         release_write = threading.Event()

@@ -62,9 +62,11 @@ rate.lookback_minutes=60
 # whole: 1..
 rate.last_rise_reach_minutes=120
 # whole: 1..
+rate.restart_usage_report_delay_minutes=5
+# whole: 1..
 usage_stale_minutes=10
 # range: 0..100
-next_move_percent=0
+move.next_percent=0
 """,
         "review_links": """# range: 1..60
 page_refresh_seconds=15
@@ -146,7 +148,7 @@ status.accounts.age_limit_seconds=45
                           + f"roots.workspace={folder / 'worktrees'}\n"
                           + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
                           + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"),
-        "showrunners": "mac_token.account=\n",
+        "showrunners": "",
         "statusline": "",
         "user_zone": "zone=America/New_York\n",
     }

@@ -17,6 +17,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Literal
 
 
 FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---\n?", re.DOTALL)
@@ -168,6 +169,14 @@ def normalize_skill_name(rel_path: pathlib.PurePosixPath) -> str:
     base = re.sub(r"[^a-z0-9._-]+", "-", base)
     base = re.sub(r"-{2,}", "-", base)
     return base.strip("-") or "generated-skill"
+
+
+def command_for_family(command: str, family: Literal["claude", "codex"]) -> str:
+    """Return the Claude command or its Codex skill call."""
+    if family == "claude":
+        return command
+    path = command.removeprefix("/").replace(":", "/") + ".md"
+    return "$" + normalize_skill_name(pathlib.PurePosixPath(path))
 
 
 def collapse_whitespace(text: str) -> str:

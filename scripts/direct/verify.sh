@@ -311,7 +311,7 @@ command_help() {
 MACHINE_PIN="" MACHINE_PIN_READ=0
 read_machine_pin() {
     if (( MACHINE_PIN_READ )); then return 0; fi
-    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/admission_client.py" machine-pin 2>/dev/null || true)
+    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/machine_pin_client.py" 2>/dev/null || true)
     MACHINE_PIN_READ=1
 }
 
@@ -357,7 +357,7 @@ parse_routing_arguments() {
                     fi
                     ;;
                 --linux-only)
-                    # L2602 part a (bob, section 4a): the worker states the Linux output fact; the queue picks the machine.
+                    # L2602 part a (producer, section 4a): the worker states the Linux output fact; the queue picks the machine.
                     if [[ "$CMD" != build ]]; then
                         echo 'verify.sh: --linux-only is a build flag: verify.sh build <package> --linux-only.' >&2
                         exit 2
@@ -1406,7 +1406,7 @@ run_verify_verbs() {
         index=$((index + 1))
         offset=$((offset + length))
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
-        unset BUILDLOG_FIRST_STEP_EPISODE BUILDLOG_FIRST_STEP_PID
+        unset BUILDLOG_FIRST_STEP_EPISODE BUILDLOG_FIRST_STEP_PID BUILDLOG_FIRST_STEP_GRANT BUILDLOG_FIRST_STEP_PEAK
     done
 }
 
@@ -1813,7 +1813,6 @@ esac
 # from another program, such as a Python gate, runs attached.
 # Exit 3 means the caller is not a worker, unit director or showrunner, or the
 # Claude session did not type the call; this call then runs attached.
-# Exit 4 refuses the run at its live-run limit; never run that command attached.
 # The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
 # A build call with --attached does not detach: its caller reads the binary line inline.
 DETACHED_RUNS_SCRIPT="${VERIFY_DETACHED_RUNS_SCRIPT:-$BUILD_HELPER_ROOT/agents/detached_runs.py}"
@@ -1824,7 +1823,7 @@ finish_verify_detach() {
         exit "$status"
     fi
     case "$status" in
-        0|4|125|126) exit "$status" ;;
+        0|125|126) exit "$status" ;;
         3) ;;
         *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
     esac
@@ -2006,7 +2005,9 @@ run_step() {
         # The step and all of its children use the run output streams.
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         set +m
+        # Only the shell with the EXIT trap can use the completion pipe.
         if (
+            if [[ ${verify_completion_fd:-} =~ ^[0-9]+$ ]]; then eval "exec $verify_completion_fd<&-"; fi
             step_token_before=${TOKEN_HELD:-0}
             if (( LINT_REPAIR_REUSED_GRANT )) || [[ "${LINT_MEND_WAIT:-0}" == 1 ]]; then
                 BUILDLOG_PRELAUNCH_OUTCOME=abandon
@@ -2014,7 +2015,10 @@ run_step() {
             # The pipeline shell owns tokens taken during memory admission.
             trap 'status=$?; finish_step_token "$step_token_before" "$status"; exit $?' EXIT
             run_once "$@"
-        ) 2>&1 | tee "$step_log" ${CLIPPY_LOG:+"$CLIPPY_LOG"} ${MEND_LOG:+"$MEND_LOG"}; then
+        ) 2>&1 | (
+            if [[ ${verify_completion_fd:-} =~ ^[0-9]+$ ]]; then eval "exec $verify_completion_fd<&-"; fi
+            tee "$step_log" ${CLIPPY_LOG:+"$CLIPPY_LOG"} ${MEND_LOG:+"$MEND_LOG"}
+        ); then
             exit 0
         else
             exit "${PIPESTATUS[0]}"
@@ -2209,13 +2213,25 @@ run_step() {
             started="$(date '+%Y-%m-%d %H:%M:%S %z')"
             monitor=0
             [[ $- != *m* ]] || monitor=1
+            local verify_completion_fd=""
+            local supervise_step=0
+            if (( verify_can_handoff )) && [[ -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
+                supervise_step=1
+            elif [[ "$BASH_SUBSHELL" == 0 && -n "${VERIFY_HELPER_PID:-}" ]]; then
+                # A step without a supervisor sends its own completion signal.
+                if [[ -z "${VERIFY_FAST_READ_S:-}" ]]; then
+                    VERIFY_FAST_READ_S=$(source "$VERIFY_START_DIR/../lib/conf.sh" && conf_value waits size.fast.seconds) || return 2
+                fi
+                verify_completion_fd=$(first_free_fd 74)
+                eval "exec $verify_completion_fd<> <(:)"
+            fi
             # The step group stays in the caller's session for guardian cleanup.
             RUN_STEP_PREVIOUS_JOB=${!:-}
             RUN_STEP_LAUNCHING=1
             local step_worker="" step_result="" step_ready_fd="" step_stdout_fd step_stderr_fd
             local RUN_STEP_SUPERVISOR_PID=""
             local VERIFY_WAIT_GATE_READ="" VERIFY_WAIT_GATE_WRITE=""
-            if (( verify_can_handoff )) && [[ -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
+            if (( supervise_step )); then
                 step_worker=$(mktemp "$HOLD_WAIT_DIR/step-worker.XXXXXX") || return $?
                 step_result=$step_worker.status
                 if ! open_verify_wait_gate "$step_worker.start"; then
@@ -2225,6 +2241,8 @@ run_step() {
                 if ! save_verify_wait_state "$step_worker" ||
                     ! printf 'set -euo pipefail\nIFS= read -r -u %s _ || exit 2\nexec %s<&-\n' \
                         "$VERIFY_WAIT_GATE_READ" "$VERIFY_WAIT_GATE_READ" >> "$step_worker" ||
+                    ! printf 'exec %s>&- 70>&- 71<&-\nunset VERIFY_HELPER_INPUT VERIFY_HELPER_OUTPUT\n' \
+                        "$VERIFY_WAIT_GATE_WRITE" >> "$step_worker" ||
                     ! printf 'SECONDS=%q\nrun_local_step_child ' "$SECONDS" >> "$step_worker" ||
                     ! printf '%q ' "$step_log" "$@" >> "$step_worker" ||
                     ! printf '\n' >> "$step_worker"; then
@@ -2239,7 +2257,8 @@ run_step() {
                 step_ready_fd=$(first_free_fd 74)
                 set -m
                 eval "exec $step_ready_fd< "'<(
-                    eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
+                    # Replace the gate writer with a copy of the PID pipe.
+                    eval "exec $VERIFY_WAIT_GATE_WRITE>&1"
                     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                     [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                     VERIFY_GROUP_WAIT_PY="${VERIFY_SESSION_TEMP_FD:+$PY}" \
@@ -2255,12 +2274,19 @@ run_step() {
                     RUN_STEP_LAUNCHING=0
                     return 2
                 fi
-                eval "exec $step_ready_fd<&- $step_stdout_fd>&- $step_stderr_fd>&-"
+                eval "exec $step_stdout_fd>&- $step_stderr_fd>&-"
+                verify_completion_fd=$step_ready_fd
                 step_ready_fd=""
             else
-                if [[ "$BASH_SUBSHELL" == 0 && -n "${VERIFY_HELPER_PID:-}" ]]; then stop_verify_helper; fi
                 set -m
-                (run_local_step_child "$step_log" "$@") &
+                (
+                    if [[ -n "$verify_completion_fd" ]]; then
+                        trap 'printf "\n" >&"$verify_completion_fd"' EXIT
+                        exec 70>&- 71<&-
+                        VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT=""
+                    fi
+                    run_local_step_child "$step_log" "$@"
+                ) &
                 RUN_STEP_PID=$!
                 if [[ "$monitor" == 0 ]]; then set +m; fi
             fi
@@ -2279,9 +2305,14 @@ run_step() {
                 save_verify_step_context
                 local VERIFY_WAIT_STEP_WORKER=$step_worker
                 exec_verify_wait local-step "$RUN_STEP_SUPERVISOR_PID" "$step_result" || release_verify_wait_gate
+                eval "exec $verify_completion_fd<&-"
                 wait_for_verify_child "$RUN_STEP_SUPERVISOR_PID" || status=$?
                 rm -f -- "$step_worker" "$step_result"
             else
+                if [[ -n "$verify_completion_fd" ]]; then
+                    IFS= read -r -t "$VERIFY_FAST_READ_S" -u "$verify_completion_fd" _ || stop_verify_helper
+                    eval "exec $verify_completion_fd<&-"
+                fi
                 wait_for_verify_child "$RUN_STEP_PID" || status=$?
             fi
             if [[ "$BASH_SUBSHELL" == 0 && -n "${VERIFY_HELPER_LOCK:-}" ]]; then verify_helper --start; fi
@@ -3810,6 +3841,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if [[ "${verify_can_handoff:-0}" == 1 && -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
             mac_worker=$(mktemp "$HOLD_WAIT_DIR/mac-worker.XXXXXX") || return $?
             mac_wait_file="$mac_worker.status"
+            local mac_pipe_fd
+            mac_pipe_fd=$(first_free_fd 74)
             {
                 printf 'set -euo pipefail\n'
                 declare -p runner_stdout_fd runner_stderr_fd runner_root runner runner_args VERIFY_MAC_ENVIRONMENT \
@@ -3817,18 +3850,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     VERIFY_EXIT_STDERR_FD MAC_LOG_FILE HANA_GPU_LOCAL_LINT TOKEN_HELD VERIFY_MAC_ENV_PY VERIFY_LIVE_PY \
                     VERIFY_LIVE_REAL_PY PY VERIFY_PY_TRACE VERIFY_TRACE_REAL_PY 2>/dev/null || true
                 declare -f exec_mac_runner exec_verify_live_python close_verify_exit_stderr
-                printf 'exec_mac_runner\n'
+                printf 'exec %s>&-\nexec_mac_runner\n' "$mac_pipe_fd"
             } > "$mac_worker" || return $?
-            mac_ready_fd=$(first_free_fd 74)
+            mac_ready_fd=$mac_pipe_fd
             eval "exec $mac_ready_fd< "'<(
                 if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                 [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+                eval "exec $mac_ready_fd>&1"
                 exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$mac_wait_file" 0 \
                     "$runner_stdout_fd" "$runner_stderr_fd" "$BASH" "$mac_worker"
             )'
             MAC_RUNNER_SUPERVISOR_PID=$!
             IFS= read -r -u "$mac_ready_fd" MAC_RUNNER_PID || return $?
-            eval "exec $mac_ready_fd<&-"
+            local verify_completion_fd=$mac_ready_fd
             mac_ready_fd=""
         else
             (exec_mac_runner) >&"$runner_stdout_fd" 2>&"$runner_stderr_fd" &
@@ -3847,6 +3881,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ ! -s "$mac_wait_file" ]]; then
                 exec_verify_wait mac-runner "$MAC_RUNNER_SUPERVISOR_PID" "$mac_wait_file" || true
             fi
+            eval "exec $verify_completion_fd<&-"
             wait "$MAC_RUNNER_SUPERVISOR_PID" || runner_status=$?
             rm -f -- "$mac_worker" "$mac_wait_file" || true
         elif wait "$MAC_RUNNER_PID"; then
@@ -4205,7 +4240,7 @@ run_natedev_followup() {
         restore+=$(declare -p "$name" 2>/dev/null || printf 'unset %s' "$name")$'\n'
     done
     local VERIFY_STEP_RESTORE=$restore${VERIFY_STEP_RESTORE:-}
-    # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, bob 11:22).
+    # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, producer 11:22).
     local LOCAL_FACT=linux-only
     local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 VERIFY_NATEDEV_FOLLOWUP=1
     "$@"
@@ -4217,8 +4252,6 @@ route_compiling_step() {
         if [[ "$MAC_PASSED" == 1 ]]; then
             STEP_RAN_ON_MAC=1
             BUILDLOG_PLACEMENT_PREPARED=0
-        elif [[ "$CMD" == test && "${LOCAL_ONLY:-0}" == 0 && -z "${LOCAL_FACT:-}" && -z "${COPY_WATCH_PID:-}" ]]; then
-            start_copy_watch
         fi
     }
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 && "${VERIFY_WAIT_REPAIR_GRANT:-0}" != 1 ]]; then
@@ -4626,6 +4659,20 @@ exec_verify_wait() {
         rm -f -- "$state_file"
         return 1
     fi
+    if [[ "$VERIFY_WAIT_KIND" == local-step || "$VERIFY_WAIT_KIND" == mac-runner ]]; then
+        # The waiter must own the gate for token release and temporary folder leases.
+        if [[ "$VERIFY_WAIT_KIND" == mac-runner ||
+                ( "${TOKEN_HELD:-0}" == 0 && -z "${VERIFY_SESSION_TEMP_FD:-}" ) ]]; then
+            # Verify owns the stop traps and the recovery record during the fast read.
+            # Only the supervisor keeps the PID pipe open until it writes the status.
+            release_verify_wait_gate
+            IFS= read -r -t "$VERIFY_FAST_READ_S" -u "$verify_completion_fd" _ || true
+            if [[ -s "$VERIFY_WAIT_STATUS_PATH" ]]; then
+                rm -f -- "$state_file"
+                return 0
+            fi
+        fi
+    fi
     if [[ "$VERIFY_WAIT_KIND" != placement-request ]]; then stop_verify_helper; fi
     if ! save_verify_wait_state "$state_file"; then
         if [[ -n "$VERIFY_WAIT_HELPER_INPUT" ]]; then
@@ -4668,6 +4715,9 @@ exec_verify_wait() {
         printf -v gate_start 'if [[ -z "${verify_gate_opened:-}" ]]; then printf "\n" >&%s; exec %s>&-; verify_gate_opened=1; fi' "$fd" "$fd"
         start_gate=(--step "$gate_start")
         stop="exec $fd>&-; verify_gate_opened=1; $stop"
+    fi
+    if [[ "$VERIFY_WAIT_KIND" == local-step || "$VERIFY_WAIT_KIND" == mac-runner ]]; then
+        eval "exec $verify_completion_fd<&-"
     fi
     # Keep Verify's stop traps active until exec. wait.sh installs its traps before parsing arguments.
     # A timed read in wait.sh returns nonzero while the child is still active.
@@ -4860,7 +4910,18 @@ placement_once() {
         PLACEMENT_ADOPTED_ASSIGNMENT=1
         PLACEMENT_SINCE="$BUILDLOG_FIRST_STEP_SINCE"
         export BUILDLOG_PLACEMENT_EPISODE="$PLACEMENT_EPISODE"
+        if [[ "$PLACEMENT_PROVIDER" == local ]]; then
+            # A held local grant keeps its reservation until this step ends (List 2714).
+            if [[ -z "${BUILDLOG_FIRST_STEP_GRANT:-}" ]]; then
+                echo 'verify.sh: the handed local grant has no shell grant file' >&2
+                return 2
+            fi
+            PLACEMENT_GRANT_FILE=$BUILDLOG_FIRST_STEP_GRANT
+            # The queue finds the build scope through the sidecar of the request that holds the reservation.
+            if [[ -n "${BUILDLOG_FIRST_STEP_PEAK:-}" ]]; then BUILDLOG_PEAK=$BUILDLOG_FIRST_STEP_PEAK; fi
+        fi
         unset BUILDLOG_FIRST_STEP_ASSIGNMENT BUILDLOG_FIRST_STEP_ROUTE BUILDLOG_FIRST_STEP_SINCE
+        unset BUILDLOG_FIRST_STEP_GRANT BUILDLOG_FIRST_STEP_PEAK
         local metadata
         metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || return $?
         IFS=$'\t' read -r STEP_ASSIGNED_SETTINGS STEP_ASSIGNED_PLATFORM PLACEMENT_SESSION <<< "$metadata"
@@ -5390,10 +5451,8 @@ route_test() {
         if [[ "${LAST_TARGET_REASON:-}" == source_changed ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "source changed before dispatch" >/dev/null || return $?
-            if [[ "$CMD" == doc ]]; then
-                echo 'verify.sh: the doc checkout changed before dispatch.' >&2
-                return "$TREE_CHANGED_STATUS"
-            fi
+            # A doc step refreshes and continues like every other step (L3159).
+            # try_reserved_target stops it with 77 when its staged tree changed.
             PLACEMENT_EPISODE="" BUILDLOG_PLACEMENT_EPISODE=""
             refresh_source=1
         fi
@@ -5826,6 +5885,7 @@ TOKEN_WAITER_PID=""
 TOKEN_WAIT_HOLD_CHECK=""
 # shellcheck source=/dev/null
 source "${BASH_SOURCE[0]%/*}/../lib/conf.sh"
+VERIFY_FAST_READ_S="$(conf_value waits size.fast.seconds)" || exit 2
 TOKEN_HOLD_S="$(conf_value direct verify_token_hold_seconds)" || exit 2
 TOKEN_RENEW_S="$(conf_value direct verify_token_renew_seconds)" || exit 2
 TOKEN_RENEW_S=$(awk -v interval="$TOKEN_RENEW_S" -v hold="$TOKEN_HOLD_S" \

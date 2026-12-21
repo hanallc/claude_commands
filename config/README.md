@@ -172,14 +172,20 @@ Use a key in the `# own` group only when its comment explains the separate limit
 A tool that only waits for another process to end replaces itself with `scripts/lib/wait.sh` (exec).
 `scripts/lib/test_wait_shell.py` fails when the wait file uses more than this limit or starts python.
 
-## design_roles.conf
+## Document jobs in production.conf
 
-`host` selects the authority for design identities and checkout mappings.
-Both the request router and the local authority check ignore host overrides for this key.
-In `config/design_roles.conf`, `new_open=true` permits new held roles and adoptions.
-Set `new_open=false` on both hosts to block new held roles and adoptions.
-This setting also starts a fresh document job for each live caller on either host.
-A `new_open.<host>` value overrides the setting on that host.
+`document_job_idle_limit_minutes` sets the idle limit for designer and reviewer jobs.
+
+## disks.conf
+
+Only hosts with a `tonnage_file` setting read a version 2 cargo-tonnage report.
+The setting `tonnage_file.natedev=/run/cargo-tonnage/sizes.json` applies only to natedev.
+A missing or unreadable report triggers an immediate fault and alert.
+Hosts without a report path show only capacity for the mounts in `drives`.
+
+The page checks the report every `page.poll_seconds` seconds.
+`cache_seconds` sets the maximum age for capacity and triggers a new walk for an old report.
+`measure.timeout_seconds` limits the time the page waits for a walk.
 
 ## machines.conf
 
@@ -257,12 +263,10 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`nightly_result_push=on` enables the gate's nightly pushes.
-The gate sends `nightly.unassigned` if a daily type check failure on `main` stays unassigned through the assignment window.
-The push title is `Nightly check failed: no fix assigned`.
-The check must run in `claude-nightly.service` with `--nightly-report`.
-The gate sends `nightly.not_run` if a nightly run on `main` ends without a result.
-The gate reads the setting before it sends either push. Use `off` to disable both.
+`nightly_result_push=on` enables `nightly.not_run` when a nightly run on `main` ends without a result.
+The gate assigns failed scheduled checks to a unit.
+It sends `nightly.unassigned` only if it cannot assign a unit within `nightly_assign_minutes`.
+Use `off` to disable both pushes.
 `memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends the module, peak, limit, gate, and next action to the `gate-alerts` duty holder.
@@ -438,6 +442,15 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `suffix_length` | Number of random characters in a scratch folder name. |
 | `repo_skip` | Folder names excluded from repository scans and folder audit scans. |
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
+
+
+## work_folder.conf
+
+`scripts/lint/ended_work.py` reads this setting through `scripts/lib/conf.py` for each cleanup list.
+
+| Key | Meaning |
+| --- | --- |
+| `keep_days` | Days that the cleanup keeps a work folder after its work ended. |
 
 
 ## hana_shot.conf
@@ -794,7 +807,9 @@ Each lane is 0 or a positive whole number.
 The native Mac and Mac Linux lanes accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
-`lanes.exempt_unit` permits one unit to exceed a positive local run limit.
+`lanes.exempt_unit` holds the staff ID, the current session ID or the unique name of one unit that can exceed a positive local run limit.
+A gate counts as a landing test only when a land of this unit started it.
+A value that matches no staff row, a name that matches more than one row, or a staff file that exists and is unreadable gives no exempt unit and one configuration warning. The warning names the file, the key, the value, the cause and the command that shows the rows. Builds and gates continue. A machine with no staff file, such as an AWS gate host, has no exempt unit and no warning.
 Active claims can report completion after a switch or a lane turns off.
 
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
@@ -876,6 +891,9 @@ The service retains the last successful reading when the admission service does 
 
 `recording.max_bytes` sets the ffmpeg file cap and the size that marks a clip as capped.
 `retention.max_directory_bytes` sets the size limit for stored clips before recording.
+`scan.dark_level` sets the exclusive upper bound for a dark pixel.
+`scan.min_drop` sets the minimum decrease in gray value from each adjacent frame.
+`scan.min_lost_pixels` sets the minimum number of lost pixels in one row that marks a frame for replacement.
 
 ## shot_report.conf
 
@@ -892,7 +910,7 @@ The scan runs in series if the setting is unusable.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
 `slowest.claude_commands.runs` limits the runs used to rank each gate module.
-`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.showrunner` holds the staff ID or the name of the showrunner whose checkout supplies the gate history.
 `slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
 `slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
@@ -974,14 +992,13 @@ A time stored without an offset keeps its original zone.
 
 Colors for each role and account in the status line, plus usage-level colors
 and thresholds for context tokens used and quota percentages left. Role keys are
-`role.showrunner` (purple), `role.unit-director` (yellow), `role.producer` (pink),
-`role.astra-designer` (mauve) and `role.astra-reviewer` (bright-green). Workers and
-unassigned sessions have no key and show as plain text. `counts.<type>`
+`role.showrunner`, `role.unit-director`, `role.producer` and `role.worker`.
+Unassigned sessions have no key and show as plain text. `counts.<type>`
 colors each part of the `For you:` row: `questions`, `changes`, `efficiency`,
 `proposals` and `projects`.
 `scripts/statusline/statusline.sh` passes it to `statusline.jq` on each refresh;
 an edit applies on the next refresh. A missing or bad entry leaves that piece
-uncolored. Colors use ANSI names (`cyan`, `bright-magenta`, and so on) or the
+uncolored. Colors use a hex value (`#a379fd`), ANSI names (`cyan`, `bright-magenta`, and so on) or the
 named 256-color entries `orange`, `purple`, `pink`, `teal`, `brown` and `mauve`.
 `/new_account` adds the new Claude account's `account.` line.
 
@@ -997,6 +1014,12 @@ MCP server definitions for reference when setting up Claude Code on a new machin
 
 `corpus.max_file_bytes` sets the largest file that `/orphans` reads for references.
 The command reads this setting at the start of each scan.
+
+## transcript_guard.conf
+
+`enabled` turns the conversation file guard hook (List 922, `scripts/hooks/transcript_guard.py`) on or off. The default is `on`.
+The hook reads it only when it refuses a call. A value other than `off` keeps the guard on.
+The two `settings.json` deny rules for Write and Edit on conversation files are outside this switch.
 
 ## orphans_expected.json
 

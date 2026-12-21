@@ -8,6 +8,7 @@ Make each prompt complete after compaction. Keep sections 9 and 10 inline.
 A follow-up may use the section 7 pointer.
 Review prompts include sections 7 and 9 and the <ReviewPromptContract/> opening.
 Codex review prompts also include section 3's command block.
+For a console page change, name `docs/console_pages.md` in the prompt.
 
 1. Role: instruct the worker to write code directly without questions.
    Name its slot and Work Order role under <PhaseTeam/>.
@@ -38,6 +39,7 @@ Codex review prompts also include section 3's command block.
    `copies.py run ... -- scripts/lib/py scripts/production/gate.py --tests-only --module <suite>/<file>.py`.
    Send longer test work to a worker with write access.
    From a worker with write access, start longer commands as detached runs.
+   Always run `hana_shot.py launch` and `hana_shot.py shot --launch` without `--shutdown` attached to your session.
    Use each verify.sh line as listed. It detaches itself.
    Run other long commands with
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "<what>" -- <command>`.
@@ -45,9 +47,6 @@ Codex review prompts also include section 3's command block.
    To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
    Include `--collect` in each `systemd-run` command that starts a transient unit.
    A successful start returns at once with the run, its pid and its log.
-   A live twin takes priority over config/detached_runs.conf live_run_limit.
-   Exit 4 refuses a new run at that limit and names the live runs.
-   Wait for a run's result, or put more files in one run. Never run attached after exit 4.
    Exit 3 means the caller has no registered worker route; run attached only for that exit.
    Keep working if you have other work; otherwise end your turn. The result
    (pass or fail, exit code, log path, last lines) arrives as your next

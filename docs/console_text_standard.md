@@ -1,6 +1,7 @@
 # Console text standard
 
 Use this standard for all text that Nate reads on the Console.
+For how a console page action behaves, read docs/console_pages.md.
 
 1. Start with the point. Use at most three sentences. Use Nate's words for his request or what he sees. State what he decides or learns.
 2. Give only facts that can change his answer. State each fact once. Use at most three fact lines for a small yes or no.

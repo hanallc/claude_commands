@@ -171,9 +171,10 @@ def conversation_move(session: str, launch: Path) -> ConversationMove:
     steps: list[ConversationStep] = []
     for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
         destination = projects / target
+        resolved_destination = destination.resolve()
         planned = False
         for project in sorted({path.parent for path in transcript_paths(projects, f"*/{session}.jsonl")}):
-            if project == destination:
+            if project.resolve() == resolved_destination:
                 continue
             if not planned and not os.path.lexists(destination):
                 steps.append(CreatedFolder(destination))
@@ -318,7 +319,7 @@ def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | Backgro
     from scripts.lint import tmp_sweep
 
     temp_name = f"claude-{os.getuid()}"
-    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.configured_root().glob(f"*/{temp_name}"))
+    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.scratch_trees(temp_name))
     folders = tuple(str(tasks) for parent in parents for tasks in parent.glob(f"*/{session}/tasks") if tasks.is_dir())
     if not session or not folders:
         return ()
@@ -355,9 +356,7 @@ def transcript_moves(old: Path, new: Path, *, session: str = "") -> TranscriptMo
     legacy_temp = _LEGACY_TEMP_PARENT / temp_name
     if legacy_temp.is_dir():
         roots[legacy_temp.resolve()] = _ProjectKind.TEMP
-    for temp in session_folder.configured_root().glob(f"*/{temp_name}"):
-        if not temp.parent.name.startswith(".") and not temp.parent.is_symlink() and temp.is_dir():
-            roots[temp.resolve()] = _ProjectKind.TEMP
+    roots.update(dict.fromkeys((temp.resolve() for temp in session_folder.scratch_trees(temp_name)), _ProjectKind.TEMP))
     folders: list[ProjectFolderRename] = []
     for projects, kind in sorted(roots.items()):
         source, destination = projects / old_name, projects / new_name

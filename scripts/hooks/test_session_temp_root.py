@@ -71,7 +71,7 @@ class SessionTempRootTests(unittest.TestCase):
                                                member=session_folder.FolderOwner.UNSTAFFED) as environment:
                 for _ in range(2):
                     _ = self.run_hook(base, {"session_id": "abc123-x", "cwd": str(cwd)}, env_file, **environment)
-                self.assertEqual(environment["TMPDIR"], str(root))
+                self.assertEqual(environment["TMPDIR"], str(session_folder.temp_folder(root)))
             self.assertTrue(root.is_dir())
             self.assertEqual(os.readlink(base / "session" / ".id" / "abc123-x"), "hana-fix")
             self.assertFalse((base / "former").exists())
@@ -88,7 +88,7 @@ class SessionTempRootTests(unittest.TestCase):
             with session_folder.prepare_launch(launch, {session_folder.ROOT_ENV: str(made.parent)}, base,
                                                member=member) as environment:
                 _ = self.run_hook(base, {"session_id": "new-id", "source": "clear"}, env_file, **environment)
-                self.assertEqual(environment["TMPDIR"], str(made))
+                self.assertEqual(environment["TMPDIR"], str(session_folder.temp_folder(made)))
             self.assertFalse(env_file.exists())
             self.assertEqual(session_folder.folder_for(made.parent, "new-id"), made)
             record = cast(object, json.loads((made.parent / ".holds" / "verify.json").read_text()))

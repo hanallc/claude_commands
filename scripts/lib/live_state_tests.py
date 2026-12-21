@@ -214,20 +214,23 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_armed_attempt_record_round_trip",
          "'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip(),"),
     )),
-    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+    *kept_sites("scripts/copies/test_copy_order_verify.py", Access.PROCESS, Effect.READ,
                 "Check the command line of the launcher that reports its PID on the fixture socket.", (
         ("test_cargo_keeps_the_folder_after_its_launcher_dies",
          'arguments = (Path("/proc") / launcher / "cmdline").read_text().split("\\0")'),
     )),
-    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+    *kept_sites("scripts/copies/test_copy_order_wait.py", Access.PROCESS, Effect.READ,
                 "Measure Pss for the launcher and its child while the fixture keeps the command active.", (
         ("test_copy_wait_preserves_failure_and_stop_statuses",
          'rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()'),
     )),
-    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+    *kept_sites("scripts/copies/test_copy_order_verify.py", Access.PROCESS, Effect.READ,
                 "Read a file from the checkout created by the copy fixture.", (
         ("test_older_commit_admits_a_package_absent_from_the_current_checkout",
          'self.assertIn(\'name = "sample"\', (checkout / "Cargo.toml").read_text())'),
+    )),
+    *kept_sites("scripts/copies/test_copy_order_remote.py", Access.PROCESS, Effect.READ,
+                "Read a file from the checkout created by the copy fixture.", (
         ("test_remote_grant_source_key_matches_the_prepared_copy",
          'content = (executed / "src/lib.rs").read_text()'),
     )),
@@ -259,11 +262,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'for child in Path(f"/proc/{shell}/task/{shell}/children").read_text().split():'),
         ("test_group_signal_that_bash_drops_still_ends_the_step_wait",
          'if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():'),
-    )),
-    *kept_sites("scripts/direct/test_verify_mac_copy_ownership.py", Access.PROCESS, Effect.READ,
-                "Find the watcher that started the fixture copy.", (
-        ("test_natedev_finishing_first_stops_the_copy_and_its_result_stands",
-         'status = (Path("/proc") / str(copy) / "status").read_text().splitlines()'),
     )),
     *kept_sites("scripts/direct/test_verify_token_renew.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a rejected renewal.", (
@@ -392,22 +390,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          '_, wrong = send.relay_socket(bound(os.getppid()), 2)'),
         ("test_delivery_refuses_an_unbound_socket_and_sends_over_the_checked_connection",
          '("PID mismatch", os.getppid(), (observation,), "", "failed"),'),
-    )),
-    *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
-                "Use the runner’s parent PID to seed the fixture’s stale relay record.", (
-        ("test_recipient_outside_registry_keeps_full_relay_timeout",
-         'address = self.relay_record(os.getppid(), "bogus", stale=True)'),
-        ("test_registry_miss_relays_and_logs_unresolved_without_attempt",
-         'address = self.relay_record(os.getppid(), "bogus", stale=True)'),
-        ("test_a_refused_relay_socket_reaches_the_named_session_for_sends_and_drains",
-         'address = self.relay_record(os.getppid(), "verify", stale=True)'),
-        ("test_a_refused_socket_without_a_live_named_session_fails_loudly",
-         'address = self.relay_record(os.getppid(), "verify", stale=True)'),
-    )),
-    *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
-                "Reads the runner parent's PID and start time.", (
-        ("test_legacy_direct_relay_reclaims_a_stopped_sender",
-         'pid = os.getppid()'),
     )),
     *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
                 "Use the runner’s parent PID as a live supervisor that does not own the retired socket.", (
@@ -557,7 +539,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_caller_watch_failure_after_ready_stops_the_queue_group",
          'os.kill(watchers[0], signal.SIGKILL)'),
     )),
-    *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+    *kept_sites("scripts/production/test_gate_recovery.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
         ("test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
@@ -622,27 +604,34 @@ BUILD_CONTEXTS = frozenset({"fake_cargo_output_roots"})
 TARGET_STATE_VARIABLES = frozenset({"BUILD_TARGETS_STATE_DIR", "MAC_TEST_STATE_DIR"})
 # These fixtures install environment or staff patches during setup.
 STAFF_CASES = frozenset({
+    "RetireUnitFixture", "StandingCopyFixture",
     "StaffTestCase", "ShutdownTestCase", "ShutdownRepositoryFixture", "RestartTestCase",
-    "WorkerPaneTests", "HeldRolePaneCase", "AddShowrunnerFixture", "AddUnitTestCase",
+    "WorkerPaneTests", "AddShowrunnerFixture", "AddUnitTestCase",
     "AssignClaudeLauncherFixture", "FolderRenameFixture", "ShutdownFolderRenameFixture",
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
-    "MergeGateFixture", "MergeCheckpointFixture", "LifecycleFixture", "StylePlanFixture",
+    "MergeGateFixture", "MergeCheckpointFixture", "CheckpointMergeFixture", "StallWatchFixture",
+    "LifecycleFixture", "StylePlanFixture",
     "RegistrationFixture", "ReportFixture", "ChangePageTests", "HookAssignmentFixture",
-    "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture",
+    "ReviewLinksServerFixture", "ReviewPageFixture",
+    "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture", "SendFixture",
 })
 CONFIG_CASES = frozenset({
+    "StallWatchFixture",
+    "RetireUnitFixture", "MemoryFeedFixture", "StandingCopyFixture",
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",
+    "ReviewLinksServerFixture", "ReviewPageFixture",
     "ReviewLinksServerTests",
     "AddUnitTestCase", "VerifyStepRoutesFixture", "ReviewPageTests", "HanaSourceTests", "SeededQuotaReminderFixture",
-    "ListPageFixture",
+    "ListPageFixture", "MacLinuxRouteFixture",
 })
 PRIVATE_CASE_PATHS = {
+    "WorktreeLifecycleFixture": ("self.root", "self.home", "self.trees"),
+    "StandingCopyFixture": ("self.base", "self.source"),
     **dict.fromkeys(("NixFixture", "ChangePageTests", "WorkerPaneTests", "FolderRenameFixture"),
                     ("self.root", "self.home", "self.temporary")),
     "MergeGateFixture": ("self.root",),
     "StaffTestCase": ("self.root",),
-    "HeldRolePaneCase": ("self.panes.root",),
     "WorkerCommandTests": ("self.fixture.root",),
 }
 BINDING_CONTEXTS = frozenset({"enterContext", "enterClassContext", "enterModuleContext", "enter_context", "start"})
@@ -661,7 +650,6 @@ ENV_PATHS = {
     "CONF_DIR": Origin.CONFIG, "STAFF_FILE": Origin.STAFF,
 }
 STATE_ROOT_ENV = {
-    "design_roles.state_root": "DESIGN_ROLES_STATE", "astra_roles.state_root": "ASTRA_ROLES_STATE",
     "record_store.state_root": "SHOWRUNNER_STATE_DIR", "showrunner_state.state_root": "SHOWRUNNER_STATE_DIR",
 }
 ENVIRONMENT_PATH_NAMES = FIXTURE_ENV.keys() | TARGET_STATE_VARIABLES | set(STATE_ROOT_ENV.values())
@@ -827,18 +815,28 @@ class TestSource:
         for group in self.classes.values():
             self.method_names.update(functions(group.body))
         self.calls: dict[ast.AST, tuple[ast.Call, ...]] = {}
+        self.targets: dict[ast.AST, str] = {}
 
     def target(self, node: ast.AST) -> str:
+        if node in self.targets:
+            return self.targets[node]
         first, _, rest = dotted(node).partition(".")
         qualified = self.imports.get(first, first)
-        return f"{qualified}.{rest}" if rest else qualified
+        result = f"{qualified}.{rest}" if rest else qualified
+        self.targets[node] = result
+        return result
 
     def calls_in(self, node: ast.AST) -> tuple[ast.Call, ...]:
+        if isinstance(node, (ast.Name, ast.Constant)) or not node._fields:
+            return ()
         if node in self.calls:
             return self.calls[node]
         if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             return ()
-        calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
+        if isinstance(node, ast.Attribute):
+            calls = self.calls_in(node.value)
+        else:
+            calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
         if isinstance(node, ast.Call):
             target = self.target(node.func)
             last = target.rpartition(".")[2]
@@ -904,11 +902,16 @@ def case_fixture(qualified: str, frame: Frame, receiver: str = "self") -> None:
     if receiver:
         for path in PRIVATE_CASE_PATHS.get(name, ()):
             frame.paths[receiver + path.removeprefix("self")] = frozenset({Origin.PRIVATE})
-    if name in {"NixFixture", "FolderRenameFixture", "VerifyStepRoutesFixture"}:
+        if name == "WorktreeLifecycleFixture":
+            # The fixture prepares a mapping. Only patch.dict installs the configuration that layout_fixture writes.
+            frame.bindings[receiver + ".environment"] = ast.Dict(keys=[], values=[])
+    if name in {"NixFixture", "FolderRenameFixture", "VerifyStepRoutesFixture", "StandingCopyFixture"}:
         frame.isolation.private_build = True
+    if name == "StandingCopyFixture":
+        frame.isolation.covered.update({Access.HOME, Access.TEMPORARY})
     if name == "NixFixture":
         frame.isolation.covered.update({Access.HOME, Access.STATE})
-    if name in {"StaffTestCase", "HeldRolePaneCase", "ChangePageTests", "WorkerCommandTests"}:
+    if name in {"StaffTestCase", "ChangePageTests", "WorkerCommandTests"}:
         frame.isolation.covered.add(Access.HOME)
     if name == "StaffTestCase":
         frame.isolation.patched["ssh"] = frozenset()
@@ -1024,6 +1027,7 @@ class TestCaseScan:
                     return owner
                 if node.attr in {"name", "directory"}:
                     return owner
+            return frozenset()
         if isinstance(node, ast.Constant):
             return literal_origin(string(node))
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
@@ -1182,7 +1186,7 @@ class TestCaseScan:
         if target in {"int", "str", "Path", "pathlib.Path", "os.fspath",
                       "os.path.abspath", "os.path.realpath", "os.path.join"}:
             return frozenset[Origin]().union(*(self.value(arg, frame) for arg in node.args))
-        if self.context_entry(node.func, frame) or last in {"cast", "ExplicitBuildParent", "LinkedEditableRepository",
+        if self.context_entry(dotted(node.func), frame) or last in {"cast", "ExplicitBuildParent", "LinkedEditableRepository",
                     "RemoteEditableRepository", "UniqueBuildFolder", "StableOwnerFolder", "BuildFolderSpec"}:
             return frozenset[Origin]().union(*(self.value(arg, frame) for arg in (*node.args, *(item.value for item in node.keywords))))
         if isinstance(node.func, ast.Attribute) and last == "joinpath":
@@ -1434,10 +1438,10 @@ class TestCaseScan:
                 for variable in TARGET_STATE_VARIABLES:
                     frame.isolation.patched[f"environment.{variable}"] = frozenset({Origin.PRIVATE})
 
-    def context_entry(self, target: ast.expr, frame: Frame) -> bool:
-        if dotted(target).rpartition(".")[2] in BINDING_CONTEXTS:
+    def context_entry(self, target: str, frame: Frame) -> bool:
+        if target.rpartition(".")[2] in BINDING_CONTEXTS:
             return True
-        bound = frame.bindings.get(dotted(target))
+        bound = frame.bindings.get(target)
         if isinstance(bound, ast.IfExp):
             return all(dotted(arm).rpartition(".")[2] in BINDING_CONTEXTS for arm in (bound.body, bound.orelse))
         return bound is not None and dotted(bound).rpartition(".")[2] in BINDING_CONTEXTS
@@ -1447,7 +1451,7 @@ class TestCaseScan:
             return
         target = self.source.target(node.func)
         last = target.rpartition(".")[2]
-        if self.context_entry(node.func, frame):
+        if self.context_entry(dotted(node.func), frame):
             for argument in node.args:
                 self.activate(argument, frame)
         if target == "typing.cast" and len(node.args) == 2:
@@ -1754,7 +1758,7 @@ class TestCaseScan:
             if isinstance(call.func, ast.Attribute) and call.func.attr == "setUp" and (
                     isinstance(call.func.value, ast.Call) and dotted(call.func.value.func) == "super"):
                 self.set_up(frame)
-            if self.context_entry(call.func, frame) or name.rpartition(".")[2] in {
+            if self.context_entry(name, frame) or name.rpartition(".")[2] in {
                 "set_up_fixture", "setUp", "moment_fixture", "set_up_review",
             }:
                 self.activate(call, frame)
@@ -1906,16 +1910,21 @@ class TestCaseScan:
                     continuing = (yes,)
                 else:
                     continuing = (yes, no)
+                    empty: Origins = frozenset()
                     for name in yes.paths.keys() | no.paths.keys():
-                        choices = (yes.paths.get(name, frozenset()), no.paths.get(name, frozenset()))
-                        if any(choice & PROCESS_ORIGINS for choice in choices):
+                        left = yes.paths.get(name, empty)
+                        right = no.paths.get(name, empty)
+                        # Both copies share the original immutable origins until a branch assigns a new value.
+                        if left is right and left is frame.paths.get(name):
+                            continue
+                        if not left.isdisjoint(PROCESS_ORIGINS) or not right.isdisjoint(PROCESS_ORIGINS):
+                            choices: tuple[Origins, ...] = (left, right)
                             binding = frame.bindings.get(name)
                             if isinstance(binding, ast.List) and not binding.elts:
                                 choices = tuple(choice for choice in choices if choice)
                             frame.paths[name] = alternatives(choices)
-                        elif any(Origin.PRIVATE in choice for choice in choices):
-                            origins = choices[0] | choices[1]
-                            frame.paths[name] = origins if choices[0] == choices[1] else origins - {Origin.PRIVATE}
+                        elif Origin.PRIVATE in left or Origin.PRIVATE in right:
+                            frame.paths[name] = left if left == right else (left | right) - {Origin.PRIVATE}
                 if all(Access.CONFIG in branch.isolation.covered for branch in continuing):
                     frame.isolation.covered.add(Access.CONFIG)
                 else:

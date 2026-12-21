@@ -53,6 +53,7 @@ class Demotion:
     plan: Path
     port: unit_config.AppPort | unit_config.NoAppPort = field(default_factory=unit_config.NoAppPort)
     unit_type: staff.UnitType = "direct"
+    test_config_dir: Path | None = None
 
 
 def record_path(parent: Production, name: str) -> Path:
@@ -224,11 +225,13 @@ def launch(request: Demotion) -> int:
     _ = unit_config.write(request.worktree, desired)
     if isinstance(request.native, promote_showrunner.BoundCodexDirector):
         account_arguments = request.native.account_arguments()
+    elif request.test_config_dir is not None:
+        account_arguments = ["--config-dir", str(request.test_config_dir)]
     else:
         target = accounts.account_for_group_launch("unit", resume=True)
         account_arguments = ["--config-dir", str(target.dir)]
     port = ["--port", str(request.port.number)] if isinstance(request.port, unit_config.AppPort) else []
-    return add_unit.main(["--production", request.parent.name, request.child.name, "--plan", str(plan),
+    return add_unit.main(["--production", request.parent.name, request.child.name, str(plan),
                           "--unit-type", request.unit_type,
                           flag, session, "--cwd", str(request.worktree), *account_arguments, *port])
 
@@ -472,6 +475,10 @@ def _main(argv: list[str]) -> int:
             raise Refusal(f"{name}: the pending demotion uses {request.plan}, port {request.port}, and type {request.unit_type}")
     else:
         request = checked(parent, name, plan, record, port, unit_type or "direct")
+    if (is_test_kind(request.child.owner.kind) and isinstance(request.native, unit_lookup.LiveClaude)
+            and (not fields or saved_step(fields) < Step.STARTED)):
+        target = accounts.account_for_group_launch("unit", resume=True, test_role=True)
+        request = replace(request, test_config_dir=target.dir)
     port = request.port
     if cast(bool, args.check):
         print(f"check: {name} can become a unit of {parent.name}")

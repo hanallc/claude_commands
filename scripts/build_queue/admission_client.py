@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -59,9 +59,11 @@ except FileNotFoundError:
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
+from scripts.build_queue.admission_wire import parse_run_identity as parse_run_identity
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
 from scripts.build_hold import owning_session
@@ -80,7 +82,7 @@ from scripts.lib.atomic_file import atomic_sample, write_text_atomic
 ITEM_ENV = "BUILDLOG_ITEM"
 ITEM_SOURCE_ENV = "BUILDLOG_ITEM_SOURCE"
 LAUNCH_WAIT_LIMIT_REASON = "launch wait limit reached without admission"
-LOADED_ADMISSION_CODE_VERSION = os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code.admission_code_version()
+LOADED_ADMISSION_CODE_VERSION = admission_code.caller_code_version()
 
 class ClientClock(Protocol):
     def now(self) -> float: ...
@@ -1300,7 +1302,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                             continue
                         raise CheckerFailure("invalid build history generation answer")
                     if isinstance(request, wire.MachinePermissionRequest):
-                        # The service saves the permission, then answers with its end (builds 17:50, dwight's allow-machines).
+                        # The service saves the permission, then answers with its end (builds 17:50, the producer's allow-machines).
                         if isinstance(reply, wire.MachinePermissionGranted):
                             return reply
                         raise CheckerFailure("invalid machine permission answer")
@@ -1900,18 +1902,6 @@ def allow_machine(member: str, machine: str, until: float, words: str) -> wire.M
                       lambda waiting: None, report_refusal=False))
 
 
-def machine_pin() -> wire.MachinePin:
-    """Ask once which machine a producer pinned this caller's next run to (List 2602).
-
-    A queue that does not answer at once has no permission to give; the queue pins a permitted run's steps anyway.
-    """
-    try:
-        reply = _query(wire.MachinePinRequest(uuid.uuid4().hex), wait_for_service=False)
-    except (OSError, wire.AdmissionUnavailable):
-        return wire.MachinePin("")
-    return reply if isinstance(reply, wire.MachinePin) else wire.MachinePin("")
-
-
 def permission_end(clock_time: str, now: datetime) -> datetime | None:
     """HH:MM today or YYYY-MM-DD HH:MM in the user's zone, or None when the text is not such a time."""
     day, _, time_of_day = clock_time.strip().rpartition(" ")
@@ -1993,11 +1983,12 @@ class PlacementWaitNotice:
     started: float
     last_reasons: tuple[str, ...]
     last_position: int
-    last_reply: wire.Wait | wire.PlacementResourceWait
+    last_reply: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait
     elapsed_memory_seconds: float = 0.0
     provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
     sampled_at: float | None = None
     episode: str = ""
+    exclusion_line: str = ""
 
 
 def first_hana_image_notice() -> bool:
@@ -2108,6 +2099,7 @@ class WaitOutput:
     deadline_reached: bool = False
     held: bool = False
     last_reasons: tuple[str, ...] = ()
+    exclusion_line: str = ""
     last_position: int = 0
     last_holder: records.WaitHolder | UnseenWaitHolder = field(default_factory=UnseenWaitHolder)
     on_event: Callable[[str], None] = field(default=lambda _event: None)
@@ -2174,6 +2166,11 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
+            excluded = placement.all_targets_excluded(reply.eligibility)
+            line = f"queue: {excluded.text()}" if excluded else ""
+            if line and line != self.exclusion_line:
+                self.status(line)
+            self.exclusion_line = line
         elif (isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted)) and reply.hana_image_stale
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
@@ -2201,7 +2198,7 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             aws = aws_gate_state_text(reply.aws_gate_refusal)
             aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
-            if (self.local_reason or aws or aws_changed
+            if not self.exclusion_line and (self.local_reason or aws or aws_changed
                   or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
                 parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
@@ -2281,9 +2278,10 @@ class WaitOutput:
         self.last_reasons, self.last_position = reported_reasons, reply.position
         if first:
             arrival = CLOCK.now() if since is None else since
-            prefix = "waiting for memory since " + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z")
+            prefix = (f"waiting for {records.wait_subject(snapshot)} since "
+                      + datetime.fromtimestamp(arrival, user_zone()).strftime("%H:%M %Z"))
         else:
-            prefix = f"still waiting for memory ({int(CLOCK.monotonic() - self.started) // 60} min)"
+            prefix = f"still waiting for {records.wait_subject(snapshot)} ({int(CLOCK.monotonic() - self.started) // 60} min)"
         place = ("this build is the queue head" if reply.position == 1 else
                  f"place {reply.position} in line" if reply.position > 1 else "")
         subject = " ".join(name for value in (snapshot.repo, snapshot.step)
@@ -2349,29 +2347,21 @@ def resume_wait_output(output: WaitOutput, saved: PlacementWaitNotice) -> None:
     output.last_position = saved.last_position
     output.elapsed_memory_seconds = saved.elapsed_memory_seconds
     output.last_provider_diagnostics = saved.provider_diagnostics
+    output.exclusion_line = saved.exclusion_line
     if isinstance(saved.last_reply, wire.Wait):
         output.last_holder = saved.last_reply.snapshot.holder
     else:
         output.last_resource = saved.last_reply
-    output.held = True
+    output.held = not isinstance(saved.last_reply, wire.PlacementEvidenceWait)
 
 
-def save_wait_notice(path: Path, output: WaitOutput, last_wait: wire.Wait | wire.PlacementResourceWait,
+def save_wait_notice(path: Path, output: WaitOutput,
+                     last_wait: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait,
                      sampled_at: float, episode: str) -> None:
     notice = PlacementWaitNotice(output.started, output.last_reasons, output.last_position, last_wait,
                                  output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                                 sampled_at=sampled_at, episode=episode)
+                                 sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line)
     write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
-
-
-def parse_run_identity(value: str) -> wire.RunIdentity | wire.NoRun:
-    """Parse the run identity at the client boundary."""
-    if sys.platform == "darwin":
-        return wire.NO_RUN
-    pid, separator, start = value.partition(":")
-    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
-        return wire.RunIdentity(int(pid), start)
-    return wire.NO_RUN
 
 
 @dataclass(frozen=True)
@@ -2507,8 +2497,9 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     caller = records.request_owner(estimate.profile.worktree or os.getcwd())
     refuse_unowned(caller)
     verify = verify_call()
-    run_kind = (placement.MERGE_TEST_RUN if isinstance(verify, records.VerifyCall)
-                and os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1" else placement.STANDARD_RUN)
+    # A merge test marks each step that it queues: a verify step and a plain cargo step alike (List 2714).
+    run_kind = (placement.MERGE_TEST_RUN if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
+                else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
                        verify=verify, item=recorded_item, run_kind=run_kind)
     if isinstance(estimate.profile, records.ProgramProfile):
@@ -2531,6 +2522,16 @@ def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, el
             BUILDLOG_MEM_WAVE_PATH=grant.wave_path, BUILDLOG_MEM_SAMPLING_CONTEXT=wire.encode_record(grant.sampling_context),
             BUILDLOG_MEM_CLEANUP_TIMING=wire.encode_record(grant.cleanup_timing))
     _ = path.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items()))
+
+
+def write_local_shell_grant(path: Path, granted: wire.LocalPlacementGranted, command: Sequence[str],
+                            elapsed: int) -> None:
+    """Write the shell grant of a local placement; a lint command runs as its own transient unit (List 2681)."""
+    # Inside the function, as before this function existed: only a local grant needs the unit name.
+    from scripts.build_queue import step_unit
+
+    unit = step_unit.unit_name(granted.assignment) if target_config.command_is_lint(command) else ""
+    write_shell_grant(path, granted.grant, elapsed, unit)
 
 
 # The Queue service down row on the Alerts page (scripts/alerts/registry.py).
@@ -2728,7 +2729,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
     pinned_refusal_reported = False
     wait_result = os.environ.get("BUILDLOG_PLACEMENT_WAIT_RESULT", "") if args.wait_events else ""
     reported_elapsed = 0
-    last_wait: wire.Wait | wire.PlacementResourceWait | None = None
+    last_wait: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait | None = None
     finished_elapsed: int | None = None
 
     try:
@@ -2755,6 +2756,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 reported_elapsed = output.elapsed_seconds(at=saved.sampled_at)
                 if saved.episode != episode:
                     # The lint judgment starts a new episode after formatting.
+                    output.exclusion_line = ""
                     output.started += CLOCK.monotonic() - saved.sampled_at
         if queued_episode_state.exists():
             try:
@@ -2855,6 +2857,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
                     last_wait = answer.wait
+                elif isinstance(answer.wait, wire.PlacementEvidenceWait) and output.exclusion_line and last_wait is None:
+                    last_wait = answer.wait
                 sampled_at = CLOCK.monotonic()
                 if last_wait is not None:
                     save_wait_notice(placement_wait_state, output, last_wait, sampled_at, episode)
@@ -2895,10 +2899,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             return 2
         write_assignment(args.assignment_file, answer)
         if isinstance(answer, wire.LocalPlacementGranted) and args.shell_state is not None:
-            from scripts.build_queue import step_unit
-
-            unit = (step_unit.unit_name(answer.assignment) if target_config.command_is_lint(placement_argv) else "")
-            write_shell_grant(args.shell_state, answer.grant, finished_elapsed, unit)
+            write_local_shell_grant(args.shell_state, answer, placement_argv, finished_elapsed)
         if finished_elapsed and args.wait_events and not wait_result:
             output.on_event(f"memory-seconds {finished_elapsed}")
         output.finished(left=isinstance(answer, wire.Assignment), placement_events=args.wait_events)

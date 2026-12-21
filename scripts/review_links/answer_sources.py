@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
+from importlib import import_module
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
@@ -35,7 +36,7 @@ from scripts.review_links.review_events import ReviewLog, is_staff_reply as _ans
 
 @dataclass(frozen=True)
 class LegacyListLink:
-    """The link names a number without a unique List keeper."""
+    """The link names a number without a unique List producer."""
 
     number: int
 
@@ -1602,6 +1603,14 @@ def resolve_legacy_question_destination(
     studio: StudioRouteOwner = StudioRouteOwner.OTHER_WRITER,
 ) -> ResolvedQuestionDestination | QuestionRoute:
     """Resolve the original List destination from durable question records."""
+    if isinstance(record, update_registration.QuestionRecord) and update_registration.list_question_path(record.path):
+        if record.path.parent.name == "unallocated-list":
+            return QuestionRoute.NEW
+        keeper = staff.StaffId(record.path.parent.parent.name)
+        item = list_records.load(keeper, record.path.stem)
+        if item.native_question != origin:
+            return QuestionRoute.UNRESOLVED
+        return ResolvedQuestionDestination(list_destination.ListDestination(keeper, item.number), origin)
     request = origin.source_key.removeprefix("submission/question/")
     folder: Path | None = None
     studio_route = QuestionRoute.NEW
@@ -2144,8 +2153,30 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
     return reload
 
 
+def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+    key = (f"submission/question/{new_item_dialog.read_submission(record.item['review_submission']).request_id}"
+           if "review_submission" in record.item else update_registration.staff_question_source_key(record))
+    opening, = ExchangeVerifier(record, user_zone(), members).resolve(key, ())
+    exchange = list_exchange.FiledExchange.from_exchange(opening)
+    if "review_submission" in record.item:
+        studio_card_place = cast(Callable[[str], str], import_module("scripts.review_links.review_actions").studio_card_place)
+
+        route = review_submissions.request_filing_route(key.removeprefix("submission/question/"))
+        if isinstance(route, dict):
+            the_list.create_question(record, members, exchange, assigned=route["owner"],
+                                     planned=the_list.ReportRoute(route["keeper"], route["producer"], route["unit"]),
+                                     evidence=studio_card_place(update_registration.staff_question_source_key(record)),
+                                     source_name=route["source"])
+            return
+    the_list.create_question(record, members, exchange)
+
+
 def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                         required: bool = False) -> None:
+    if update_registration.list_question_path(record.path):
+        if "permission_refusals" in record.item and the_list.refusal_needs_filing(record):
+            the_list.repair_question_receipt(record)
+        return
     filing = _LiveFiling.BEST_EFFORT
     if required:
         filing = _LiveFiling.REQUIRED if record.status == "open" else _LiveFiling.EXISTING
@@ -2255,9 +2286,14 @@ def conversation_source(
 
 
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
-                      words: str, question_id: str, prompt: str, allow_import: bool = True) -> bool | None:
+                      words: str, question_id: str, prompt: str, allow_import: bool = True,
+                      allow_create: bool = True) -> bool | None:
     """Accept a reply after its original command verifies the source and target."""
-    source = conversation_source(record, members, allow_import=allow_import)
+    if update_registration.list_question_path(record.path):
+        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt, question_id)
+    # List 2973 phase 5 removes the old command lookup.
+    create = allow_create and allow_import and "review_submission" not in record.item and bool(record.item.get("review_id"))
+    source = conversation_source(record, members, create=create, allow_import=allow_import)
     if source is None:
         return None
     request = f"source-reply/{question_id}"
@@ -2272,7 +2308,8 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     slots = {list_exchange.exchange_message_id(exchange): exchange.binding.slot_id
              for exchange in source.exchanges if isinstance(exchange.binding, ExchangeBinding)}
     candidates = tuple(message for message in conversation.messages
-                       if message.id.startswith(prefix) and message.action is list_exchange.ConversationAction.ASK
+                       if message.id.startswith(prefix)
+                       and message.action is list_exchange.ConversationAction.ASK
                        and message.recipient is not None and message.words == prompt
                        and message.id not in replies and message.id not in conversation.cancelled)
     exact = tuple(message for message in candidates
@@ -2290,7 +2327,8 @@ def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: 
     with review_items.after_store_write(scoped.item_id):
         with review_submissions.scoped_submission(scoped, members=members) as current:
             saved = current.saved()
-        file_saved_review(review_items.submission_item(saved, members), members)
+        if saved.path.parent.name != "unallocated-list":
+            file_saved_review(review_items.submission_item(saved, members), members)
 
 
 def _confirm_list_submission_question(destination: list_destination.ListDestination,
@@ -2318,6 +2356,16 @@ def file_list_submission_question(record: update_registration.QuestionRecord,
                                   members: staff.StaffSnapshot, *,
                                   skip_unavailable_producer: Callable[[the_list.UnavailableListProducer], None]) -> None:
     """File the question under the recipient locks before the first notice."""
+    if update_registration.list_question_path(record.path):
+        row = saved_conversation_item(record)
+        if row is None:
+            raise OSError("Cannot verify the List question.")
+        current = the_list.review_reservation(reservation)
+        if isinstance(current, list_destination.ListDestination) and not the_list.same_destination(current, row.destination):
+            raise OSError("The saved List destination changed.")
+        if current is the_list.NextNumber.AVAILABLE:
+            the_list.confirm_question_destination(reservation, row.destination)
+        return
     origin = _native_question_origin(record)
     key = origin.source_key
     with the_list.lock_exchange_source(key):
@@ -2489,19 +2537,26 @@ class ReviewHandoffKeys:
 
         def report_read_error(path: Path, error: Exception, match: the_list.SavedHandoffMatch) -> None:
             if failures is not None:
-                report = (review_items.SourceFailureReport.FILE_BUG if match is the_list.SavedHandoffMatch.KNOWN
+                report = (review_items.SourceFailureReport.SEND_ALERT if match is the_list.SavedHandoffMatch.KNOWN
                           else review_items.SourceFailureReport.NOTICE_ONLY)
                 failures.skipped(path, '', error, report=report)
 
         rows = the_list.review_handoff_list_records(wanted, exchange_keys, zone, sources=sources,
-                                                    on_read_error=report_read_error, index=index)
+                                                    on_read_error=report_read_error,
+                                                    on_read_success=failures.loaded if failures is not None and failures.pending_loads else None,
+                                                    index=index)
         for row in sorted(rows, key=lambda entry: the_list.order(entry.item)):
+            if failures is not None and failures.pending_loads:
+                failures.loaded(the_list.folder(row.keeper) / f'{row.item.id}.md')
             for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
                 exchanges[key].append(row)
             if isinstance(report := row.item.report, list_records.ListReport):
                 reports[report.evidence_key].append(row)
                 if report.submission_scope:
                     reports[report.submission_scope].append(row)
+            for linked_key in set(row.item.reviews) & wanted:
+                if row not in reports[linked_key]:
+                    reports[linked_key].append(row)
         matched: dict[str, ReviewHandoffRows] = {}
         for key, report_keys in self.reports.items():
             filed = tuple(exchanges.get(self.exchanges.get(key, ""), ()))
@@ -2525,14 +2580,14 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
                 saved = tuple(exchange for exchange in entry.item.filed_exchanges if exchange.source_key == key)
                 saved_history.extend(saved)
                 with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                               skip=(OSError, ValueError)):
+                                               skip=(OSError, ValueError), stage='confirm exchange'):
                     confirmed = the_list.confirmed_exchanges(key, destination, saved, sources=sources)
                     if confirmed:
                         destinations.append((destination, tuple(exchange for exchange in saved if exchange in confirmed)))
             if len(destinations) == 1:
                 destination, confirmed_rows = destinations[0]
                 with review_items.guard_source(review_items.source_path(item), sources, entry=item.key,
-                                               skip=(OSError, ValueError)):
+                                               skip=(OSError, ValueError), stage='pending exchange'):
                     pending = the_list.pending_exchanges(key, sources=sources)
                     history = the_list.combine_exchange_history(tuple(saved_history), pending)
                     verifier = ExchangeVerifier(item, zone, members, history)
@@ -2551,6 +2606,16 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
         moved = investigation.NoListDestination.ABSENT
         if isinstance(handoff, review_items.FiledReviewExchange):
             handoff = replace(handoff, hides_card=False)
+    if item.type in (*review_items.INVESTIGATION_TYPES, review_items.ReviewType.PROPOSAL, review_items.ReviewType.EFFICIENCY):
+        destination = handoff.destination if isinstance(handoff, review_items.FiledReviewExchange) else moved
+        for row in (*rows.exchanges, *rows.reports):
+            if isinstance(destination, list_destination.ListDestination) and row.destination != destination:
+                continue
+            questions = list_exchange.work_questions(row.item.questions, row.item.conversation, item.key)
+            pending_question = next((q for q in reversed(questions) if q.answer is None), None)
+            if pending_question is not None:
+                item = replace(item, state=review_items.ReviewState.WAITING, waiting_why=pending_question.words)
+                break
     if handoff == item.exchange_handoff and moved == item.moved_report:
         return item
     return replace(item, exchange_handoff=handoff, moved_report=moved)
@@ -2564,7 +2629,7 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
     keys = ReviewHandoffKeys.from_items(items, sources)
     if not keys.exchanges:
         return items
-    current = the_list.ReviewHandoffIndex() if index is None else index
+    current = the_list.ReviewHandoffIndex(zone) if index is None else index
     return project_review_handoffs(items, keys, keys.read(sources, zone, current), zone,
                                    staff.snapshot() if members is None else members, sources)
 

@@ -300,7 +300,10 @@ def _prune(root: Path, folder: str, seconds: float) -> None:
         try:
             if path.stat().st_mtime >= cutoff:
                 continue
-            if folder in {"claimed", "results"} and (root / "outbox" / path.name).exists():
+            if folder == "outbox" and path.suffix == ".watch":
+                continue
+            if folder in {"claimed", "results"} and (
+                    (root / "outbox" / path.name).exists() or (root / "outbox" / (path.stem + ".watch")).exists()):
                 continue
             _ = _remove(path)
         except OSError:
@@ -470,7 +473,7 @@ def _today_counts(state: Path) -> tuple[Counter[str], Counter[str]]:
             for line in handle:
                 try:
                     value = cast(object, json.loads(line))
-                    if not _record(value) or not isinstance(value.get("time"), str):
+                    if not _record(value) or "kept_event" in value or not isinstance(value.get("time"), str):
                         continue
                     stamp = datetime.fromisoformat(cast(str, value["time"]))
                     if stamp.astimezone(zone).date() != today:

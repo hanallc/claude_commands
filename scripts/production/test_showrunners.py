@@ -538,7 +538,10 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                   mock.patch.object(showrunners, "socket_for", side_effect=lookup),
                   redirect_stdout(output), redirect_stderr(errors)):
                 self.assertEqual(showrunners.main(list(command)), 1)
-            self.assertIn("healthy", output.getvalue())
+            if command[0] == "address":
+                self.assertEqual(output.getvalue(), f"session:{showrunners.owner_for('healthy').current_session}\n")
+            else:
+                self.assertIn("healthy", output.getvalue())
             self.assertEqual(errors.getvalue().count("showrunners: skipping showrunner-stalled:"), 1)
             self.assertNotIn("<not running>", output.getvalue())
 
@@ -648,14 +651,14 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
             f"show\tshow\t{LOS_ANGELES}\t{self.doc}"])
         self.assertEqual(self.successful("name", "show"), "show\n")
         # A unit messages the showrunner's session on this machine, whoever else has its name.
-        self.assertEqual(self.successful("address", "show"), f"uds:{self.root / 'live-id.sock'}\n")
+        self.assertEqual(self.successful("address", "show"), f"session:{fixture_runtime_id('live-id')}\n")
         # The staff rename changes each display without changing the native recipient.
         _ = self.record("unrelated registry name", "live-id", pid=pid)
         owner = showrunners.owner_for("show")
         _ = staff.rename(owner.id, "renamed")
         self.assertIn("renamed\trenamed\t", self.successful("list"))
         self.assertEqual(self.successful("name", "renamed"), "renamed\n")
-        self.assertEqual(self.successful("address", "renamed"), f"uds:{self.root / 'live-id.sock'}\n")
+        self.assertEqual(self.successful("address", "renamed"), f"session:{fixture_runtime_id('live-id')}\n")
         self.assertFalse(self.config.exists())
 
     def test_address_follows_current_session_after_clear_while_timer_keeps_fixed_owner(self) -> None:
@@ -667,7 +670,7 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         _ = self.record("still-demo", current)
         configuration = self.notifier / f"showrunner-{row.id}" / "conf"
         before = configuration.read_bytes(), configuration.stat().st_mtime_ns
-        self.assertEqual(self.successful("address", "demo"), f"uds:{self.root / (current + '.sock')}\n")
+        self.assertEqual(self.successful("address", "demo"), f"session:{current}\n")
         self.assertEqual(self.successful("name", "demo"), "demo\n")
         self.assertEqual((configuration.read_bytes(), configuration.stat().st_mtime_ns), before)
         self.assertIn("TARGET=session:" + row.id, configuration.read_text())
@@ -726,6 +729,44 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                     self.assertEqual((result.returncode, result.stdout), (1, ""))
                     self.assertIn(f"the showrunner of {production_name} is not running", result.stderr)
 
+    def running_test_showrunner(self) -> staff.StaffRow:
+        row = fixture_member("test_showrunner", name="i1716-pilot-showrunner")
+        self.instance(f"showrunner-{row.id}", target=f"session:{row.id}")
+        _ = self.record(row.name, row.current_session, pid=os.getpid())
+        return row
+
+    def test_address_finds_the_running_test_showrunner(self) -> None:
+        row = self.running_test_showrunner()
+        self.assertEqual(self.successful("address", row.name), f"session:{row.current_session}\n")
+
+    def test_name_finds_the_running_test_showrunner(self) -> None:
+        row = self.running_test_showrunner()
+        self.assertEqual(self.successful("name", row.name), row.name + "\n")
+
+    def assert_live_read_unchanged(self, *command: str) -> None:
+        self.showrunner("live")
+        before = self.successful(*command)
+        if command[0] == "address":
+            self.assertEqual(before, f"session:{showrunners.owner_for('live').current_session}\n")
+        else:
+            self.assertIn("live", before)
+        test = self.running_test_showrunner()
+        after = self.successful(*command)
+        self.assertEqual(after, before)
+        self.assertNotIn(test.name, after)
+
+    def test_address_keeps_the_live_result_with_a_test_showrunner(self) -> None:
+        self.assert_live_read_unchanged("address", "live")
+
+    def test_name_keeps_the_live_result_with_a_test_showrunner(self) -> None:
+        self.assert_live_read_unchanged("name", "live")
+
+    def test_list_shows_only_live_showrunners(self) -> None:
+        self.assert_live_read_unchanged("list")
+
+    def test_tree_shows_only_live_showrunners(self) -> None:
+        self.assert_live_read_unchanged("tree")
+
     def test_current_address_keeps_the_live_showrunner_when_a_test_name_matches(self) -> None:
         self.showrunner("live")
         before = self.staff_file.read_bytes()
@@ -741,10 +782,10 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         _ = self.record("legacy-test-showrunner", identity)
         with (mock.patch.dict(os.environ, self.environment()),
               mock.patch.multiple(showrunners, NOTIFIER_STATE_DIR=self.notifier, SESSIONS=self.sessions_script)):
-            self.assertEqual(showrunners.current_address("live"), f"uds:{self.root / 'live-id.sock'}")
+            self.assertEqual(showrunners.current_address("live"), f"session:{showrunners.owner_for('live').current_session}")
             instance.mkdir()
             write_text_atomic(instance / "conf", f"TARGET=session:{test.id}\n")
-            self.assertEqual(showrunners.current_address("live"), f"uds:{self.root / 'live-id.sock'}")
+            self.assertEqual(showrunners.current_address("live"), f"session:{showrunners.owner_for('live').current_session}")
 
     def test_unreadable_session_records_are_an_error_not_a_stopped_showrunner(self) -> None:
         self.instance("showrunner-show", doc=self.doc)

@@ -423,21 +423,24 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **As built:** on `pugsley-w5` (`a06725ff5a`), with Phase 3h merged. `/astra_review` reads the caller once. The retry digest keeps plan paths and excludes their content. `document_job` is imported only on job paths. `document_job_idle_limit_minutes` in `config/design_roles.conf` counts from the last transcript change. The lens rule and the `test_astra_review` setUp are as on main. Each document job refusal states its reason.
 
-### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
+### Phase 5b — Live cutover and removal of the old design roles (specs 13–15)  · status: in progress
 
-**Depends on:** Phase 5a, and nate's authorized live cutover.
+**Depends on:** Phase 5a. nate's go: List 2450, natedev alone.
 
-Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: the natedev receipt, the owner's live guide receipt, and zero active callers of retired entries.
+Fresh document jobs are the only form on main. Three real proofs passed on natedev on 2026-12-17 (main `66c31ca760`): a design job, a review job and a split behavior review of a unit land. Specs 10–12 (cutover ID, drain receipts, generation check) are dropped (brain, 2026-12-16): no row has an active pass, and the Mac has no row.
 
-**natedev alone (brain, 2026-12-16).** The cutover never waits for the Mac. This replaces each "both hosts" step in specs 10–15:
-1. natedev closes new legacy admissions, lets admitted jobs finish, retires its own old rows and turns on the new jobs. Its receipt alone activates the replacement.
-2. The change goes to main. The Mac gets it at its next update.
-3. At its next start, the Mac refuses new work for its old rows. It then drains and retires its own old rows and records its own receipt.
-4. Until then, the Mac's old rows stay as they are and take no new work from natedev.
-5. Specs 13 and 15 (module removal and the live guide update) run after the natedev receipt.
+**Step c — retire.** familyplan sends one notice to the caller of each open held role. Then end each open held role with `design_roles.py end <design>/<role>`, and end each old designer and reviewer row with `worker.py end <name>`. Briefs and replies stay readable.
 
-Also before the cutover (brain, 5a review):
-1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.
-2. `behavior_review.prepare_review_evidence` reads all transcripts with no limit. Bound it.
-3. A pending pointer whose caller row is gone repeats recovery at each tick (`document_job.py:582-642`). Give it an end.
+**Step d — one change.**
+1. Remove the held-role runtime (spec 13): `scripts/astra/design_roles.py`, `scripts/astra/astra_roles.py`, their tests and test support, the placement configuration, the old role guide and the Lasting roles instructions. Remove `DesignWorkerClaim`, `DurableDesignRole`, `--target durable-design-role`, `--design-role`, `design_claim` and `held_review`, with claim recovery, adoption, release actions, the census and the role queues. Keep ordinary worker roles, phase holds and review locks. Both jobs use the `worker` status line.
+2. Remove `--resume` from `assign.sh`, `/astra_review`, the docs, the command files and the tests. Keep `ASTRA_REVIEW_HELP` as it is.
+3. Map `designer` to `writes the design` on the units board (spec 14, `docs/plans/units-board-readable.md`).
+4. Add one small test that fails unless `astra_review.run_review` holds `staff_open_lock` while `fresh_review` runs.
+5. An account move restarts an open document job on the new account (`pane_moves.py`); it does not end the job.
+6. Bound the transcript reads in `behavior_review.prepare_review_evidence`.
+7. Give pending-pointer recovery an end when the caller row is gone (`document_job.py`).
+8. Keep `document_job_idle_limit_minutes`. Add no config key. No tracked file, installed command or skill uses a removed entry.
 
+**Spec 15.** The SDLC live guide is outside Git and has its own owner. After the merge, send the owner the replacement text for its held-role lines.
+
+**Mac.** The Mac has no old row. It gets the change at its next update.

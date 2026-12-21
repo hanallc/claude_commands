@@ -336,6 +336,8 @@ A whole-Mac scope overlaps every repository scope on the same target.
 Placement, status, and replay use the same assignment state.
 The queue allows one step to take over a kept Mac claim for cleanup.
 A live cleanup holder or an observed Mac process keeps the claim busy.
+Only an open step of the claim's own repository keeps the claim busy (L3119).
+The ended step that left the claim does not, when the probe shows no start for the claim.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.
@@ -550,7 +552,7 @@ The sweep also reads old six-character shell suffixes until 2026-12-03.
 `inherited_temporary_parent()` exposes that same rule to callers that retain their own folder creation.
 `ExplicitBuildParent` retains an explicit parent.
 `SystemTemporaryParent` uses the short system parent for socket and index folders.
-`UnitRunParent` reads the current root from `unit_runs.run_roots()`.
+`UnitRunParent` uses the run root in the director's session folder, from `unit_runs.new_run_root()`.
 The gate checks the checkout’s `test-runs` parent before admission.
 
 Shell callers use these forms:
@@ -870,6 +872,8 @@ The queue sends the same reason to `PlacementWait` and the waiting row, includin
 Publication checks that the assignment still holds the Mac. Settlement clears the reason before the next placement pass.
 A candidate can show a busy hold from an earlier waiter. Retry decisions and Mac busy holds use the original eligibility.
 The note and hover use the same wording for AWS spending limits.
+A spending limit wait reads, for example, `aws: the daily spending limit has no room for this gate now` (List 3070).
+The wait means that this gate does not fit in the limit now. A gate that ends early frees its reserve, and a waiting gate can then start.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
 The feed keeps a busy candidate in the waiting row and shows its reason.
@@ -1514,6 +1518,10 @@ The service freezes `TestPhaseNeed` and its margin when it writes a nextest rese
 A width update selects history again at the recorded width.
 `test_phase_need` uses the existing history selector through `store.locked_rows`.
 The selector uses the ranked test-phase peak from matching repository, scope, package, filters, and width history.
+When the exact filter set has no history, the selector uses the rows of any filter set, unfiltered rows included.
+It applies the same width rule to those rows and holds their highest peak, not less than 1 GiB.
+The need record then carries `"history_filters": "any_filter_set"`. A record without the field means `same_filter_set`: the exact filter set has history.
+With no row of the repository, scope and package, the run keeps the full step estimate.
 `test_phase_margin=1.2` has range `1..`. Missing or invalid values use `TEST_PHASE_MARGIN_FALLBACK`, which is 1.2.
 The config reader resolves the margin once. Each reservation retains its selected margin.
 `record.read_test_phase` supplies the observed test window and test peak.
@@ -1648,7 +1656,7 @@ A first checker failure or explicit refusal stops at once. A launch deadline app
 A zero launch limit refuses its first hold and accepts an immediate grant.
 The leave hook runs during held waits and returns `LeftQueue` when another machine can start the step.
 
-`detached_runs.py start` checks for a live twin before it applies `config/detached_runs.conf` `live_run_limit` to the worker.
+`detached_runs.py start` starts each command independently, even when the worker already runs the same command.
 The launcher accepts `--kind python-tests` before `--` and defaults to `detect`.
 It records the kind and creates the scope `detached-<kind>-<run-id>.scope` when systemd is available.
 The scope name omits the worker suffix from the run ID.
@@ -1656,10 +1664,7 @@ The Builds page reads the kind from the scope name.
 For a `detect` scope or an unmarked scope, the page estimates memory use from live Python test processes and their descendants.
 Orphan reaping uses the same runs-folder lock as start, including the `reap` verb and launcher reaping.
 The reaper cannot finish a record while start publishes its supervisor PID.
-Only running records with their matching supervisor hold a place.
 An exclusive `<runs>/.start.lock` covers the checks, record creation, supervisor creation, and PID publication.
-At the limit, exit 4 starts nothing and names each live run and label on stderr.
-Wait for a run's result as the next message, or put more files in one run.
 Exit 3 still means the caller is not a registered worker; only that exit permits attached execution.
 
 `queue_place` uses the client in process. Its public call retains `before_check`.
@@ -1720,6 +1725,7 @@ It scans agent and detached scopes and excludes session launchers, agents, bare 
 It also excludes commands with waiting or admitted descendants in a separate scope.
 The table shows Command, Owner, Pid, Age, Current CPU, and CPU total.
 An empty table shows “No test runs outside the queue now.”
+Each outside row, each kept place and the Mac offline row has a **New item for <name>** button, as a queue row has. The new item carries the row fields as evidence (List 595).
 
 Current CPU shows a whole percent from the change in live process CPU between readings.
 The first reading shows a dash.
@@ -1881,6 +1887,18 @@ Unreadable state prints a note and allows the command.
 An empty hold directory starts no hold check.
 The wrapper then runs `scripts/build_queue/queue_place.py -- <cargo> <arguments>`.
 The queue place waits for admission, starts cargo in its own `builds.slice` scope and releases the place when cargo exits.
+A scoped cargo step waits for its admission in Bash (`wait_for_grant_in_shell`, List 2710 phase 5).
+It sends a check-once admit: a placement request whose local part has `admit_only` set.
+An admit is a request of a process on its own machine.
+The queue gives an admit only the local machine and the route that an `AdmitRequest` shows (`DIRECT_CARGO`); no caller names a machine (L5641).
+After admission, a scoped place replaces its Python holder with Bash (`QueuePlace.wait_in_shell`, List 2710).
+The holder keeps its pid, its start time and its `queue_place.py` command line: it runs `bash -s -- queue_place.py -- <cargo> <arguments>` with `BASH_ENV` naming `queue_place_wait.sh`.
+Bash starts cargo, waits for its ownership record and waits for its end.
+A second Bash process samples anon plus shmem of the scope into the peak `.max` and near-peak `.wave` files.
+Each keeps to `config/waits.conf` `wait_memory_limit_kb`.
+At the end Bash runs `queue_place.py --shell-wait-end`, which stops the scope, releases the place with cargo's status and removes the place folder.
+A stop signal gives status 128 plus the signal number. A cargo killed by a signal gives the Bash status, 128 plus the signal number.
+With `BUILDLOG_SCOPE=0`, with no scope, or when Bash does not start, the wait stays in Python.
 A complete cargo command sizes from its step history, as a `verify.sh` step does; `program_first_peak_gib.cargo` is the first peak.
 Without a user bus or `systemd-run`, cargo runs directly.
 
@@ -2143,6 +2161,7 @@ The client sends that owning session (`owning_session()`) in `AdmitRequest.sessi
 A request from an older client has `SessionNotSent` and falls back to the session in its queue row.
 The service finds the own hold key once for each session in a pass.
 An unreadable staff record gives no own hold key for that pass, so the step waits.
+The same pass has no exempt unit, and the configuration read adds a warning.
 A waiter that joined before the hold is held too; the check runs at each pass, not only when the waiter joins.
 A held waiter keeps its place, gets a `HomeHeld` wait and starts at the release in its order.
 A held waiter claims no between-steps slot and gives back a slot it claimed, so that slot can expire during the hold.
@@ -2201,6 +2220,9 @@ Local `gate` and `test-affected` runs count while they hold a reservation.
 `lanes.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
 The unit in `lanes.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
+A value that matches no staff row, a name that matches more than one row, or an unreadable staff file gives no exempt unit.
+The configuration read then adds one warning that names `build_targets.conf`, the key, the value, the cause and the command that shows the rows.
+Builds, gates and gate cleanup continue; the merge unit runs with no exemption until the value is repaired.
 The Builds page shows the count, limit, repository, and machine for a run-limit wait, and each machine the run can use.
 The snapshot codec writes the gate wait as `BehindHead` with a `_run_limit` field, and current readers restore it.
 An existing CI reservation continues when the enforcer cannot stop its account.
@@ -2515,7 +2537,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   There it judges only an entry this user owns that is no link and has no `MEMORY_SYSTEM_PREFIXES` name (`lttng-ust-wait-`, `sem.`).
   Such an entry takes the 4-hour rule and the process-use and git checks. The sweep only lists it; removal is by hand.
   It checks legacy `-`-prefixed project folders in each `/tmp/claude-<uid>` folder the user owns.
-  It also checks them in each `/session/<name>/claude-<uid>` folder the user owns, where natedev keeps most session scratch. A missing or unreadable parent holds none.
+  It also checks them in each `/session/<name>/unit/tmp/claude-<uid>` folder the user owns, where natedev keeps most session scratch. A session that started before List 5699 keeps its tree in `/session/<name>/claude-<uid>`, which the sweep also reads. A missing or unreadable parent holds none.
   This leaves Claude Code's `bash-edit-diff/` folder in place.
   It checks the direct children of `roots.scratch` from `build_folders.conf` and the former `/tmp/claude/scratch` root.
   The sweep uses `lint.conf` `tmp_sweep.task_idle_seconds` for open scratch tasks. The default is 604,800 seconds.
@@ -2598,9 +2620,12 @@ Before its checks, the scratch guard uses the session-start path helper to resto
 
 ### Claude session folders
 
-The launchers set `TMPDIR` to `/session/<folder>` on natedev and `~/session/<folder>` on the Mac.
+The launchers set `TMPDIR` to `/session/<folder>/unit/tmp` on natedev and `~/session/<folder>/unit/tmp` on the Mac.
 They set `CLAUDE_SESSION_FOLDER` to the folder name.
-Claude Code puts its `claude-<uid>` scratch tree in that folder.
+Claude Code puts its `claude-<uid>` scratch tree in the `TMPDIR` folder, so a session folder holds only `unit`, work folders and scratch task folders.
+A running session keeps the `TMPDIR` of its start. A session that started before List 5699 uses `/session/<folder>` itself.
+A `unit` folder that holds only `tmp` is no unit run: `unit_runs.unit_folders` skips it.
+The sweep judges the entries of each `unit/tmp` folder, and it keeps an entry that holds a scratch task record until that task ends.
 
 Each launcher takes an exclusive lock on `<session root>/.holds/<folder name>.lock` before it starts Claude.
 The lock file stays in place if the session folder is deleted or restored.
@@ -3112,7 +3137,7 @@ For a direct admission request, the service reads the PID from the socket creden
 For a placement request, it uses the verified coordinator process.
 The peer must be the request owner or one of its descendants.
 An ancestor of the peer must match a live land record by PID and process start time.
-The shared check reads the land process's session and checks its staff chain for the fixed staff ID of `natemerge`.
+The shared check reads the land process's session and checks its staff chain for the unit in `lanes.exempt_unit`.
 A unit trial without a matching land record has the ordinary test mark.
 The service checks the land proof on each admission pass.
 A waiting gate returns to ordinary status when its land proof ends.

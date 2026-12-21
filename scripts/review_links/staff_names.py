@@ -4,8 +4,9 @@ from __future__ import annotations
 import html
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from pathlib import Path
 from typing import Literal, TypedDict
 
 from scripts.accounts import account_colors
@@ -178,6 +179,53 @@ class StaffNames:
 def _role_span_open(color: account_colors.StaffRoleColor) -> str:
     """Open a span in the role color."""
     return f'<span class="staff-name" data-color-text="{color.key}" style="color:{color.css}">'
+
+
+@dataclass(frozen=True)
+class StaffFileIdentity:
+    path: Path
+    inode: int
+    size: int
+    modified: int
+    changed: int
+
+    @classmethod
+    def current(cls) -> StaffFileIdentity:
+        path = staff.record_path()
+        info = path.stat()
+        return cls(path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class FeedStaffNames:
+    """Keep one local staff record for the life of a page feed."""
+
+    def __init__(self) -> None:
+        self._records: dict[StaffFileIdentity, staff.StaffSnapshot] = {}
+
+    def read(self) -> StaffNames:
+        if not staff.is_owner():
+            self._records.clear()
+            return read()
+        try:
+            identity = StaffFileIdentity.current()
+        except OSError:
+            self._records.clear()
+            return read()
+        members = self._records.get(identity)
+        if members is not None:
+            # Session files and role colors can change without a staff edit.
+            return StaffNames(replace(members))
+        self._records.clear()
+        try:
+            members = staff.snapshot()
+        except staff.StaffUnreadable:
+            return StaffNames(staff.StaffSnapshot(()))
+        try:
+            if identity == StaffFileIdentity.current():
+                self._records[identity] = members
+        except OSError:
+            pass
+        return StaffNames(members)
 
 
 def read() -> StaffNames:

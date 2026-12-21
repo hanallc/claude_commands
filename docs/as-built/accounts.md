@@ -33,17 +33,17 @@ This document describes the implementation and its constraints.
 Shared whoami modules use canonical `scripts.whoami` imports.
 Loading the same module under two names creates distinct runtime types and breaks state checks across callers.
 
-The agent-notes job runs these parts in separate processes:
+The agent-notes job runs each part in a separate process.
 
 1. Notes.
 2. Quota alerts.
-3. Pacing.
-4. Refusal moves.
-5. Unit recovery.
-6. Login reminders.
-7. Phase note pruning.
-8. Producer folder size checks.
-9. Vault commits.
+3. Refusal moves.
+4. Unit recovery.
+5. Login reminders.
+6. Phase note pruning.
+7. Producer folder size checks.
+8. Vault commits.
+9. Vault text saves (`vault_save`).
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
 `config/agent_notes.conf` supplies its schedules and process limits.
@@ -51,33 +51,6 @@ An invalid schedule block fails its part. The other due parts still run.
 Herdr upkeep handles producer recovery, layout saves and detection rules.
 It reads its interval and process limit from `config/herdr_upkeep.conf`.
 Neither job collects recovery snapshots or a desktop session note.
-
-## Weekly forecast log
-
-The notes part passes its saved account status to `scripts/accounts/forecast_log.py` before the fault watch runs.
-The first notes pass in each UTC hour records one `forecast` row per account.
-The row records the weekly percent left, the read time, the usage rate, the reset time and the predicted empty time.
-The recorder uses the same reading and usage rate as the Accounts page.
-An unavailable value is `null`.
-
-The recorder compares the saved weekly reading with the last reading it sampled for that account.
-Only a newer reading can add an event.
-
-1. `empty` marks the first weekly reading at zero in an episode. It uses the time of that reading.
-2. `reset` marks a refill of at least one percentage point or a later boundary after the prior boundary passes.
-   It uses the prior boundary when the new boundary confirms a reset. Otherwise it uses the refill read time.
-3. `roles` records effective assignments using the role fallback rules. It uses the journal move time or the confirmed restoration time.
-
-`~/.local/state/accounts/forecast_log.jsonl` stores all timestamps in UTC.
-The first pass each UTC day removes rows older than `forecast_log.retention_days`.
-The default is 35 days.
-Other passes read from the end of the log and append new rows.
-The recorder skips invalid JSON and invalid `state` rows.
-The last valid `state` row records each account's last weekly reading and the progress of the role events.
-If the log contains no valid `state` row, the recorder keeps the complete rows within the retention period.
-The forecast log uses `lock.seconds` in `waits.conf` as the wait limit for its directory lock.
-The recorder stores account labels and role names. It makes no new account request.
-A file or data error prints one diagnostic. It leaves the result of the notes part unchanged.
 
 ## Producer folder sizes
 
@@ -278,6 +251,11 @@ Setup and account checks detect duplicate sign-ins across homes.
 Cutover journals preserve interrupted identity moves and support an explicit undo.
 Setup waits for Codex to answer `initialize` before it reports success.
 Shared session indexing can require up to twenty minutes.
+Before the first Claude launch, a move writes trust once for each distinct member folder in the target home.
+This lets new Claude processes read all the entries at startup.
+A process that already runs there can still save an older file and erase entries.
+The final launcher writes trust again for its current folder after account selection.
+
 The [trust guide](../accounts.md#trusted-worktrees) describes configured project roots and guarded trust-file updates.
 
 ## Role map and launch selection
@@ -286,7 +264,7 @@ Natedev owns the role map for both machines.
 The map contains the Claude groups `units`, `showrunners`, and `producers`.
 It also contains the Codex `workers` account and an optional timed Claude worker route.
 Claude groups can share an account.
-Codex producers use the workers account.
+Codex showrunners, unit directors and producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
 The `producer` row in `[roles]` sets the producer default.
@@ -407,10 +385,21 @@ If a background batch finishes later, the next swap removes the settled record b
 
 ## Moves, refusals, and workers
 
+The agent-notes refusals step checks Claude refusals and starts eligible account moves first.
+It then reports Codex quota refusals and turns that ended without a reply.
+Each report reads each linked run once and indexes the transcript folders by conversation ID.
+The reports read the newest records first.
+For a possible missing reply, the job verifies the dispatch receipt before it sends a notice to the director.
+The next report reads new records and retries notices that failed.
+
 Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
 Each attempt has its own move ID and cause.
+If Claude misses the registration deadline, the mover saves the restart message with the session and move IDs.
+When the session appears on the target, recovery changes the failed journal outcome to confirmed.
+The local completion pass claims the message under the progress lock and sends it once through the relay.
+Page and status reads never send the message.
 A session proved live on the target writes no request or outcome to the journal.
 The batch progress record in `~/.local/state/accounts/move-progress/` starts with the selected members in queue order.
 It records the initiator and a safe display reason once.
@@ -426,6 +415,18 @@ The child adopts the same file and keeps the roster and earlier results.
 The batch stores elapsed seconds for trigger to admission, member discovery, and refusal owner lookup in `step_times`.
 Trigger to admission starts when the command starts or when the watcher checks the trigger.
 It ends when the group selection succeeds or the session move accepts its members.
+Each member checks its own process and saves the recovery receipt before SIGTERM.
+A shared signal fence permits concurrent member signals.
+Stop Move closes the fence while it saves the stop request.
+A member that has received SIGTERM resumes on the admitted destination.
+For an active Claude unit, the member thread counts the move when it proves the destination process and account.
+The thread releases the row and sends the message even if another member still waits for admission.
+The row records the opening message status separately from the move count.
+Member step times include the wait for the signal and claim locks.
+They also time source exit, prompt retirement, shell proof, command submission and native start.
+The `native_proof` time measures the interval from command submission until the registry confirms the live process.
+The count time starts when the batch begins its member work.
+It ends when the member thread records the successful move.
 Discovery includes both membership reads when the watcher needs a fresh read.
 Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
 The member keeps the first result for each step when the batch checks the row again.
@@ -458,7 +459,7 @@ A refresh token needs a future `refreshTokenExpiresAt`.
 If only an access token is present, it needs a future `expiresAt`.
 The watcher checks the sign-in when it selects a target and again before it changes the group account.
 The [shutdown design](shutdown-and-restart.md) owns process identity, pane reuse, prompt delivery, and recovery details.
-The batch stops the available members before it resumes them.
+Each member resumes after its own source process exits.
 Each session resumes its own conversation on the target account.
 A selected caller delegates the batch to a detached process before any signal.
 The notes timer delegates its moves through the same boundary before its part deadline can kill them.
@@ -522,7 +523,16 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-A busy lock makes an automatic move report the row as pending.
+The completion pass checks for a live local batch with the same group and selection.
+The process ID and start time identify the owner.
+The completion pass logs the live owner once and leaves the members to that batch.
+A later pass can complete remaining members after the owner exits, even without an end mark.
+A manual move keeps priority over an automatic move.
+The row deadline does not limit the total time of the batch.
+An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
+It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
+It sends SIGKILL if the same job still holds the row after the grace period.
+A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 `retry` can run only a saved request.
@@ -543,7 +553,8 @@ Both commands show a fresh batch command for an off-target legacy member.
 The command uses `--group` when the legacy report names a group.
 `retry` starts a new move for each saved request that still needs a move.
 It uses the current selection for a saved group.
-A workers swap also selects eligible Codex producers.
+A workers swap also selects active local Codex showrunners, unit directors and producers without a pause request.
+The selector uses the recorded family and host. For legacy rows, it uses the launch settings and local document and worktree locations.
 Their move requests record group scope and retain the selected account for retry.
 A producers group move selects only eligible Claude producers.
 `eligible_producers` requires active, local, unpaused staff rows with valid settings for the requested family.
@@ -573,8 +584,8 @@ The refusal watcher skips members whose staff rows are busy.
 The watcher resolves refusing owners from the staff authority and live registry records.
 The watcher reads the staff authority only if a refusing session has an account and stops if that read fails.
 The owner lookup checks the PID and start time and skips the account inventory.
-An automatic move does not wait for a busy row; that member's move fails at once.
-The next refusal pass after the row is free moves that member to the group account.
+If a job takes a row lock after discovery, the automatic batch moves the free rows first.
+It retries each busy row in the same batch when the job releases the lock.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
 Each new move request records a `scope` of `group` or `session`.
@@ -734,7 +745,7 @@ A repeat stop whose faults did not change exits 0, so systemd records no failed 
 A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
 A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
-The quota pass checks every Codex account at weekly zero with credits off.
+Only natedev selects Codex accounts for a stop at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 The quota pass checks the current time and saved weekly reading under the state lock.
@@ -753,18 +764,8 @@ Before the first signal for an account, the quota pass checks eligibility again 
 It saves each leader's lifetime and any session from a writable rollout in `/proc`.
 It resolves the account's sessions directory before checking the rollout path.
 It records which leaders receive SIGKILL before it waits for exit.
-On natedev, the quota pass also stops the same Codex login on the Mac.
-It sends `accounts.py codex-stop-local` over ssh with the login and the time of the zero reading.
-The SSH input stays open until the weekly reset, and the Mac checks it before each signal.
-The Mac stops each Codex home that holds the login, and skips a linked home.
-It selects a process when its own Codex home and its nearest Codex ancestor use that account.
-It reads processes through libproc and signals each one by its PID version.
-A process that fails a read is read again after 0, 0.05 and 0.2 seconds.
-So a short-lived process that exits during the scan is skipped, not reported as unverified.
-It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
-The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
-The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
-So a failed Mac stop is tried again on the next pass, also with a stale reading.
+natedev tracks the account until the local stop succeeds.
+It retries an incomplete stop even with a stale reading until the weekly reset.
 A shared Codex server's rollout does not identify a worker.
 Before it sends SIGKILL, it saves the worker session, director, and open pass ID.
 After it sends SIGKILL for all accounts, it checks leaders with unreadable sessions in Herdr with the state lock released.
@@ -844,14 +845,26 @@ A closed worker without an active dispatch has nothing to move.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
-`config/shutdown.conf` sets the stop deadline from `stop_grace_seconds`, `kill_grace_seconds`, and `move_stop_margin_seconds`.
+The stop deadline adds `stop_grace_seconds` and `kill_grace_seconds` from `config/shutdown.conf` to `move.stop_margin_seconds` from `config/accounts.conf`.
 The [quota guide](../quota_alerts.md) owns phone episodes, forecasts, routing notices, and delivery retries.
 
 Login renewal uses named success and failure results.
-The watcher rate-limits attempts and records their reason.
-A failed renewal remains visible; it does not convert a stale reading into a fresh reading.
+On natedev, the quota pass calls `agent_notes.renew_logins` before it checks Claude reminders.
+It reads the clock again to include usage that the probe saves during the pass.
+The refusal watcher renews logins before it takes the watch lock.
+It reads the clock again before it checks due moves.
+On the Mac, `usage-only` starts `renew-logins` when an account needs renewal.
+All three callers use `login_renewals.probe.lock` in the accounts state directory.
+The lock permits one probe at a time on each machine.
+Each caller reads usage and attempts after it takes the lock.
+The hourly limit permits one attempt per account.
+A failed or skipped renewal leaves the stale reading in place for the reminder check.
 
 ### Worker move results
+
+The preview and the move use the same selection.
+For Codex showrunners, unit directors and producers, `stop_resume.move_sessions` resumes the current thread on the target account.
+Only workers use the worker pane commands.
 
 `accounts.py move workers <target>` stops same-family workers and leaves their restart pending.
 `assign.sh` cannot yet carry both the fixed staff ID and the destination account for this operation.
@@ -872,16 +885,20 @@ A session move's opening message selects only its [own worker children](shutdown
 `MoveWorld` in `scripts/accounts/move_test_support.py` runs whole account moves on made-up accounts and sessions.
 `world_home` makes its temporary home, configuration and login. `RefusalWatchTests.setUp` uses the same builder.
 
-These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, the move batch record and the Moves list.
+These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, `_run_moves`, `_move_now`, `_stop`, the move journal and admission, the move batch record and the Moves list.
 
 These parts are fake:
 
-- A made-up pid table stands in for processes, registry liveness and messaging sockets.
-- `stop_resume._run_moves` and `_run_scheduled_moves` stop and start each member. A member with `stops=False` gives `StopFailed`. Every other member gets a new pid on the target and a new registry record without `updatedAt`.
+- A made-up pid table stands in for processes, registry liveness (`os.kill` signal 0) and messaging sockets.
+- A made-up Herdr has no workspaces, tabs or panes. Any Herdr call other than a list fails the test.
+- `stop_resume._unit_restart_refusals` grants the unit restart proof, because the world has no panes.
+- `pane_reader.native_process` and `herdr.check_native_target` prove the conversation of a made-up pid.
+- `stop_resume._signal_process` ends the made-up process. A member with `stops=False` refuses the signal, so its stop fails.
+- `stop_resume._resume_move` starts each stopped member: a new pid on the target and a new registry record without `updatedAt`. A member with `starts=False` raises an error.
 - `WorldTime` is the one clock for the watch, the move and the readings.
-- `subprocess.run`, `subprocess.Popen`, `os.kill`, ssh and the network fail the test.
+- `subprocess.run`, `subprocess.Popen`, a real signal, ssh and the network fail the test.
 
-The fake stop and start sits above the per-member flow, so the later stay check is not part of the world.
+The fake start replaces `_resume_move`, so the stay check after a start is not part of the world.
 
 To write a move test:
 
@@ -905,7 +922,7 @@ A move stops no live unit when the current pane evidence cannot prove its later 
 A unit that stays down after a failed move start sends one alert.
 A queued recovery holds the same row lock through its liveness check and resume.
 Historical jobs remain keyed by session id.
-Account notes keep historical rows without using them as current counts.
+Account notes count sessions from the local roster only. Historical rows stay in the notes.
 A failed roster read reports one anomaly and sets the derived count to zero.
 Recovery keeps its grace period, dispatch limit, and result until a fresh observation confirms the session state.
 The watchdog sends no phone push, showrunner notice, or message to a live session.
@@ -919,8 +936,8 @@ Its delivered state means a successful push, not an unfinished send claim.
 
 Config publication uses a blocking `fcntl.flock` with no time limit or retry settings.
 The kernel releases the lock when its holder exits.
-Usage and renewal schedules keep separate claims.
-A second schedule caller prints `already claimed by <id>` and exits with code 0.
+The usage schedule has a separate lock.
+A second usage caller prints `already claimed by <id>` and exits with code 0.
 
 ## Status, counts, and notes
 
@@ -930,11 +947,9 @@ The `board` comes from `accounts.status_board()`.
 The console uses its cells to build the Accounts and Roles tables.
 `accounts.models_board()` groups the same role counts by full model ID and effort.
 Herdr upkeep saves the account and session observations for the Accounts page.
-It refreshes the saved peer counts through the existing peer reader.
 The page reads current quota, role assignments, move progress, and settings with the saved observations.
 If the local observation is missing or unreadable, the page shows that it is unavailable.
 The render does not inspect credentials, account identity files, process environments, or transcripts.
-The render does not start a peer refresh.
 The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
 If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
@@ -960,7 +975,6 @@ The Accounts page reads the saved observations at each refresh.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
-The peer count reader validates each stored document job entry before it merges entries with the same model and effort.
 The Models table puts the remainder of each role count in the `unknown` row.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
@@ -1016,9 +1030,10 @@ The usage report carries both counts. The store omits each unavailable count.
 Older readings contain only the Fable count.
 The Enabled column has a switch for each numbered Claude or Codex account.
 The Claude switch changes `claude_credit_accounts` in `config/accounts.conf`.
-At current weekly zero with credits off, the quota pass checks prepared group moves before it stops Claude.
+With credits off, natedev uses only its own fresh weekly reading to decide when to move or stop Claude.
+At zero, natedev checks prepared group moves before it stops Claude.
 The quota pass claims only the groups whose selection, or the source of a prepared move, is an empty account.
-It holds those claims for one stop step: the natedev stop, or the Mac stop of one account.
+It holds those claims during the local stop on natedev.
 Linux uses the same pinned process stop as Codex and matches Claude by `CLAUDE_CONFIG_DIR` or its default directory.
 The scan excludes processes that no longer exist or belong to another user.
 For an unreadable process, the scan uses the executable link to identify Claude or another program.
@@ -1036,8 +1051,7 @@ Both check for the presence of override variables before they enforce the weekly
 The stop saves process lifetimes before it sends signals and checks that each signaled process exits.
 The setting `all` keeps the existing behavior.
 The default `all` enables every Claude account.
-If you turn off one account while `all` is set, the save lists the remaining accounts on both machines.
-The save keeps `all` if it cannot read either inventory.
+When you disable one account under `all`, the save lists the remaining local Claude labels.
 Use `none` for an empty list.
 The Credits column shows Claude's reported credit use and USD amounts.
 If a successful response omits credit data, the column shows an unknown state with the new read time.
@@ -1067,9 +1081,13 @@ If the snapshot is missing, stale, or unreadable, the page uses its current read
 The next readings write rebuilds the snapshot.
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the lookback to 60 minutes by default.
 The page measures from the start of the lookback or the latest role move in the lookback.
+The role history sets the move time even if the role has no members or all restarts fail.
+A separate member move does not change the role move time.
+When a role moves, the page excludes restart costs from the destination account’s rate.
+The delay starts when the last moved session restarts.
+The key `rate.restart_usage_report_delay_minutes` in `config/accounts.conf` sets the delay to 5 minutes by default.
+The page uses the first weekly reading at or after the end of the delay as the baseline.
 The rate includes valid spans before and after a weekly reset.
-The role history sets the time even if the role has no members or the members fail to restart.
-A later member move does not change that time.
 When the role map knows the source label, it writes `source_account` in `roles.jsonl`.
 The move reason supplies the source label when it names a numbered account.
 Otherwise, the role map uses the previous selection, including a resolved legacy Claude selection.
@@ -1203,7 +1221,7 @@ Other assignments show a minus icon.
 One queue read supplies those entries and the upcoming list for the text and JSON status output.
 The first entries are unavailable off the role-map host.
 The dialog reads the target, threshold, and quota measure, or the reset time, from the group's first queued entry.
-With no queued move, the **Percent left** input uses `next_move_percent` from `config/accounts.conf`.
+With no queued move, the **Percent left** input uses `move.next_percent` from `config/accounts.conf`.
 The default is 0%. The move becomes due when the source account has 0% left.
 Save keeps the hold mode, fallback accounts, and queue position.
 A reset save sets a fixed hold of 0 and removes the fallback accounts.
@@ -1216,7 +1234,7 @@ The entry ID, hold mode, source account, selection ID, and percent must match.
 A hold without a saved target or measure matches only an all-models entry.
 The `measure` field in each Claude entry is `all-models` or `fable`.
 An older entry with no measure uses `all-models`.
-For a new percent move, the Accounts editor uses the configured `next_move_percent`.
+For a new percent move, the Accounts editor uses the configured `move.next_percent`.
 It selects Fable if the group launches Fable. Other groups start with all models.
 The percent choice for a saved reset move uses the same defaults.
 A saved percent move keeps its threshold and measure.
@@ -1230,7 +1248,15 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
-When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
+Claude calls the asynchronous `StopFailure` hook for a `rate_limit` error.
+On both machines, the hook reads only the event and starts a detached job.
+On the Mac, the job forwards the same command to natedev.
+On natedev, the job skips the refusal pass if another job holds the schedule lock.
+Otherwise, it runs the refusal pass immediately and records a successful pass in the usual schedule.
+The watcher checks the transcript and the group account before it starts a move.
+The first valid "hit your weekly limit" refusal on the current group account starts the head percent rule.
+The watcher starts the group batch before it records the next member’s refusal.
+Later refusals in the same group do not start another rule in that pass.
 The trigger does not require a fresh source reading or a completed hold.
 The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
 The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.
@@ -1257,7 +1283,7 @@ If the write reply times out, the Mac reads the move ID from the authority and r
 The Mac reports if the authority recorded the selection and records no refusal for the timeout.
 A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
 While it waits, its progress record has one request row in the `waiting` state with the holder's name.
-The Moves card shows **Now: Waits for the quota check to end.** for that row.
+The Moves card shows **Waits for the quota check to end.** for that row.
 The record goes when the wait ends; the move then writes its own record.
 A hand move from the Mac sends its selection to natedev, which cannot wait inside the ssh call.
 For a `by hand` selection, natedev refuses with **The quota check holds the group. The move tries again when it ends.** when the quota check holds the claim and no move is active.
@@ -1335,30 +1361,18 @@ Retry clears the saved group request after the member resumes on its saved desti
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.
-An older peer's document holds waiting within busy and starting within idle, with separate `starting` and `waiting` fields.
-The decoder moves that peer's `starting` count from idle to busy.
 Claude and Codex producers count under `producers` with the same hold and activity rules.
 A live producer counts on the account from its process environment.
 Without a live Claude session, producers count on their launch account.
 Without a live Codex session, producers count on their recorded home or the selected workers account.
 Claude producers use the producers move group.
 Codex producers retain their workers move group.
-`session-counts-read` prints the same live count document without publishing a file.
-Peer counts use the shared role-map transport in a detached fetch.
-One claim prevents concurrent fetches.
-The normal status path never waits for that fetch.
-The cache keeps each machine's counts separate and uses the `usage_stale_minutes` age limit from `config/accounts.conf`.
-Canonical `mac` and `natedev` names identify observations independently of a desktop hostname.
 The board uses local counts for each assigned role and for the total.
 Only an unreadable local Claude registry makes the Claude roles and the total unknown.
-An unreadable Claude registry in a fresh peer copy adds one Problems line.
 The JSON field `role_counts_by_machine` uses the local key for each assigned role.
-A peer key can supply a `spare` count for an existing spare row. The spare count cells stay blank.
-It shows the time and age of usable Mac counts after a failed fetch or once the copy is one minute old.
-It reports the peer as unavailable when no usable copy exists.
+The spare count cells stay blank.
 
-`status --stored` reads saved usage, role maps, and peer counts.
-It does not wait for the detached counts fetch.
+`status --stored` reads saved usage and role maps.
 Local session counts still use current local registry evidence.
 The count reads detached command records from each owner's open run, worker fallback run, and dispatch links.
 It also checks older run folders that contain a `detached_runs` entry.
@@ -1401,8 +1415,13 @@ Each note shows its roles and live session count.
 Existing session rows remain as history and supply no current staff facts.
 Unchanged notes are not rewritten.
 Usage reads retain account identity and reading outcome; a failed read never becomes a zero-percent reading.
-Recent usage can be reused, but low quota, resets, queued moves, and identity changes require fresh checks.
-One Codex app-server serves each home within a pass.
+The notes timer subtracts two `parts.notes.interval_seconds` intervals from the `usage_stale_minutes` limit in `config/accounts.conf`.
+It reuses a reading only while its age is below that limit after subtraction.
+A reused reading never becomes stale before the next normal pass.
+The quota part uses the full age limit.
+The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
+A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
+The timer starts one Codex app-server per numbered home on a live read.
 
 ## Machine-local settings and promotion
 
@@ -1434,7 +1453,19 @@ It refreshes only when the clean hash matches the staged blob.
 The guarded refresh checks the same input and staged hashes under Git's index lock.
 It preserves concurrent edits, staged content, unmerged entries, and executable-mode changes.
 A clean failure stops refresh and writes its diagnostic to the local error log.
-Promotion never hides an unrelated dirty setting.
+On both machines, promotion and `main_sync` merge `settings.json` and `.claude/settings.local.json` without stopping for different values.
+The merge compares each key with the previous commit and recurses into dictionaries.
+It preserves local values that the clean filter removes.
+If any version contains invalid JSON or lacks a top-level object, the update keeps the live file, logs the reason, and continues.
+
+1. If only one side changed a key, the merge takes that change.
+2. If both sides changed a single value, the live value wins. The log shows the file and key path once.
+3. If both sides changed a list, the merge starts with the update list.
+   It removes entries that Nate removed from the previous list.
+   It appends entries that Nate added if the update does not already contain them.
+
+The merge compares whole list entries.
+If Nate and the update change the same hook group, the result contains both groups.
 
 ## Runtime configuration and constraints
 
@@ -1492,18 +1523,22 @@ It records the unlock time and checks the SSH cache without starting gpg-agent.
 A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
-The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
-The default is five minutes.
+The timer uses `github_unlock_remote_read_minutes` in `config/accounts.conf` while the saved check shows a current unlock.
+The setting accepts 1 to 1440 whole minutes. The default is five minutes.
+For a locked, unknown or late check, the timer uses the shorter of five minutes and the configured interval.
+An unlock that reaches its end counts as locked.
+A new or updated GitHub access step requests a check on the next timer pass.
 If a peer read fails, the timer keeps the last saved observation and reports one line.
 The page reads the local workstation first and the peer second.
 
 The page ignores files for other names.
 The page accepts a check time up to 60 seconds after its own time.
 Each saved check supplies the age for its machine.
-The reader marks a check late when its age exceeds three peer read intervals. The default limit is 15 minutes.
+The timer checks this machine on each pass. Its check is late after 15 minutes.
+The other machine's check is late after three configured intervals.
 The server renders the card on each refresh.
 For a late check, the card shows its age and marks access as unknown.
-The **GitHub unlock** card in Settings uses the same limit.
+The **GitHub unlock** card in Settings uses the same limit for each machine.
 The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
 The setting accepts 1 to 90 whole days. The default is 30 days.
 Go saves the setting and updates the dates.
@@ -1524,6 +1559,51 @@ The card omits missing or unusable checks and warm machines outside the notice p
 The page hides the card when it has no lines.
 
 ## Moves card and dialog
+
+The Moves card on the Accounts page shows all running moves and hides earlier results.
+When no move runs, the card shows only the most recent move until the card expires.
+The Moves dialog keeps the earlier results.
+
+The card and the dialog show one entry per selection ID.
+A batch without a selection ID keeps its own entry.
+An entry starts at the first batch start and stays live while any batch runs.
+It ends at the last batch end.
+
+The page counts each member once. It uses the latest member timestamp across all batches.
+A later observation on the same account preserves the resume message receipt.
+The card and dialog read the delivery result from the saved move record.
+They count each running session once, whether the receipt arrives on time or late.
+Only an unknown delivery result adds a message to the attention table.
+
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+Older retries without an original batch ID or selection ID stay on separate lines.
+The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
+The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
+
+A later success replaces the failed count and line. An older session read cannot reverse that result.
+
+For a group, the card uses the previous completed selection with the same cause, group and machine.
+It excludes the current selection, retries, stopped batches and batches whose writer died.
+Only batches that ended by the start of this move qualify.
+Each batch needs two or more successful results at distinct times.
+The card counts members already on the target and excludes later recoveries.
+It divides the span from the first success to the last by the number of gaps.
+It averages those values with equal weight for each batch.
+
+Each member adds one average gap to the time budget.
+Without a sample, the whole group gets `move.start_default_seconds` from `config/accounts.conf`.
+The card divides this budget equally among the members.
+It shows the smaller of the unfinished members’ share and the budget minus the time since the first batch started.
+It rounds up to seconds and shows minutes and seconds above 90 seconds.
+When the budget expires, the card shows **Taking longer than expected** until all members finish.
+
+For one member or a linked retry, the card uses the longest successful start for this group on this machine before the move or latest retry.
+Without a sample, it uses `move.start_default_seconds`.
+It subtracts each row's elapsed time and shows the largest time left.
+While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
+A late row shows how much longer it takes than usual.
+
+The heading and attention table use the group name. Each count uses its own singular or plural form.
 
 The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.
@@ -1620,7 +1700,7 @@ An account move retains its ID if a profile move uses the same ID.
 The Tokens table appears below Models on the Accounts page.
 It shows each token's purpose, end date, days left, and state.
 The page uses the user's time zone and shows the renewal steps below the table.
-Each token's steps are closed by default under a **Renew `<name>`** or **Replace the token on the Mac** summary.
+Each **Renew `<name>`** section starts closed.
 A click on the summary opens the steps.
 Set a GitHub token's end date with `/tune showrunners token_expiry.<name>.ends <YYYY-MM-DD>`.
 The page warns during a reminder window and marks expired tokens as errors.
@@ -1635,25 +1715,14 @@ After publication starts, the helper replaces the credential or removes the temp
 
 ### Mac fallback token
 
-The Mac notes timer publishes `Mac fallback token.md` in the shared account notes.
-The `mac_token.account` key in `config/showrunners.conf` sets the Claude account for display and renewal.
-A blank or invalid label prompts the user to set the account.
-The relay and timer use no account probe.
-The note stores the token file's modification time and the times of relay results.
-The `note_observation_max_age_hours` key in `config/accounts.conf` sets the stale limit for the Mac fallback token note.
-The default is 24 hours. For the same token file, the write interval is half this value.
-The page marks data stale when the observation exceeds the configured age, is missing, or is in the future.
-Replacing the file starts a new record.
-The page estimates expiry as 365 days after the modification time.
-Copying the file or changing its timestamp can change this estimate.
-The table shows an active login failure until a relay succeeds.
+The `mac_token.account` key in `config/showrunners.conf` selects the numbered Claude account for renewal.
+The command refuses a blank or invalid account label.
 
 The relay puts the decoded value in its Claude child environment.
 The selected account folder remains in `CLAUDE_CONFIG_DIR`.
 The relay removes inherited credential, provider, endpoint, proxy, and TLS overrides.
 It tells Claude Code to ignore provider and endpoint overrides from settings files.
 Settings stored in the account folder can still select another credential, such as a gateway sign-in or an `apiKeyHelper`.
-The relay records the login result separately from the message delivery result.
 See https://code.claude.com/docs/en/authentication#authentication-precedence and https://code.claude.com/docs/en/network-config.
 
 
@@ -1683,12 +1752,11 @@ The command replaces `~/.config/claude/oauth-token.gpg` with one rename.
 After `setup-token` starts, the command clears the terminal screen, scrollback, and system clipboard when the command exits.
 The `pbcopy` utility clears only the system clipboard.
 If a clipboard history app or Universal Clipboard holds the token, clear it there too.
-The command publishes the new file date.
-It prints the account and estimated expiry in the user's zone.
+The command prints the account and the estimated end date in the user's time zone.
+It estimates 365 days from the encrypted file's modification time.
 
 The relay child holds `CLAUDE_CODE_OAUTH_TOKEN` in its environment.
 Any process that runs as the same user can read the variable.
-The relay has used this design since 2026-10-01.
 
 ## Account faults
 

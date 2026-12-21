@@ -32,7 +32,7 @@ import zlib
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog import store
 from scripts.hana_shot import hana_shot
-from scripts.lib import conf, process_group, process_start
+from scripts.lib import conf, process_group, process_start, process_stop
 from scripts.lib import scratch as scratch_folders
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -526,6 +526,7 @@ class HanaShotTest(BuildLogIsolatedTest):
             environment.update(interpreter_cache_environment(cache_home))
         for name in ("CLAUDE_SESSION_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
             _ = environment.pop(name, None)
+        _ = environment.pop(process_stop.DETACHED_SLICE_ENV, None)
         if session_variables is not None:
             environment.update(session_variables)
         return environment
@@ -1775,6 +1776,63 @@ class PortGuardTests(HanaShotTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"camera  entity:{CAMERA_ENTITY}", result.stdout)
         self.assertTrue(self.fake.calls)
+
+    def test_detached_launch_warns_once_and_runs(self) -> None:
+        output = self.scratch / "shot.png"
+        state = {"pid": 424242, "port": self.port}
+        warning = "hana_shot: this Hana ends when the detached run ends. To keep Hana open, run launch from your session."
+        for command in (["launch"], ["shot", "--launch", "--mode", "home", "--out", str(output)]):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(hana_shot, "launch", return_value=(state, mock.Mock())) as launch,
+                mock.patch.object(hana_shot, "shutdown") as shutdown,
+            ):
+                result = self.run_script(
+                    *command, "--port", str(self.port), "--purpose", "test launch",
+                    session_variables={process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.splitlines().count(warning), 1, result.stderr)
+                launch.assert_called_once()
+                shutdown.assert_not_called()
+                if command[0] == "launch":
+                    self.assertEqual(json.loads(result.stdout), state)
+                else:
+                    self.assertTrue(output.is_file())
+
+    def test_detached_shot_can_launch_and_stop_hana(self) -> None:
+        output = self.scratch / "shot.png"
+        folder = self.scratch / "launch"
+        folder.mkdir()
+        process = mock.Mock()
+        with (
+            mock.patch.object(hana_shot, "launch", return_value=({"scratch": str(folder)}, process)) as launch,
+            mock.patch.object(hana_shot, "shutdown") as shutdown,
+        ):
+            result = self.run_script(
+                "shot", "--launch", "--shutdown", "--mode", "home", "--out", str(output),
+                "--port", str(self.port), "--purpose", "test launch",
+                session_variables={process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"},
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("detached run", result.stderr)
+        launch.assert_called_once()
+        self.assertTrue(output.is_file())
+        shutdown.assert_called_once()
+        self.assertEqual(shutdown.call_args.args, (self.port, process))
+
+    def test_attached_launch_keeps_hana_open(self) -> None:
+        state = {"pid": 424242, "port": self.port}
+        with (
+            mock.patch.object(hana_shot, "launch", return_value=(state, mock.Mock())) as launch,
+            mock.patch.object(hana_shot, "shutdown") as shutdown,
+        ):
+            result = self.run_script("launch", "--port", str(self.port), "--purpose", "test launch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), state)
+        self.assertNotIn("detached run", result.stderr)
+        launch.assert_called_once()
+        shutdown.assert_not_called()
 
     def test_launch_command_without_purpose_names_the_required_flag(self) -> None:
         result = self.run_script("launch", "--port", "15797")
@@ -3265,6 +3323,18 @@ class MacLaunchTests(HanaShotTest):
 
 
 class RemoteTests(HanaShotTest):
+    def use_fixture_console(self) -> None:
+        """Read the console fixture directly. Keep the display and file transfer processes."""
+        _ = self.fake_remote(copies=True, system="Darwin")
+        console = self.scratch / "mac-console.plist"
+
+        def probe(remote: str | None, _timeout: float) -> hana_shot.MacConsole:
+            self.assertEqual(remote, REMOTE_HOST)
+            return hana_shot.mac_console_state(console.read_bytes())
+
+        _ = self.enterContext(mock.patch.object(hana_shot, "remote_system", return_value="Darwin"))
+        _ = self.enterContext(mock.patch.object(hana_shot, "probe_mac_console", probe))
+
     def fake_remote(self, copies: bool, system: str = "Linux") -> Path:
         """Point the fake Hana's writes at a folder standing in for the remote host, and fake scp and ssh."""
         remote = self.scratch / "remote"
@@ -3387,7 +3457,7 @@ class RemoteTests(HanaShotTest):
                 sleep.assert_not_called()
 
     def test_shot_alerts_once_and_waits_for_console_login(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         console = self.scratch / "mac-console.plist"
         unlocked = MAC_IOREG_UNLOCKED.read_bytes()
         properties = cast(dict[str, object], plistlib.loads(unlocked))
@@ -3426,7 +3496,7 @@ class RemoteTests(HanaShotTest):
                 self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
     def test_views_check_saves_passing_views_before_stopping_on_invalid_mac_console_output(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         views_path = self.scratch / "views.toml"
         _ = views_path.write_text(''.join(f'[views.{name}]\nmode = "home"\n' for name in ("first", "second", "third")))
         read_console = hana_shot.probe_mac_console
@@ -3458,7 +3528,7 @@ class RemoteTests(HanaShotTest):
         self.assertNotIn("verified", views["third"])
 
     def test_shot_waits_before_the_camera_read_and_each_capture_retry(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         self.fake.screenshot = "busy-once"
         ready = hana_shot.MacConsole.UNLOCKED
         locked = hana_shot.MacConsole.LOCKED
@@ -3497,7 +3567,7 @@ class RemoteTests(HanaShotTest):
         self.assertTrue((self.scratch / "shot.png").is_file())
 
     def test_views_check_waits_then_retires_the_alert_before_capture(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         _ = (self.scratch / "views.toml").write_text('[views.home]\nmode = "home"\n')
         ready = hana_shot.MacConsole.UNLOCKED
         states = iter((ready, hana_shot.MacConsole.LOCKED, ready))
@@ -3523,7 +3593,7 @@ class RemoteTests(HanaShotTest):
         self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
     def test_stopping_a_locked_shot_retires_its_alert(self) -> None:
-        _ = self.fake_remote(copies=True, system="Darwin")
+        self.use_fixture_console()
         with (
             mock.patch.object(hana_shot, "probe_mac_console", return_value=hana_shot.MacConsole.LOCKED),
             mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=mock.Mock(side_effect=KeyboardInterrupt))),

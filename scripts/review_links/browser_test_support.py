@@ -121,7 +121,7 @@ class _ChromeCommandError(RuntimeError):
 
 
 class Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
+    """Share the Chrome process and isolate each test."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
@@ -133,6 +133,7 @@ class Chrome(Browser):
         self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
+        self.page_scripts: set[str] = set()
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
@@ -187,8 +188,8 @@ class Chrome(Browser):
                     self.close_tab(opened["targetId"])
             if not self.blank:
                 self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
+            if self.session_storage_written or self.page_scripts:
+                # The new tab has no session storage or page scripts.
                 old_target = self.target
                 self.open_fixture_tab()
                 self.close_tab(old_target)
@@ -203,6 +204,7 @@ class Chrome(Browser):
             self.origins.clear()
             self.loaded.clear()
             self.session_storage_written = False
+            self.page_scripts.clear()
 
     def stall_text(self) -> str:
         message = chrome_stall_text(self.process, self.last_method, self.last_started)
@@ -275,7 +277,12 @@ class Chrome(Browser):
             if reply.get("id") == self.sequence:
                 if "error" in reply:
                     raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
+                result = cast(dict[str, object], reply["result"])
+                if method == "Page.addScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.add(cast(str, result["identifier"]))
+                elif method == "Page.removeScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.discard(cast(str, parameters["identifier"]))
+                return result
 
     def navigate(self, destination: str) -> None:
         self.blank = False
@@ -833,6 +840,28 @@ function fixtureUndo(){
 }
 """
 
+def source_retry_results(markup: str) -> list[list[str]]:
+    probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ try{
+  const button=document.querySelector('[data-retry-review-read]');
+  const notice=document.querySelector('[data-review-source-notices]') || button.parentElement;
+  let rejectRead;
+  window.fetch=()=>new Promise((resolve,reject)=>{rejectRead=reject;});
+  button.click();
+  if(!notice.hidden) failures.push('Retry must hide the old failure at the press.');
+  await until(()=>rejectRead,'Retry did not request the source.');
+  rejectRead(new Error('Offline.'));
+  await until(()=>!button.disabled,'Retry stayed disabled.');
+  if(notice.hidden || !notice.textContent.includes('Source unavailable.') || button.hidden)
+   failures.push('A failed read must restore the reason and Retry.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+    return firefox_probe_results(markup.replace('</body>', probe+'</body>').encode())
+
+
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),
@@ -868,6 +897,10 @@ def status_configuration() -> Generator[None]:
             yield
 
 
+PROBE_SAVE_NOTICE = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
+"""The notice that a probe page receives for a failed save report (List 587)."""
+
+
 def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
@@ -891,6 +924,13 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                # A failed save sends its fault report here; the probe sees the receiver's notice.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                return
             if self.path == "/accounts" and post_page is not None:
                 status, body = post_page(payload)
                 self.send_response(status)

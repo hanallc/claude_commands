@@ -186,9 +186,12 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False
 
 
 def _gpu_lane_refusal(*, gpu_tests: bool = False) -> str:
+    from scripts.aws_target import key_refusal
     from scripts.build_targets import target_config
     from scripts.lib import conf
 
+    if isinstance(key_refusal.read(target_config.ssh_target_state_directory('aws')), key_refusal.KeyRefused):
+        return key_refusal.REFUSED_REASON
     registry = conf.read('build_targets')
     try:
         if isinstance(target_config.enabled_lane_limit(registry, 'hana-gpu', 'hana', required=True), target_config.ClosedLane):

@@ -28,14 +28,15 @@ import os
 import shlex
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import chdir, contextmanager, redirect_stderr
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import ClassVar, cast, override
 from types import ModuleType
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from unittest.mock import patch
 
 from scripts.production import add_unit
@@ -102,6 +103,36 @@ def fixture_process_probe(pid: int, number: int, *, allow_host: bool = True) -> 
         raise AssertionError(f"unexpected signal to private process: {number}")
     if fixture_process_start(pid) is None:
         raise ProcessLookupError(pid)
+
+
+@contextmanager
+def fixture_claude_exec(root: Path, opened: Callable[[], list[str]]) -> Generator[None]:
+    """Run the final Accounts launcher before the fake pane reports a Claude start."""
+    from scripts.agents import member_launch
+
+    run = herdr.Herdr.run_in_pane
+
+    def submit(client: herdr.Herdr, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+        if command[1:3] == ["exec-claude", "--prepared"]:
+            row = opened()
+            folder = Path(row[row.index("--cwd") + 1])
+            env = dict(row[i + 1].split("=", 1) for i, flag in enumerate(row) if flag == "--env")
+            assert Path(env["CLAUDE_CONFIG_DIR"]).resolve().is_relative_to(root.resolve())
+            program = command.index("--") + 1
+            with (chdir(folder), patch.object(os, "execvpe") as execute,
+                  patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+                  patch.object(session_folder, "configured_root", return_value=root / "no-session-folders")):
+                try:
+                    _ = accounts.exec_prepared_agent("claude", command[program], command[program + 1:], env, prepared_pane=True)
+                except accounts.AccountsError as error:
+                    execute.assert_not_called()
+                    print(error, file=sys.stderr)
+                    raise herdr.AgentExited(client.session, pane) from error
+                execute.assert_called_once()
+        run(client, pane, command, terminal=terminal, exit_marker=exit_marker)
+
+    with patch.object(herdr.Herdr, "run_in_pane", submit):
+        yield
 
 
 def fixture_claude_pane_launch(command: list[str]) -> bool:
@@ -540,7 +571,7 @@ def submit_command(argv):
             self.assertEqual(accounts.setup("claude2"), [])
             _ = (accounts.account_dir("claude2") / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "owner@example.com"}, "projects": self.trusted_projects()}))
         _ = self.select_unit_account("claude2")
-        self.prepare_herdr_launch("alpha", "--plan", "docs/plans/given.md")
+        self.prepare_herdr_launch("alpha", "docs/plans/given.md")
 
     def socket_reply(self, session: str, method: str, **params: object) -> dict[str, object]:
         if method != "pane.process_info":
@@ -725,10 +756,9 @@ def submit_command(argv):
     def prepare_herdr_launch(self, *args: str) -> None:
         parser = argparse.ArgumentParser()
         _ = parser.add_argument("name")
-        for flag in ("plan", "brief", "port", "resume", "attach", "cwd", "restart-note", "session-name", "host-session", "account", "config-dir", "model", "autocompact", "unit-type"):
+        _ = parser.add_argument("remit", nargs="?")
+        for flag in ("port", "resume", "attach", "cwd", "restart-note", "session-name", "host-session", "account", "config-dir", "model", "autocompact", "unit-type"):
             _ = parser.add_argument("--" + flag, type=int if flag == "port" else str)
-        _ = parser.add_argument("--standby", action="store_true")
-        _ = parser.add_argument("--permanent", action="store_true")
         _ = parser.add_argument("--responsibility", action="append", default=[])
         _ = parser.add_argument("--probe", action="store_true")
         _ = parser.add_argument("--source-fallback", action="store_true")
@@ -928,7 +958,7 @@ def submit_command(argv):
             patch.dict(os.environ, self.env),
             redirect_stderr(error),
         ):
-            arguments = ["--production", self.production_name, "alpha", "--plan", "unused"]
+            arguments = ["--production", self.production_name, "alpha", "unused"]
             result = add_unit.main(arguments)
         if result == 0:
             wait.assert_called_once_with(request)
@@ -1029,5 +1059,5 @@ def submit_command(argv):
         """A running unit's window, set as live: its row off the naming pattern and its plan since changed."""
         prior = self.root / "prior-session"
         prior.mkdir(exist_ok=True)
-        return self.successful("trunk", "--plan", "docs/plans/other.md", "--resume", "3001165e-ca76-59c2-9490-878224585fad",
+        return self.successful("trunk", "docs/plans/other.md", "--resume", "3001165e-ca76-59c2-9490-878224585fad",
                                "--cwd", str(prior), "--autocompact", value, *flags)

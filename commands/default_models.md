@@ -12,7 +12,7 @@ If it exits non-zero, stop; do not invent a correction.
 - Use `skills` to list functions. Use a function name to show its available entries.
 - Use `direct claude` to select Claude for worker roles with a Claude entry.
 - Use `direct.review sol:high` to select a model and effort for one role.
-- Use `direct.test flex` to set the Codex tier for one role. Use `inherit` to remove that tier.
+- Use `fast`, `flex`, or `default` for a Codex tier. Use `direct.test flex` for one role. Use `inherit` to remove that tier.
 - Use `cli codex` to switch CLI tools that have a Codex model. Use `cli claude` to switch to Claude.
 
 A family change keeps roles that lack an entry for that family.

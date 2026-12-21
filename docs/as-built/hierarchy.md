@@ -11,11 +11,11 @@ The hierarchy connects the user's product choices to work in separate repository
 | Role | Responsibility | Contract |
 | --- | --- | --- |
 | User, the executive producer | Decides product direction, scope changes, and irreversible actions. | [Decision criteria](../decision_criteria.md) |
-| Producer | Runs its own named job through shared producer management. | `commands/producer/produce.md`; morty also loads `commands/producer/morty.md` |
+| Producer | Runs its own named job through shared producer management. | `commands/producer/produce.md`; morty also loads `docs/producer/list-producer.md` |
 | Showrunner | Coordinates units, resolves dependencies, integrates checkpoints, and presents user decisions. | `commands/showrunner/produce.md` |
 | Unit director | Defines assignments, dispatches workers, checks results, and prepares checkpoints. | `commands/unit/direct.md` |
 | Worker | Changes or inspects its assigned files through a native Claude or Codex conversation. | [Worker lifecycle](long-lived-workers.md) |
-| Held designer or reviewer | Serves one design through a fixed staff identity and an explicit binding. | `scripts/astra/design_roles.py` |
+| Designer or reviewer | Runs one fresh document job for a caller. | `scripts/production/document_job.py` |
 
 Morty, brain, and dwight have staff kind `producer` and no parent.
 They remain individual operators; their shared kind defines management.
@@ -99,7 +99,7 @@ A pending command result keeps the assignment active.
 Normal DONE closure retains the staff row and native conversation.
 The next assignment resumes that conversation in a new pane.
 An explicit worker end can retire the row.
-A managed design completion can end its worker and release its held role.
+Document job cleanup saves the result and retires the temporary worker.
 Closure uses pane and terminal identity. It does not wait for foreground process cleanup.
 Unknown pane ownership produces a retained-pane diagnostic.
 
@@ -151,11 +151,13 @@ The [messaging contract](session-roster.md) defines peer lookup and delivery out
 `change_review.change_queue(path, scope, below=False) -> ChangeQueue` supplies both `/next change` and `change_review.py show`.
 `ChangeQueue` carries the pin name and ordered entries.
 Scoped lookup includes earlier production lists and routes their rows through current staff ownership.
-Displayed IDs use the responsible showrunner, such as `sdlc/C9`, through the page's shared staff resolver.
+Both commands show the List number and title, or only the title for a change without a List item.
+The separate reply argument names the responsible showrunner and row, such as `--row sdlc/C9`.
+The commands use the same staff resolver as the page.
 The queue retains plain keys for current-list rows and list-qualified keys for other rows.
 Prerequisites retain that list qualification.
-Row commands accept both displayed IDs and existing list-based IDs.
-An ambiguous displayed ID requires `--list <path>`.
+Row commands accept both reply IDs and existing list-based IDs.
+An ambiguous reply ID requires `--list <path>`.
 Saved pins therefore survive attachment changes without copying or renumbering rows.
 
 `change_review.py withdraw --row <id> --reason <text>` records the caller's staff name and preserves any prior verdict.
@@ -257,10 +259,10 @@ Fixed remote paths such as `~/.cache` do not provide that lifetime.
 
 ## Calibration and gotchas
 
-1. Read detached-command limits from `config/detached_runs.conf`. The current per-worker limit is three, and a live twin takes precedence.
-2. The same config limits each result line to 300 characters and each result message to 2,000 characters.
+1. Each successful `start` creates a separate run for the worker.
+2. `config/detached_runs.conf` limits each result line to 300 characters and each result message to 2,000 characters.
 3. Keep the 48-hour answer replay separate from any long-term response-time measure.
-4. Keep `unit_runs.py` top-level imports within the standard library. The Mac usage collector ships this file without sibling modules.
+4. The usage collector imports `unit_runs.py` from the local checkout.
 5. Retain the supported `delegate` run-root fallback until its removal condition holds. A calendar date alone does not prove that old runs ended.
 6. Keep diagnostics for unreadable evidence without treating an unrelated process as the target of a staff operation.
 7. Avoid one-process runs of unrelated test modules. Shared fixture state can invalidate their results.

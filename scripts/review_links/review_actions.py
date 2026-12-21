@@ -232,7 +232,13 @@ def linked_change_target(keeper: staff.StaffId, item: list_records.ListItem | li
             or source.row.get(change_review.ITEM) != item.id):
         return None
     owner = staff.StaffId('') if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-    return change_page.LinkedChange(keeper, item.id, owner, item.producer)
+    questions = list_question_delivery.work_questions(item, change.key) if isinstance(item, list_records.ListItem) else ()
+    unread = list_records.unread_answer_ids(item) if questions and isinstance(item, list_records.ListItem) else ()
+    replies = item.conversation.replies() if questions and isinstance(item, list_records.ListItem) and item.conversation else {}
+    authors = tuple((q.question_id, staff.StaffId(reply.sender)) for q in questions
+                    if (reply := replies.get(q.question_id)) is not None and isinstance(reply.sender, str))
+    return change_page.LinkedChange(keeper, item.id, owner, item.producer, questions,
+                                    tuple(q.question_id for q in questions if q.question_id in unread), authors)
 
 
 def read_linked_change_target(address: str, change: review_items.ReviewItem) -> change_page.LinkedChange:
@@ -306,12 +312,32 @@ def superseded_words(action: str) -> str:
     return f'User chose {action} before the answer; superseded the previous wait.'
 
 
+def _review_destination(item: review_items.ReviewItem) -> list_destination.ListDestination | investigation.NoListDestination:
+    destination = item.moved_report
+    if isinstance(item.source, review_items.InvestigationSource):
+        if isinstance(item.source.record.list_destination, list_destination.ListDestination):
+            destination = item.source.record.list_destination
+    if isinstance(item.exchange_handoff, review_items.FiledReviewExchange):
+        destination = item.exchange_handoff.destination
+    if not isinstance(destination, list_destination.ListDestination):
+        destination = the_list.review_fallback_destination(item.key)
+    return destination
+
+
 def log_superseded(item: review_items.ReviewItem, words: str, *,
                    scope: update_registration.QuestionScope | None = None) -> None:
     if scope is None:
         scope = update_registration.question_scope(item.owner, staff.snapshot())
     if isinstance(scope, Production):
-        update_registration.append_log(scope, f'Review {item.id}: '+words, None, False)
+        reference = item.title
+        try:
+            destination = _review_destination(item)
+        except (OSError, list_records.ListError):
+            pass
+        else:
+            if isinstance(destination, list_destination.ListDestination):
+                reference = f"List item {destination.number}"
+        update_registration.append_log(scope, f'Review {reference}: '+words, None, False)
 
 
 def delivery_page(item: review_items.ReviewItem, status: change_page.DeliveryStatus) -> change_page.ReviewPage:
@@ -345,6 +371,8 @@ def clear_wait(item: review_items.ReviewItem, status: change_page.DeliveryStatus
 def track_question(delivery: change_page.MessageDelivery, key: str, words: str,
                    status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
     """Use the shared question ID for non-change exchanges and recovered messages."""
+    if isinstance(delivery, change_page.PageQuestionSend):
+        return delivery
     with status.locked():
         slots = status.slots(delivery.page, delivery.row)
         question = slots.question
@@ -437,6 +465,14 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
     page = change_page.UserQuestionPage(record.path, document, (record.path.stem,), '', saved)
 
     def save() -> None:
+        if update_registration.list_question_path(record.path):
+            def check_owner(owner: list_records.ItemOwner) -> None:
+                if owner != target.owner:
+                    raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+            change_browser.save_question_record(route.production, replace(question, record=replace(record, check_owner=check_owner)),
+                                                action, words, change_browser.ExactQuestionSave(verify_revision),
+                                                before_write=lambda: None, recipient=target.owner)
+            return
         with the_list.locked_item(target.keeper, f'L{target.number}') as current:
             if current.owner != target.owner:
                 raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
@@ -455,6 +491,8 @@ def list_question_action(
 ) -> tuple[change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
     from scripts.review_links.answer_sources import conversation_source
 
+    if not request and update_registration.list_question_path(record.path):
+        request = secrets.token_hex(24)
     if not request or "permission_refusals" in record.item or "refusal_card" in record.item:
         return None
     if destination is None:
@@ -932,7 +970,7 @@ def _read_question_filing_fields(path: Path) -> dict[str, object]:
 
 def _question_filing_retry(saved: review_submissions.SavedSubmission, fields: dict[str, object],
                            members: staff.StaffSnapshot) -> review_submissions.ListFilingUnavailable:
-    reason = "The saved question needs a current List keeper."
+    reason = "The saved question needs a current List producer."
     author_field = fields.get("author")
     author = (staff.StaffId(author_field) if isinstance(author_field, str)
               else review_submissions.NewItemAuthor.DECIDING_USER)
@@ -983,15 +1021,38 @@ SUBMISSION_TYPES = {new_item_dialog.SubmissionKind.BUG: list_records.ItemType.BU
                     new_item_dialog.SubmissionKind.INVESTIGATION: list_records.ItemType.INVESTIGATION}
 
 
+def _submission_reference(saved: review_submissions.SavedSubmission) -> str:
+    """Name the reserved List item or the title of the Review record."""
+    reserved = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+    if isinstance(reserved, list_destination.ListDestination):
+        return f"List item {reserved.number}"
+    if isinstance(saved.record, investigation.Investigation) and isinstance(
+            saved.record.list_destination, list_destination.ListDestination):
+        return f"List item {saved.record.list_destination.number}"
+    return f"“{review_submissions.submission_title(saved.words, word_cut=saved.kind == new_item_dialog.SubmissionKind.BUG)}”"
+
+
+def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
+    """Ask the producer of the List row that a New item filed for its summary title."""
+    reserved = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+    if not isinstance(reserved, list_destination.ListDestination):
+        return ""
+    try:
+        item = list_records.load(reserved.keeper, f"L{reserved.number}")
+    except list_records.ListError:
+        return ""  # The filing was skipped: no List row has a title to change.
+    return "\n\n" + the_list.summary_title_request(item.id, item.item_type) if item.producer == saved.owner else ""
+
+
 def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
                              reservation: Path, members: staff.StaffSnapshot) -> list_destination.ListDestination:
     key = review_items.submission_review_key(saved)
     evidence = studio_card_place(key)
     words = saved.words
     keeper = route["keeper"]
-    # An Enhancement saves with words that start "Enhancement:".
+    # An Enhancement or a Feature saves with words that start with its type, as in "Feature:".
     word_cut = (saved.kind == new_item_dialog.SubmissionKind.BUG
-                or list_records.title_type(words.lstrip()) == list_records.ItemType.ENHANCEMENT)
+                or list_records.title_type(words.lstrip()) in (list_records.ItemType.ENHANCEMENT, list_records.ItemType.FEATURE))
     title = review_submissions.submission_title(words, word_cut=word_cut)
     named = list_records.title_type(title)
     requester = (the_list.filing_requester(route["author"], members) if "author" in route
@@ -1008,6 +1069,11 @@ def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
                                    record: update_registration.QuestionRecord) -> None:
     from scripts.review_links import answer_sources
 
+    if record.path.parent.name == "unallocated-list":
+        members = staff.snapshot()
+        if record_store.list_keeper(conf.read_or_repository("console"), members) is not None:
+            the_list.allocate_saved_question(record, members)
+            return
     with update_registration.wrap_question_locks(record.owner):
         reservation = review_submissions.list_filing_reservation(saved)
         path = reservation.with_name("list-filing.json")
@@ -1133,8 +1199,8 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         if isinstance(located, review_submissions.NoNativeSubmission):
             return SubmissionDeliveries()
         saved = located.saved()
-        copy = save_submission_assignee_copy(saved, status)
         if not saved.awaiting_reply:
+            copy = save_submission_assignee_copy(saved, status)
             review_submissions.clear_initial_delivery(address)
             return SubmissionDeliveries(assignee=copy)
         row, path = saved.request_id, saved.original_path
@@ -1146,12 +1212,14 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         intent = slots.verdict
         stored_request = isinstance(stored, change_page.ReviewMessagePage) and stored.saved.get('submission_request') == row
         if isinstance(stored, change_page.ReviewMessagePage) and stored_request and stored.saved.get('submission_delivered'):
+            copy = save_submission_assignee_copy(saved, status)
             review_submissions.clear_initial_delivery(address)
             return SubmissionDeliveries(assignee=copy)
         if (address.kind is new_item_dialog.SubmissionKind.PROPOSAL
                 or address.kind is new_item_dialog.SubmissionKind.QUESTION
                 and not (stored_request and isinstance(intent, change_page.DeliveryIntent))):
             _ensure_list_filing(saved)
+        copy = save_submission_assignee_copy(saved, status)
         if not saved.awaiting_reply:
             review_submissions.clear_initial_delivery(address)
             return SubmissionDeliveries(assignee=copy)
@@ -1191,7 +1259,9 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                 assignment_line = f"\n{name} is the assignee."
             elif (recipient := staff.by_id(saved.owner)) is not None and base_kind(recipient.kind) == "producer":
                 assignment_line = "\nYou assign it."
-            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}\n\n'
+            # The evidence stays last: the List report delivery rewrites it in place.
+            title_line = _summary_title_line(saved)
+            message = (f'New {label} {_submission_reference(saved)}{source}.{assignment_line}\n\n{words or saved.words}{title_line}{evidence}\n\n'
                        + change_page.reply_command(saved.key))
             record: change_page.StoredReviewMessage = {
                 'source': str(path), 'row': row, 'saved': True, 'owner': saved.owner,
@@ -1221,13 +1291,15 @@ def save_submission_assignee_copy(saved: review_submissions.SavedSubmission,
     assignment = saved.details.assignment
     if not isinstance(assignment, new_item_dialog.ChosenAssignee) or assignment.id == saved.owner:
         return change_page.NoMessageDelivery()
-    message = f'New {saved.kind.value} {saved.id}. You are the assignee.'
+    message = f'New {saved.kind.value} {_submission_reference(saved)}. You are the assignee.'
     atomic_file.sync_folder(saved.path.parent)
-    return save_assignee_copy(saved.original_path, saved.details.request_id, assignment.id, message, saved.words, status)
+    author = new_item_dialog.filing_author(new_item_dialog.command_filing(saved.details.notice))
+    return save_assignee_copy(saved.original_path, saved.details.request_id, assignment.id, message, saved.words, status,
+                              author=author)
 
 
 def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, message: str, words: str,
-                       status: change_page.DeliveryStatus
+                       status: change_page.DeliveryStatus, *, author: str
                        ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Save the copy under the delivery lock before the first-message claim."""
     row = request + change_page.ASSIGNEE_ROW_SUFFIX
@@ -1243,7 +1315,7 @@ def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, mess
     else:
         record: change_page.StoredReviewMessage = {
             'source': str(path), 'row': row, 'saved': True, 'owner': assignee,
-            'message': new_item_dialog.append_feedback(message, words), 'submission_request': row,
+            'message': new_item_dialog.append_feedback(message, words, author=author), 'submission_request': row,
         }
         page = change_page.ReviewMessagePage(path, path.parent, (row,), '', record)
         intent = change_page.DeliveryIntent(secrets.token_hex(), 'verdict', recipients=(assignee,))
@@ -1271,6 +1343,7 @@ def claim_saved_assignee_copy(delivery: change_page.MessageDelivery | change_pag
 def recover_interrupted_list_reports(*, stopping: Callable[[], bool] = lambda: False) -> None:
     """Complete native reports even when a delivery claim has no first-message marker."""
     pending = ([investigation.InvestigationPurpose.BUG_REPORT], [investigation.InvestigationPurpose.ENHANCEMENT],
+               [investigation.InvestigationPurpose.FEATURE],
                [investigation.InvestigationPurpose.TASK], [investigation.InvestigationPurpose.LIST_INVESTIGATION])
     try:
         owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
@@ -1306,6 +1379,17 @@ def recover_interrupted_list_reports(*, stopping: Callable[[], bool] = lambda: F
 def recover_submission_deliveries(status: change_page.DeliveryStatus, review_path: str, *,
                                   stopping: Callable[[], bool] = lambda: False) -> None:
     """Claim the first messages that were interrupted before the claim saved."""
+    for path in record_store.state_root().glob("*/unallocated-list/Q*.md"):
+        if stopping():
+            return
+        try:
+            members = staff.snapshot()
+            if record_store.list_keeper(conf.read_or_repository("console"), members) is None:
+                break
+            record = update_registration.read_question_record(path, path.parent.parent.name)
+            the_list.allocate_saved_question(record, members)
+        except (OSError, ValueError, RuntimeError, staff.StaffRefused, update_registration.RegistrationFailure) as error:
+            print(f"List question recovery {path}: {error}", file=sys.stderr)
     for pending in review_submissions.pending_initial_deliveries(status.root, stopping=stopping):
         if stopping():
             return
@@ -1364,11 +1448,26 @@ def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:
     return message
 
 
+def work_question(item: review_items.ReviewItem, words: str, status: change_page.DeliveryStatus,
+                  verify_revision: Callable[[], object] | None, attempt: str
+                  ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str] | None:
+    destination = _review_destination(item)
+    if not isinstance(destination, list_destination.ListDestination):
+        return None
+    if verify_revision is not None:
+        _ = verify_revision()
+    delivery = list_question_delivery.ask_work(destination.keeper, f"L{destination.number}", item.key,
+                                               item.owner, words, status, attempt=attempt, replace_wait=True)
+    return delivery, "question saved" if isinstance(delivery, change_page.NoMessageDelivery) else "question sent"
+
+
 def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                          status: change_page.DeliveryStatus, *,
                          verify_revision: Callable[[], object] | None = None, feedback_revision: str = '',
-                         exact_copy: bool = False
+                         exact_copy: bool = False, question_request: str = ''
                          ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
+    if action == "question" and (saved_question := work_question(item, words, status, verify_revision, question_request)) is not None:
+        return saved_question
     source = item.source
     assert isinstance(source,review_items.InvestigationSource)
     record = source.record
@@ -1425,9 +1524,12 @@ def approval_assignees(members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ..
 
 def decision_action(item: review_items.ReviewItem, action: str, words: str,
                     status: change_page.DeliveryStatus, *, assignee: str = '',
-                    verify_revision: Callable[[], object] | None = None, feedback_revision: str = ''
+                    verify_revision: Callable[[], object] | None = None, feedback_revision: str = '',
+                    question_request: str = ''
                     ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str]:
     """Apply Approve, Decline, Send feedback or Ask question to a proposal or an efficiency."""
+    if action == "question" and (saved_question := work_question(item, words, status, verify_revision, question_request)) is not None:
+        return saved_question
     source = item.source
     if action in ('feedback','question') and not words.strip():
         raise question_record.AnswerRefused('enter your words')

@@ -24,24 +24,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
-from unittest.mock import call, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.production import list_records
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text
-from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
+from scripts.review_links.browser_test_support import (
+    PROBE_SAVE_NOTICE, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    shared_chrome,
+)
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send_result
 from scripts.notify import review
-from scripts.production import delivery_state, goal, staff, the_list, unrouted_alert
+from scripts.production import delivery_state, goal, list_exchange, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, review_items, send_hold
+from scripts.review_links import question_record, review_items, review_submissions, send_hold, settings_page
 from scripts.review_links.server_test_support import started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -80,6 +84,7 @@ class ImagesFixture(unittest.TestCase):
     root: Path = Path()
     shot: Path = Path()
     owner: staff.StaffRow | None = None
+    mockups_owner: staff.StaffRow | None = None
     sent: list[tuple[str, str, str]] = []
     status: change_page.DeliveryStatus = change_page.DeliveryStatus(Path())
 
@@ -90,12 +95,10 @@ class ImagesFixture(unittest.TestCase):
         configuration.mkdir()
         _ = write_config_fixture(configuration / "models.conf")
         _ = write_config_fixture(configuration / "change_review.conf")
-        _ = write_config_fixture(configuration / "console.conf",
-            "page.images.url=python:scripts.review_links.images:page_url\n"
-            + "page.images.items=python:scripts.review_links.images:waiting_images\n")
+        write_session_retries_fixture(configuration)
         settings = configuration / "review_links.conf"
         _ = write_config_fixture(
-            settings, "delivery_pause_seconds=0\ndelivery_tries=3\nserver_port=8765\nmax_chars.image_title=80\n")
+            settings, "server_port=8765\nmax_chars.image_title=80\n")
         self.root = self.temporary / "snapshots"
         self.status = change_page.DeliveryStatus(self.root)
         # A private showrunner state root keeps server startup recovery off the live List.
@@ -106,12 +109,27 @@ class ImagesFixture(unittest.TestCase):
             "STAFF_FILE": str(self.temporary / "staff.json"), "USER_ZONE": "America/New_York"})))
         runner = fixture_member("showrunner", name="shot-runner")
         self.owner = fixture_member("unit", name="shot-owner", parent=runner.id)
+        self.mockups_owner = fixture_member("unit", name="mockups-owner", parent=runner.id)
+        _ = write_config_fixture(configuration / "console.conf",
+            "page.images.url=python:scripts.review_links.images:page_url\n"
+            + "page.images.items=python:scripts.review_links.images:waiting_images\n"
+            + f"page.images.owner={self.mockups_owner.id}\n")
         self.shot = self.temporary / "before.png"
         _ = self.shot.write_bytes(PNG)
         self.sent = []
         self.enterContext(accepting_console_text())
         _ = self.enterContext(patch.object(change_page, "send_message", side_effect=self.capture))
         _ = self.enterContext(patch.object(change_page, "send_question", side_effect=self.capture_question))
+
+    @property
+    def mockups_owner_id(self) -> staff.StaffId:
+        assert self.mockups_owner is not None
+        return self.mockups_owner.id
+
+    @property
+    def mockups_owner_session(self) -> str:
+        assert self.mockups_owner is not None
+        return self.mockups_owner.current_session
 
     def submit(self, body: str) -> None:
         delivery = images.submit(self.root, body, self.status)
@@ -282,6 +300,27 @@ class ChangeImageTests(ImagesFixture):
 
 
 class ImagesTests(ImagesFixture):
+    def routes_for(self, *recipients: staff.StaffId) -> tuple[list[staff.StaffId], list[str]]:
+        """Route an answer for recipients with no staff row; give the routed recipients and the saved recipients."""
+        attempt = cast(image_store.ImageAnswer, cast(object, {"message": "Use a darker border.",
+                                                              "recipients": list(recipients), "confirmed": []}))
+        saved = cast(image_store.ImageAnswers, cast(object, {"attempts": {"answer-key": attempt}}))
+        with patch.object(image_store, "write_answers"):
+            routes = images._image_delivery_routes(  # pyright: ignore[reportPrivateUsage]
+                self.temporary, saved, attempt, "answer-key", recheck_waits=False)
+        return list(routes), list(attempt["recipients"])
+
+    def test_an_answer_with_no_available_recipient_goes_to_the_mockups_page_owner(self) -> None:
+        gone, producer = (staff.StaffId("00000000-0000-4000-8000-0000000000d1"),
+                          staff.StaffId("00000000-0000-4000-8000-0000000000d2"))
+        self.assertEqual(self.routes_for(gone, producer), ([self.mockups_owner_id], [self.mockups_owner_id]))
+
+    def test_an_answer_with_no_route_and_no_page_owner_waits_with_its_recipient(self) -> None:
+        gone = staff.StaffId("00000000-0000-4000-8000-0000000000d1")
+        with (patch.object(images, "mockups_owner", return_value=staff.StaffId("")),
+              patch.object(review_submissions, "page_owner", return_value=review_submissions.PageOwnerUnavailable())):
+            self.assertEqual(self.routes_for(gone), ([], [gone]))
+
     def test_unknown_image_owners_stay_plain(self) -> None:
         record = self.register()
         unknown = record.copy()
@@ -376,6 +415,36 @@ class ImagesTests(ImagesFixture):
         with redirect_stdout(StringIO()):
             self.assertEqual(images.main([*command, "--title", caption]), 0)
         self.assertEqual([record["title"] for record in images.records(self.root)], [caption])
+
+    def test_register_refuses_the_wrong_item_and_the_brief_before_model_review(self) -> None:
+        title = "Item 585 (no control clears top priority): On main shows a dash"
+        with (patch.object(review, "review_question") as reader,
+              patch.object(review, "rewrite_console_text") as rewrite,
+              self.assertRaises(ValueError) as error):
+            _ = images.register(self.shot, title, self.owner_id(), "Change sdlc/C9", list_item="L2929",
+                                review_brief={"changes": "A whole-item change has no merge."})
+        for word in ("Item 585", "On main", "whole-item", "merge", "what Nate does and sees on the screen"):
+            self.assertIn(word, str(error.exception))
+        reader.assert_not_called()
+        rewrite.assert_not_called()
+        self.assertEqual(images.records(self.root), [])
+
+    def test_caption_reader_gets_all_card_lines_together(self) -> None:
+        _, _, item = self.list_item()
+        title = f"List {item.number} shows the newest picture first"
+        after = self.temporary / "after.png"
+        _ = after.write_bytes(PNG)
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted(title)) as reader:
+            _ = images.register(self.shot, title, self.owner_id(), "Change sdlc/C9", list_item=item.id,
+                                sequence=((self.shot, "Open the list"), (after, "Select the first picture")),
+                                look_for=("The date above the picture",),
+                                review_brief={"purpose": "Find the latest picture.", "changes": "Dates appear above pictures.",
+                                              "decision": "Approve the date position."})
+        reader.assert_called_once()
+        self.assertEqual(reader.call_args.kwargs["console_kind"], "image caption")
+        self.assertEqual(cast(str, reader.call_args.args[1]).splitlines(), [
+            title, "Look for: The date above the picture", "Name: Open the list", "Name: Select the first picture",
+            "Purpose: Find the latest picture.", "Changes: Dates appear above pictures.", "Decision: Approve the date position."])
 
     def test_caption_reader_gets_each_image_layout(self) -> None:
         caption = "Here is the result."
@@ -591,7 +660,7 @@ class ImagesTests(ImagesFixture):
  }
  const restored = list().querySelector('form');
  check(restored.elements.feedback.value === 'Please retry.', 'failed feedback keeps its draft');
- check(restored.querySelector('[data-image-status]').textContent === 'The owner is unavailable.',
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
        'failed feedback keeps its status');
  const fetchPage = window.fetch.bind(window);
  let failedRefresh = false, holdNextRefresh = false, oldRefreshReady = false, oldRefreshReleased = false;
@@ -619,7 +688,7 @@ class ImagesTests(ImagesFixture):
  for (let step = 0; step < 100 && !failedRefresh; step++) await wait(20);
  check(failedRefresh, 'the refresh after refused feedback fails');
  check(restored.elements.feedback.value === 'Retry after refresh fails.', 'both failures keep the draft');
- check(restored.querySelector('[data-image-status]').textContent === 'The owner is unavailable.',
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
        'both failures keep the POST error');
  holdNextRefresh = true;
  submitFeedback('Keep until next feedback.');
@@ -630,19 +699,12 @@ class ImagesTests(ImagesFixture):
  const feedbackButton = departingForm.querySelector('button[value="feedback"]');
  submitFeedback('Routine feedback.');
  const departingCard = departingForm.closest('article');
- let fade;
- for (let step = 0; step < 100 && !fade; step++) {
-  fade = departingCard.getAnimations()[0];
-  if (!fade) await wait(5);
- }
- if (!fade) throw new Error('The card must fade after the server confirms feedback.');
- fade.pause();
- fade.currentTime = fade.effect.getTiming().duration / 2;
+ // List 3134: the card leaves at the press, and the send runs after it.
+ check(!departingCard.getClientRects().length, 'The card leaves at the press.');
  check([...departingForm.querySelectorAll('button')].every(button => button.disabled),
-       'The card disables all form buttons during the fade.');
+       'The card disables all form buttons while the send runs.');
  feedbackButton.click();
  departingForm.requestSubmit(feedbackButton);
- fade.finish();
  for (let step = 0; step < 100 && list() === previous; step++) await wait(20);
  check(list() !== previous, 'routine feedback refreshes the list');
  check(!list().querySelector('article'), 'routine feedback leaves the card absent');
@@ -659,6 +721,7 @@ class ImagesTests(ImagesFixture):
 </script>"""
         gets: list[str] = []
         posts: list[dict[str, list[str]]] = []
+        reports: list[str] = []
         results: list[list[str]] = []
         probe_complete = threading.Event()
         fixture = self
@@ -720,6 +783,13 @@ class ImagesTests(ImagesFixture):
                     self.end_headers()
                     return
                 fields = parse_qs(payload, keep_blank_values=True)
+                if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                    reports.append(fields["outcome"][0])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                    return
                 posts.append(fields)
                 words = fields["feedback"][0]
                 refused = words in ("Please retry.", "Retry after refresh fails.", "Keep until next feedback.")
@@ -737,6 +807,7 @@ class ImagesTests(ImagesFixture):
 
         self.run_firefox(BrowserProbe, probe_complete, release=probe_complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
+        self.assertIn("failed", reports, "A failed feedback save sends its fault report (List 587).")
         self.assertEqual(len(gets), 12, "Load, update, reload, update, one refresh per POST, and the later update.")
         self.assertEqual([(post["action"], post["feedback"]) for post in posts], [
             (["approved"], [""]), (["feedback"], ["Too dark."]),
@@ -837,7 +908,7 @@ class ImagesTests(ImagesFixture):
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(() => host.querySelector('[data-send-undo] button'), 'The next Undo toast did not show.');
   host.querySelector('[data-send-undo]').getAnimations()[0].finish();
-  await until(() => status.textContent === 'The image send failed.', 'The card did not show the failure.');
+  await until(() => status.textContent.startsWith('Not saved: The image send failed.'), 'The card did not show the failure.');
   check(card.getClientRects().length && group() && form.elements.feedback.value === 'Too dark.',
         'A failed send restores the card, its group and its words.');
  } catch (error) {
@@ -1030,12 +1101,12 @@ class ImagesTests(ImagesFixture):
             self.assertEqual(images.main([
                 "register", "--image", str(self.shot), "--title", title, "--owner", self.owner_id(),
                 "--phase", "console-images", "--list-item", item.id, "--purpose", " Find the latest review. ",
-                "--changes", "Group <pictures> by phase.", "--decision", "Approve the group names.",
+                "--changes", "Group <pictures> by date.", "--decision", "Approve the group names.",
             ]), 0)
         record, = images.records(self.root)
         self.assertEqual(record.get("review_brief"), {
             "purpose": "Find the latest review.",
-            "changes": "Group <pictures> by phase.",
+            "changes": "Group <pictures> by date.",
             "decision": "Approve the group names.",
         })
         card = images.card(record, "token", staff.snapshot(), 3)
@@ -1045,7 +1116,7 @@ class ImagesTests(ImagesFixture):
             + f'<p class="image-list-item">List {item.number} · {item.title}</p>'
             + '<dl class="image-review-brief">'
             + '<div><dt>What is this for?</dt><dd>Find the latest review.</dd></div>'
-            + '<div><dt>What changes?</dt><dd>Group &lt;pictures&gt; by phase.</dd></div>'
+            + '<div><dt>What changes?</dt><dd>Group &lt;pictures&gt; by date.</dd></div>'
             + '<div><dt>What do you decide?</dt><dd>Approve the group names.</dd></div></dl>',
             before_picture,
         )
@@ -1287,6 +1358,36 @@ class ImagesTests(ImagesFixture):
             with self.assertRaisesRegex(list_records.ListError, "this request already has a different action or words"):
                 _ = the_list.save_feedback(keeper.id, item.id, replace(feedback, words="Check the report again."))
             self.assertEqual(the_list.save_feedback(keeper.id, item.id, replace(feedback, words=cleaned)), retried)
+
+    def test_a_page_read_waits_for_the_index_of_a_new_answer(self) -> None:
+        # L477: a page read between the answer write and its index write lost the sent mark of a draft.
+        record = self.register()
+        directory = images.images_root(self.root)
+        saved = image_store.new_answers(record)
+        image_store.write_answers(directory, saved)
+        index, = directory.glob(f"*{record['id']}.index")
+        behind = index.read_bytes()
+        saved["attempts"]["review:held"] = {"message": "Held.", "answered": [], "recipients": [], "confirmed": []}
+        results: list[image_store.MockupsFeedback | ValueError] = []
+
+        def read() -> None:
+            try:
+                results.append(image_store.read_page_answers(directory, record["id"]))
+            except ValueError as error:
+                results.append(error)
+
+        with file_lock.exclusive(directory / image_store.LOCK):
+            image_store.write_answers(directory, saved)
+            current = index.read_bytes()
+            atomic_file.write_bytes_atomic(index, behind, mode=0o600)
+            reader = threading.Thread(target=read)
+            reader.start()
+            reader.join(0.2)
+            atomic_file.write_bytes_atomic(index, current, mode=0o600)
+        reader.join(TEST_HANG_GUARD_SECS)
+        result, = results
+        assert not isinstance(result, ValueError), result
+        self.assertEqual(list(result["attempts"]), ["review:held"])
 
     def test_a_new_copy_replaces_only_an_older_unanswered_copy(self) -> None:
         # List 823: two copies of one picture looked like an answered card that came back.
@@ -1579,6 +1680,39 @@ class ImagesTests(ImagesFixture):
                 self.assertIn("feedback_at", image_store.read_record(self.root / image_store.IMAGES_FOLDER / record["id"]))
                 self.assertNotIn(record["id"], images.render(self.status).decode())
 
+    def test_legacy_list_retry_needs_the_original_draft(self) -> None:
+        keeper, _, item = self.list_item()
+        record = images.register(self.shot, "Check the rows", self.owner_id(), "Phase check", list_item=item.id)
+        identity = record["id"]
+        directory = images.images_root(self.root)
+        folder = directory / identity
+        details = f"Image: http://127.0.0.1:8765/images/{identity}/image.png\nTitle: Check the rows"
+        record["subject"] = "Phase check\n" + details
+        image_store.write_record(folder, record)
+        draft = image_store.AnswerDraft("feedback", "Change the rows.\nKeep the title.", None)
+        key = draft.key(folder, record["registered_at"])
+        message = images.answer_message(record, draft.action, draft.words)
+        self.assertEqual(message.count(details), 2)
+        saved = image_store.new_answers(record)
+        saved["attempts"][key] = {"message": message, "answered": [], "recipients": [], "confirmed": []}
+        image_store.write_answers(directory, saved)
+
+        for missing in (None, image_store.AnswerDraft("feedback", details, None)):
+            result = images.send_answer(self.root, identity, "retry", "", retry_key=key, draft=missing)
+            self.assertTrue(result.pending)
+            self.assertEqual(list_records.load(keeper.id, item.id), item)
+            self.assertEqual(image_store.read_answers(directory, identity)["attempts"][key], saved["attempts"][key])
+            self.assertFalse(self.sent)
+
+        for _ in range(2):
+            result = images.send_answer(self.root, identity, "retry", "", retry_key=key, draft=draft)
+            self.assertTrue(result.draft_confirmed)
+        expected = f"Image {identity}: {image_store.ANSWERS['feedback']}\n{draft.words}"
+        events = list_records.load(keeper.id, item.id).log
+        self.assertEqual([event.what for event in events if isinstance(event, list_records.ImageAnswerChange)], [expected])
+        self.assertEqual(image_store.read_answers(directory, identity)["attempts"][key].get("words"), expected)
+        self.assertEqual([sent for _, _, sent in self.sent], [message, message])
+
     def test_linked_answers_save_before_delivery_and_survive_owner_delete(self) -> None:
         morty = self.configure_list()
         producer = fixture_member("producer", name="shot-producer")
@@ -1669,7 +1803,7 @@ class ImagesTests(ImagesFixture):
             online = True
             self.submit(body)
             self.submit(body)
-        self.assertEqual([recipient for recipient, _ in calls], [self.owner_id(), *([producer.id] * 4)])
+        self.assertEqual([recipient for recipient, _ in calls], [self.owner_id(), producer.id, producer.id])
         self.assertEqual(len({key for _, key in calls}), 1)
         saved = list_records.load(keeper.id, item.id)
         self.assertEqual(sum(isinstance(entry.what, str) and "Keep these words." in entry.what
@@ -1766,7 +1900,7 @@ window.fetch = async (url, options) => {
    form().elements.feedback.value = words;
    form().querySelector('[value=feedback]').click();
    await until('The first send starts.', () => release);
-   check(!!form()?.getClientRects().length, 'The card stays visible until the send is confirmed.');
+   check(!form()?.getClientRects().length, 'The card leaves at the press, before the send is confirmed.');
    release();
    const original = form();
    await until('The refresh keeps the removed picture form.',
@@ -1892,11 +2026,11 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
    for (let step = 0; step < 80 && !error()?.includes('offline'); step++) {
      await new Promise(resolve => setTimeout(resolve, 25));
    }
-   check(error() === 'The owner is offline.', 'The failed submission shows the error.');
+   check(error()?.startsWith('Not saved: The owner is offline.'), 'The failed submission shows the error.');
    sessionStorage.setItem('draft-probe', JSON.stringify(failures));
    location.reload();
  } else {
-   check(error() === 'The owner is offline.', 'The reload restores the error from the failed submission.');
+   check(error()?.startsWith('Not saved: The owner is offline.'), 'The reload restores the error from the failed submission.');
    await fetch('/results', {method:'POST',body:JSON.stringify([...JSON.parse(phase), ...failures])});
  }
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
@@ -1990,14 +2124,80 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  for (let step = 0; step < 80 && first.isConnected; step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
  }
- check(form('FIRST').querySelector('[data-image-status]').textContent === 'Fixture failure 0',
+ check(form('FIRST').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 0'),
        'The first card keeps its error.');
- check(form('SECOND').querySelector('[data-image-status]').textContent === 'Fixture failure 1',
+ check(form('SECOND').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 1'),
        'The second card keeps its error.');
  check(form('FIRST').elements.feedback.value === 'Keep the title.', 'The first card keeps its draft.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("FIRST", first).replace("SECOND", second).replace("FRESH", json.dumps(page).replace("<", r"\u003c"))
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_each_picture_answer_leaves_at_the_press_and_returns_with_its_words_on_failure(self) -> None:
+        # List 3134: each console page action is async (docs/console_pages.md).
+        identities = [self.register(f"Picture {action}")["id"] for action in ("approved", "feedback", "question")]
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window), posts = [];
+ const form = id => document.getElementById('feedback-' + id).form;
+ const shown = id => Boolean(form(id).closest('article').getClientRects().length);
+ window.fetch = (url, options) => {
+   if (url !== location.pathname) return realFetch(url, options);
+   if (options?.method !== 'POST') return Promise.resolve(new Response(FRESH));
+   return new Promise(resolve => posts.push(resolve));
+ };
+ for (const [action, id] of Object.entries(IDS)) {
+   form(id).elements.feedback.value = 'Keep the title.';
+   const button = form(id).querySelector('button[value=' + action + ']');
+   button.form.dispatchEvent(new SubmitEvent('submit', {bubbles:true, cancelable:true, submitter:button}));
+   check(!shown(id), 'The ' + action + ' card leaves at the press.');
+ }
+ check(posts.length === 3, 'Each press sends its answer.');
+ for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:503}));
+ for (let step = 0; step < 80 && !Object.values(IDS).every(shown); step++) {
+   await new Promise(resolve => setTimeout(resolve, 25));
+ }
+ for (const [action, id] of Object.entries(IDS)) {
+   check(shown(id), 'The ' + action + ' card returns after the failure.');
+   check(form(id).elements.feedback.value === 'Keep the title.', 'The ' + action + ' card keeps its words.');
+   check(form(id).querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure'),
+         'The ' + action + ' card shows the failure.');
+ }
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>""".replace("IDS", json.dumps(dict(zip(("approved", "feedback", "question"), identities)))).replace(
+            "FRESH", json.dumps(page).replace("<", r"\u003c"))
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_retry_changes_at_the_press_and_shows_a_failed_read(self) -> None:
+        _ = self.register()
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window);
+ document.querySelector('[data-images]').insertAdjacentHTML('afterbegin',
+   '<p role="status">Unavailable sources · image x. <button type="button" data-retry-image-read>Retry</button></p>');
+ const retry = document.querySelector('[data-retry-image-read]');
+ let finish;
+ window.fetch = (url, options) => url === location.pathname && options?.method !== 'POST'
+   ? new Promise(resolve => { finish = resolve; }) : realFetch(url, options);
+ retry.click();
+ check(retry.disabled, 'Retry changes at the press.');
+ for (let step = 0; step < 80 && !finish; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ finish?.(new Response('', {status:503}));
+ for (let step = 0; step < 80 && retry.disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!retry.disabled, 'Retry is available again after the failed read.');
+ check(document.getElementById('image-action-failure').textContent.includes('Update failed: HTTP 503'),
+       'The failed read shows itself.');
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>"""
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
@@ -2053,7 +2253,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
         with patch.object(change_page, "send_message", side_effect=RuntimeError("session gone")) as send:
             with self.assertRaisesRegex(images.AnswerNotSent, "session gone"):
                 self.submit(self.feedback_body(record, "Wrong colors."))
-        self.assertEqual(send.call_count, 3)
+        send.assert_called_once()
         self.assertEqual(images.records(self.root), [record])
         self.assertIn(record["id"], images.render(self.status).decode())
 
@@ -2282,9 +2482,10 @@ class ImageQuestionTests(ImagesFixture):
         self.assertIn("feedback_at", image_store.read_record(folder))
         self.assertNotIn(record["id"], images.render(self.status).decode())
 
-    def test_startup_resumes_an_image_question_after_the_sender_stops(self) -> None:
+    def test_startup_does_not_repeat_a_started_image_question(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record["id"], "Which check passed?", self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         path = self.status.path(delivery.page, delivery.row)
         with (patch.object(change_page, "send_question", side_effect=SystemExit),
               self.assertRaises(SystemExit)):
@@ -2295,9 +2496,9 @@ class ImageQuestionTests(ImagesFixture):
         with patch.object(change_page, "send_question", side_effect=transport.send):
             for _ in range(2):
                 change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
-        self.assertEqual(transport.calls, [sending.message_id])
+        self.assertEqual(transport.calls, [])
         restored = change_page.read_question_attempt(path)
-        self.assertEqual(restored.state, delivery_state.QuestionSendState.SENT)
+        self.assertEqual(restored, sending)
         self.assertEqual(restored.attempt_id, sending.attempt_id)
 
     def test_startup_closes_an_unsent_question_for_a_removed_picture(self) -> None:
@@ -2305,6 +2506,7 @@ class ImageQuestionTests(ImagesFixture):
             with self.subTest(keep_files=keep_files):
                 identity = self.register()["id"]
                 delivery = images.ask_question(self.root, identity, "Which check passed?", self.status)
+                assert isinstance(delivery, change_page.MessageDelivery)
                 path = self.status.path(delivery.page, delivery.row)
                 assert isinstance(delivery, change_page.PageQuestionSend)
                 assert isinstance(delivery.job, change_page.QuestionJob)
@@ -2337,7 +2539,7 @@ class ImageQuestionTests(ImagesFixture):
         self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset())
 
     def test_an_asked_image_leaves_the_page_and_its_answer_returns_as_new(self) -> None:
-        record = self.register('Check <the> gate', look_for=('Check the first row.',))
+        record = self.register('Check <the> table', look_for=('Check the first row.',))
         pages = tuple(page for page in console.read_pages() if page.identity == 'images')
         self.assertEqual(console.news(self.root, pages, 'images'), ())
         self.ask(record)
@@ -2355,7 +2557,7 @@ class ImageQuestionTests(ImagesFixture):
         assert self.owner is not None
         self.assertEqual(self.sent[0][0], 'session:'+self.owner.current_session)
         self.assertIn(f"Images {record['id']}: Ask question", self.sent[0][2])
-        self.assertIn("Check <the> gate\nLook for:\n- Check the first row.\n"
+        self.assertIn("Check <the> table\nLook for:\n- Check the first row.\n"
                       + f"{change_page.PICTURE_CHANGE_LINE}\nWhich check passed?\n", self.sent[0][2])
         self.assertIn(f"--id {record['id']} --question Q1 --text", self.sent[0][2])
         saved = change_page.image_question_target(folder / image_store.RECORD, stored).saved(questions[0])
@@ -2368,7 +2570,7 @@ class ImageQuestionTests(ImagesFixture):
         with redirect_stdout(StringIO()) as output:
             code = images.main(['answer', '--id', record['id'], '--question', 'Q1', '--text', '<Passed> & checked'])
         self.assertEqual(code, 0)
-        self.assertIn('answered '+record['id']+' Q1', output.getvalue())
+        self.assertEqual(output.getvalue(), 'answered Check <the> table\n')
         stored = image_store.read_record(folder)
         self.assertNotIn('feedback_at', stored)
         card = images.render(self.status).decode()
@@ -2455,7 +2657,7 @@ class ImageQuestionTests(ImagesFixture):
         with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "owner offline")) as send,
               patch.object(change_page, "alert_delivery_failures")):
             self.ask(record)
-        self.assertEqual(send.call_count, 3)
+        send.assert_called_once()
         content = images.render(self.status).decode()
         self.assertEqual(content.count(change_page.question_failure_html(True)), 1)
         self.assertIn(f'data-image="{record["id"]}"', content)
@@ -2507,12 +2709,13 @@ class ImageQuestionTests(ImagesFixture):
         self.assertNotIn('Question not delivered.', content)
         self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset((record['id'],)))
         change_page.recover_review_messages(self.status)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         self.assertEqual(len(image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])), 1)
 
     def test_recovery_refusals_keep_the_first_send_result_unknown(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         publish = change_page.publish_question_attempt
 
         def fail_confirmation(path: Path, attempt: delivery_state.QuestionAttempt) -> None:
@@ -2528,20 +2731,13 @@ class ImageQuestionTests(ImagesFixture):
         with patch.object(change_page, "send_question",
                           return_value=question_outcome("refused", "owner offline")) as send:
             change_page.recover_review_messages(self.status)
-            self.assertEqual(send.call_count, 3)
             self.ask(record)
-            self.assertEqual(send.call_count, 3)
+            send.assert_not_called()
         path = self.status.path(delivery.page, delivery.row)
         saved = change_page.read_question_attempt(path)
-        self.assertEqual(saved.state, delivery_state.QuestionSendState.UNKNOWN)
-        self.assertTrue(saved.earlier_unconfirmed)
-        self.assertTrue(self.status.has_deferred_questions())
+        self.assertEqual(saved.state, delivery_state.QuestionSendState.SENDING)
+        self.assertFalse(self.status.has_deferred_studio_notices())
         self.assertNotIn("Question not delivered.", images.render(self.status).decode())
-        with patch.object(change_page, "send_question", return_value=question_outcome("skipped")) as recover:
-            change_page.recover_deferred_questions(self.status)
-            change_page.recover_deferred_questions(self.status)
-        recover.assert_called_once_with(saved.recipient_id, saved.message, saved.message_id)
-        self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(len(self.sent), 1)
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
@@ -2576,27 +2772,25 @@ class ImageQuestionTests(ImagesFixture):
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
 
-    def test_pending_send_retries_with_the_saved_message_id(self) -> None:
+    def test_pending_send_stays_unknown_without_a_retry(self) -> None:
         record = self.register()
         with patch.object(change_page, 'send_question', return_value=question_outcome('pending')) as send:
             self.ask(record)
         path, = self.root.glob(change_page.DELIVERY_PREFIX + '*')
         attempt = change_page.read_question_attempt(path)
         self.assertEqual(attempt.state, delivery_state.QuestionSendState.UNKNOWN)
-        self.assertEqual(send.call_args_list, [call(self.owner_id(), attempt.message, attempt.message_id)] * 3)
-        self.assertTrue(self.status.has_deferred_questions())
-
-        self.status = change_page.DeliveryStatus(self.root)
-        with patch.object(change_page, 'send_question', return_value=question_outcome('skipped')) as recover:
-            change_page.recover_review_messages(self.status)
-            change_page.recover_review_messages(self.status)
-        recover.assert_called_once_with(self.owner_id(), attempt.message, attempt.message_id)
-        self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+        send.assert_called_once_with(self.owner_id(), attempt.message, attempt.message_id)
+        self.assertFalse(self.status.has_deferred_studio_notices())
+        with patch.object(change_page, 'send_question') as recover:
+            change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+        recover.assert_not_called()
+        self.assertEqual(change_page.read_question_attempt(path), attempt)
 
     def test_malformed_question_delivery_metadata_renders_as_unknown(self) -> None:
         record = self.register()
         other = self.register('An image without a question')
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         change_page.deliver(delivery, self.status)
         path = self.status.path(delivery.page, delivery.row)
 
@@ -2634,6 +2828,7 @@ class ImageQuestionTests(ImagesFixture):
     def test_a_failed_send_mark_records_failure_before_transport_runs(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         with (patch.object(atomic_file, 'sync_folder', side_effect=OSError('Cannot sync the send mark.')),
               redirect_stderr(StringIO()) as output):
             change_page.deliver(delivery, self.status)
@@ -2644,7 +2839,7 @@ class ImageQuestionTests(ImagesFixture):
         self.assertEqual(self.sent, [])
         self.assertIn("Question not delivered.", images.render(self.status).decode())
 
-    def test_startup_recovers_after_a_failed_failure_receipt(self) -> None:
+    def test_startup_skips_a_send_after_a_failed_failure_receipt(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
         publish = change_page.publish_question_attempt
@@ -2658,22 +2853,24 @@ class ImageQuestionTests(ImagesFixture):
               patch.object(change_page, "publish_question_attempt", side_effect=fail_result),
               redirect_stderr(StringIO()) as errors):
             change_page.deliver(delivery, self.status)
-        self.assertEqual(send.call_count, 3)
-        self.assertTrue(self.status.has_deferred_questions())
+        send.assert_called_once()
+        self.assertFalse(self.status.has_deferred_studio_notices())
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("Cannot write the failure.", errors.getvalue())
+        alert, = self.sent
+        self.assertIn("Change review delivery needs attention", alert[2])
+        self.assertIn("owner offline", alert[2])
         self.status = change_page.DeliveryStatus(self.root)
         assert isinstance(delivery, change_page.PageQuestionSend)
         assert isinstance(delivery.job, change_page.QuestionJob)
         with file_lock.exclusive(Path(cast(str, delivery.job.lock.name))):
             change_page.recover_review_messages(self.status)
-        self.assertEqual(self.sent, [])
+        self.assertEqual(self.sent, [alert])
 
         change_page.recover_review_messages(self.status)
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn('--question Q1', self.sent[0][2])
+        self.assertEqual(self.sent, [alert])
 
     def test_empty_questions_and_unknown_or_answered_ids_preserve_the_image(self) -> None:
         record = self.register()
@@ -2683,7 +2880,7 @@ class ImageQuestionTests(ImagesFixture):
         self.ask(record)
         with redirect_stderr(StringIO()) as error:
             self.assertEqual(images.main(['answer', '--id', record['id'], '--question', 'Q9', '--text', 'Wrong']), 1)
-        self.assertIn('Unknown question id Q9. Open question: Q1.', error.getvalue())
+        self.assertIn('Unknown question. Use --question Q1.', error.getvalue())
         images.answer_question(self.root, record['id'], 'Q1', 'First answer')
         before = images.records(self.root)
         with self.assertRaisesRegex(question_record.AnswerRefused, 'already has an answer'):
@@ -2849,6 +3046,34 @@ async (find, whenPageShows, check, controlRefresh) => {
        'The refresh keeps the fold closed.');
 }'''
         _ = self.run_question_browser(self.question_probe(probe))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
+    def test_browser_retries_one_picture_ask_after_the_reply(self) -> None:
+        probe = r'''
+async (find, whenPageShows, check) => {
+ const form = () => find('Question fixture')?.querySelector('form');
+ const first = form();
+ const submit = () => form().requestSubmit(form().querySelector('button[value="question"]'));
+ first.elements.feedback.value = 'Which check failed?';
+ submit();
+ await whenPageShows('the reply', () => form()?.dataset.questionRound && form() !== first);
+ check(form().elements.feedback.value === 'Which check failed?', 'Keep the draft.');
+ submit();
+ await whenPageShows('the retry', () => !form());
+}'''
+        keeper, _, item = self.list_item()
+        picture = images.register(self.shot, 'Question fixture', self.owner_id(), 'Phase console-images', list_item=item.id)
+
+        def reply() -> None:
+            _ = the_list.save_message(keeper.id, item.id, sender=self.owner_id(), action=list_exchange.ConversationAction.REPLY,
+                                      words="The window check failed.", reply_to="Q1", request="reply/Q1")
+
+        with patch.object(self, "register", return_value=picture):
+            requests = self.run_question_browser(self.question_probe(probe), after_save=reply)
+        self.assertEqual(len(requests), 2)
+        self.assertNotEqual(requests[0]["feedback_round"], requests[1]["feedback_round"])
+        self.assertEqual(requests[0]["question_request"], requests[1]["question_request"])
+        self.assertEqual(len(list_records.load(keeper.id, item.id).questions), 1)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
     def test_browser_removes_a_saved_question_after_an_incomplete_success_body(self) -> None:
@@ -3058,7 +3283,7 @@ async (find, whenPageShows, check) => {
 
     def run_question_browser(self, probe: str, *, response_body: bytes = b'{"state":"done"}',
                              fail_first_refresh: bool = False, fail_result_write: bool = False,
-                             waiting_link: bool = False
+                             waiting_link: bool = False, after_save: Callable[[], None] | None = None
                              ) -> list[dict[str, list[str]]]:
         record = self.register('Question fixture')
         root = self.root
@@ -3138,13 +3363,17 @@ async (find, whenPageShows, check) => {
                     if not resend_done.wait(5):
                         self.send_error(504, 'The fixture resend did not finish.')
                         return
-                else:
+                elif self.path == images.PAGE_PATH:
                     requests.append(parse_qs(payload))
                     result = images.submit(root, payload, delivery_status)
                     if isinstance(result, change_page.MessageDelivery):
                         delivery = result
                         body = response_body
                         is_first_delivery = len(requests) == 1
+                        if is_first_delivery and after_save is not None:
+                            after_save()
+                            self.send_error(503, "Lost the save result.")
+                            return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
@@ -3700,6 +3929,22 @@ class ImagesServerTests(ImagesFixture):
         with patch.object(images, "submit", side_effect=submit_legacy):
             return self.http("POST", images.PAGE_PATH, body)
 
+    def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
+        finished = {identity: threading.Event() for identity in identities}
+        deliver_saved = images.deliver_saved_answer
+
+        def deliver(saved: images.SavedImageAnswer) -> None:
+            try:
+                deliver_saved(saved)
+            finally:
+                finished[saved.identity].set()
+
+        def wait_for_delivery(identity: str) -> None:
+            self.assertTrue(finished[identity].wait(TEST_HANG_GUARD_SECS), f"Image {identity} delivery did not finish.")
+
+        _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
+        return wait_for_delivery
+
     def test_held_approval_replies_before_a_slow_recipient_and_deduplicates_replays(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _, producer, item = self.list_item()
@@ -3763,11 +4008,12 @@ class ImagesServerTests(ImagesFixture):
             finally:
                 finished.set()
 
-        with (patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")),
+        with (patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")) as send,
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert,
               patch.object(images, "deliver_saved_answer", side_effect=deliver)):
             self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
+            send.assert_called_once()
             self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
             self.recover_mockups_feedback(due=True)
         alert.assert_called_once()
@@ -3929,10 +4175,11 @@ class ImagesServerTests(ImagesFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approval_in_another_tab_preserves_unsent_feedback(self) -> None:
+        # Keep the Undo and replay path. The test checks the draft after delivery.
+        _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
         identity = self.register()["id"]
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         browser.navigate(url)
         token = images.request_token(images.console_token(self.root), identity)
         draft = "Keep these unsent words."
@@ -4014,9 +4261,10 @@ class ImagesServerTests(ImagesFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_feedback_from_an_old_card_keeps_the_new_answer_open(self) -> None:
+        # Keep the Undo and replay path. The test checks the draft after delivery.
+        _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=1))
         identity = self.register()["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
         token = images.request_token(images.console_token(self.root), identity)
         self.submit(urlencode({"image": identity, "token": token, "action": "question", "feedback": "Which check passed?"}))
@@ -4056,8 +4304,7 @@ class ImagesServerTests(ImagesFixture):
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         first, second = (self.register(title)["id"] for title in ("First picture", "Second picture"))
         stale = images.render(self.status)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
 
         def run(expression: str) -> object:
@@ -4109,6 +4356,7 @@ function refreshImages() {
 }
 """}, browser.session)
         browser.navigate(f"{url}#image={first}")
+        wait_for_delivery = self.watch_deliveries(first, second)
         first_hold = run(f"approveImage({json.dumps(first)})")
         self.assertIsInstance(first_hold, str)
         self.assertEqual(run("refreshImages()"), [second])
@@ -4150,6 +4398,8 @@ function refreshImages() {
         self.assertTrue(run(f"imageCard({json.dumps(first)}) === null"))
         with patch.object(images, "render", return_value=stale):
             self.assertEqual(run("refreshImages()"), [])
+        wait_for_delivery(first)
+        wait_for_delivery(second)
         self.assertEqual(len(self.sent), 2)
 
     def check_image_hold_reload(self, *, retry: bool, expire: bool = False, removed: bool = False) -> None:
@@ -4170,8 +4420,7 @@ function refreshImages() {
             with patch.object(change_page, "send_message", side_effect=RuntimeError("owner offline")):
                 self.assertEqual(self.legacy_answer_post(body)[0], 503)
             images.delete(self.root, identity)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
 
         def run(expression: str) -> object:
@@ -4204,6 +4453,7 @@ function refreshImages() {
  if(!BLOCK_REPLY) await new Promise(resolve=>requestAnimationFrame(resolve));
  return hold;
 })()""".replace("BLOCK_REPLY", "false" if retry or expire else "true").replace("ACTION", "feedback" if retry else "approved")
+        wait_for_delivery = self.watch_deliveries(identity)
         hold = run(script)
         self.assertIsInstance(hold, str)
         path = f"{send_hold.HOLD_PATH}/{hold}"
@@ -4241,14 +4491,14 @@ function refreshImages() {
  }
  return {drafts:stored().length, forms:document.querySelectorAll('[data-images] form').length};
 })()"""), {"drafts": 0, "forms": 0})
+        wait_for_delivery(identity)
         self.assertEqual(len(self.sent), 1)
 
     def check_owner_delete_after_answer(self, *, lose_reply: bool) -> None:
         """Send Not approved with words, let the owner delete the picture, and check that the card goes (L837)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         identity = self.register()["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
 
         def run(expression: str) -> object:
             result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
@@ -4257,6 +4507,7 @@ function refreshImages() {
             return cast(dict[str, object], result["result"]).get("value")
 
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
+        wait_for_delivery = self.watch_deliveries(identity)
         hold = run(r"""(async()=>{
  const request=fetch, held=Promise.withResolvers();
  window.fetch=async (...args)=>{
@@ -4276,9 +4527,7 @@ function refreshImages() {
         self.assertIsInstance(hold, str)
         if lose_reply:
             self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
-        deadline = time.monotonic() + 5
-        while not self.sent and time.monotonic() < deadline:
-            _ = threading.Event().wait(0.05)
+        wait_for_delivery(identity)
         self.assertTrue(self.sent)
         images.delete(self.root, identity)
         state = cast(dict[str, object], run(r"""(async()=>{
@@ -4297,8 +4546,7 @@ function refreshImages() {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_card_without_a_picture_keeps_the_page_width(self) -> None:
         identity = self.register()["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
 
         def run(expression: str) -> object:
             result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
@@ -4357,7 +4605,7 @@ function refreshImages() {
     def test_expired_approval_for_a_removed_picture_clears_the_submitted_round(self) -> None:
         self.check_image_hold_reload(retry=False, expire=True, removed=True)
 
-    def test_a_saved_question_stays_off_the_page_before_and_after_startup_recovery(self) -> None:
+    def test_an_unsent_image_question_returns_with_a_failure_after_startup(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
         assert isinstance(delivery, change_page.PageQuestionSend)
@@ -4399,10 +4647,11 @@ function refreshImages() {
                 code, _, content = self.http('GET', images.PAGE_PATH)
                 self.assertEqual(code, 200)
                 self.assertRegex(content, rb'data-refresh-seconds="[1-9][0-9.]*"')
-                self.assertNotIn(f'data-image="{record["id"]}"'.encode(), content)
+                self.assertIn(f'data-image="{record["id"]}"'.encode(), content)
                 self.assertNotIn(b'Sending to the owner.', content)
-                self.assertNotIn(b'Question not delivered.', content)
+                self.assertIn(b'Question not delivered.', content)
                 self.assertEqual(len(self.sent), 1)
+                self.assertIn(change_page.UNSENT_QUESTION, self.sent[0][2])
             finally:
                 release.set()
                 _ = completed.wait(TEST_HANG_GUARD_SECS)
@@ -4455,8 +4704,7 @@ function refreshImages() {
         self.assertEqual(images.replace_older_copies(self.root, second), (first["id"],))
         current = self.register("Current picture")
         self.assertEqual(images.replace_older_copies(self.root, current), (second["id"],))
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         for link, target, read_only in ((removed, removed, True), (first, current, False)):
             with self.subTest(link=link["id"]):
                 browser.navigate("about:blank")
@@ -4505,8 +4753,7 @@ function refreshImages() {
             round_id = images.feedback_round(set())
             drafts.append((identity, {"words": "Keep the title.", "token": token, "round": round_id,
                                       "retryAction": "feedback", "retryRound": round_id}))
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         seed = """if (location.pathname === PAGE) {
   sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
 }""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps(drafts))
@@ -4548,8 +4795,7 @@ function refreshImages() {
         round_id = images.feedback_round(set())
         draft = {"words": "Keep the title.", "token": token, "round": round_id,
                  "retryAction": "feedback", "retryRound": round_id}
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         seed = """if (location.pathname === PAGE) {
   sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
   window.draftScrolls = [];
@@ -4600,8 +4846,7 @@ function refreshImages() {
         round_id = images.feedback_round(set())
         draft = {"words": "Keep the sequence.", "token": token, "round": round_id,
                  "retryAction": "feedback", "retryRound": round_id}
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         seed = """if (location.pathname === PAGE) {
   sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
 }""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps([[identity, draft]]))
@@ -5359,12 +5604,12 @@ function refreshImages() {
 
         saved = image_store.read_answers(directory, identity)
         self.assertEqual(saved["registered_at"], record["registered_at"])
-        self.assertEqual(saved["attempts"][key]["confirmed"], [images.MOCKUPS_UNIT])
+        self.assertEqual(saved["attempts"][key]["confirmed"], [self.mockups_owner_id])
         new_delivery, saved_delivery = self.sent
         assert self.owner is not None
         self.assertEqual(new_delivery[0], f"session:{self.owner.current_session}")
         self.assertIn("Use the short title.", new_delivery[2])
-        self.assertEqual(saved_delivery[0], images.MOCKUPS_UNIT)
+        self.assertEqual(saved_delivery[0], f"session:{self.mockups_owner_session}")
         self.assertIn("Keep the border.", saved_delivery[2])
 
     def recover_mockups_feedback(self, *, due: bool = False) -> None:
@@ -5421,8 +5666,7 @@ function refreshImages() {
         token = images.request_token(images.console_token(self.root), identity)
         with patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")):
             self.assertEqual(self.legacy_answer_post(self.feedback_body(record, "Keep the border."))[0], 503)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}")
         state = """(() => {
  const card = document.querySelector('[data-image]');
@@ -5467,8 +5711,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(self.feedback_body(linked, "Keep the filters."))
         self.assertEqual(status, 200, payload)
         identity = linked["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}#image={identity}"
         browser.navigate(url)
         result = browser.command("Runtime.evaluate", {"expression": r"""(async () => {
@@ -5499,8 +5742,7 @@ function refreshImages() {
     def test_browser_retires_a_saved_answer_and_shows_the_handoff_wait(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         identity = self.register("Studio top controls")["id"]
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}?image={identity}"
         browser.navigate(url)
         words = "Use a darker border."
@@ -5615,7 +5857,6 @@ function refreshImages() {
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>")), [[]])
 
     def test_retry_reports_the_wait_from_an_earlier_recipient(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         _, producer, item = self.list_item()
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
         identity = record["id"]
@@ -5650,8 +5891,7 @@ function refreshImages() {
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
         identity = record["id"]
         directory = images.images_root(self.root)
-        browser = Chrome(self.temporary)
-        self.addCleanup(browser.close)
+        browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
         browser.navigate(url)
 
@@ -5712,7 +5952,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(self.feedback_body(record, words))
         self.assertEqual(status, 503, payload)
         (key, attempt), = image_store.read_answers(directory, identity)["attempts"].items()
-        self.assertEqual(attempt["recipients"], ["admin-console"])
+        self.assertEqual(attempt["recipients"], [self.mockups_owner_id])
         self.assertIn(words, attempt.get("words", ""))
         view = self.http("GET", images.PAGE_PATH)[2]
         self.assertIn(b'data-image-answer-pending', view)
@@ -5722,7 +5962,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(retry)
             self.assertEqual(status, 200, payload)
         (recipient, _, message), = self.sent
-        self.assertEqual(recipient, "admin-console")
+        self.assertEqual(recipient, f"session:{self.mockups_owner_session}")
         self.assertIn(f"Feedback on picture {identity}.", message)
         self.assertIn(words, message)
 
@@ -5961,12 +6201,14 @@ function refreshImages() {
         undone = hold()
         self.assertEqual(self.http("POST", undone + "/undo")[0], 200)
         self.assertEqual(self.http("GET", undone)[0], 404)
+        wait_for_delivery = self.watch_deliveries(identity)
         released = hold()
         self.assertEqual(self.http("POST", released + "/send")[0], 200)
         status, _, answer = self.http("GET", released)
         self.assertEqual(status, 200, answer)
         self.assertNotIn(b"notice", answer)
         self.assertEqual(self.http("GET", released)[2], answer)
+        wait_for_delivery(identity)
         saved = list_records.load(keeper.id, item.id)
         self.assertIs(saved.state, list_records.ItemState.WORKING)
         self.assertEqual(sum(isinstance(entry.what, str) and "Keep the title." in entry.what
@@ -6021,7 +6263,7 @@ function refreshImages() {
             self.assertEqual(calls, before + [(producer.id, key)])
             self.assertEqual(self.legacy_answer_post(urlencode(retry))[0], 200)
 
-        self.assertEqual(calls, [(self.owner_id(), key), *([(producer.id, key)] * 4)])
+        self.assertEqual(calls, [(self.owner_id(), key), (producer.id, key), (producer.id, key)])
         self.assertEqual(list_records.load(keeper.id, item.id), saved)
         self.assertNotIn(key, self.http("GET", images.PAGE_PATH)[2].decode())
         _ = staff.rename(producer.id, producer.name)

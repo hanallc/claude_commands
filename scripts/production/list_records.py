@@ -18,7 +18,7 @@ from functools import cache
 from heapq import merge
 from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
-from typing import ClassVar, Literal, NewType, TypedDict, cast
+from typing import ClassVar, Literal, NewType, TypedDict, cast, override
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
@@ -68,6 +68,7 @@ class LegacyWaitState(StrEnum):
 class ReportKind(StrEnum):
     BUG = "Bug"
     ENHANCEMENT = "Enhancement"
+    FEATURE = "Feature"
     INVESTIGATION = "Investigation"
     CHANGE = "Change"
     VALIDATION = "Validation"
@@ -82,6 +83,7 @@ class ItemType(StrEnum):
 
     BUG = "Bug"
     ENHANCEMENT = "Enhancement"
+    FEATURE = "Feature"
     INVESTIGATION = "Investigation"
     PROPOSAL = "Proposal"
     QUESTION = "Question"
@@ -94,8 +96,9 @@ class NoItemType(Enum):
     ABSENT = "no type"
 
 
-# A failed change is a Bug and a validation is a Task (morty, item 941).
+# A failed change is a Bug and a validation is a Task (the List producer, item 941).
 TYPE_BY_REPORT = {ReportKind.BUG: ItemType.BUG, ReportKind.ENHANCEMENT: ItemType.ENHANCEMENT,
+                  ReportKind.FEATURE: ItemType.FEATURE,
                   ReportKind.INVESTIGATION: ItemType.INVESTIGATION, ReportKind.CHANGE: ItemType.BUG,
                   ReportKind.VALIDATION: ItemType.TASK, ReportKind.QUESTION: ItemType.QUESTION,
                   ReportKind.PROPOSAL: ItemType.PROPOSAL, ReportKind.EFFICIENCY: ItemType.PROPOSAL,
@@ -147,7 +150,6 @@ class NoRepairRevision(Enum):
 
 class RequestedBy(StrEnum):
     NATE = "nate"
-    DWIGHT = "dwight"
 
 
 SessionRequester = NewType("SessionRequester", str)
@@ -575,7 +577,8 @@ IMAGE_ANSWER_SOURCE = "nate via Images"
 _LEGACY_RECEIPT = "List request receipt: "
 
 
-_LEGACY_FEEDBACK = "Feedback to morty: "
+# Old records start page feedback with "Feedback to <the List producer's name>: ".
+_LEGACY_FEEDBACK = re.compile(r"Feedback to [\w-]+: ")
 
 
 TAG_CHANGE_NOTE = "Tags: "
@@ -910,6 +913,8 @@ class ListItem:
     retired_eta: RetiredEta | NoRetiredEta = NoRetiredEta.ABSENT
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
+    question_history: str = ""
+    question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
     @property
@@ -1209,6 +1214,26 @@ ListEvent = (FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | Que
 
 
 LogContent = str | ListEvent
+
+
+class UnallocatedQuestions(record_store.NumberedRecords):
+    """Use the private Q number until a List producer can allocate a public number."""
+
+    def __init__(self, owner: staff.StaffId) -> None:
+        super().__init__(owner, "unallocated-list", "L", "List question", ListError)
+
+    @override
+    def path(self, identity: str) -> Path:
+        return super().path(identity).with_name(f"Q{identity[1:]}.md")
+
+
+def question_store(path: Path) -> record_store.NumberedRecords:
+    owner = staff.StaffId(path.parent.parent.name)
+    return UnallocatedQuestions(owner) if path.parent.name == "unallocated-list" else item_store(owner)
+
+
+def load_question_item(path: Path, sources: list[Path] | None = None) -> ListItem:
+    return load_from_store(question_store(path), "L" + path.stem[1:], kept_zone(), sources=sources)
 
 
 def item_store(keeper: staff.StaffId) -> record_store.NumberedRecords:
@@ -1638,7 +1663,18 @@ def read_requester(value: str) -> ListRequester:
         session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
         if new_item_dialog.valid_filing_session(session):
             return SessionRequester(value)
-    raise ListError("invalid requester")
+    raise ListError(f"invalid requester {value!r}: give nate, a staff ID or a filing session")
+
+
+REQUESTER_REPAIR = "~/.claude/scripts/lib/py ~/.claude/scripts/production/repair_list_requesters.py --write"
+
+
+def _saved_requester(value: str) -> ListRequester:
+    """Read a saved requester; the refusal names the repair of an old record that holds a producer name (List 3016)."""
+    try:
+        return read_requester(value)
+    except ListError as error:
+        raise ListError(f"{error}. The List producer repairs old records with: {REQUESTER_REPAIR}") from None
 
 
 def _validate_unit(value: str) -> None:
@@ -2052,7 +2088,7 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                 case "item_type":
                     values[field] = read_item_type(text)
                 case "requested_by":
-                    values[field] = read_requester(text)
+                    values[field] = _saved_requester(text)
                 case "next_check":
                     values[field] = next_check_value(text)
                 case "parked_until":
@@ -2143,9 +2179,10 @@ def _read_legacy_note(note: str, source: str, number: int, read_schedule: Callab
                         return ChangeVerdict(key, words)
     action, _, fields = note.partition(" ")
     try:
-        if is_page_source(source) and note.startswith((_LEGACY_FEEDBACK, _LEGACY_RECEIPT)):
-            receipt = note.startswith(_LEGACY_RECEIPT)
-            prefix = _LEGACY_RECEIPT if receipt else _LEGACY_FEEDBACK
+        feedback = _LEGACY_FEEDBACK.match(note)
+        if is_page_source(source) and (feedback or note.startswith(_LEGACY_RECEIPT)):
+            receipt = feedback is None
+            prefix = _LEGACY_RECEIPT if feedback is None else feedback.group()
             activity = json_fields(cast(object, json.loads(note.removeprefix(prefix))))
             if not receipt:
                 _ = activity.setdefault("action", "tell")
@@ -2583,7 +2620,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     read_eta(eta, eta_kind),
                     time_value(fields["unread_since"]), parking_value(fields["parked_until"]),
                     read_dependencies(cast(object, json.loads(fields["blocked_by"]))),
-                    read_related_items(cast(object, json.loads(fields["related_to"]))), read_requester(fields["requested_by"]),
+                    read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_requester(fields["requested_by"]),
                     time_value(fields["opened"]), time_value(fields["updated"]), closed,
                     closing_words, texts[0], texts[1], texts[2], texts[3], changes,
                     read_review_keys(cast(object, json.loads(fields.get("reviews", "[]")))),
@@ -2600,6 +2637,8 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     marks=read_marks(cast(object, json.loads(fields.get("marks", "[]")))),
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
+                    question_history=fields.get("question_history", ""),
+                    question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")))
     return _project_wait_state(project_conversation_questions(item), stored_state)
 
@@ -2930,7 +2969,7 @@ def is_page_request_receipt(entry: ItemChange) -> bool:
 
 def _is_feedback(entry: ItemChange) -> bool:
     return is_page_source(entry.source) and (isinstance(entry.what, PageFeedback)
-        or isinstance(entry.what, str) and entry.what.startswith(_LEGACY_FEEDBACK))
+        or isinstance(entry.what, str) and _LEGACY_FEEDBACK.match(entry.what) is not None)
 
 
 def is_page_source(source: str) -> bool:

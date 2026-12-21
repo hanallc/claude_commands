@@ -6,6 +6,7 @@ import hashlib
 import fcntl
 import io
 import json
+import math
 import os
 import pwd
 import re
@@ -842,6 +843,12 @@ FINISHED = ("landed",)
 KEPT = ("home", "fresh", "synced", "changed", "ahead")
 
 
+def write_worktree_proof(record: Path) -> None:
+    record.parent.mkdir(parents=True, exist_ok=True)
+    names = [f"sweep-{index:032x}.jsonl" for index in range(3)]
+    _ = record.write_text(json.dumps({"removal_lists": names}))
+
+
 class FinishedWorktreeTests(unittest.TestCase):
     source: Path = Path()
     workspace: Path = Path()
@@ -867,8 +874,10 @@ class FinishedWorktreeTests(unittest.TestCase):
         ]}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, **GIT_ENVIRONMENT, "HOME": str(self.base), "STAFF_FILE": str(staff),
+            "LINT_SWEEP_STATE_DIR": str(self.base / "sweep"),
             "BUILDLOG_DIR": str(self.base / "buildlog"),
         })))
+        write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
         origin = self.base / "proof.git"
         self.git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(origin))
         self.git(self.base, "clone", "-q", str(origin), str(self.source))
@@ -942,6 +951,47 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertNotIn(f"{units / name} ", printed)
         for name in (*FINISHED, *KEPT):
             self.assertTrue((units / name / ".git").exists(), name)
+
+    def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
+        record = sweep.FINISHED_WORKTREE_RULE.path()
+        record.unlink()
+        for state in ("missing", "invalid"):
+            if state == "invalid":
+                _ = record.write_text("{}")
+            with self.subTest(state=state), mock.patch.object(worktrees, "git", wraps=worktrees.git) as git:
+                printed = self.sweep("remove")
+                self.assertIn("wait for the finished-worktree proof record", printed)
+                self.assertFalse(any(call.args[1:3] == ("worktree", "remove") for call in git.call_args_list))
+                for name in FINISHED:
+                    self.assertTrue((self.workspace / "proof/unit" / name / ".git").exists())
+
+    def test_finished_worktree_proof_requires_three_lists_with_finished_worktrees(self) -> None:
+        rule = sweep.FINISHED_WORKTREE_RULE
+        record = self.base / "sweep/finished-worktree-removal-proof.json"
+        record.unlink()
+        kind = removal_approval.RemovalKind.FINISHED_WORKTREE
+        self.assertEqual(sweep.proof_state(kind), (str(record), False))
+        lists: list[str] = []
+        for _index in range(3):
+            _ = self.sweep("report")
+            report = sweep.newest_report()
+            assert report is not None
+            lists.append(str(report))
+        other = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        _ = other.add_manual(removal_guard.Tool.BUILD, self.base / "other", self.base, 1, sweep.IDLE_REASON)
+        with redirect_stderr(errors := io.StringIO()):
+            self.assertEqual(sweep.prove_main(["finished-worktree", *lists[:2], str(other.publish())]), 1)
+        self.assertIn("it holds no finished-worktree row", errors.getvalue())
+        self.assertFalse(record.exists())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(sweep.prove_main(["finished-worktree", *lists]), 0)
+        self.assertTrue(rule.proved())
+        if sys.platform == "linux":
+            with redirect_stdout(printed := io.StringIO()):
+                self.assertEqual(sweep.first_run_main([kind.value]), 0)
+            self.assertIn(f"proof record: {record} (proved)", printed.getvalue())
+        self.assertEqual(sweep.proof_state(kind), (str(record), True))
+        self.assertEqual(json.loads(record.read_text()), {"removal_lists": sorted(Path(name).name for name in lists)})
 
     def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
         printed = self.sweep("remove")
@@ -1264,6 +1314,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = write_config_fixture(conf.path("lint"), "disk_cleanup.lock_wait_seconds=0\n")
         with lock_path.open("a") as running:
             fcntl.flock(running, fcntl.LOCK_EX)
             status, printed = self.run_sweep("remove")
@@ -1275,6 +1326,27 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         self.assertFalse(path.exists())
 
+
+    def test_a_whole_disk_sweep_waits_for_a_running_sweep_and_then_runs(self) -> None:
+        path = self.idle_copy(1)
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        running = lock_path.open("a")
+        fcntl.flock(running, fcntl.LOCK_EX)
+        waits: list[float] = []
+
+        def end_the_running_sweep(seconds: float) -> None:
+            waits.append(seconds)
+            running.close()
+
+        _ = write_config_fixture(conf.path("lint"), "disk_cleanup.lock_wait_seconds=11\ndisk_cleanup.lock_retry_seconds=3\n")
+        with mock.patch.object(time, "sleep", side_effect=end_the_running_sweep):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(waits[0], 3)
+        self.assertIn("lint sweep: another unused-folder sweep runs; this sweep waits for it\n", printed)
+        self.assertNotIn("this sweep stops", printed)
+        self.assertFalse(path.exists())
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
         (path / "target").mkdir(exist_ok=True)
@@ -2369,11 +2441,19 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedWorktreeProofTests(unittest.TestCase):
+    def test_remove_mode_keeps_the_finished_worktree_without_proof(self) -> None:
+        self.check_removal(proved=False)
+
     def test_remove_mode_removes_only_the_finished_worktree_and_keeps_gate_checkouts(self) -> None:
+        self.check_removal(proved=True)
+
+    def check_removal(self, *, proved: bool) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        if proved:
+            write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
         outside = sandbox.outside.read_bytes()
@@ -2383,9 +2463,14 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         units = sandbox.home / "worktrees/proof/unit"
-        self.assertIn(f"removed worktree {str(units / 'landed')!r}", printed)
         local = sandbox.host_path(units)
-        self.assertFalse((local / "landed").exists())
+        if proved:
+            self.assertIn(f"removed worktree {str(units / 'landed')!r}", printed)
+            self.assertFalse((local / "landed").exists())
+        else:
+            self.assertIn("wait for the finished-worktree proof record", printed)
+            self.assertTrue((local / "landed/.git").exists())
+            self.assertNotIn("removed worktree ", printed)
         self.assertTrue((local / "fresh" / ".git").exists())
         for name in ("gate", "held", "integration"):
             self.assertTrue((local / name / ".git").exists(), printed)
@@ -2468,6 +2553,7 @@ class MergeCheckoutProofTests(unittest.TestCase):
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
         git = shutil.which("git")
         assert git is not None
         result = sandbox.python("-c", MERGE_CHECKOUT_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent))
@@ -2675,6 +2761,57 @@ class LowDiskTriggerTests(unittest.TestCase):
     def test_no_build_floor_starts_nothing(self) -> None:
         self.start("sweep_free_floor_gib=300\n", 0).assert_not_called()
 
+
+class UnusedFolderLockTests(unittest.TestCase):
+    def settings(self, wait: int = 11, retry: int = 3) -> conf.ConfigRead:
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "lint.conf"
+        _ = write_config_fixture(path, f"disk_cleanup.lock_wait_seconds={wait}\ndisk_cleanup.lock_retry_seconds={retry}\n")
+        return conf.read(path)
+
+    def test_unusable_lock_times_raise_a_config_error(self) -> None:
+        _, waiting = self.held_lock()
+        for key, settings in (("lock_wait_seconds", self.settings(wait=-1)),
+                              ("lock_retry_seconds", self.settings(retry=0))):
+            with self.subTest(key=key), self.assertRaisesRegex(conf.Unusable, key):
+                _ = sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, settings)
+
+    def held_lock(self) -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-lock-")))
+        running = self.enterContext((folder / "unused-folders.lock").open("a"))
+        fcntl.flock(running, fcntl.LOCK_EX)
+        return running, self.enterContext((folder / "unused-folders.lock").open("a"))
+
+    def test_a_one_repository_sweep_does_not_wait(self) -> None:
+        _, waiting = self.held_lock()
+        scope = finished_output.RepositorySweep.__new__(finished_output.RepositorySweep)
+        with mock.patch.object(time, "sleep") as sleep, redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(sweep.take_unused_folder_lock(waiting, scope, self.settings()))
+        sleep.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+
+    def test_a_whole_disk_sweep_gives_up_after_its_wait(self) -> None:
+        _, waiting = self.held_lock()
+        wait, retry = 11, 3
+        settings = self.settings(wait, retry)
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(time, "sleep", side_effect=advance) as sleep,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertFalse(sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, settings))
+        self.assertEqual(clock[0], wait)
+        self.assertEqual(sleep.call_count, math.ceil(wait / retry))
+        self.assertEqual(output.getvalue(), "lint sweep: another unused-folder sweep runs; this sweep waits for it\n")
+
+    def test_a_free_lock_is_taken_at_once(self) -> None:
+        running, waiting = self.held_lock()
+        running.close()
+        with mock.patch.object(time, "sleep") as sleep:
+            self.assertTrue(sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, self.settings()))
+        sleep.assert_not_called()
 
 if __name__ == "__main__":
     _ = unittest.main()

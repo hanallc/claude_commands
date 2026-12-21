@@ -8,7 +8,7 @@ try:
 except FileNotFoundError:
     pass
 
-from scripts.production.development_roles import base_kind
+from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 from scripts.direct import pass_record as pass_recorder
 
 import argparse
@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -952,7 +952,11 @@ def _current_run_events(
     runs: list[list[dict[str, object]]], record: staff.StaffSnapshot,
 ) -> tuple[list[list[dict[str, object]]], set[str]]:
     """Select the run that its owner's staff pointer names."""
-    opened = {row.run.path.name: row.run.path for row in record.rows if isinstance(row.run, staff.OpenRun)}
+    opened: dict[str, Path] = {}
+    for row in record.rows:
+        if isinstance(row.run, staff.OpenRun):
+            with suppress(OSError, ValueError, recorder_state.OldRecorderState):
+                opened[recorder_state.run_id(row.run.path)] = row.run.path
     for events in runs:
         start = next((event for event in events if event.get("event_type") == "run_started"), dict[str, object]())
         folder = opened.get(_text(start.get("run_id")))
@@ -1473,7 +1477,8 @@ def _production_unit_plans(production: Production, *, resolver: session_staff.Ro
     if owner is None:
         raise Refusal(f"{production.doc}: no staff owner binds the document")
     plans: list[ProductionUnitPlan | UnitPlanUnavailable] = []
-    for row in staff.active(resolver.record, "unit"):
+    unit_kind = staff_kind("unit", test=is_test_kind(owner.kind))
+    for row in staff.active(resolver.record, unit_kind):
         if not row.reports_to(owner.id):
             continue
         tree = resolver.unit_worktree(row)
@@ -1554,10 +1559,10 @@ def _production_document(plan_path: Path, reference: ProductionReference) -> Pat
 def _phase_note_name(production: str, unit: str, *, resolver: session_staff.RowResolver | None = None) -> str:
     resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     name = unit
-    for owner in staff.active(resolver.record, "showrunner"):
+    for owner in staff.active(resolver.record, "showrunner") + staff.active(resolver.record, "test_showrunner"):
         if owner.name != production:
             continue
-        row = next((item for item in resolver.record.find(kind="unit", parent=owner.id)
+        row = next((item for item in resolver.record.children(owner.id, "unit")
                     if unit_names.name(item.name) == unit_names.name(unit)), None)
         if row is not None:
             name = row.name
@@ -1821,14 +1826,16 @@ def prune(production_doc: Path) -> None:
     live_units = {
         unit_plan.unit for unit_plan in _production_unit_plans(production, resolver=resolver)
     }
+    live_unit_ids = {
+        row.id for row in resolver.record.find() if base_kind(row.kind) == "unit" and row.name in live_units
+    }
     vault_root = _vault_root()
     for candidate in vault_root.glob("*/*.md"):
         ownership = _note_ownership(candidate, resolver.record)
         if (
             not isinstance(ownership, NoteOwnership)
             or not _owns_note(ownership, production.name, ownership.unit, resolver.record)
-            or any(row.id == ownership.unit and row.name in live_units
-                   for row in resolver.record.find(kind="unit"))
+            or ownership.unit in live_unit_ids
         ):
             continue
         _ = _archive_note(candidate, vault_root, production.name)
@@ -1880,8 +1887,9 @@ def refresh(session_dir: Path) -> None:
             "phase note target is not owned by "
             + f"{production.name}/{reference.unit}: {target}"
         )
-    unit = next(row for row in resolver.record.find(kind="unit", parent=owner.id if owner else None)
-                if row.name == unit_names.name(reference.unit))
+    units = (resolver.record.children(owner.id, "unit") if owner else
+             [row for row in resolver.record.find() if base_kind(row.kind) == "unit"])
+    unit = next(row for row in units if row.name == unit_names.name(reference.unit))
     display_name = next((item["name"] for item in live if item["sessionId"] == unit.current_session), name)
     display_name = display_name.replace("/", "-").replace("\0", "-").lstrip(".") or reference.unit
     _write_note(

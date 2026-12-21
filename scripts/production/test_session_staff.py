@@ -22,7 +22,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_table, sessions
 from scripts.production import session_staff as labels, staff, staff_sources
 from scripts.production.production_doc import Refusal
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, fixture_session, unit_membership
+from scripts.production.staff_test_support import fixture_list_producer, StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, fixture_session, unit_membership
 from scripts.herdr import pane_reader, herdr, launch_records, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 
@@ -49,6 +49,7 @@ class StatusDiscoveryTests(StaffTestCase):
                          labels.MemberFound(test_unit))
 
     def test_rename_to_an_unprefixed_name_preserves_pending_deliveries(self) -> None:
+        _ = fixture_list_producer()
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
         _ = staff.publish_owner(producer, producer.current_session, "codex", remote.local_machine(),
@@ -284,7 +285,7 @@ class StatusDiscoveryTests(StaffTestCase):
                       mock.patch.object(session_records, "process_start", return_value="1234"),
                       mock.patch.object(pane_record, "process_arguments", return_value=[family]),
                       mock.patch.object(staff, "runtime_id", return_value=row.current_session),
-                      mock.patch.object(staff, "_session_started_at", return_value=started)):
+                      mock.patch.object(staff, "session_started_at", return_value=started)):
                     staff_start.record_hook_start(row.current_session, family)
                     staff_start.record_hook_start(row.current_session, family)
                 saved = staff.by_id(row.id)
@@ -306,7 +307,7 @@ class StatusDiscoveryTests(StaffTestCase):
                       mock.patch.object(session_records, "process_start", return_value="1234"),
                       mock.patch.object(pane_record, "process_arguments", return_value=[family]),
                       mock.patch.object(staff, "runtime_id", return_value=legacy.current_session),
-                      mock.patch.object(staff, "_session_started_at", return_value=started)):
+                      mock.patch.object(staff, "session_started_at", return_value=started)):
                     staff_start.record_hook_start(legacy.current_session, family)
                 self.assertEqual(staff.snapshot().rows, tuple(
                     replace(stopped, exited=staff.Active()) if row.id == legacy.id else row for row in before_rows))
@@ -587,6 +588,47 @@ class StatusDiscoveryTests(StaffTestCase):
             with self.subTest(observations=observations):
                 report = labels.group_labeled_sessions(observations, record=record, sources=sources)
                 self.assertEqual(report.checked_unit("show", row.name), labels.UnknownUnit("process info denied"))
+
+    def _codex_without_report(self, age: int) -> labels.SessionLabelObservations:
+        from scripts.production import unit_lookup
+
+        place = labels.Place("agents", "w1:p1")
+        pid = 910001
+        process = herdr.HerdrProcess(pid, place, {}, "codex", "")
+        started = datetime.now(timezone.utc) - timedelta(seconds=age)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=37\n")
+        with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+              mock.patch.object(herdr, "herdr_processes", return_value=[process]),
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {}}),
+              mock.patch.object(pane_reader, "pane_foreground", return_value=pane_reader.ProvedCodexForeground(pid, ["codex"], "", ())),
+              mock.patch.object(pane_reader, "read_foreground_pane_owner",
+                                side_effect=pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))),
+              mock.patch.object(sessions, "process_start", return_value="1"),
+              mock.patch.object(staff, "session_started_at", return_value=started)):
+            return unit_lookup.observed_session_labels(running=[], probe_address=False)
+
+    def test_unreported_codex_does_not_block_another_session_queue(self) -> None:
+        from scripts.message import send
+        from scripts.production import unit_lookup
+
+        observed = self._codex_without_report(1)
+        mailbox = send.ConversationRecipient("fixture", fixture_runtime_id("recipient"))
+        message = send.Message(mailbox.address, "sender", "", "text", None)
+        with mock.patch.object(unit_lookup, "observed_session_labels", return_value=observed):
+            plan = send.relay_plan(message, sessions.RegistryRead((), ()), [], staff.StaffSnapshot(()), mailbox)
+        self.assertIsInstance(plan, send.SessionIdWithoutLiveRecipient)
+        candidate = replace(observed.labels[0], identity=labels.UnprovedPaneIdentity(frozenset({mailbox.conversation})))
+        self.assertIsInstance(replace(observed, labels=(candidate,)).checked_conversation(mailbox.conversation),
+                              labels.UnknownUnit)
+
+    def test_unreported_codex_uses_the_configured_start_limit(self) -> None:
+        for age, starting in ((36, True), (37, False), (14400, False)):
+            with self.subTest(age=age):
+                state = self._codex_without_report(age).labels[0].claude
+                assert isinstance(state, labels.ClaudeUnknown)
+                self.assertIn("Codex launch identity is unavailable", state.reason)
+                self.assertEqual("pane is starting" in state.reason, starting)
 
     def test_unassigned_pane_is_reported_and_does_not_hide_the_absence_of_any_unit(self) -> None:
         row = unit_membership("show", "unit")

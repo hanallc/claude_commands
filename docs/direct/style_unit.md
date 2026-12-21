@@ -6,7 +6,8 @@ Read these contracts at their named steps in `/unit:style`.
 <StandingPlanRefill>
 Apply at startup, after restart or compaction, and at each ticket boundary, including an empty plan.
 
-1. Read every `${SESSION_DIR}/phases/*/delegated_phase_reservation_state.json`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_paths.py "${SESSION_DIR}"` to list the work folders.
+   Read `delegated_phase_reservation_state.json` in each one.
 2. Recover each pending publication or release under <StyleCheckpoint/> before running `next-phase`.
 3. Stop refill if recovery fails.
 4. Run the refill command:

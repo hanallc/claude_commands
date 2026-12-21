@@ -426,6 +426,11 @@ def _deliver(path: Path, keys: Collection[str], *, retry: bool = False) -> None:
         _deliver_held(path, keys, retry=retry)
 
 
+def _report_retry_error(path: Path, error: BaseException) -> None:
+    reason = error.reason if isinstance(error, send.RecipientResolutionFailed) else str(error)
+    unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {reason}".splitlines()))
+
+
 def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> None:
     status_blocked = False
     for key in keys:
@@ -454,11 +459,11 @@ def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> 
                         continue
                     raise ValueError(result.detail)
             _settle(path, key, notice)
-        except (OSError, ValueError, staff.StaffRefused) as error:
+        except (OSError, ValueError, staff.StaffRefused, send.RecipientResolutionFailed) as error:
             if not retry:
                 raise
             status_blocked |= notice.kind == NoticeKind.STATUS
-            unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {error}".splitlines()))
+            _report_retry_error(path, error)
 
 
 def deliver(run: Path, instance: str, keys: Collection[str]) -> None:
@@ -530,5 +535,5 @@ def retry(run: Path, worker: str = "", *, exclude_instance: str = "",
                             and (not excluded or retry_excluded_diagnostics and notice.kind == NoticeKind.DIAGNOSTIC))
             if pending:
                 _deliver(path, pending, retry=True)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            unit_runs.report_anomaly(" ".join(f"anomaly: {path}: pass notice retry failed: {error}".splitlines()))
+        except (OSError, ValueError, staff.StaffRefused, send.RecipientResolutionFailed) as error:
+            _report_retry_error(path, error)

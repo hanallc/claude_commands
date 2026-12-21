@@ -29,6 +29,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import roster, sessions
 from scripts.production import broadcast, staff, the_list, update_registration
 from scripts.production.staff_test_support import (
+    fixture_list_producer,
     fixture_member, fixture_runtime_id, legacy_producer_fixture, write_staff_launch_accounts,
 )
 from scripts.review_links import list_draft
@@ -37,7 +38,10 @@ from scripts.worktree import worktree_links
 
 SUBMIT_OPENING = herdr.Herdr.submit_opening_prompt
 OLD_NAME_FILES = producer_lifecycle.old_name_files
-OPENING_TEXT = script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce.")
+OPENING_TEXT = {
+    "claude": script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run /producer:produce."),
+    "codex": script_prompt("Read ~/rust/hanadocs/dwight/README.md, then run $producer-produce."),
+}
 ZERO_PANE_PROCESS_IDS: dict[str, object] = {
     "process_info": {"shell_pid": 0, "foreground_process_group_id": 0, "foreground_processes": []},
 }
@@ -102,6 +106,13 @@ def retain_producer_pane(row: staff.StaffRow) -> None:
 
 
 class CreateProducerTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # A creation tells the List producer; these tests do not check that notice.
+        notice = patch.object(restart_support, "send_message", return_value={"kind": "sent"})
+        _ = notice.start()
+        self.addCleanup(notice.stop)
+
     def test_add_producer_writes_media_rules(self) -> None:
         with producer_first_fixture("claude") as world:
             root = world.folder.parent
@@ -125,6 +136,30 @@ class CreateProducerTests(unittest.TestCase):
                 env=environment, check=True, text=True, capture_output=True,
             )
             self.assertEqual(result.stdout.splitlines(), ["dwight/nested/shot.PNG", "dwight/nested/demo.mp4"])
+
+    def test_add_producer_tells_the_list_producer_once_per_key(self) -> None:
+        keeper = staff.StaffId("00000000-0000-4000-8000-00000000c0de")
+        sent: list[tuple[str, str, str, int, str | None]] = []
+
+        def send(recipient: str, _summary: str, text: str, *, key: str = "", repeat_minutes: int = 0,
+                 recipient_kind: str | None = None, **_options: object) -> restart_support.MessageSendOutcome:
+            sent.append((recipient, text, key, repeat_minutes, recipient_kind))
+            return {"kind": "sent"}
+
+        with producer_first_fixture("claude") as world:
+            registry = world.case.root / "configuration/models.conf"
+            _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
+            with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  patch.object(staff, "list_keeper_id", return_value=keeper),
+                  patch.object(restart_support, "send_message", side_effect=send),
+                  opening_transcript(world, [])):
+                code, _, errors = command("add-producer", "dwight")
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(command("add-producer", "dwight")[0], 0)
+            row = next(row for row in staff.initial_snapshot().rows if row.name == "dwight")
+        notice = (keeper, f"Added producer dwight with staff ID {row.id}. Job is No job supplied.",
+                  f"producer-added-{row.id}", 1440, "producer")
+        self.assertEqual(sent, [notice, notice])
 
     def test_remote_creation_retry_uses_the_saved_name(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -169,19 +204,19 @@ class CreateProducerTests(unittest.TestCase):
                                          ["shutdown: the first turn is still being written"])
                         self.assertEqual(command("resume", "dwight", "--resend-opening-prompt")[0], 1)
                         self.assertEqual(staff.initial_snapshot().rows, ())
-                        self.assertEqual(sent, [OPENING_TEXT])
+                        self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                         with transcript.open("a", encoding="utf-8") as stream:
                             _ = stream.write("\n")
                     if rollout == "malformed-only":
                         code, _, errors = command("resume", "dwight")
                         self.assertEqual(code, 1, errors)
                         self.assertIn("Check the pane, then run agents resume dwight --resend-opening-prompt", errors)
-                        self.assertEqual(sent, [OPENING_TEXT])
+                        self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                         with patch.object(world.case.client, "composer", return_value=herdr.ComposerInput("draft")):
                             code, _, errors = command("resume", "dwight", "--resend-opening-prompt")
                         self.assertEqual(code, 1, errors)
                         self.assertIn("check that the destination pane is idle and its input is empty", errors)
-                        self.assertEqual(sent, [OPENING_TEXT])
+                        self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                         code, _, errors = command("resume", "dwight", "--resend-opening-prompt")
                         self.assertEqual(code, 0, errors)
                         self.assertEqual(command("resume", "dwight", "--resend-opening-prompt")[0], 1)
@@ -196,7 +231,7 @@ class CreateProducerTests(unittest.TestCase):
                 model = profile.split(":")[1]
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--model") + 1], model)
                 self.assertEqual(readme.read_text(), "# dwight\n\nPlan the next work\n")
-                self.assertEqual(sent, [OPENING_TEXT] * (2 if rollout == "malformed-only" else 1))
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]] * (2 if rollout == "malformed-only" else 1))
 
     def test_named_producer_admits_the_native_profile_without_changing_the_default(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
@@ -332,7 +367,7 @@ class CreateProducerTests(unittest.TestCase):
                 template.unlink()
                 code, _, errors = command("resume", "dwight")
                 self.assertEqual(code, 0, errors)
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 completed = models_registry.parse_registry(registry.read_text())
                 self.assertNotIn("dwight", completed.get("producer_creations", {}))
                 written = registry.read_bytes(), registry.stat().st_mtime_ns
@@ -345,7 +380,7 @@ class CreateProducerTests(unittest.TestCase):
             self.assertEqual((registry.read_bytes(), registry.stat().st_mtime_ns), written)
             self.assertEqual((readme.read_bytes(), readme.stat().st_mtime_ns), previous)
             self.assertEqual(len(world.case.client.opened), 1)
-            self.assertEqual(sent, [OPENING_TEXT])
+            self.assertEqual(sent, [OPENING_TEXT[world.kind]])
 
     def test_create_retry_uses_proof_from_the_existing_pane(self) -> None:
         with producer_first_fixture("claude") as world:
@@ -371,7 +406,7 @@ class CreateProducerTests(unittest.TestCase):
                     code, output, errors = command("add-producer", "dwight")
                 self.assertEqual(code, 0, errors)
                 self.assertIn(world.identity, output)
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 self.assertEqual(len(world.case.client.opened), 1)
 
     def test_create_retry_keeps_prompt_proof_if_staff_admission_stops(self) -> None:
@@ -393,7 +428,7 @@ class CreateProducerTests(unittest.TestCase):
                                   side_effect=AssertionError("the saved mark confirms the prompt")):
                     code, _, errors = command("add-producer", "dwight")
                 self.assertEqual(code, 0, errors)
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--resume") + 1], world.identity)
 
     def test_create_retry_sends_the_missing_prompt_to_an_admitted_producer(self) -> None:
@@ -419,7 +454,7 @@ class CreateProducerTests(unittest.TestCase):
                 result = command("add-producer", "dwight")
                 self.assertEqual(result[0], 0, result[2])
                 self.assertEqual(command("add-producer", "dwight"), (0, result[1], ""))
-                self.assertEqual(sent, [OPENING_TEXT])
+                self.assertEqual(sent, [OPENING_TEXT[world.kind]])
                 self.assertEqual(len(world.case.client.opened), 1)
 
 
@@ -470,12 +505,15 @@ class ProducerLifecycleTests(unittest.TestCase):
         return fixture_member("producer", name=name, doc=staff.LiveDoc("natedev", folder),
                               worktree=staff.PresentWorktree("natedev", folder))
 
+    def list_producer(self) -> staff.StaffRow:
+        """Make the fixture List producer: a producer row that console.conf names."""
+        keeper = self.producer("morty")
+        _ = write_config_fixture(self.config / "console.conf", f"page.list.owner={keeper.id}\n")
+        return keeper
+
     def test_create_refuses_the_staff_row_live_name_and_missing_template(self) -> None:
         taken = fixture_member("showrunner", name="taken")
         before = self.registry.read_bytes()
-        for name in ("morty", "Morty"):
-            self.assertIn("reserved producer name", command("add-producer", name)[2])
-            self.assertFalse(producer_creation.record_path(name).exists())
         self.assertIn("staff row", command("add-producer", taken.name)[2])
         live = roster.RosterEntry("natedev", "claude", "freestanding", "live", "running",
             roster.Messageable("session:live"), "", roster.NoShowrunner(), roster.NoDirector(), roster.NotAWorker())
@@ -503,11 +541,25 @@ class ProducerLifecycleTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "cannot check live session names")):
             producer_lifecycle.require_free_name("free", staff.snapshot())
 
+    def test_rename_and_retire_are_refused_while_page_list_owner_names_no_producer_row(self) -> None:
+        row = self.producer("dwight")
+        runner = fixture_member("showrunner", name="runner")
+        unset = "page.list.owner in config/console.conf gives no List producer staff ID"
+        cases = (("page.list.owner=\n", unset), ("page.list.owner=dwight\n", "'dwight' is not a staff ID"),
+                 (f"page.list.owner={runner.id}\n", f"page.list.owner is {runner.id}, and no producer row has this ID."))
+        for setting, cause in cases:
+            _ = write_config_fixture(self.config / "console.conf", setting)
+            for action, arguments in (("renamed", ("rename", row.name, "new")), ("retired", ("retire", row.name))):
+                with self.subTest(setting=setting, action=action):
+                    errors = command(*arguments)[2]
+                    self.assertIn(f"No producer can be {action}: ", errors)
+                    self.assertIn(cause, errors)
+
     def test_rename_keeps_identity_and_moves_the_doc(self) -> None:
         old = self.producer("dwight")
-        _ = self.producer("morty")
+        _ = self.list_producer()
         taken = fixture_member("showrunner", name="taken")
-        self.assertIn("morty", command("rename", "morty", "new")[2])
+        self.assertIn("keep the List producer", command("rename", "morty", "new")[2])
         self.assertIn("another staff row", command("rename", old.name, taken.name)[2])
         for name in (old.name, "new"):
             with self.subTest(pending_admission=name):
@@ -578,6 +630,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(producer_lifecycle.pending_rename(source.name))
 
     def test_rename_resumes_the_same_conversation_in_the_new_folder(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         folder, moved = self.root / "documents/dwight", self.root / "documents/new"
         projects = self.root / ".claude/projects"
@@ -630,6 +683,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.notice_texts, [{broadcast.AllRoles(): "dwight is now new"}])
 
     def test_vault_save_finds_the_moved_folder_from_staff(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         with patch.object(shutdown, "rename_repair_displays", return_value=True):
             self.assertEqual(command("rename", old.name, "new")[0], 0)
@@ -640,6 +694,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIn("*.[pP][nN][gG]", (documents / "new/.gitignore").read_text())
 
     def test_rename_sends_the_old_name_files_and_changes_none(self) -> None:
+        _ = fixture_list_producer()
         repository = self.root / "repository"
         repository.mkdir()
         files = {"named.md": "Ask dwight.\n", "joined.md": "dwightly and dwight_old\n", "other.md": "Ask morty.\n"}
@@ -671,6 +726,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertEqual((repository / name).read_text(), text)
 
     def test_a_self_rename_continues_in_a_detached_process(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         folder, moved = self.root / "documents/dwight", self.root / "documents/new"
         live = [True]
@@ -725,6 +781,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         detach.assert_called_once()
 
     def test_rename_lists_the_vault_files_that_link_to_the_old_folder(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         documents = self.root / "documents"
         files = {"index.md": "See dwight/README.md.\n", "full.md": f"Open {documents}/dwight/notes.md\n",
@@ -752,7 +809,7 @@ class ProducerLifecycleTests(unittest.TestCase):
 
     def test_retirement_records_a_kept_handoff_request(self) -> None:
         row = self.producer("dwight")
-        _ = self.producer("morty")
+        _ = self.list_producer()
         with patch.object(restart_support, "send_message",
                           return_value=restart_support.MessageKept(kind="kept", reason="in a review")) as send:
             for _ in range(2):
@@ -935,6 +992,7 @@ class ProducerLifecycleTests(unittest.TestCase):
 
 
     def test_retirement_removes_an_old_producer_record_without_a_handoff(self) -> None:
+        _ = fixture_list_producer()
         row = self.producer("dwight")
         marked = legacy_producer_fixture(row.id, "claude:sonnet:high")
         self.assertTrue(marked.awaits_legacy_removal)
@@ -952,6 +1010,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(staff.snapshot().by_id(row.id))
 
     def test_producer_retirement_retries_receipt_cleanup_after_staff_removal(self) -> None:
+        _ = fixture_list_producer()
         row = self.producer("dwight")
         _ = legacy_producer_fixture(row.id, "claude:sonnet:high")
         receipts = pane_record.record_directory()
@@ -1019,7 +1078,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertFalse(path.exists(), str(path))
 
     def test_producer_retirement_cleans_up_a_clone_without_a_handoff(self) -> None:
-        source = self.producer("morty")
+        source = self.list_producer()
         assert isinstance(source.worktree, staff.PresentWorktree)
         row = producer_creation.admit_clone("dwight", fixture_runtime_id("producer clone"),
             staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
@@ -1135,6 +1194,7 @@ class ProducerLifecycleTests(unittest.TestCase):
                 self.assertFalse(receipt.exists())
 
     def test_retirement_continues_after_a_damaged_unrelated_pane_record(self) -> None:
+        _ = fixture_list_producer()
         row = self.producer("dwight")
         _ = legacy_producer_fixture(row.id, "claude:sonnet:high")
         retain_producer_pane(row)
@@ -1154,7 +1214,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(staff.snapshot().by_id(row.id))
 
     def test_producer_retirement_cleans_up_after_the_handoff(self) -> None:
-        _ = self.producer("morty")
+        _ = self.list_producer()
         row = self.producer("dwight")
         handoff = self.root / "documents/dwight/handoff.md"
         _ = handoff.write_text("No items.\n", encoding="utf-8")

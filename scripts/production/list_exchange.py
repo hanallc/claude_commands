@@ -1,6 +1,7 @@
 """Question and answer history filed on a List item."""
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Iterable
@@ -395,6 +396,7 @@ class Message:
     recipient: StaffId | None = None
     unavailable_producer: StaffId | None = None
     source_slot: str = ""
+    review_unavailable: str = ""
 
 
 @dataclass(frozen=True)
@@ -447,6 +449,7 @@ def encode_conversation(conversation: Conversation) -> str:
             "time": _time_text(message.time), "reply_to": message.reply_to, "request": message.request,
             "action": message.action, "local_question": message.local_question,
             "source_slot": message.source_slot,
+            **({"review_unavailable": message.review_unavailable} if message.review_unavailable else {}),
             "recipient": message.recipient or "", "unavailable_producer": message.unavailable_producer or "",
             "intent": [message.intent.recipient, message.intent.key] if message.intent is not None else None,
         })
@@ -492,7 +495,8 @@ def decode_conversation(raw: str) -> Conversation | None:
                                 reply_to, request, ConversationAction(_field(row, "action")), intent,
                                 _field(row, "local_question"), StaffId(receiver) if receiver else None,
                                 StaffId(unavailable) if unavailable else None,
-                                _field(row, "source_slot") if "source_slot" in row else ""))
+                                _field(row, "source_slot") if "source_slot" in row else "",
+                                _field(row, "review_unavailable") if "review_unavailable" in row else ""))
     first = _nonempty_field(data, "first")
     if not messages or first != messages[0].id:
         raise ValueError("Invalid first List message.")
@@ -539,6 +543,20 @@ def project_exchanges(exchanges: Iterable[FiledExchange]) -> tuple[Message, ...]
             message.reply_to and positions[message.reply_to] >= index for index, message in enumerate(messages)):
         return None
     return tuple(messages)
+
+
+def work_prefix(key: str) -> str:
+    return "work/" + hashlib.sha256(key.encode()).hexdigest() + "/"
+
+
+def work_questions(item_questions: tuple[question_record.Question, ...], conversation: Conversation | None,
+                   key: str) -> tuple[question_record.Question, ...]:
+    if conversation is None:
+        return ()
+    prefix = work_prefix(key)
+    ids = {message.local_question for message in conversation.messages
+           if message.request.startswith(prefix) and message.id not in conversation.cancelled}
+    return tuple(question for question in item_questions if question.question_id in ids)
 
 
 def project_questions(

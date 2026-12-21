@@ -39,7 +39,7 @@ class ReportProcessIdentity:
     """A process identity recovered only for the units report."""
 
     native_id: str
-    is_morty: bool
+    is_list_keeper: bool
 
 
 @dataclass
@@ -65,7 +65,7 @@ class AnomalyReport:
             if entry not in self.entries:
                 self.entries.append(entry)
             return
-        if check_identity and self.process(pid, "").is_morty:
+        if check_identity and self.process(pid, "").is_list_keeper:
             return
         if pid in self.reported:
             return
@@ -953,6 +953,12 @@ class ClaudeUnknown(NamedTuple):
     reason: str
 
 
+class UnreportedCodexOwner(ClaudeUnknown):
+    """The foreground Codex process has no session report."""
+
+    __slots__: tuple[str, ...] = ()
+
+
 class PaneHeldByNonAgents(ClaudeUnknown):
     """Non-agent processes block the pane. The pane has no other local ownership blocks."""
 
@@ -1154,6 +1160,8 @@ class SessionLabelObservations:
                 if isinstance(result, UnknownUnit):
                     failures.append(result.reason)
             elif isinstance(pane.identity, UnprovedPaneIdentity):
+                if isinstance(pane.claude, UnreportedCodexOwner) and identity not in pane.identity.candidates:
+                    continue
                 result = checked_unit_owner(pane)
                 if isinstance(result, UnknownUnit):
                     failures.append(result.reason)
@@ -1269,7 +1277,7 @@ def _group_labeled_sessions(marked: SessionLabelObservations | Iterable[LabeledS
     for unit in labels:
         if not isinstance(unit.identity, UnprovedPaneIdentity):
             identity = report_process(process_pid(unit), unit.identity.id if isinstance(unit.identity, LiveSession) else "")
-            if identity.is_morty:
+            if identity.is_list_keeper:
                 continue
             if identity.native_id and isinstance(unit.identity, NoSession) and not isinstance(unit.claude, ClaudeUnknown):
                 unit = replace(unit, identity=LiveSession(identity.native_id))

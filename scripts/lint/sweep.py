@@ -10,6 +10,8 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
+Use prove <rule> <list> <list> <list> for ended-phase-data, ended-work-folder, finished-worktree, old-unit, retired-unit-run or session.
+Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
@@ -3919,9 +3921,10 @@ def mac_build_outputs(mirror: Path) -> list[MacBuildOutput]:
     build = Path.home().resolve() / "build"
     if build.is_symlink():
         return outputs
+    excluded = build_folders.BUILD_ROOT_EXCEPTIONS.for_scan()
     for repo in mac_child_directories(build):
         check_mac_floor_reader()
-        if repo.name in build_folders.BUILD_ROOT_EXCEPTIONS:
+        if excluded(repo.name):
             continue
         outputs.extend(mac_repository_build_outputs(repo, build))
     return outputs
@@ -4496,8 +4499,9 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
         raise_mac_open_file_limit()
         with ExitStack() as mirror_lease:
             try:
-                _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE,
-                    root=checkout.parent))
+                root = conf.UseConfiguredValue.CURRENT if build_folders.mac_build_host() else checkout.parent
+                _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(
+                    checkout, build_folders.MacMirrorHold.UPGRADE, root=root))
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
                 return 1
@@ -4681,21 +4685,53 @@ def mac_floor_mirror_leases(mirrors: set[Path]) -> Generator[bool]:
 def run_after_mac_floor_group(mirror_path: str, argv: list[str]) -> NoReturn:
     """Wait for the current floor group, then start the mirror command."""
     mirror = floor_claims.mirror_local_path(mirror_path)
+    executable = copies.checked_receiver_executable(argv, mirror)
+    start = copies.gate_program_start(argv)
+    invocation = argv[start + 1:start + 3]
+    if len(invocation) == 2 and Path(invocation[0]).name == "copies.py" and invocation[1] == "mirror-receive":
+        request = copies.parse_copy_arguments(argv[start + 2:])
+        if floor_claims.mirror_local_path(request.path) != mirror:
+            raise ValueError(f"{mirror}: the floor launcher and receiver name different destinations")
+        # The receiver checks the command and holds the group for the whole transfer.
+        os.execv(executable, argv)
     try:
-        with (copies.mirror_removal_parent(mirror, create=True) as parent,
-              build_folders.mac_mirror_hold(mirror, build_folders.MacMirrorHold.SHARED, root=mirror.parent,
-                                            removal_parent=parent) as group):
-            parent.check_current(mirror)
-            if isinstance(group, int):
-                os.set_inheritable(group, True)
-                descriptors = tuple(dict.fromkeys((*floor_claims.inherited_mirror_descriptors(), group)))
-                os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(map(str, descriptors))
-            if copies.is_rsync_receiver(argv):
-                with parent.open_child(mirror.name, parent.check_entry(mirror.name)) as checkout:
-                    command = copies.checked_rsync_receiver(argv, mirror, checkout)
-                    os.set_inheritable(checkout.directory, True)
-                    os.execvp(command[0], command)
-            os.execvp(argv[0], argv)
+        with copies.check_receive_destination(mirror) as destination:
+            receives = copies.is_rsync_receiver(argv)
+            holder: copies.FixedReceiveAuthorization | copies.UnboundReceive = copies.UnboundReceive.NO_HOLDER
+            if receives:
+                copies.check_rsync_destination(argv, mirror, destination.canonical)
+                holder = copies.receive_holder(destination)
+                _ = copies.active_process_groups()
+            checked_parent = destination.parent if destination.checked_name == destination.canonical else None
+            root = (conf.UseConfiguredValue.CURRENT if build_folders.mac_build_host() else mirror.parent)
+            with (build_folders.mac_mirror_hold(
+                      mirror, build_folders.MacMirrorHold.SHARED, root=root,
+                      removal_parent=checked_parent) as group,
+                  copies.mirror_receive_parent(destination) as parent):
+                destination.recheck()
+                descriptors = floor_claims.inherited_mirror_descriptors()
+                if isinstance(group, int):
+                    os.set_inheritable(group, True)
+                    descriptors = tuple(dict.fromkeys((*descriptors, group)))
+                if receives:
+                    names = destination.receive_names()
+                    with (build_folders.hold_publication_names(names) as publication,
+                          parent.open_child(mirror.name, parent.check_entry(mirror.name)) as checkout):
+                        destination.verify_hold(publication)
+                        destination.recheck()
+                        if isinstance(holder, copies.FixedReceiveAuthorization):
+                            holder.recheck(mirror, parent)
+                        command = copies.pinned_receiver(argv, executable, mirror, checkout)
+                        holds = tuple(dict.fromkeys((*descriptors, *publication.descriptors)))
+                        environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, holds))}
+                        status = copies.run_mirror_receiver(command, (*holds, checkout.directory), environment)
+                        if status == 0:
+                            destination.recheck()
+                            checkout.recheck(checkout.path / floor_claims.MIRROR_RECORD)
+                        raise SystemExit(status)
+                if descriptors:
+                    os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(map(str, descriptors))
+                os.execv(executable, argv)
     except TimeoutError as error:
         raise SystemExit(str(error)) from None
 
@@ -5853,11 +5889,21 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
     return cold
 
 
+def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
+    from scripts.lint import session_sweep, tmp_sweep
+
+    kinds = removal_approval.RemovalKind
+    return {kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
+            kinds.ENDED_PHASE_DATA: tmp_sweep.ENDED_PHASE_DATA_RULE,
+            kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
+            kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
+            kinds.SESSION: session_sweep.SESSION_RULE,
+            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
+
+
 def prove_main(argv: list[str]) -> int:
     """Write the proof record of a sweep rule that names the removal lists of three clean report runs."""
-    from scripts.lint import session_sweep
-
-    rules = {proof.rule: proof for proof in (session_sweep.SESSION_RULE, target_leftovers.OLD_UNIT_RULE)}
+    rules = {proof.rule: proof for proof in proof_rules().values()}
     if len(argv) != 1 + removal_proof.PROOF_RUNS or argv[0] not in rules:
         print(f"usage: sweep.py prove {{{','.join(sorted(rules))}}} <list> <list> <list>", file=sys.stderr)
         return 2
@@ -5875,7 +5921,7 @@ BUILD_OUTPUT_REASONS = frozenset({
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
     """The removal kind of one removal list row, as nate approves it. A reason of no kind gives None and stays."""
-    from scripts.lint import session_sweep
+    from scripts.lint import session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
@@ -5883,6 +5929,12 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
     if row.tool is removal_guard.Tool.TEMPORARY:
+        if row.reason == tmp_sweep.RETIRED_RUN_REASON:
+            return kinds.RETIRED_UNIT_RUN
+        if row.reason == tmp_sweep.ENDED_PHASE_DATA_REASON:
+            return kinds.ENDED_PHASE_DATA
+        if row.reason == tmp_sweep.ENDED_WORK_REASON:
+            return kinds.ENDED_WORK_FOLDER
         return kinds.SCRATCH
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
@@ -5899,8 +5951,12 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
 
 
 FULL_SWEEP_REPORT = "newest-full-sweep"
-# The tmp sweep publishes its own list (tmp_sweep.run). No removal exists for these kinds yet.
-TEMPORARY_KINDS = frozenset({removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE})
+# The tmp sweep publishes its own list.
+TEMPORARY_KINDS = frozenset({
+    removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE,
+    removal_approval.RemovalKind.ENDED_PHASE_DATA, removal_approval.RemovalKind.ENDED_WORK_FOLDER,
+    removal_approval.RemovalKind.RETIRED_UNIT_RUN,
+})
 
 
 @contextmanager
@@ -5992,23 +6048,26 @@ def first_run_main(argv: list[str]) -> int:
     if isinstance(listed := first_run(kind), str):
         print(f"first-run: {listed}", file=sys.stderr)
         return 1
+    _ = show_proof_state(kind)
     listed.show(kind)
     return 0
 
 
 def proof_state(kind: removal_approval.RemovalKind) -> tuple[str, bool]:
     """Return the proof record path and whether the record proves the kind."""
-    from scripts.lint import session_sweep
-
-    rules = {removal_approval.RemovalKind.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
-             removal_approval.RemovalKind.SESSION: session_sweep.SESSION_RULE}
-    if rule := rules.get(kind):
+    if rule := proof_rules().get(kind):
         return str(rule.path()), rule.proved()
     if kind is removal_approval.RemovalKind.MAC:
         return str(mac_sweep_proof_path()), mac_sweep_proved()
     if kind in TEMPORARY_KINDS:
         return "none: no removal exists for this kind yet", False
     return "none", False
+
+
+def show_proof_state(kind: removal_approval.RemovalKind) -> bool:
+    record, proved = proof_state(kind)
+    print(f"proof record: {record} ({'proved' if proved else 'missing'})")
+    return proved
 
 
 def approve_main(argv: list[str]) -> int:
@@ -6026,10 +6085,8 @@ def approve_main(argv: list[str]) -> int:
     if isinstance(listed := first_run(kind), str):
         print(f"approve: {listed}", file=sys.stderr)
         return 1
-    record, proved = proof_state(kind)
     print(f"rule: {kind.value} removes {kind.words}; it removes only rows of the reasons in this list")
-    print(f"proof record: {record} ({'proved' if proved else 'missing'})")
-    if not proved:
+    if not show_proof_state(kind):
         print(f"approve: {kind.value} has no valid proof record", file=sys.stderr)
         return 1
     listed.show(kind)
@@ -6132,6 +6189,8 @@ def rebuilds_main(argv: list[str]) -> int:
 
 
 FINISHED_WORKTREE_REASON = "finished worktree"
+FINISHED_WORKTREE_RULE = removal_proof.RemovalProof(
+    "finished-worktree", "finished-worktree-removal-proof.json", frozenset({FINISHED_WORKTREE_REASON}))
 
 
 @dataclass(frozen=True)
@@ -6272,6 +6331,9 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
 
 def remove_finished_worktree(row: FinishedWorktree) -> int:
     """Exclude staff publication through the final check and Git removal."""
+    if not FINISHED_WORKTREE_RULE.proved():
+        print(f"kept {str(row.path)!r}: finished worktrees wait for the finished-worktree proof record")
+        return 0
     try:
         names = build_folders.publication_names((row.path,))
         if not names:
@@ -6373,6 +6435,39 @@ def mac_sweep_proved() -> bool:
     return re.fullmatch(rb"[0-9a-f]{40}\n", commit) is not None
 
 
+def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.SweepScope,
+                            lint_settings: conf.ConfigRead) -> bool:
+    """Take the unused-folder sweep lock, and say whether this sweep holds it.
+
+    A land to main starts a sweep of one repository. That sweep can hold the lock when the timer
+    starts the whole-disk sweep. The whole-disk sweep waits for the lock, so that the other
+    repositories keep their slot. The wait must leave the timer run inside its 20-minute limit.
+    A sweep of one repository does not wait: a running whole-disk sweep covers its folders.
+    """
+    def try_lock() -> bool:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    if try_lock():
+        return True
+    if not isinstance(scope, finished_output.AllSweepFolders):
+        return False
+    wait = lint_settings.whole("disk_cleanup.lock_wait_seconds")
+    retry = lint_settings.whole("disk_cleanup.lock_retry_seconds")
+    if not wait:
+        return False
+    deadline = time.monotonic() + wait
+    print("lint sweep: another unused-folder sweep runs; this sweep waits for it")
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(retry, remaining))
+        if try_lock():
+            return True
+    return False
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
                          scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
@@ -6382,7 +6477,6 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     """
     from scripts.lint import tmp_sweep
 
-    _ = lint_settings
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
         dry_run = True
@@ -6395,10 +6489,8 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock = held.enter_context(lock_path.open("a"))
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                # Two sweeps judge the same folders at one time; the second stops before its first check.
+            if not take_unused_folder_lock(lock, scope, lint_settings):
+                # Two sweeps never judge the same folders at one time; the second stops before its first check.
                 print("lint sweep: another unused-folder sweep runs; this sweep stops")
                 return 0
         notices = SweepNotices()

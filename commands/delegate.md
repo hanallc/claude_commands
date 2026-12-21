@@ -10,7 +10,7 @@ Delegate requires all six permission rules in the Delegate section of `docs/as-b
 Use the exact launcher and paths below. The rules do not cover `python3` or other launchers.
 
 1. Take the target name and exact words from Nate's latest typed message.
-2. Keep the words on one line.
+2. Copy the words as Nate wrote them. Line breaks and extra spaces do not change the match.
 3. Quote both values as literal shell arguments in one Bash call.
 
 ```sh
