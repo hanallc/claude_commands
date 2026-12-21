@@ -186,8 +186,10 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
               patch("builtins.print") as output):
             row = registry_rows.RowChange("roles", "producer.dwight", line)
             with main_push_lock.merge_lock(self.repo, "cast-test"):
-                configuration = producer_cast.save_profile(row)
-                _ = producer_cast.save_profile(row)
+                configuration = producer_cast.save_profile(models_registry.prepare_cast_profile(
+                    models_registry.current_launch_snapshot(), row))
+                _ = producer_cast.save_profile(models_registry.prepare_cast_profile(
+                    models_registry.current_launch_snapshot(), row))
                 save.assert_called_once()
                 self.assertTrue(save.call_args.kwargs["publish_conditionally"])
                 output.assert_any_call("The producer.dwight row is live now. The running merge publishes it to main.")

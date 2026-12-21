@@ -1494,14 +1494,19 @@ def apply_group_profile_edit(edit: ConditionalGroupProfileEdit) -> SavedRegistry
     return _apply_profile_rows(edit.rows, "group defaults")
 
 
-def apply_cast_profile(snapshot: LaunchModelConfiguration, row: registry_rows.RowChange) -> SavedRegistry:
-    """Save the observed producer row before staff admission."""
+def prepare_cast_profile(snapshot: LaunchModelConfiguration, row: registry_rows.RowChange) -> ConditionalProfileRows:
+    """Validate the observed producer profile against the launch catalog."""
     address = registry_rows.parse_role_address(row.key)
     key = address.encoded()
     scope = ProfileEditScope((key,), (ROLE_READ_TASKS["producer.model"],), ())
     edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, (row,))
     _ = producer_launch_settings(name=address.components[0], configuration=proposed_profile_configuration(edit))
-    return _apply_profile_rows(edit, key)
+    return edit
+
+
+def apply_cast_profile(edit: ConditionalProfileRows) -> SavedRegistry:
+    """Save the validated row if its catalog and profile still match."""
+    return _apply_profile_rows(edit, edit.scope.keys[0])
 
 
 def _apply_profile_rows(edit: ConditionalProfileRows, label: str,

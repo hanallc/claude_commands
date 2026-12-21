@@ -560,10 +560,15 @@ def producer_conversation_profile(client: herdr.Herdr, entry: pane_launch.Curren
         started = accounts.session_started_at(process.pid, process.process.started)
         if not isinstance(started, datetime):
             raise ValueError(f"{pane}: cannot read the Codex start time")
-        current = accounts.WorkerModelRecorder().codex_transcript_model(home, identity, started, live=True)
-        if not isinstance(current, accounts.ObservedSessionModel):
-            raise ValueError(f"{pane}: cannot read the Codex model and effort")
-        model, effort = current.model, current.effort
+        with accounts.live_codex_profile(home, identity, started, retry_rollout=True) as current:
+            if isinstance(current, accounts.CodexBeforeFirstTurn):
+                model, effort = pane_record.codex_profile_arguments(process.arguments)
+                if not model or not effort:
+                    raise ValueError(f"{pane}: send one message in the session first. Then repeat the command.")
+            elif isinstance(current, accounts.ObservedSessionModel):
+                model, effort = current.model, current.effort
+            else:
+                raise ValueError(f"{pane}: cannot read the Codex model and effort")
     if not model:
         raise ValueError(f"{pane}: cannot read the Claude model")
     return models_registry.LaunchSettings(kind, model, effort, ""), home

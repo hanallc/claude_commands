@@ -868,6 +868,17 @@ Recovery checks live sessions before it resumes a retained conversation.
 Recovery adopts a different proved live session and removes the pending admission record.
 Recovery resumes the retained conversation only when no other live session carries the producer name.
 
+`agents cast SESSION producer NAME` checks the live profile and validates the proposed row before it writes the cast journal.
+The preview also validates an existing row that matches the proposed profile.
+Repeat the same command after an interruption. The journal records three stages.
+
+1. At `started`, the command reads the same conversation again and uses its current model and effort.
+   It saves the profile, prepares the README, admits the staff row and publishes the pane.
+2. At `admitted`, the command uses the saved profile to stop and resume the same conversation.
+3. At `resumed`, the command sends only the List notice. It removes the journal after the notice succeeds.
+
+If the session already holds the producer name and has no journal, the command reports success without a restart.
+
 `agents stop NAME` resolves a producer name to its row's `current_session` before tab label selection.
 Several tabs with the producer label therefore do not select a different conversation.
 The shared native process reader uses Claude's session registry to prove a plain `claude` start.
