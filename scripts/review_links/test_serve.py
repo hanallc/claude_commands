@@ -66,13 +66,6 @@ from scripts.review_links.review_links_test_support import (
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
-    @override
-    def accounts_form_config(self, config: Path) -> None:
-        super().accounts_form_config(config)
-        with (config / "review_links.conf").open("a", encoding="utf-8") as settings:
-            _ = settings.write("# whole: 240..4096\nnew_item.max_capture_width=4096\n"
-                               + "# whole: 200..2160\nnew_item.max_capture_height=2160\n")
-
     def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
         from scripts.buildlog import filesystem
         from scripts.disks import capacity, measure
