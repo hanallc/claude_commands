@@ -889,6 +889,61 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(record["rule_blobs"], {second: kept.rule_blob})
         self.assertEqual(ledger.named_held((kept.finding_id,))[0].build_ticket, style_ledger.BuildTicket(ticket))
 
+    def split_rename_ticket(self, *, approved: bool = True) -> str:
+        rename = self.rule("name-submodules-after-anchor-types")
+        split = self.rule("when-to-split-a-module")
+        old = "crates/alpha/src/metadata_store.rs"
+        destination = "crates/alpha/src/workspace_metadata.rs"
+        moved = "/// Metadata.\n#[derive(Debug)]\npub struct WorkspaceMetadata;\n"
+        kept = "pub struct WorkspaceMetadataStore;\n"
+        decision = self.file_rename_decision(
+            rename, ((old, "Rename metadata_store.rs to workspace_metadata_store.rs."),), ((old, moved + kept),))
+        ledger = self.ledger()
+        findings = ledger.proposal_findings(decision)
+        proposals: tuple[Path, ...] = ()
+        if approved:
+            issue = self.approved_decision(split, (), "restructure", name="split")
+            blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == split)
+            finding = ledger.hold(split, old, 1, "split", "restructure", moved,
+                                  "Move WorkspaceMetadata into a new file workspace_metadata.rs.", blob, "outside")
+            ledger.file_held(finding.finding_id, issue)
+            proposals = (issue,)
+            findings += ledger.proposal_findings(issue)
+        ticket = ledger.next_ticket_id()
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha",
+                          [old], [rename, split] if approved else [rename], proposal=str(decision), proposals=proposals,
+                          finding_ids=tuple(finding.finding_id for finding in findings))
+        ledger.ticket_assign(ticket, "main")
+        if not approved:
+            self.widen_for_pipeline(ticket, destination)
+        (self.repo / old).unlink()
+        self.write("crates/alpha/src/workspace_metadata_store.rs", kept)
+        self.write(destination, moved)
+        return ticket
+
+    def test_gate_accepts_approved_rename_and_split(self) -> None:
+        self.assertEqual(self.reference_gate(self.split_rename_ticket()), (0, "approved proposal\n"))
+
+    def test_gate_refuses_extra_edit_after_rename_and_split(self) -> None:
+        ticket = self.split_rename_ticket()
+        self.write("crates/alpha/src/workspace_metadata_store.rs", "pub struct WorkspaceMetadataStore(u8);\n")
+        result, output = self.reference_gate(ticket)
+        self.assertEqual(result, 1, output)
+        self.assertIn("change is not only the rename", output)
+
+    def test_gate_refuses_rename_and_split_without_approved_split(self) -> None:
+        ticket = self.split_rename_ticket(approved=False)
+        result, output = self.reference_gate(ticket)
+        self.assertEqual(result, 1, output)
+        self.assertIn("change is not only the rename", output)
+
+    def test_gate_refuses_changed_item_in_split_destination(self) -> None:
+        ticket = self.split_rename_ticket()
+        self.write("crates/alpha/src/workspace_metadata.rs", "pub struct WorkspaceMetadata;\n")
+        result, output = self.reference_gate(ticket)
+        self.assertEqual(result, 1, output)
+        self.assertIn("change is not only the rename", output)
+
     def test_structural_move_authorizes_its_named_new_file(self) -> None:
         folder, _, _ = self.sources[0].rpartition("/")
         destination = f"{folder}/rows_tests.rs"
