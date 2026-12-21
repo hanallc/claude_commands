@@ -124,6 +124,35 @@ class AstraReviewTests(StaffTestCase):
                 fresh.assert_called_once()
                 self.assertEqual(fresh.call_args.args[3], caller)
 
+    def test_failed_profile_leaves_the_review_path_free(self) -> None:
+        caller = fixture_member("test_producer", name="i1716-review-profile")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        paths = self.root / "paths"
+        _ = paths.write_text(self.document.name + "\n")
+        args = ("--paths", str(paths), str(self.document))
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
+
+        def saved(folder: Path, _caller: staff.StaffRow) -> astra_work.DocumentJob:
+            return astra_work.read_document_job(folder)
+
+        with (patch.object(document_job, "document_job_profile", side_effect=[ValueError("No profile."), profile]) as lookup,
+              patch.object(document_job, "start_document_job", side_effect=saved) as start,
+              patch.object(staff, "reserve_document_job_host", wraps=staff.reserve_document_job_host) as reserve):
+            failed = self.run_script(*args)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("No profile.", failed.stderr)
+            start.assert_not_called()
+            with self.subTest(step="reservation"):
+                reserve.assert_not_called()
+            result = self.run_script(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            folder = Path(result.stdout.removeprefix("Review run ").strip())
+            plans = astra_work.read_document_job(folder).brief.plan_paths
+            self.assertIn(str(self.document), plans)
+            self.assertEqual(reserve.call_args.kwargs["plan_paths"], plans)
+            self.assertEqual(lookup.call_count, 2)
+            start.assert_called_once()
+
     def test_producer_review_reserves_only_the_report_and_explicit_paths(self) -> None:
         caller = fixture_member("test_producer", name="i1716-review-producer")
         self.environment["CODEX_THREAD_ID"] = caller.current_session

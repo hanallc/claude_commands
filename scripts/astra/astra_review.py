@@ -188,9 +188,10 @@ def fresh_review(folder: Path, prompt: str, cwd: Path, caller: staff.StaffRow,
     revisions = tuple(astra_work.job_input_revision(cwd, folder, name) for name in inputs)
     brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(cwd), prompt, revisions, plan_paths)
     identity = astra_work.document_job_id(caller.id, str(folder))
+    profile = document_job.configured_job_profile(brief, caller, explicit_astra=True)
     _ = staff.reserve_document_job_host(caller, identity, brief.digest, remote.local_machine(), plan_paths=plan_paths)
     print(f"Review run {folder}", flush=True)
-    job = document_job.open_document_job(folder, brief, caller, explicit_astra=True)
+    job = document_job.open_document_job(folder, brief, caller, explicit_astra=True, selected_profile=profile)
     if isinstance(job.outcome, astra_work.DocumentJobOutcome):
         return document_job.outcome_exit_code(job.outcome.status)
     return worker.DispatchSubmission.SUBMITTED

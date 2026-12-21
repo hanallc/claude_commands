@@ -1502,6 +1502,7 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
     from scripts.agents import remote
     from scripts.astra import astra_work
     from scripts.herdr import herdr_types
+    from scripts.lib import conf
     from scripts.production import document_job, staff, worker_admission
 
     try:
@@ -1542,7 +1543,7 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
-            profile = None
+            profile = conf.UseConfiguredValue.CURRENT
             if role == "reviewer" and allowed:
                 profile = document_job.document_job_profile(role, args.profile_name, test_account=is_test_kind(parent.kind))
                 if profile.family == "claude":

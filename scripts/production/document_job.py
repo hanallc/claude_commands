@@ -258,18 +258,23 @@ def _job_pending_path(job_id: str) -> Path:
     return astra_work.document_jobs_root() / "pending" / job_id
 
 
+def configured_job_profile(brief: astra_work.DocumentBrief, caller: staff.StaffRow, *,
+                           explicit_astra: bool) -> astra_work.JobProfile:
+    if is_test_kind(caller.kind):
+        return document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra)
+    return document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra, test_account=False)
+
+
 def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: staff.StaffRow, *,
-                      explicit_astra: bool = False, selected_profile: astra_work.JobProfile | None = None) -> astra_work.DocumentJob:
+                      explicit_astra: bool = False,
+                      selected_profile: astra_work.JobProfile | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+                      ) -> astra_work.DocumentJob:
     """Save the request and brief before the native launcher can start."""
     try:
         profile = astra_work.read_document_job(folder).profile
     except FileNotFoundError:
-        if selected_profile is not None:
-            profile = selected_profile
-        elif is_test_kind(caller.kind):
-            profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra)
-        else:
-            profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra, test_account=False)
+        profile = (configured_job_profile(brief, caller, explicit_astra=explicit_astra)
+                   if selected_profile is conf.UseConfiguredValue.CURRENT else selected_profile)
     else:
         if explicit_astra:
             settings = explicit_astra_review_settings()
@@ -280,13 +285,21 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
         raise ValueError("Claude reviewers cannot use --paths. Select a Codex reviewer.")
     job = astra_work.reserve_document_job(folder, brief, profile)
     guide = (Path(__file__).resolve().parents[2] / "config/designer.md").read_text(encoding="utf-8") if brief.role == "designer" else ""
-    task = ("Produce a high-end design. Edit only the named plan paths." if brief.role == "designer" else
-            "This job asks for a high end review. Use read-only access.")
+    producer = plan_write.producer_job(job, caller.kind)
+    writable = brief.role == "designer" or (producer and bool(brief.plan_paths))
+    task = "Produce a high-end design." if brief.role == "designer" else "This job asks for a high end review."
+    task += " Edit only the named plan paths." if writable else " Use read-only access."
     context = json.dumps({"caller": brief.caller, "documents": [item.path for item in brief.documents],
                           "allowed_plan_paths": brief.plan_paths, "prior_findings": brief.prior_findings,
                           "rulings": brief.rulings, "nate_decisions": brief.nate_decisions}, indent=2)
-    if job.profile.family == "codex" and brief.role == "designer":
+    if job.profile.family == "codex" and writable:
         task += " Edit them with the plan_write tools write_plan and edit_plan. These tools work in the read-only sandbox."
+    if producer:
+        task += (" Send staff messages with the plan_write tool send_message."
+                 " If a question blocks the work, send it and end the turn without the DONE line."
+                 " The answer arrives as a user message."
+                 " If a reminder arrives before the answer, end the turn without the DONE line again."
+                 " Use the DONE line only when the work is complete.")
     if job.profile.family == "codex" and brief.documents:
         documents_path = folder / "documents.md"
         bodies: list[str] = []

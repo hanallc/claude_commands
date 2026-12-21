@@ -4586,7 +4586,7 @@ class WorkerCommandTests(unittest.TestCase):
         record.update(status="running", pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
                       exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
-        deliver = cast(Callable[[Path, detached_runs.RunRecord], None], getattr(detached_runs, "_send_result"))
+        deliver = detached_runs._send_result
 
         def park_before_delivery(saved_path: Path, saved: detached_runs.RunRecord) -> None:
             self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")

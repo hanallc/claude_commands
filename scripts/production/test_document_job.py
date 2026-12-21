@@ -309,11 +309,16 @@ class DocumentJobCleanupTests(StaffTestCase):
             "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
 
     def test_only_a_codex_designer_brief_names_the_plan_write_tools(self) -> None:
-        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
-        cases: tuple[tuple[staff.NativeFamily, Literal["designer", "reviewer"], bool], ...] = (
-            ("codex", "designer", True), ("codex", "reviewer", False), ("claude", "designer", False))
-        for family, role, named in cases:
-            with self.subTest(family=family, role=role):
+        runner = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        producer = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-producer")
+        cases: tuple[tuple[staff.StaffRow, staff.NativeFamily, staff.DocumentJobRole, bool, bool], ...] = (
+            (producer, "codex", "designer", True, True),
+            (producer, "codex", "reviewer", True, True),
+            (runner, "codex", "designer", True, False),
+            (runner, "codex", "reviewer", False, False),
+            (runner, "claude", "designer", False, False))
+        for parent, family, role, named, messages in cases:
+            with self.subTest(parent=parent.kind, family=family, role=role):
                 brief = astra_work.DocumentBrief(parent.id, f"tools-{family}-{role}", role, "", str(self.root.resolve()),
                                                 "Write the plan.", (), (str(self.root.resolve() / "plan.md"),))
                 folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
@@ -324,7 +329,17 @@ class DocumentJobCleanupTests(StaffTestCase):
                 start.assert_called_once_with(folder, parent)
                 sentence = ("Edit them with the plan_write tools write_plan and edit_plan. "
                             + "These tools work in the read-only sandbox.")
-                self.assertEqual(sentence in (folder / "brief.md").read_text(encoding="utf-8"), named)
+                text = (folder / "brief.md").read_text(encoding="utf-8")
+                self.assertEqual(sentence in text, named)
+                self.assertEqual("Send staff messages with the plan_write tool send_message." in text, messages)
+                if messages:
+                    self.assertIn("If a question blocks the work, send it and end the turn without the DONE line.", text)
+                    self.assertIn("The answer arrives as a user message.", text)
+                    self.assertIn("If a reminder arrives before the answer, end the turn without the DONE line again.", text)
+                    self.assertIn("Use the DONE line only when the work is complete.", text)
+                    if role == "reviewer":
+                        self.assertIn("This job asks for a high end review. Edit only the named plan paths.", text)
+                        self.assertNotIn("Use read-only access", text)
 
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
@@ -919,12 +934,15 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                     self.assertEqual(options[options.index(entry) - 1], "-c")
                 verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
                               [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
+                servers = f"{name}, {plan_write.SERVER_NAME} servers" if dual else f"{name} server"
+                refusal = f"The {current.brief.role} requires only the {servers} for this job."
                 if dual:
                     writer = plan_write.codex_config(folder)
                     for invalid in (options + ["-c", writer], options + ["-c", "mcp_servers.plan_write.enabled=false"],
                                     [arg for arg in options if arg != writer]):
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises(ValueError) as caught:
                             verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
+                        self.assertEqual(str(caught.exception), refusal)
                 index = options.index(setting)
                 without_approval = setting.replace(',default_tools_approval_mode="approve"', "")
                 for invalid in (options[:index - 1] + options[index + 1:],
@@ -938,9 +956,7 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                                 [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
                     with self.assertRaises(ValueError) as caught:
                         verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
-                    if not dual:
-                        self.assertEqual(str(caught.exception),
-                                         f"The {current.brief.role} requires only the {name} server for this job.")
+                    self.assertEqual(str(caught.exception), refusal)
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)

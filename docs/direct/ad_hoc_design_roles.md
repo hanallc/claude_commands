@@ -29,7 +29,7 @@ Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
 A designer can edit only the canonical plan paths in the saved job.
 A Codex designer reads the checkout through its read-only shell.
 The designer uses `edit_plan` and `write_plan` to edit only its listed plan files.
-The brief of a Codex designer names these tools.
+Codex briefs name these tools for designers and for a producer’s reviewer with writable paths.
 A producer can give a Codex reviewer writable paths with `assign.sh --role reviewer --paths "$plan_paths"`.
 A producer's `/astra_review` job can write `review.md` in the run folder.
 Use `/astra_review --paths <file> <document>` to allow more paths.
@@ -39,6 +39,7 @@ Claude reviewers and reviewers for units and showrunners have read-only access.
 Codex designers use `plan_write`. Codex reviewers use `host_diagnostics`.
 A producer's Codex reviewer also uses `plan_write`.
 A producer's Codex jobs can use `send_message` with the staff name or ID of a producer, showrunner or unit.
+If a question blocks work, the producer’s Codex job uses `send_message` and omits the DONE line until the answer arrives.
 Each role’s server runs its tools without approval because a document job cannot approve tool calls.
 At launch, both roles disable all other MCP servers in the account for that job.
 The launcher checks the native permissions before it delivers the brief.
