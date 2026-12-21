@@ -1449,7 +1449,7 @@ The notes timer subtracts two `parts.notes.interval_seconds` intervals from the 
 It reuses a reading only while its age is below that limit after subtraction.
 A reused reading never becomes stale before the next normal pass.
 The quota part uses the full age limit.
-The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
+The notes timer also checks `usage.fast_read_percent` in `config/agent_notes.conf` before reuse.
 A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
 The timer starts one Codex app-server per numbered home on a live read.
 

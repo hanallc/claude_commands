@@ -77,7 +77,7 @@ from scripts.buildlog import store
 from scripts.buildlog import repository as buildlog_repository
 from scripts.buildlog import transfer_bytes
 from scripts.build_targets import target_config
-from scripts.mac_test import eligibility, floor_claims, leftover_alert, mac_transport, nextest_log
+from scripts.mac_test import eligibility, floor_claims, mac_transport, nextest_log
 from scripts.mac_test.mac_transport import CommandOutput as CommandOutput
 from scripts.mac_test.eligibility import (
     MacVerb,
@@ -4383,6 +4383,8 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
     # A person must end each leftover that did not end, so the duty holder gets one alert for them.
     unended = tuple(line for line in result.stdout.splitlines() if line.startswith(UNENDED_PREFIX))
     if unended:
+        from scripts.mac_test import leftover_alert
+
         # A claim release sends in the time left before its deadline.
         send_limit = (release_deadline.remaining() if isinstance(release_deadline, ClaimReleaseDeadline)
                       else config.leftover_timeout_s)

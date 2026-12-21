@@ -27,7 +27,7 @@ from scripts.lib import build_copies, build_folders, conf, removal_guard, scratc
 from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
                                                    kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
-from scripts.lib.fork_test_support import ForkChildren
+from scripts.lib.fork_test_support import ForkChildren, forked_main
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.in_process_test_support import call_main
 from scripts.lib.process_group import send_process_group, signal_descendant
@@ -203,6 +203,12 @@ with os.fdopen(os.dup(int(sys.argv[sys.argv.index("--caller-fd") + 1])), "rb") a
     return script
 
 
+def run_in_child(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Give the queue a separate process so its ownership ends with the command."""
+    return forked_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], environment,
+                       Path.cwd(), timeout=TEST_HANG_GUARD_SECS)
+
+
 def run_in_process(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
     """Run the `python -m scripts.mac_test.mac_queue_run` command in this process, with the result of a child run."""
     return call_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], env=environment)
@@ -297,8 +303,7 @@ class QueueRunTests(unittest.TestCase):
             lost_link = SSH.replace(SSH_REMOTE_LINE + "echo mac_group=4567\n", SSH_REMOTE_LINE
                 + 'case " $* " in *" ServerAliveInterval=15 "*) exit 255;; esac\n' + "echo mac_group=4567\n")
             environment = queue_fixture(root, lost_link)
-            result = subprocess.run(self.command(root), env=environment, capture_output=True,
-                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root), environment)
             self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
             self.assertIn("the Mac returned no exit status", result.stderr)
             self.assertIn("the queue ends it when this run ends", result.stderr)
@@ -1075,6 +1080,7 @@ with Path(sys.argv[2]).open() as lock:
         command.append("pwd")
         with sweep.mac_floor_mirror_leases({root / "mirrors/source"}) as acquired:
             self.assertTrue(acquired)
+            # A fork would inherit the publication hold for the mirror.
             result = subprocess.run(command, env=environment, capture_output=True, text=True,
                                     timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1306,8 +1312,7 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 attempt = root / "mac-run-fixture"
                 _ = (stale / "run.json").write_text(json.dumps({"lifecycle_script": str(old),
                     "arguments": [str(attempt), "1"], "host": "saved-mac"}))
-                result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
-                                        text=True, timeout=TEST_HANG_GUARD_SECS)
+                result = run_in_child(self.command(root, "run"), environment)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"saved-mac cleanup {stale / 'argv.json'} {attempt} 1", result.stdout)
                 self.assertNotIn("cleanup of an ended run failed", result.stderr)
@@ -1334,12 +1339,10 @@ else:
             write_stdlib_tool(callback, lifecycle)
             command = self.command(root, "run")
             command[command.index("--"):command.index("--")] = ["--lifecycle-script", str(callback)]
-            result = subprocess.run(command, env={**environment, "FAKE_CLEANUP_STATUS": "19"},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(command, {**environment, "FAKE_CLEANUP_STATUS": "19"})
             self.assertEqual(result.returncode, 19, result.stdout + result.stderr)
             (saved,) = (root / mac_queue_run.RUNS).glob("*/run.json")
-            recovered = subprocess.run(self.command(root, "run"), env=environment,
-                                       capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            recovered = run_in_child(self.command(root, "run"), environment)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             called = str(saved.with_name("argv.json"))
             self.assertEqual((root / "cleanup_calls").read_text().splitlines(),
@@ -1694,9 +1697,7 @@ if sys.argv[2] == "stop-checkout":
     print("hana-instances: checkout clear")
     sys.exit(int(os.environ["FAKE_STOP_CHECKOUT_STATUS"]))
 """)
-            result = subprocess.run(self.command(root),
-                                    env={**environment, "FAKE_STOP_CHECKOUT_STATUS": str(int(not clear))},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root), {**environment, "FAKE_STOP_CHECKOUT_STATUS": str(int(not clear))})
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(record.exists(), not clear, result.stdout + result.stderr)
             self.assertEqual(receipt.exists(), not clear)
@@ -1825,8 +1826,7 @@ select.select([], [], [], 0.9)
             write_stdlib_tool(callback, "import sys\nprint(*sys.argv[1:])\n")
             _ = (directory / "run.json").write_text(json.dumps({"lifecycle_script": str(callback),
                 "arguments": ["fixture-argument"], "host": "fake-mac"}))
-            result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
-                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root, "run"), environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(f"cleanup {directory / 'argv.json'} fixture-argument", result.stdout)
             self.assertFalse(directory.exists())
@@ -1875,9 +1875,7 @@ select.select([], [], [], 0.9)
                     runs = root / mac_queue_run.RUNS
                     self.assertEqual(len(list(runs.iterdir())), 1)
                     self.assertEqual(len(list((root / mac_queue_run.RECEIPTS).iterdir())), 1)
-                    after = subprocess.run(self.command(root), capture_output=True, text=True,
-                                           env={**environment, "FAKE_SSH_HOLD": "0", "FAKE_QUEUE_WAIT": "0"},
-                                           timeout=TEST_HANG_GUARD_SECS)
+                    after = run_in_child(self.command(root), {**environment, "FAKE_SSH_HOLD": "0", "FAKE_QUEUE_WAIT": "0"})
                     self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
                     self.assertEqual(list(runs.iterdir()), [])
                     self.assertEqual(list((root / mac_queue_run.RECEIPTS).iterdir()), [])

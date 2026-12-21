@@ -3622,7 +3622,7 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
 
     def test_legacy_delivery_text_cannot_suppress_a_stop_result(self) -> None:
         self.set_pass("active", time.time())
-        progress_history._link_dispatch_state(self.worker_id, self.session)
+        progress_history.link_dispatch_state(self.worker_id, self.session)
         for name, delivery in (("finish", "deferred: worker busy"), ("orphan", "submission failed: offline")):
             with self.subTest(name=name):
                 path = self.record(["true"], run_id=name)
@@ -3641,7 +3641,7 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
 
     def test_reap_keeps_the_pass_after_queuing_the_orphan_result_once(self) -> None:
         self.set_pass("active", time.time())
-        progress_history._link_dispatch_state(self.worker_id, self.session)
+        progress_history.link_dispatch_state(self.worker_id, self.session)
         path = self.record(["true"], run_id="canceled")
         self.update_record(path, pid=DEAD_PID, stop_reason="canceled", stop_pass_requested=True,
                            pane_dispatch_id="pass-1", delivery="deferred: worker busy")
@@ -4229,13 +4229,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 limit = datetime.fromtimestamp(resumed.get("kept_notice_at", 0), timezone.utc)
                 with (patch.object(send, "hand_off_kept", return_value=outcome) as second,
                       patch.object(send, "keep_for_reader")):
-                    send.deliver_kept(row.id)
+                    _ = send.deliver_kept(row.id)
                     self.assertFalse(self.inputs)
                     self.assertEqual(send.read_queue(queue), [resumed])
                     second.assert_not_called()
                     retries: dict[staff.StaffId, float] = {}
                     with patch.object(send, "now", return_value=limit):
                         send.release_kept(row.id, retries)
+                    assert "kept_receipt" in parked
                     second.assert_called_once_with(ANY, ANY, parked["kept_receipt"], 0)
                     self.assertNotIn(row.id, retries)
                 if outcome is send.DirectorHandoff.ACCEPTED:
@@ -4292,7 +4293,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 elif action == "cancel":
                     self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
                 else:
-                    self.begin_pane_pass(row)
+                    _ = self.begin_pane_pass(row)
                 self.assertFalse(send.read_queue(queue))
                 self.assertIn(action, detached_runs.prune_finished(path.parent))
                 self.assertFalse(path.exists())
@@ -4322,7 +4323,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         passed = worker_panes.worker_pass(row, moved)
         ownership = detached_runs.result_pass_ownership
         self.assertEqual(ownership(record, row, moved, passed), detached_runs.ResultPassOwnership.OTHER_PASS)
-        progress_history._link_dispatch_state(row.id, moved)
+        progress_history.link_dispatch_state(row.id, moved)
         self.assertEqual(ownership(record, row, moved, passed), detached_runs.ResultPassOwnership.CURRENT)
         self.assertEqual(ownership(record, row, moved, dict(passed, instance_id="other")),
                          detached_runs.ResultPassOwnership.OTHER_PASS)
@@ -4843,8 +4844,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         passed = progress_history.pass_for_finalization(self.run_dir, dispatch)
         completion = progress_history.hook_completion(passed)
         assert isinstance(completion, progress_history.HookCompletion)
-        decision = turn_end._stopped_notice(row, parent, self.run_dir, passed, completion)
-        _ = turn_end._close_stopped_after_notice(row, parent, self.run_dir, dispatch, completion, decision,
+        decision = turn_end.stopped_notice(row, parent, self.run_dir, passed, completion)
+        _ = turn_end.close_stopped_after_notice(row, parent, self.run_dir, dispatch, completion, decision,
                                                  turn_end.EventKind.RUN_FINISHED).send_notice()
 
     def create_stopped_run(self, row: staff.StaffRow, dispatch: str) -> Path:
@@ -4873,6 +4874,50 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertIn("Result: PASS", body)
         self.assertFalse(self.notices)
 
+    def test_pass_stage_cannot_change_during_result_check_send_and_save(self) -> None:
+        self.result_sender.close()
+        row, path = self.linked_run()
+        stage = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        dispatch = stage.completion_id
+        following = replace(stage, completion_id=f"{dispatch}-second-stage")
+        steps: list[str] = []
+
+        def change_stage(step: str) -> None:
+            steps.append(step)
+            with self.assertRaises(BlockingIOError, msg=step), worker_panes.worker_id_lock(row.id):
+                progress_history.save_dispatch_delivery(self.run_dir, dispatch, following)
+
+        check, transport, deliver = (
+            detached_runs.matching_finished_result, send._send, send.send_kept)  # pyright: ignore[reportPrivateUsage]
+
+        def checked(worker: staff.StaffRow, run: Path, passed: dict[str, object],
+                    run_id: str) -> detached_run_record.RunRecord | None:
+            record = check(worker, run, passed, run_id)
+            change_stage("check")
+            return record
+
+        def sent(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+            change_stage("send")
+            return transport(options, membership=membership)
+
+        def saved(entry: send.QueuedMessage, receipt: str) -> send.Result:
+            result = deliver(entry, receipt)
+            self.assertTrue(send.once_accepted(receipt))
+            change_stage("save")
+            return result
+
+        with (patch.object(detached_runs, "matching_finished_result", new=checked),
+              patch.object(send, "_send", new=sent), patch.object(send, "send_kept", new=saved)):
+            self.assertEqual(finish(path, 0), 0)
+        self.assertEqual(steps, ["check", "send", "save"])
+        (target, body), = self.notices
+        self.assertEqual(target, send.staff_queue_key(row.id))
+        self.assertIn("Result: PASS", body)
+        with worker_panes.worker_id_lock(row.id):
+            progress_history.save_dispatch_delivery(self.run_dir, dispatch, following)
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        self.assertEqual(pass_recorder.dispatch_delivery(passed).completion_id, following.completion_id)
+
     def test_result_after_pass_cancellation_reaches_the_director_at_once(self) -> None:
         row, path = self.linked_run()
         self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
@@ -4894,7 +4939,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
             with (patch.object(send, "now", return_value=deadline),
                   patch.object(send, "keep_for_reader") as duty):
-                send.check_kept_notices(row)
+                _ = send.check_kept_notices(row)
                 send.release_kept(row.id, {})
                 duty.assert_not_called()
                 self.assertFalse(self.notices)

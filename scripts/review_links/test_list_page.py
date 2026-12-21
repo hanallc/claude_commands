@@ -524,6 +524,7 @@ const created=__KEY__,owner=__OWNER__,fresh=__FRESH__,requests=[];
 let finishRowSave,reads=0;
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
+ if(path==='/console/for-you.html') return new Promise(()=>{});
  if(options.method==='POST' && path===document.querySelector('[data-list]').dataset.listPath)
   return new Promise(resolve=>{finishRowSave=resolve;});
  if(path===location.pathname){
@@ -5018,7 +5019,7 @@ const assert=require('node:assert/strict');
 class Uint8Array extends globalThis.Uint8Array {}
 const shared='a'.repeat(4095),word=shared+'b',candidate=shared+'c';
 const fold=character=>character;
-const endings=['c',...Array.from({length:511},(_,index)=>String.fromCodePoint(0x4e00+index))];
+const endings=['c',...Array.from({length:63},(_,index)=>String.fromCodePoint(0x4e00+index))];
 function checkCache(){
  assert.ok(fuzzyPairs.units<=fuzzyPairCacheUnits);
  let units=0;

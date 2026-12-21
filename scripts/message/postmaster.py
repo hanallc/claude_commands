@@ -323,7 +323,7 @@ def prune_batch_events(state: Path) -> None:
     _prune(state, "batch-events", seconds)
 
 
-def _collect(root: Path) -> None:
+def collect_expired_files(root: Path) -> None:
     for folder in ("outbox", "claimed", "results"):
         _prune(root, folder, 10 * 60)
     _prune(root, "delivered", 30 * 60)
@@ -435,7 +435,7 @@ def attempt(state: Path, session: sessions.SessionRecord, sender: str, entry_id:
                        int(time.time() * 1000) + int(wait * 1000))
     temporary = root / "outbox" / f".{entry_id}.json.tmp"
     result: Attempt | ResultPending = ResultPending()
-    _collect(root)
+    collect_expired_files(root)
     publication_started = False
     try:
         try:
@@ -505,7 +505,7 @@ def _today_counts(state: Path) -> tuple[Counter[str], Counter[str]]:
 
 def status(state: Path) -> int:
     root = state / "postmaster"
-    _collect(root)
+    collect_expired_files(root)
     retention = error_retention_seconds()
     _prune(root, "errors", retention)
     _prune(state, "batch-events", retention)
