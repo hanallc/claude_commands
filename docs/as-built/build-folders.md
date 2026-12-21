@@ -521,6 +521,8 @@ A worktree is finished when all of these are true:
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+In removal mode, the sweep requests normal release of the checkout's Berth reservations under the checkout lock.
+A refusal keeps the worktree and prints the reason.
 Both modes print `kept <worktree>: <reason>` for each worktree that stays, for example a merge checkpoint's gate checkout.
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 In `remove` mode, the sweep checks the worktree again, then holds its `<worktree>.lock` file through `git worktree remove`.
@@ -625,6 +627,8 @@ Each existing ancestor must be a real folder.
 Removal records the stage name and checkout identity in the copy lease before it renames the checkout.
 A retry locks and removes the recorded stage before it clears the Git registration and copy lease.
 Normal removal, unit release, and recovery delete only the recorded Git registration.
+Scratch requests normal release of the linked checkout's Berth reservations before it stages or deletes the checkout.
+A refusal keeps the checkout and its registration.
 Each path scans for borrowers again under the copy claim, copy lease and Git registration busy lock.
 The record stays if the final check keeps the Git registration.
 Broken links and unreadable alternate paths or files still leave the borrow evidence unknown.

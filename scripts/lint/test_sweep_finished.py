@@ -36,6 +36,7 @@ from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep, tmp_sweep
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
@@ -877,6 +878,10 @@ class FinishedWorktreeTests(unittest.TestCase):
             "LINT_SWEEP_STATE_DIR": str(self.base / "sweep"),
             "BUILDLOG_DIR": str(self.base / "buildlog"),
         })))
+        tools = self.base / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
         write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
         origin = self.base / "proof.git"
         self.git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(origin))
@@ -992,6 +997,16 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertIn(f"proof record: {record} (proved)", printed.getvalue())
         self.assertEqual(sweep.proof_state(kind), (str(record), True))
         self.assertEqual(json.loads(record.read_text()), {"removal_lists": sorted(Path(name).name for name in lists)})
+
+    def test_remove_mode_keeps_the_checkout_when_release_fails(self) -> None:
+        from scripts.direct.test_phase_reservation import busy_checkout_ledger
+
+        tree = self.workspace / "proof/unit/landed"
+        path = busy_checkout_ledger(self.base, tree, dict(os.environ))
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            printed = self.sweep("remove")
+        self.assertIn(f"kept {str(tree)!r}: reservation fixture-claim: fixture ledger busy", printed)
+        self.git(tree, "rev-parse", "--verify", "HEAD")
 
     def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
         printed = self.sweep("remove")
@@ -2459,7 +2474,8 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         outside = sandbox.outside.read_bytes()
         git = shutil.which("git")
         assert git is not None
-        result = sandbox.python("-c", WORKTREE_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent))
+        write_unconfigured_berth(sandbox.host_path(sandbox.home))
+        result = sandbox.python("-c", WORKTREE_PROOF, str(LINUX_CHECKOUT), f"{sandbox.home}:{Path(git).parent}")
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         units = sandbox.home / "worktrees/proof/unit"
@@ -2556,7 +2572,8 @@ class MergeCheckoutProofTests(unittest.TestCase):
         write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
         git = shutil.which("git")
         assert git is not None
-        result = sandbox.python("-c", MERGE_CHECKOUT_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent))
+        write_unconfigured_berth(sandbox.host_path(sandbox.home))
+        result = sandbox.python("-c", MERGE_CHECKOUT_PROOF, str(LINUX_CHECKOUT), f"{sandbox.home}:{Path(git).parent}")
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         units = sandbox.home / "worktrees/proof/unit"

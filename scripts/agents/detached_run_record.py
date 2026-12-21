@@ -20,8 +20,8 @@ class StopFields(TypedDict, total=False):
     stop_reason: str
     scope_error: str
     hold_stop_requests: list[str]
+    # The on-disk key marks a committed run stop. Older supervisors use the same key.
     stop_pass_requested: Literal[True]
-    self_stop: Literal[True]
 
 
 class RunRecord(StopFields):
@@ -91,7 +91,7 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                         and _is_hold_stop_requests(raw["pending_hold_stop_requests"])))
                     and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
                     and all(key not in raw or raw[key] is True
-                            for key in ("stop_pass_requested", "self_stop",
+                            for key in ("stop_pass_requested",
                                         "slice_cleanup_pending", "slice_leftovers",
                                         "completion_after_slice_cleanup"))
                     and ("pane_dispatch_id" not in raw or isinstance(pane_dispatch, str)
@@ -109,7 +109,7 @@ def read_detached_stop_fields(path: Path, run_id: object) -> StopFields:
     requests = saved.get("hold_stop_requests", [])
     if (not isinstance(run_id, str) or saved.get("run_id") != run_id or not isinstance(reason, str)
             or not _is_hold_stop_requests(requests)
-            or any(key in saved and saved[key] is not True for key in ("stop_pass_requested", "self_stop"))):
+            or ("stop_pass_requested" in saved and saved["stop_pass_requested"] is not True)):
         raise worker_lifecycle.WorkerStateUnreadable(path, "invalid stop fields")
     fields: StopFields = {"stop_reason": reason}
     if isinstance(error := saved.get("scope_error"), str):
@@ -118,8 +118,6 @@ def read_detached_stop_fields(path: Path, run_id: object) -> StopFields:
         fields["hold_stop_requests"] = requests
     if saved.get("stop_pass_requested") is True:
         fields["stop_pass_requested"] = True
-    if saved.get("self_stop") is True:
-        fields["self_stop"] = True
     return fields
 
 

@@ -106,8 +106,8 @@ stop, and a phase stop must not release a user's hold.
 Use `detached_runs.py stop --reason "<why>" <record>` to stop a detached command.
 The command checks the supervisor and the command leader before it sends TERM to the command group.
 The supervisor records the exit status.
-A worker that stops its own run receives the STOPPED result and keeps its pass active.
-A stop from another caller can cancel the owning pass and notify its director.
+A stop ends only the detached run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
 A TERM to the supervisor group ends only the supervisor.
 
 ## Design
