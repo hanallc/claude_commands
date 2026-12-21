@@ -4962,12 +4962,16 @@ class Ledger:
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
-            result = subprocess.run([style_reader.reader_binary(use="ticket"), "ticket", action, "--repo", self.repo,
-                                     "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
-                                    text=True, capture_output=True, check=False)
-            if result.returncode:
-                raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
-            reply = json_object(cast(object, json.loads(result.stdout)))
+            request = json.dumps({"operation": operation, **inputs})
+            if operation == "rename_proofs" and "applied_only" in inputs:
+                reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
+            else:
+                result = subprocess.run([style_reader.reader_binary(use="ticket"), "ticket", action, "--repo", self.repo,
+                                         "--ledger", self.database], input=request,
+                                        text=True, capture_output=True, check=False)
+                if result.returncode:
+                    raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
+                reply = json_object(cast(object, json.loads(result.stdout)))
             if reply.get("status") == "changed":
                 raise ChangedBeforeLock(text(reply["message"]))
             return reply
