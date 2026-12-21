@@ -3,11 +3,10 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 from scripts.accounts import accounts
-from scripts.agents import producer_creation, producer_lifecycle, restart, stop_resume, worker_lifecycle
+from scripts.agents import producer_creation, producer_lifecycle, stop_resume, worker_lifecycle
 from scripts.claude_to_codex.sync import command_for_family
 from scripts.herdr import herdr, pane_launch, pane_reader
 from scripts.lib import models_registry, registry_rows
@@ -73,31 +72,27 @@ def resolve(client: herdr.Herdr, session: str, by_id: bool) -> tuple[str, str, s
     return matches[0]
 
 
+def _claude_registry_key(version: str, home: Path) -> str:
+    from scripts.agents import restart
+
+    keys = [row.key for row in models_registry.current_launch_snapshot().rows if row.section == "claude.agents" and row.key]
+    for key in keys:
+        try:
+            resolved = restart.claude_account_version(key, home)
+        except ValueError:
+            continue
+        if resolved == version:
+            return key
+    raise ValueError(f"The producer row accepts only {', '.join(keys)}. No key selects {version}. "
+                     + "Use /model to change the session model first.")
+
+
 def observe(client: herdr.Herdr, pane: str, identity: str, tab: str) -> Target:
     entry = stop_resume.producer_adoption_launch(identity, pane, client)
-    kind = pane_launch.saved_kind(entry)
-    process = client.foreground_launch(pane, kind)
-    if process.process.current_identity != identity:
-        raise ValueError(f"{pane}: the conversation changed. Run agents status.")
-    variable = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
-    home = restart.process_account_home(process.process.environment, variable, kind)
-    if kind == "claude":
-        shown = restart.claude_pane_profile(client, pane, client.command_terminal(pane), identity)
-        model = "claude-" + shown.model if shown.model else ""
-        effort = shown.effort
-        account = accounts.claude_config_label(home)
-    else:
-        started = accounts.session_started_at(process.pid, process.process.started)
-        if not isinstance(started, datetime):
-            raise ValueError(f"{pane}: cannot read the Codex start time")
-        current = accounts.WorkerModelRecorder().codex_transcript_model(home, identity, started, live=True)
-        if not isinstance(current, accounts.ObservedSessionModel):
-            raise ValueError(f"{pane}: cannot read the Codex model and effort")
-        model, effort = current.model, current.effort
-        account = agent_accounts.codex_home_role_label(home)
-    if not model:
-        raise ValueError(f"{pane}: cannot read the Claude model")
-    settings = models_registry.LaunchSettings(kind, model, effort, "")
+    settings, home = stop_resume.producer_conversation_profile(client, entry)
+    if settings.kind == "claude":
+        settings = settings._replace(model=_claude_registry_key(settings.model, home))
+    account = accounts.claude_config_label(home) if settings.kind == "claude" else agent_accounts.codex_home_role_label(home)
     return Target(pane, tab, identity, settings, home, account)
 
 
@@ -163,12 +158,17 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
             print(target.account_report(label))
             return 0
 
-        configuration = save_profile(change)
-        if own is None or not recovering:
+        def prepare_cast() -> models_registry.LaunchModelConfiguration:
+            configuration = save_profile(change)
             producer_lifecycle.prepare_folder(folder, producer_lifecycle.producer_readme(name, job))
+            return configuration
+
+        if own is None or not recovering:
             _ = stop_resume.adopt_named_producer(stop_resume.ProducerFirstStart(name, folder), identity, pane, client,
-                settings=target.settings, configured_home=target.home, configuration=configuration)
+                settings=target.settings, configured_home=target.home, configuration=prepare_cast)
             own = staff.initial_snapshot().by_current_session(identity)
+        else:
+            _ = save_profile(change)
         if own is None:
             raise ValueError(f"{identity}: producer admission did not record the conversation")
         producer_creation.write_record(journal, {"session": session, "identity": identity, "pane": pane, "tab": tab,
