@@ -3276,6 +3276,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_producer_session_changes_save_the_previous_claude_sessions_for_release(self) -> None:
         _ = self.private_publication_build_root()
+        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "message"))
         inbox = review_hold.release_inbox()
         home = staff.SessionHome(self.root / ".claude5")
         folder = staff.PresentWorktree("natedev", self.root / "launch")
