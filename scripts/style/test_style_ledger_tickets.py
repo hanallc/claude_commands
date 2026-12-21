@@ -2059,6 +2059,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.write(PARENT_FILE, "pub enum Outcome { Old }\n")
         absent = self.commit("Keep the old variant")
 
+        site_text = "// legacy site"
+        self.write(PARENT_FILE, f"{site_text}\npub enum Outcome {{ Old }}\n")
+        legacy_base = self.commit("Keep the old name at the legacy site")
+        self.write(PARENT_FILE, f"{site_text}\npub enum Outcome {{ New }}\n")
+        legacy_tip = self.commit("Apply the qualified rename")
+
         def exercise(copy: style_ledger.Ledger) -> None:
             block = style_ledger.OuterBindingBlocked("rename blocked by outer binding 'checkout_info' at line 1",
                                                     "checkout_info", 1, outer)
@@ -2088,9 +2094,23 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 for item in ledger.named_held(ids):
                     _ = db.execute("UPDATE held_findings SET path=?,line=?,text=? WHERE finding_id=?",
                                    (item.path, item.line, item.text, item.finding_id))
-            self.assertEqual(copy.recheck_merged_findings(), ())
+            for target, base, origin in ((checkpoint, self.initial_tip, "outside"), (legacy_tip, legacy_base, "1")):
+                with self.subTest(origin=origin):
+                    if origin == "1":
+                        with closing(sqlite3.connect(copy.database)) as db, db:
+                            _ = db.execute("UPDATE tickets SET checkpoint=?,base=? WHERE id='1'", (target, base))
+                            _ = db.execute("UPDATE held_findings SET state='filed',built_at='',build_ticket='1',ticket=?,anchor_commit='',"
+                                           "path=?,line=1,text=? WHERE finding_id IN (?,?)", (origin, PARENT_FILE, site_text, *ids))
+                        self.git("config", "diff.orderFile", "missing-order-file")
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            self.git("diff", base, target, "--", PARENT_FILE)
+                    try:
+                        self.assertEqual(copy.recheck_merged_findings(), ())
+                    finally:
+                        if origin == "1":
+                            self.git("config", "--unset", "diff.orderFile")
 
-        self.compare_ticket_writers(ledger, ("build-change",) * 6, exercise)
+        self.compare_ticket_writers(ledger, ("build-change",) * 7, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_unbuilt(self) -> None:
