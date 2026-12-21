@@ -5946,6 +5946,44 @@ class SendTests(SendFixture):
             self.assertEqual([item.text for item in self.relayed], [body])
             self.assertEqual(send.read_queue(send.queue_path("session-recipient")), [])
 
+    def test_release_recovers_only_unread_peer_messages_for_the_current_session(self) -> None:
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        previous = str(uuid4())
+        old, current = self.root / "old.jsonl", self.root / "current.jsonl"
+
+        def peer(text: str) -> str:
+            return (f'<cross-session-message from-name="relay/Writer" from-mode="auto">\n{text}\n'
+                    f'Sender native id: unavailable\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n'
+                    'Details.\n</cross-session-message>')
+
+        consumed, absorbed, first, copied, second = map(peer, ("Read", "Absorbed", "First", "Copied", "Second"))
+        with old.open("w") as stream:
+            for operation, content in (("enqueue", consumed), ("dequeue", ""), ("enqueue", first),
+                                       ("enqueue", absorbed), ("remove", absorbed), ("enqueue", "Timer"),
+                                       ("enqueue", copied), ("enqueue", second)):
+                event = {"type": "queue-operation", "operation": operation}
+                if content:
+                    event["content"] = content
+                if operation == "remove":
+                    event["reason"] = "absorbed_mid_turn"
+                print(json.dumps(event), file=stream)
+        write_text_atomic(current, json.dumps({"type": "user", "message": {"content": copied}}))
+        folder = review_hold.release_inbox()
+        request, payload = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
+        write_text_atomic(request, payload)
+
+        def locations(session: str) -> list[Path]:
+            return {previous: [old], member.current_session: [current]}[session]
+
+        with (mock.patch.object(sessions, "transcript_locations", side_effect=locations),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            _ = send.drain_release_requests(folder)
+            for _ in range(2):
+                _ = send.deliver_kept(member.id)
+        self.assertEqual([(message.sender, send.agent_text(message, via_relay=True)) for message in self.relayed],
+                         [("Writer", body.split("\n", 1)[1].rsplit("\n", 1)[0]) for body in (first, second)])
+
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
