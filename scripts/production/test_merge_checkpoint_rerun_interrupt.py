@@ -12,40 +12,49 @@ import unittest
 from scripts.production import land_queue, land_runs, merge_group_record
 from scripts.production.checkpoint_run_test_support import CheckpointRerunFixture, setUpModule as setUpModule
 from scripts.production.cli_fixture import process_boundary
-from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, STUB, TRIAL, invoke_checkpoint
+from scripts.production.merge_checkpoint_test_support import BatchInputs, DELIVERS, STARTED, STUB, TRIAL, invoke_checkpoint
 
 
 @final
 class CheckpointRerunTests(CheckpointRerunFixture):
     @process_boundary
     def test_interrupted_batch_push_recovers_validation_evidence(self) -> None:
+        path = "src/shared.toml"
+        middle = "".join(f"key{index} = {index}\n" for index in range(12))
+        self.write(self.checkout, path, f"alpha = 0\n{middle}beta = 0\n")
+        _ = self.git("add", path)
+        _ = self.git("commit", "-m", "Add shared settings")
+        initial = self.git("rev-parse", "HEAD")
+        _ = self.git("push", "origin", "production", "production:main")
+        for tree in (self.unit, self.other):
+            _ = self.git("merge", "--ff-only", initial, cwd=tree)
+        alpha = self.checkpoint(path, f"alpha = 1\n{middle}beta = 0\n")
+        self.assertEqual(self.git("rev-parse", "production", "main", cwd=self.origin).splitlines(), [initial, initial])
+        self.assertEqual(self.git("rev-parse", "alpha-branch", cwd=self.origin), alpha)
+        alpha_input = self.save_fixture("alpha-input")
+        inputs: dict[bool, BatchInputs] = {}
+        for partial in (False, True):
+            if partial:
+                self.restore_fixture(alpha_input)
+            beta_path = "src/beta.txt" if partial else path
+            self.write(self.other, beta_path, "beta change\n" if partial else f"alpha = 0\n{middle}beta = 1\n")
+            _ = self.git("add", beta_path, cwd=self.other)
+            _ = self.git("commit", "-m", "Change beta settings", cwd=self.other)
+            beta = self.git("rev-parse", "HEAD", cwd=self.other)
+            _ = self.git("push", "origin", "beta-branch", cwd=self.other)
+            inputs[partial] = self.save_batch_inputs(alpha, beta)
+
         for interruption in ("beta already published", "unpublished shared file", "published before validator exit",
                              "before beta merge", "showrunner has a local edit"):
             with self.subTest(interruption=interruption):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
                 beta_already_published = interruption == "beta already published"
                 partial = interruption == "before beta merge" or beta_already_published
                 published = interruption == "published before validator exit"
                 showrunner_is_edited = interruption == "showrunner has a local edit"
+                snapshot, alpha, beta = inputs[partial]
+                self.restore_fixture(snapshot)
+                start = initial
                 self.env["GATE_STATE_DIR"] = str(self.root / "merge-gate")
-                path = "src/shared.toml"
-                middle = "".join(f"key{index} = {index}\n" for index in range(12))
-                self.write(self.checkout, path, f"alpha = 0\n{middle}beta = 0\n")
-                _ = self.git("add", path)
-                _ = self.git("commit", "-m", "Add shared settings")
-                start = self.git("rev-parse", "HEAD")
-                _ = self.git("push", "origin", "production", "production:main")
-                for tree in (self.unit, self.other):
-                    _ = self.git("merge", "--ff-only", start, cwd=tree)
-                alpha = self.checkpoint(path, f"alpha = 1\n{middle}beta = 0\n")
-                beta_path = "src/beta.txt" if partial else path
-                self.write(self.other, beta_path, "beta change\n" if partial else f"alpha = 0\n{middle}beta = 1\n")
-                _ = self.git("add", beta_path, cwd=self.other)
-                _ = self.git("commit", "-m", "Change beta settings", cwd=self.other)
-                beta = self.git("rev-parse", "HEAD", cwd=self.other)
-                _ = self.git("push", "origin", "beta-branch", cwd=self.other)
                 batch_items = {unit: [
                     unit, "2", commit, "--started", STARTED, "--review-trial", TRIAL,
                     "--delivers", DELIVERS, "--scratch", str(self.state),

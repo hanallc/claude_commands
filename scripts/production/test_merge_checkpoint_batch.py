@@ -21,7 +21,7 @@ from scripts.production.checkpoint_run_test_support import (
     GROUP_MAIN as GROUP_MAIN, GROUP_X as GROUP_X, GroupBatchFixture as GroupBatchFixture,
     GroupGateCall as GroupGateCall, MergeCheckpointBatchFixture, VALIDATION_STUB, use_forked_publisher,
 )
-from scripts.production.merge_checkpoint_test_support import STUB, configure_test_environment
+from scripts.production.merge_checkpoint_test_support import BatchInputs, STUB, configure_test_environment
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
 
@@ -42,12 +42,34 @@ class MergeCheckpointBatchTests(MergeCheckpointBatchFixture):
             "promotion changes review code", "review code already moved", "stop during review publication",
             "publisher exits before writing", "stop before staff delivery",
         )
-        for outcome in self.batch_cases(outcomes):
+        self.push = "git"
+        self.promotions = str(self.promote)
+        review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
+        subject = ("checkpoint(alpha): batch change\n\n"
+                   "Change-Review: Alpha changes | Open alpha | The alpha change appears | image 012345abcdef")
+        inputs: dict[str, BatchInputs] = {}
+        for beta_path in ("src/beta.txt", "src/beta.toml"):
+            if inputs:
+                self.restore_fixture(self.fixture_snapshot)
+            self.production_doc(change_review=review)
+            first = self.checkpoint(subject=subject)
+            second = self.beta_checkpoint(beta_path, "beta batch change\n", visible=True)
+            inputs[beta_path] = self.save_batch_inputs(first, second)
+
+        for outcome in outcomes:
             with self.subTest(outcome=outcome):
                 self.push = "git"
-                self.promotions = str(self.promote)
-                review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
-                self.production_doc(change_review=review)
+                moved_during_batch = outcome in ("promotion changes review code", "stop during review publication")
+                push_failed = outcome.endswith("push failure")
+                beta_path = "src/beta.toml" if push_failed else "src/beta.txt"
+                # These cases change the history or the reader before the checkpoints.
+                prepare_history = moved_during_batch or outcome in ("unrelated branch renamed", "unpublished main integration")
+                if prepare_history:
+                    self.restore_fixture(self.fixture_snapshot)
+                    self.production_doc(change_review=review)
+                else:
+                    snapshot, first, second = inputs[beta_path]
+                    self.restore_fixture(snapshot)
                 beta_review = review
                 beta_log = self.log
                 if outcome in ("separate lists", "second list fails", "second directory sync fails"):
@@ -81,7 +103,6 @@ class MergeCheckpointBatchTests(MergeCheckpointBatchFixture):
                     self.assertFalse(record.exists())
                 alpha_path, alpha_content = "src/alpha.txt", "alpha change\n"
                 code_checkout = code_pin.CODE_ROOT
-                moved_during_batch = outcome in ("promotion changes review code", "stop during review publication")
                 updated_reader = moved_during_batch or outcome == "review code already moved"
                 if updated_reader or outcome == "second directory sync fails":
                     source = Path(change_review.__file__).resolve()
@@ -123,12 +144,9 @@ fixture_atomic_file.sync_folder = fail_beta_directory_sync
                         _ = self.git("add", reader, cwd=code_checkout)
                         _ = self.git("-c", "user.name=Checkpoint Test", "-c", "user.email=test@example.invalid",
                                      "commit", "-m", "Install the review reader", cwd=code_checkout)
-                first = self.checkpoint(alpha_path, alpha_content, subject="checkpoint(alpha): batch change\n\n"
-                                        + "Change-Review: Alpha changes | Open alpha | The alpha change appears | image 012345abcdef")
-                file_diagnostic = outcome in ("one unit push failure", "unmatched push failure", "earlier step push failure")
-                beta_path = "src/beta.toml" if file_diagnostic else "src/beta.txt"
-                second = self.beta_checkpoint(beta_path, "beta batch change\n", visible=True)
-                push_failed = outcome.endswith("push failure")
+                if prepare_history:
+                    first = self.checkpoint(alpha_path, alpha_content, subject=subject)
+                    second = self.beta_checkpoint(beta_path, "beta batch change\n", visible=True)
                 published_with_follow_error = outcome in (
                     "stop after publication", "stop after CI follow", "follow fails", "stop during review publication",
                     "stop before staff delivery",

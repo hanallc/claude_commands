@@ -338,6 +338,12 @@ class ShowrunnerCheckoutState(NamedTuple):
     untracked_files: dict[str, bytes]
 
 
+class BatchInputs(NamedTuple):
+    snapshot: Path
+    alpha: str
+    beta: str
+
+
 class MergeCheckpointFixture(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -392,6 +398,12 @@ class MergeCheckpointFixture(unittest.TestCase):
         environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         _ = self.enterContext(isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env))
+
+    def save_batch_inputs(self, alpha: str, beta: str) -> BatchInputs:
+        """Save the two checkpoints after the private origin receives both commits."""
+        tips = self.git("rev-parse", "alpha-branch", "beta-branch", cwd=self.origin)
+        self.assertEqual(tips.splitlines(), [alpha, beta])
+        return BatchInputs(self.save_fixture("batch-inputs"), alpha, beta)
 
     def save_fixture(self, name: str) -> Path:
         """Save a private copy of the prepared repositories and their local state."""
