@@ -29,7 +29,6 @@ from scripts.production import staff
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
 RELAY_ONLY_SENDERS = frozenset({"shutdown"})
-ERROR_RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_SAFE_INTEGER = 9007199254740991
 
 PostmasterMiss = Literal["absent", "stale", "self", "unclaimed", "outbox-error", "failed",
@@ -311,8 +310,17 @@ def _prune(root: Path, folder: str, seconds: float) -> None:
             continue
 
 
+def error_retention_seconds() -> int:
+    return conf.read("postmaster").whole("error_retention_days") * 86400
+
+
 def prune_batch_events(state: Path) -> None:
-    _prune(state, "batch-events", ERROR_RETENTION_SECONDS)
+    try:
+        seconds = error_retention_seconds()
+    except conf.Unusable as error:
+        print(f"Cannot prune batch events. {error}", file=sys.stderr)
+        return
+    _prune(state, "batch-events", seconds)
 
 
 def _collect(root: Path) -> None:
@@ -498,8 +506,9 @@ def _today_counts(state: Path) -> tuple[Counter[str], Counter[str]]:
 def status(state: Path) -> int:
     root = state / "postmaster"
     _collect(root)
-    _prune(root, "errors", ERROR_RETENTION_SECONDS)
-    prune_batch_events(state)
+    retention = error_retention_seconds()
+    _prune(root, "errors", retention)
+    _prune(state, "batch-events", retention)
     heartbeat = _heartbeat(root, sessions.live_sessions())
     running = (f"running, heartbeat {heartbeat.age:.1f} s old, worker {heartbeat.record['run']}"
                if isinstance(heartbeat, FreshHeartbeat) else "not running")

@@ -250,7 +250,8 @@ A queue read counts when the reader takes the body. A pause transfer waits for a
 Send checks each queue marker or once marker in the accepted snapshot before it records a resume.
 A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
 The first write on a new UTC date moves the previous journal to `message/batch-events/*.jsonl`.
-Postmaster removes archives and fallback files older than seven days on rotation, fallback, or a status check.
+Postmaster uses `error_retention_days` in `config/postmaster.conf` for archives and fallback files. The default is seven days.
+Postmaster removes expired files on rotation, fallback, or a status check.
 Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
 Send holds the batch state lock during the release event write.
 The normal write costs one file status check and one append.
