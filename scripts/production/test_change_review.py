@@ -2647,7 +2647,32 @@ class ReadyListTests(ProducerFixture):
         )
         # Check the absence of a warning before any other reason can produce one.
         no_warning = ("description-reference", f"Repair: compare with List {first.number}", False)
-        for group in ((no_warning,), cases):
+        reason_items = cast(Callable[[str], change_review.FastTrackReferences],
+                            getattr(change_review, "_fast_track_reason_items"))
+        with_defaults = cast(Callable[[Visible, str, change_review.CheckpointWorkItem], Visible],
+                             getattr(change_review, "_with_work_defaults"))
+        published = {"colon", "range", "descending-range"}
+        unnamed = change_review.NoWorkListItem.UNNAMED
+        first_item = change_review.WorkListItem(first.id)
+        for case, reason, several in cases:
+            if case in published:
+                continue
+            with self.subTest(reason=reason):
+                references = ((f"{first.id}–{second.id}",) if case == "en-dash-range" else
+                              (first.id, second.id) if several else (first.id,))
+                self.assertEqual(reason_items(reason), references)
+                self.assertEqual(change_review.fast_track_work_item(reason), unnamed if several else first_item)
+                message = f"fast-track(new): {reason}\n\nFast-Track: new"
+                default = with_defaults(Visible(f"{case} default", "Read", "Ready"), message, unnamed)
+                self.assertEqual(default.fallback_items, () if several else (first_item,))
+                self.assertEqual(default.reason_items, references if several else ())
+                if several:
+                    for suffix, item in (("first", first), ("second", second)):
+                        named = Visible(f"{case} {suffix}", "Read", "Ready", work_item=change_review.WorkListItem(item.id))
+                        routed = with_defaults(named, message, unnamed)
+                        self.assertEqual(routed.work_item, named.work_item)
+
+        for group in ((no_warning,), tuple(row for row in cases if row[0] in published)):
             for case, reason, several in group:
                 lines = f"Change-Review: {case} default | Read | Ready"
                 if several:
