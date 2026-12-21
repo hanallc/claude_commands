@@ -15,6 +15,7 @@ from scripts.agents import cast, pane_record, producer_creation, producer_lifecy
 from scripts.agents.test_stop_resume import producer_first_fixture, set_producer_profile
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry, session_footer
+from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -114,6 +115,76 @@ class CastTests(unittest.TestCase):
                 status, text = self.invoke("dwight", "producer", "--dry-run")
                 self.assertEqual(status, 0, text)
                 self.assertIn(f"codex2 -> codex1 (workers account); same conversation {world.identity}", text.splitlines())
+
+    def test_manual_cast_uses_the_live_profile_and_reuses_an_interrupted_save(self) -> None:
+        for kind in ("codex", "claude"):
+            for retry in (False, True):
+                with (self.subTest(kind=kind, retry=retry), producer_first_fixture(kind) as world,
+                      patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                      patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
+                      patch.object(accounts.WorkerModelRecorder, "codex_transcript_model",
+                                   return_value=accounts.ObservedSessionModel("gpt-test", "medium")),
+                      patch.object(restart, "claude_pane_profile", return_value=session_footer.ScreenModel("opus-4-6", "high")),
+                      patch.object(producer_lifecycle, "install_producer_media_rules"),
+                      patch.object(producer_lifecycle, "tell_list_producer"),
+                      patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(world.identity)),
+                      patch.object(stop_resume, "resume", return_value=stop_resume.ClaudeUp(world.identity, world.pane, "fixture")),
+                      patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"})):
+                    world.active = True
+                    client = world.case.client
+                    variable = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
+                    world.environment = {variable: str(world.home), "HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane}
+                    client.rows.append({"pane_id": world.pane, "workspace_id": "w1", "terminal_id": "fixture",
+                                        "label": "dwight", "session_id": world.identity})
+                    readme = world.folder / "README.md"
+                    original = readme.read_text()
+                    profile = "codex:gpt-test:medium" if kind == "codex" else "claude:claude-opus-4-6:high"
+                    if kind == "claude":
+                        _ = write_registry(world.case.root / "configuration/models.conf",
+                                           {"claude.agents": {"claude-opus-4-6": "high"}}, update=True)
+                    if retry:
+                        _ = cast.save_profile(cast.observe(client, world.pane, world.identity, "dwight").model_row("dwight"))
+                    else:
+                        readme.unlink()
+                    self.assertIsNone(staff.initial_snapshot().by_current_session(world.identity))
+                    self.assertFalse(producer_creation.cast_path("dwight").exists())
+                    self.assertEqual(world.arguments, [])
+                    with patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save:
+                        status, text = self.invoke("dwight", "producer")
+                        self.assertEqual(status, 0, text)
+                        self.assertEqual(save.call_count, 0 if retry else 1)
+                    self.assertIn("producer.dwight=" + profile, models_registry.current_launch_snapshot().text)
+                    self.assertIsNotNone(staff.initial_snapshot().by_current_session(world.identity))
+                    self.assertTrue(readme.is_file())
+                    if retry:
+                        self.assertEqual(readme.read_text(), original)
+
+    def test_changed_rollout_leaves_no_profile_readme_or_journal(self) -> None:
+        with (producer_first_fixture("codex") as world,
+              patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
+              patch.object(accounts.WorkerModelRecorder, "codex_transcript_model") as rollout,
+              patch.object(cast, "save_profile") as save,
+              patch.object(producer_lifecycle, "prepare_folder") as prepare):
+            world.active = True
+            client = world.case.client
+            world.environment = {"CODEX_HOME": str(world.home), "HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane}
+            client.rows.append({"pane_id": world.pane, "workspace_id": "w1", "terminal_id": "fixture",
+                                "label": "dwight", "session_id": world.identity})
+            (world.folder / "README.md").unlink()
+            before = models_registry.current_launch_snapshot().text
+            for model, effort in (("other", "medium"), ("gpt-test", "high")):
+                rollout.side_effect = [accounts.ObservedSessionModel("gpt-test", "medium"),
+                                       accounts.ObservedSessionModel(model, effort)]
+                status, text = self.invoke("dwight", "producer")
+                self.assertEqual(status, 2, text)
+                self.assertIn(f"the conversation uses codex:{model}:{effort}", text)
+                save.assert_not_called()
+                prepare.assert_not_called()
+                self.assertEqual(models_registry.current_launch_snapshot().text, before)
+                self.assertFalse((world.folder / "README.md").exists())
+                self.assertIsNone(staff.initial_snapshot().by_current_session(world.identity))
+                self.assertFalse(producer_creation.cast_path("dwight").exists())
 
     def test_id_adopts_the_live_thread_and_retries_after_stop(self) -> None:
         with producer_first_fixture("codex") as world:

@@ -537,7 +537,47 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
     raise ValueError("producer has no proved live native conversation")
 
 
-def _verify_producer_admission_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
+def producer_conversation_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch
+                                  ) -> tuple[models_registry.LaunchSettings, Path]:
+    """Read the current profile of the producer conversation."""
+    from scripts.agents import restart
+
+    pane, identity = entry["pane_id"], entry["session_id"]
+    kind = pane_launch.saved_kind(entry)
+    process = client.foreground_launch(pane, kind)
+    if (process.pid != entry.get("pid") or process.process.current_identity != identity
+            or process.process.started != entry.get("proc_start")):
+        raise ValueError("producer process changed before admission")
+    variable = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
+    home = restart.process_account_home(process.process.environment, variable, kind)
+    if kind == "claude":
+        shown = restart.claude_pane_profile(client, pane, client.command_terminal(pane), identity)
+        model = "claude-" + shown.model if shown.model else ""
+        effort = shown.effort
+    else:
+        started = accounts.session_started_at(process.pid, process.process.started)
+        if not isinstance(started, datetime):
+            raise ValueError(f"{pane}: cannot read the Codex start time")
+        current = accounts.WorkerModelRecorder().codex_transcript_model(home, identity, started, live=True)
+        if not isinstance(current, accounts.ObservedSessionModel):
+            raise ValueError(f"{pane}: cannot read the Codex model and effort")
+        model, effort = current.model, current.effort
+    if not model:
+        raise ValueError(f"{pane}: cannot read the Claude model")
+    return models_registry.LaunchSettings(kind, model, effort, ""), home
+
+
+def _verify_producer_conversation(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
+                                 settings: models_registry.LaunchSettings, home: Path) -> None:
+    current, actual_home = producer_conversation_profile(client, entry)
+    if actual_home.resolve() != home.resolve():
+        raise ValueError("the native process uses another account home")
+    if (current.kind, current.model, current.effort) != (settings.kind, settings.model, settings.effort):
+        raise ValueError(f"the conversation uses {current.kind}:{current.model}:{current.effort}. "
+                         + f"Expected {settings.kind}:{settings.model}:{settings.effort}.")
+
+
+def _verify_producer_launch_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
                                        settings: models_registry.LaunchSettings, home: Path,
                                        configuration: models_registry.LaunchModelConfiguration) -> None:
     """Check the native process against the selected producer profile."""
@@ -551,7 +591,7 @@ def _verify_producer_admission_profile(client: herdr.Herdr, entry: pane_launch.C
 
 def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, client: herdr.Herdr, *,
                          settings: models_registry.LaunchSettings, configured_home: Path,
-                         configuration: models_registry.LaunchModelConfiguration,
+                         configuration: models_registry.LaunchModelConfiguration | Callable[[], models_registry.LaunchModelConfiguration],
                          source_owner: StaffRow | None = None, recover_committed: bool = False,
                          member: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW) -> ClaudeUp:
     """Admit one proved live conversation without a launch."""
@@ -567,15 +607,17 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             entry["name"] = request.name
             machine = remote.local_machine()
             member_kind = member.kind if isinstance(member, staff.StaffRow) else staff.admission_kind("producer", request.name)
-            bound = models_registry.producer_profile_is_bound(request.name, configuration)
+            bound = callable(configuration) or models_registry.producer_profile_is_bound(request.name, configuration)
             producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
             if bound:
                 if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
                     raise ValueError("the live producer differs from the selected pane, backend or account")
-                _verify_producer_admission_profile(client, entry, settings, configured_home, configuration)
+                _verify_producer_conversation(client, entry, settings, configured_home)
                 producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
             elif entry["pane_id"]:
                 pane_record.write(client.session, entry)
+            if callable(configuration):
+                configuration = configuration()
             clone = (isinstance(member, staff.StaffRow) and is_test_kind(member.kind)
                      and isinstance(member.clone_of, staff.ProducerClone))
             row = staff.ensure(member_kind, name=request.name, runtime_id=native,
@@ -940,7 +982,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             raise ValueError("producer process differs from its reserved folder or account")
         identity = staff.native_id(entry["session_id"])
         if models_registry.producer_profile_is_bound(request.name, configuration):
-            _verify_producer_admission_profile(client, entry, settings, pending.home, configuration)
+            _verify_producer_launch_profile(client, entry, settings, pending.home, configuration)
         if isinstance(pending.opening, ConfirmedProducerOpening) and identity != pending.opening.identity:
             raise ValueError("the opening prompt was confirmed for another conversation")
         if (isinstance(opening, PendingProducerOpening) and isinstance(member, staff.StaffRow)
