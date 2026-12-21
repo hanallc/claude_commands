@@ -8,7 +8,6 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -163,8 +162,23 @@ class SourceCacheTests(unittest.TestCase):
                 _ = (root / "test_bad.py").write_text("if HOME", encoding="utf-8")
             with patch.object(os, "process_cpu_count", return_value=1):
                 serial = SourceScanTests.scan(scripts)
-            with patch.object(os, "process_cpu_count", return_value=2):
+            for name in ("tool", "run.sh", "run.bash"):
+                _ = (scripts / name).write_bytes(b"#!/bin/sh\nexit 0\n")
+            expected = sorted(path for path in scripts.rglob("*") if path.is_file())
+            opened: list[Path] = []
+            read_bytes = Path.read_bytes
+
+            def read_once(path: Path) -> bytes:
+                data = read_bytes(path)
+                if path in expected:
+                    opened.append(path)
+                    # A worker that tries to read this fixture again must fail.
+                    path.unlink()
+                return data
+
+            with patch.object(os, "process_cpu_count", return_value=2), patch.object(Path, "read_bytes", read_once):
                 split = SourceScanTests.scan(scripts)
+            self.assertEqual(opened, expected)
             self.assertEqual(split, serial)
             self.assertEqual(split.transcript_files, 2)
             self.assertEqual([site.path for site, _ in split.test_launches], ["alpha/test_start.py", "beta/test_start.py"])
@@ -216,37 +230,61 @@ class ScanResults:
         self.transcript_seconds += other.transcript_seconds
 
 
+@dataclass(frozen=True)
+class ScanInput:
+    scripts: Path
+    script: Path
+    version: tuple[int, int]
+    copies: bool
+    live: bool
+    test_launch: bool
+    group: bool
+    launch: bool
+    data: bytes | str  # File bytes or the read error for a broken link.
+
+
+def scan_inputs(scripts: Path, files: list[Path]) -> Generator[ScanInput]:
+    # The gate records only the reads of the test process.
+    version = floor()
+    copy_allow_list = remote_copy_records.load_config().allow_list
+    for path in files:
+        script = path.relative_to(scripts)
+        copies = copy_policy.scans_copies(path, script.as_posix(), copy_allow_list)
+        live = live_policy.scans_live_state(path)
+        test_launch = launch_policy.scans_test_launches(path)
+        if path.is_symlink() and not path.is_file():
+            if (copies or live or test_launch) and not path.exists():
+                try:
+                    _ = path.read_bytes()
+                except OSError as error:
+                    yield ScanInput(scripts, script, version, copies, live, test_launch, False, False, str(error))
+            continue
+        group = scans_group_signals(path)
+        launch = scans_launches(path)
+        if group or launch or copies or live:
+            yield ScanInput(scripts, script, version, copies, live, test_launch, group, launch, path.read_bytes())
+
+
 @repository_scan()
-def scan_file(path: Path, *, scripts: Path, version: tuple[int, int], copy_allow_list: frozenset[str]) -> ScanResults:
+def scan_file(item: ScanInput) -> ScanResults:
     """Run all applicable scans before the worker releases this file's tree."""
     found = ScanResults()
-    relative = path.relative_to(scripts.parent).as_posix()
-    script = path.relative_to(scripts)
-    copies = copy_policy.scans_copies(path, script.as_posix(), copy_allow_list)
-    live = live_policy.scans_live_state(path)
-    test_launch = launch_policy.scans_test_launches(path)
-    if path.is_symlink() and not path.is_file():
-        # Only these three policies selected broken links before the shared pass.
-        if (copies or live or test_launch) and not path.exists():
-            try:
-                _ = path.read_bytes()
-            except OSError as error:
-                for selected, errors in ((copies, found.copy_errors), (live, found.live_errors),
-                                         (test_launch, found.test_launch_errors)):
-                    if selected:
-                        errors.append(f"{relative}: {error}")
+    script = item.script
+    path = item.scripts / script
+    relative = path.relative_to(item.scripts.parent).as_posix()
+    raw = item.data
+    if isinstance(raw, str):
+        for selected, errors in ((item.copies, found.copy_errors), (item.live, found.live_errors),
+                                 (item.test_launch, found.test_launch_errors)):
+            if selected:
+                errors.append(f"{relative}: {raw}")
         return found
-    launch, transcript = scans_launches(path), reads_transcripts(path, relative)
-    group = scans_group_signals(path)
-    if not (group or launch or copies or live):
-        return found
-    raw = path.read_bytes()
     source = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     tree: ast.Module | None = None
     if path.suffix == ".py":
         parsed: ast.Module | str
         try:
-            parsed = parse_module(source, str(path), version)
+            parsed = parse_module(source, str(path), item.version)
         except SyntaxError as error:
             found.floor_failures.append(f"{relative}: {error}")
             # Use the current grammar for the other checks if only the floor rejects the file.
@@ -273,22 +311,22 @@ def scan_file(path: Path, *, scripts: Path, version: tuple[int, int], copy_allow
             if "local_path" in source:
                 found.mirror_unheld_readers.extend(scan_tree(parsed,
                                                            lambda module: module_unheld_readers(relative, module)))
-    if copies:
+    if item.copies:
         found.copy_findings.extend(copy_policy.copy_findings(path, source, tree))
-    if live:
+    if item.live:
         with scan_errors(relative, found.live_errors):
             found.live_findings.extend(live_policy.live_state_findings(relative, source, tree))
     # The launch policy needs the original bytes for Python encoding declarations.
-    if test_launch:
+    if item.test_launch:
         with scan_errors(relative, found.test_launch_errors):
             found.test_launches.extend(launch_policy.file_launches(path, script.as_posix(), raw, tree))
-    if group:
+    if item.group:
         with scan_errors(relative, found.group_signals):
             found.group_signals.extend(group_signal_findings(path, script, source, tree))
-    if launch:
+    if item.launch:
         with scan_errors(relative, found.launch_errors):
             found.launches.extend(file_launches(path, script.as_posix(), source, tree))
-    if transcript and ".jsonl" in source:
+    if reads_transcripts(path, relative) and ".jsonl" in source:
         start = perf_counter()
         found.transcript_files += 1
         with scan_errors(relative, found.transcript_errors):
@@ -313,16 +351,15 @@ class SourceScanTests(unittest.TestCase):
         files = [path for path in sorted(scripts.rglob("*")) if path.is_file() or path.is_symlink()]
         directories = {path.parent for path in files}
         workers = min(os.process_cpu_count() or 1, len(directories))
-        scan = partial(scan_file, scripts=scripts, version=floor(),
-                       copy_allow_list=frozenset(remote_copy_records.load_config().allow_list))
+        inputs = scan_inputs(scripts, files)
         results = ScanResults()
         if workers <= 1:
-            for path in files:
-                results.extend(scan(path))
+            for item in inputs:
+                results.extend(scan_file(item))
         else:
             # Give large files separate tasks. map preserves the sorted file order.
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                for found in pool.map(scan, files, chunksize=1):
+                for found in pool.map(scan_file, inputs, chunksize=1):
                     results.extend(found)
         results.copy_findings = sorted(set(results.copy_findings),
                                        key=lambda item: (str(item.path), item.line, item.operation))
