@@ -640,9 +640,12 @@ class ForYouTests(unittest.TestCase):
 
     def test_current_comparison_alone_creates_open_machine_row(self) -> None:
         running = "/nix/store/running-mac"
-        self.write_comparison("rebuild mac", running_paths={"mac": running})
         changes = rebuild_row.changes_path(self.cache)
-        generation = self.store.folder / "cleared-rebuilds" / "mac-occurrence"
+        generation = for_you.comparison_path(self.store.folder, "mac")
+        self.assertEqual(self.read().open_rows, ())
+        self.assertFalse(generation.parent.exists())
+        self.assertFalse(self.store.folder.exists())
+        self.write_comparison("rebuild mac", running_paths={"mac": running})
         snapshot = for_you.read(self.config, read_only=True, members=staff.snapshot())
         self.assertFalse(generation.parent.exists())
         self.assertEqual(snapshot.rows[0].created_at, "")
@@ -654,6 +657,7 @@ class ForYouTests(unittest.TestCase):
             detected, = self.read().rows
         self.assertEqual(detected.created_at, first.isoformat())
         self.assertEqual(detected.reason, rebuild_row.CHANGES_NOT_READ)
+        self.assertFalse(self.store.folder.exists())
         saved = generation.stat()
         with patch.object(atomic_file, "write_text_atomic", side_effect=AssertionError("Read-only write")):
             existing, = for_you.read(self.config, read_only=True, members=staff.snapshot()).rows
