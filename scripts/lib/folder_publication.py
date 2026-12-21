@@ -278,7 +278,7 @@ def canonical_path_change_names(paths: Iterable[Path], *, build: Path | None,
     checked_build = (build_root_for_run(configured_build_root(UseConfiguredValue.CURRENT)).resolve()
                      if build is None else build)
     configured = build_root_for_run(configured_build_root(UseConfiguredValue.CURRENT)).resolve()
-    if checked_build.is_relative_to(configured):
+    if path_within(checked_build, configured):
         checked_build = configured
     managed = tuple(root for root in dict.fromkeys((
         checked_build, cleanup_workspace(),
@@ -288,19 +288,20 @@ def canonical_path_change_names(paths: Iterable[Path], *, build: Path | None,
     names: dict[PublicationName, None] = {}
     for path in paths:
         gate_root = gate_root_for(path) or gate
-        if gate_root is not None and gate_publication_home.get() is not None and path.is_relative_to(gate_root):
+        if gate_root is not None and gate_publication_home.get() is not None and path_within(path, gate_root):
             matches = [gate_root] if path != gate_root else []
         else:
-            matches = [root for root in managed if path != root and path.is_relative_to(root)]
-        if run is not None and path.is_relative_to(run):
+            matches = [root for root in managed if path != root and path_within(path, root)]
+        inside_run = run if run is not None and path_within(path, run) else None
+        if inside_run is not None:
             # A live root above the test run is not a root of the test.
-            matches = [root for root in matches if not run.is_relative_to(root)]
+            matches = [root for root in matches if not path_within(inside_run, root)]
         if not matches:
             roots = extra if gate_root is None else (gate_root, *extra)
             if path not in (*managed, *roots):
-                matches = [root for root in roots if path.is_relative_to(root)][:1]
-            if run is not None and path.is_relative_to(run):
-                matches = [root for root in matches if not run.is_relative_to(root)]
+                matches = [root for root in roots if path_within(path, root)][:1]
+            if inside_run is not None:
+                matches = [root for root in matches if not path_within(inside_run, root)]
         names.update((PublicationName(root, path), None) for root in matches)
     return tuple(names)
 
@@ -318,7 +319,7 @@ def publication_case_sensitive(directory: int) -> bool:
 
 def verify_publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) -> VerifiedPublicationName:
     root, path = name.root, name.path
-    if (not root.is_absolute() or path == root or not path.is_relative_to(root)
+    if (not root.is_absolute() or path == root or not path_within(path, root)
             or ".." in path.parts or root.resolve() != root):
         raise ValueError(f"{path}: the publication path does not identify a name under {root}")
     with ExitStack() as opened:
@@ -388,19 +389,24 @@ box_publication_home: ContextVar[Path | None] = ContextVar("box_publication_home
 def private_publication_tree(fixture: Path) -> Path | None:
     """Find the outer private directory of a temporary fixture."""
     temporary = {Path(path).resolve() for path in ("/tmp", "/var/tmp")}
-    temporary.update(parent for parent in fixture.parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
+    parents = tuple(fixture.parents)
+    temporary.update(parent for parent in parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
     # Read the host kernel: a test that mocks sys.platform still runs on this host.
     kernel = os.uname().sysname
     points: tuple[Path, ...] = ()
     if kernel == "Linux":
         with suppress(OSError, ValueError):
             points = linux_mount_points()
-    if kernel == "Linux" and temporary.isdisjoint(fixture.parents):
+    if kernel == "Linux" and temporary.isdisjoint(parents):
         with suppress(OSError, ValueError):
             temporary.update(mount.point for mount in linux_mounts() if mount.filesystem == b"tmpfs")
+    # The outermost temporary parent ends the search, even when temporary roots nest.
+    boundary = next((parent for parent in reversed(parents) if parent in temporary), None)
+    if boundary is None:
+        return None
     tree = None
-    for parent in (fixture, *fixture.parents):
-        if not any(base in parent.parents for base in temporary):
+    for parent in (fixture, *parents):
+        if parent == boundary:
             break
         with suppress(FileNotFoundError):
             info = parent.stat()
@@ -422,7 +428,7 @@ def _tree_anchor(tree: Path) -> Path:
 
 
 def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bool:
-    if root.is_relative_to(tree):
+    if path_within(root, tree):
         if root != tree:
             # A sandbox can bind a fixture folder at its own path; a bind of another tree is refused.
             _ = verify_publication_name(PublicationName(tree, root), allow_leaf_mount=bound_at_own_path(root))
@@ -451,9 +457,11 @@ def bound_at_own_path(path: Path) -> bool:
     except (OSError, ValueError):
         return False
     leaf = next((mount for mount in reversed(mounts) if mount.point == path), None)
-    parent = max((mount for mount in mounts if mount.point != path and path.is_relative_to(mount.point)),
+    if leaf is None:
+        return False
+    parent = max((mount for mount in mounts if mount.point != path and path_within(path, mount.point)),
                  key=lambda mount: (len(mount.point.parts), mount.mount_id), default=None)
-    if leaf is None or parent is None:
+    if parent is None:
         return False
     return leaf.device == parent.device and leaf.root == parent.root / path.relative_to(parent.point)
 
@@ -520,7 +528,7 @@ def publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) 
         return host_home / ".local/state/build-publication" / host
     run = publication_test_run()
     if (fixture_root := fixture_publication_root.get()) is not None:
-        if run is None or not fixture_root.is_relative_to(run):
+        if run is None or not path_within(fixture_root, run):
             raise ValueError(f"{fixture_root}: the fixture is outside the test run")
         return run / "build-publication" / host / publication_digest(("fixture", str(fixture_root)))
     config = os.environ.get("CONF_DIR")
@@ -540,7 +548,7 @@ def publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) 
     # Roots outside the case but inside the run use the run state.
     if run is not None and run_tree is not None and all(
             _publication_root_in_fixture(root, run_tree, run) for root in distinct_roots):
-        if any(root.is_relative_to(run_tree) for root in distinct_roots):
+        if any(path_within(root, run_tree) for root in distinct_roots):
             _ = _publication_root_in_fixture(run, _tree_anchor(run_tree), None)
         scope = fixture if fixture is not None else Path.home().resolve()
         return run / FIXTURE_PUBLICATION_DIR / host / publication_digest((str(scope),))
@@ -764,7 +772,7 @@ def _memory_root_boot(root: Path) -> str | None:
     if sys.platform != "linux":
         return None
     with suppress(OSError, ValueError):
-        mount = max((item for item in linux_mounts() if root.is_relative_to(item.point)),
+        mount = max((item for item in linux_mounts() if path_within(root, item.point)),
                     key=lambda item: (len(item.point.parts), item.mount_id), default=None)
         if mount is not None and mount.filesystem == b"tmpfs":
             return _current_boot()
