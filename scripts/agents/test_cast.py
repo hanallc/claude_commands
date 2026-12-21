@@ -22,7 +22,7 @@ from scripts.lib import models_registry, session_footer
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, fixture_runtime_id
 
 
 def fixture_version(key: str, home: Path, timeout: float) -> str:
@@ -310,6 +310,7 @@ class CastTests(unittest.TestCase):
                 self.assertIn("agents retire dwight", text)
                 journal = producer_creation.cast_path("dwight")
                 self.assertEqual(producer_creation.read_record(journal)["stage"], "started")
+                self.assertNotIn("staff", producer_creation.read_record(journal))
                 original, = staff.initial_snapshot().rows
                 status, text = self.invoke(second, "producer", "dwight")
                 self.assertEqual(status, 0, text)
@@ -329,6 +330,8 @@ class CastTests(unittest.TestCase):
                 self.assertIn("agents retire dwight", text)
                 journal = producer_creation.cast_path("dwight")
                 self.assertEqual(producer_creation.read_record(journal)["stage"], "admitted")
+                row, = staff.initial_snapshot().rows
+                self.assertEqual(producer_creation.read_record(journal)["staff"], row.id)
                 world.case.client.rows.clear()
                 world.active = False
                 status, text = self.invoke("unrelated", "producer", "dwight")
@@ -351,7 +354,7 @@ class CastTests(unittest.TestCase):
         with self.journal_fixture() as world:
             journal = producer_creation.cast_path("dwight")
             old = fixture_runtime_id("previous")
-            producer_creation.write_record(journal, {"stage": "admitted", "session": old, "identity": old})
+            producer_creation.write_record(journal, {"stage": "admitted", "session": old, "identity": old, "staff": old})
             before = journal.read_bytes()
             for current in (old, world.identity):
                 row = staff.StaffRow(staff.native_id(old), "producer", "dwight", staff.STAFF_ROOT,
@@ -370,6 +373,49 @@ class CastTests(unittest.TestCase):
                             self.assertEqual(status, 0, text)
                             self.assertIn("already producer dwight", text)
                             self.assertEqual(journal.exists(), bool(flags))
+
+    def test_retirement_after_a_failed_notice_and_transfer_frees_the_name(self) -> None:
+        with self.journal_fixture() as world:
+            _ = fixture_list_producer()
+            journal = producer_creation.cast_path("dwight")
+            args = (world.identity, "producer", "dwight")
+            with patch.object(producer_lifecycle, "tell_list_producer", side_effect=ValueError("notice failed")):
+                status, text = self.invoke(*args)
+            self.assertEqual(status, 2, text)
+            self.assertIn("notice failed", text)
+            saved = producer_creation.read_record(journal)
+            self.assertEqual(saved["stage"], "resumed")
+            row = staff.initial_snapshot().by_current_session(world.identity)
+            assert row is not None
+            replacement = staff.native_id(fixture_runtime_id("new producer conversation"))
+            proof = staff.NativeOwnerStart("codex", remote.local_machine(), datetime.now(timezone.utc))
+            moved = staff.update_current_session(row.current_session, replacement, expected_owner=row, owner_start=proof)
+            _ = (world.folder / "handoff.md").write_text("No work.")
+            with (patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped")):
+                self.assertEqual(producer_lifecycle.retire("dwight", to=None), 0)
+            self.assertFalse(journal.exists())
+            self.assertEqual(saved["staff"], moved.id)
+            status, text = self.invoke(*args)
+            self.assertEqual(status, 0, text)
+            self.assertIn(f"before {world.identity}, after {world.identity}", text)
+
+    def test_another_staff_row_cannot_continue_the_same_conversation(self) -> None:
+        with self.journal_fixture() as world:
+            journal = producer_creation.cast_path("dwight")
+            args = (world.identity, "producer", "dwight")
+            with patch.object(producer_lifecycle, "tell_list_producer", side_effect=ValueError("notice failed")):
+                status, text = self.invoke(*args)
+            self.assertEqual(status, 2, text)
+            self.assertIn("notice failed", text)
+            replacement = staff.StaffRow(staff.native_id(fixture_runtime_id("replacement")), "producer", "dwight",
+                                         staff.STAFF_ROOT, current_session=staff.native_id(world.identity))
+            with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((replacement,))),
+                  patch.object(producer_lifecycle, "tell_list_producer") as notice):
+                status, text = self.invoke(*args)
+                self.assertEqual(status, 0, text)
+                self.assertIn("already producer dwight", text)
+                notice.assert_not_called()
+                self.assertFalse(journal.exists())
 
     def test_unowned_journal_cannot_resume_a_stopped_producer(self) -> None:
         for stage in ("started", "admitted", "resumed"):

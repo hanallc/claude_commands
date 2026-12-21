@@ -234,7 +234,8 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
             if not journal.exists():
                 continue
             saved = producer_creation.read_record(journal)
-            if saved.get("identity") == row.current_session or saved.get("staff") == row.id:
+            if (saved.get("staff") == row.id
+                    or (saved.get("stage") == "started" and saved.get("identity") == row.current_session)):
                 journal.unlink(missing_ok=True)
 
 

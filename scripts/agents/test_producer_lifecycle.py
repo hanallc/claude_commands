@@ -18,6 +18,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.production import list_records
+from scripts.agents import cast as producer_cast
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, shutdown_record, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import pane_reader, herdr, pane_launch
@@ -851,15 +852,23 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertEqual(list_records.load(keeper.id, item.id).producer, list_recipient.id)
 
     def test_retirement_removes_only_the_admitted_cast_for_this_producer(self) -> None:
-        _ = self.list_producer()
-        for match in ("identity", "staff", "other"):
+        keeper = self.list_producer()
+        for match in ("started", "admitted", "resumed", "other"):
             with self.subTest(match=match):
                 row = self.producer("dwight-" + match)
                 journal = producer_creation.cast_path(row.name)
-                saved = {"stage": "admitted", "identity": row.current_session if match == "identity" else "other"}
-                if match == "staff":
-                    saved["staff"] = row.id
-                producer_creation.write_record(journal, saved)
+                settings = models_registry.LaunchSettings("codex", "gpt-test", "medium", "")
+                target = producer_cast.Target("w1:p1", row.name, row.current_session, settings, self.root, "codex1")
+                if match == "started":
+                    target.record(journal, row.name, "", producer_cast.CastStage.STARTED)
+                else:
+                    stage = producer_cast.CastStage.ADMITTED if match == "admitted" else producer_cast.CastStage.RESUMED
+                    owner = keeper.id if match == "other" else row.id
+                    target.record(journal, row.name, "", producer_cast.StaffCast(stage, owner))
+                saved = producer_creation.read_record(journal)
+                if match == "admitted":
+                    replacement = staff.native_id(fixture_runtime_id("new conversation"))
+                    _ = staff.update_current_session(row.current_session, replacement)
                 _ = (self.root / "documents" / row.name / "handoff.md").write_text("No work.")
                 with (patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"),
                       patch.object(restart_support, "send_message", return_value={"kind": "sent"})):

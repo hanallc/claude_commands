@@ -880,9 +880,11 @@ Only the same conversation can continue the saved job. The journal records three
 3. At `resumed`, the command sends the List notice for a regular producer. It then removes the journal.
 
 A test cast tells the producer to contact no session. Test producers skip the List notice during creation and cast.
-Retirement removes the cast journal if it identifies the same conversation or staff row.
+At `started`, the journal has no staff ID. Retirement removes it only if the conversation ID matches.
+At `admitted` and `resumed`, the journal includes the producer staff ID.
+Retirement removes that journal by staff ID even after a transfer changes the conversation ID.
 
-At `admitted` and `resumed`, the producer staff row must still name the saved conversation.
+To continue after admission, the same staff row must still name the saved conversation.
 If the conversation stopped, give its ID, the original selector, the saved tab name or the producer name.
 Without a matching staff row, only a live conversation can start a new cast at these stages.
 

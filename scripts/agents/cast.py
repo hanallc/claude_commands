@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 from scripts.accounts import accounts
 from scripts.agents import producer_creation, producer_lifecycle, stop_resume, worker_lifecycle
@@ -23,6 +24,12 @@ class CastStage(Enum):
     STARTED = "started"
     ADMITTED = "admitted"
     RESUMED = "resumed"
+
+
+@dataclass(frozen=True)
+class StaffCast:
+    stage: Literal[CastStage.ADMITTED, CastStage.RESUMED]
+    staff_id: staff.StaffId
 
 
 @dataclass(frozen=True)
@@ -45,8 +52,10 @@ class Target:
         settings = self.settings
         return registry_rows.RowChange("roles", key, f"{key}={settings.kind}:{settings.model}:{settings.effort}")
 
-    def record(self, journal: Path, session: str, job: str, stage: CastStage) -> None:
-        producer_creation.write_record(journal, {"stage": stage.value, "session": session, "job": job,
+    def record(self, journal: Path, session: str, job: str, progress: Literal[CastStage.STARTED] | StaffCast) -> None:
+        fields = ({"stage": progress.stage.value, "staff": progress.staff_id} if isinstance(progress, StaffCast)
+                  else {"stage": CastStage.STARTED.value})
+        producer_creation.write_record(journal, {**fields, "session": session, "job": job,
             "identity": self.identity, "pane": self.pane, "tab": self.tab, "account": self.account,
             "home": str(self.home), "kind": self.settings.kind, "model": self.settings.model, "effort": self.settings.effort})
 
@@ -139,9 +148,11 @@ class CastSelection:
     journal_record: dict[str, object]
 
 
-def _holds_name(record: staff.StaffSnapshot, name: str, identity: str) -> bool:
+def _owns_cast(record: staff.StaffSnapshot, name: str, saved: dict[str, object]) -> bool:
+    identity = pane_reader.json_text(saved.get("identity"), "cast identity")
     row = record.by_current_session(identity)
-    return row is not None and row.name == name and base_kind(row.kind) == "producer"
+    return (row is not None and row.name == name and base_kind(row.kind) == "producer"
+            and (saved.get("stage") == CastStage.STARTED.value or saved.get("staff") == row.id))
 
 
 def _select_cast(client: herdr.Herdr, session: str, by_id: bool, name: str, job: str,
@@ -163,7 +174,7 @@ def _select_cast(client: herdr.Herdr, session: str, by_id: bool, name: str, job:
     except (ValueError, herdr_types.HerdrFailure) as error:
         raise ValueError(f"{journal}: invalid cast record.\nrm {shlex.quote(str(journal))}\nThen repeat the command.") from error
 
-    admitted = _holds_name(record, name, previous)
+    admitted = _owns_cast(record, name, saved)
     if isinstance(live, NoLiveConversation):
         if (stage is CastStage.STARTED or not admitted
                 or session not in (previous, saved.get("session"), saved.get("tab"), name)):
@@ -186,8 +197,7 @@ def _report_interruption(journal: Path, name: str, folder: Path) -> Generator[No
         advice = ""
         try:
             saved = producer_creation.read_record(journal)
-            identity = pane_reader.json_text(saved.get("identity"), "cast identity")
-            admitted = _holds_name(staff.initial_snapshot(), name, identity)
+            admitted = _owns_cast(staff.initial_snapshot(), name, saved)
             if admitted:
                 remaining.append("staff row")
             if admitted or saved.get("stage") == CastStage.STARTED.value:
@@ -285,7 +295,7 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
                 _ = save_profile(edit)
             if own is None:
                 raise ValueError(f"{identity}: producer admission did not record the conversation")
-            target.record(journal, session, job, CastStage.ADMITTED)
+            target.record(journal, session, job, StaffCast(CastStage.ADMITTED, own.id))
             with staff.row_operation(own.id):
                 if staff.initial_snapshot().by_current_session(identity) is None:
                     raise ValueError(f"{name}: the producer changed. Run agents status.")
@@ -305,7 +315,7 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
                 raise ValueError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else f"{name}: resume failed")
             if resumed.session_id != identity:
                 raise ValueError(f"{name}: expected conversation {identity}, resumed {resumed.session_id}. Run agents status.")
-            target.record(journal, session, job, CastStage.RESUMED)
+            target.record(journal, session, job, StaffCast(CastStage.RESUMED, own.id))
             print(f"Producer {name}, staff {own.id}, tab {name}, pane {resumed.pane_id}")
             print(target.account_report(resumed.account))
             print(f"Conversation before {identity}, after {resumed.session_id}")
