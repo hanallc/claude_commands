@@ -6200,9 +6200,10 @@ class Ledger:
         reply = self._ticket_read("rename_proofs", ids=ids, commit=checkpoint, policy=str(policy),
                                   merge_edits=edits, merge_branch=branch)
         rows = tuple(map(json_object, json_list(reply["findings"])))
+        # Only the full proof reads another ledger snapshot. The write checks every filed row under the lock.
         if (tuple(row["id"] for row in rows) != ids or self.revision() != revision
-                or self._requested_findings(ids) != findings
-                or ("observed" in reply and json_object(reply["observed"])["ledger_revision"] != {"revision": revision})):
+                or ("observed" in reply and (self._requested_findings(ids) != findings
+                    or json_object(reply["observed"])["ledger_revision"] != {"revision": revision}))):
             raise ChangedBeforeLock("the findings changed during merge; rerun")
         return rows, reply.get("at_checkpoint") is True
 
