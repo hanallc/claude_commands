@@ -2475,6 +2475,23 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("restore-checkpoint",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_merge_branch_moves(self) -> None:
+        ledger, _, _, _, checkpoint = self.checkpointed_decision_ticket()
+        _ = self.git("branch", "style/main", self.initial_tip)
+        ledger.set_tip(checkpoint, "style/main")
+        self.write("README.md", "After the checkpoint")
+        later = self.commit("Advance beyond the checkpoint")
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            _ = self.git("branch", "-f", "style/main", self.initial_tip)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "is not on refs/heads/style/main"):
+                _ = copy.ticket_merge("1")
+            _ = self.git("branch", "-f", "style/main", later)
+            self.assertEqual(copy.ticket_merge("1"), ())
+
+        self.compare_ticket_writers(ledger, ("merge",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_merge_repeat(self) -> None:
         ledger, _, _, _, _ = self.checkpointed_decision_ticket()
         replies: list[tuple[int, str, str]] = []

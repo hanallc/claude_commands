@@ -6190,19 +6190,21 @@ class Ledger:
             raise ChangedBeforeLock("the finding changed while Rust read its rename proofs; rerun")
         return reply.rows
 
-    def _merge_proofs(self, findings: tuple[HeldFinding, ...], checkpoint: str) -> tuple[dict[str, object], ...]:
+    def _merge_proofs(self, findings: tuple[HeldFinding, ...], checkpoint: str,
+                      branch: str) -> tuple[tuple[dict[str, object], ...], bool]:
         revision = self.revision()
         ids = tuple(item.finding_id for item in findings)
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
         edits = [{"kind": item.kind, "path": item.path, "line": item.line, "text": item.text,
                   "before": item.before, "after": item.after} for item in findings]
-        reply = self._ticket_read("rename_proofs", ids=ids, commit=checkpoint, policy=str(policy), merge_edits=edits)
+        reply = self._ticket_read("rename_proofs", ids=ids, commit=checkpoint, policy=str(policy),
+                                  merge_edits=edits, merge_branch=branch)
         rows = tuple(map(json_object, json_list(reply["findings"])))
         if (tuple(row["id"] for row in rows) != ids or self.revision() != revision
                 or self._requested_findings(ids) != findings
                 or ("observed" in reply and json_object(reply["observed"])["ledger_revision"] != {"revision": revision})):
             raise ChangedBeforeLock("the findings changed during merge; rerun")
-        return rows
+        return rows, reply.get("at_checkpoint") is True
 
     def _held_built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
         if not self._ticket_snapshot_available() and (self._finding_source == style_config.ReaderSource.PYTHON
@@ -6530,11 +6532,18 @@ class Ledger:
             predecessors.clear()
             if arrived(ticket):
                 return ()
-            if target == "merged":
-                style_branch, branch_tip = self._style_branch_tip()
-                if not branch_tip or not self._is_ancestor(ticket["checkpoint"], branch_tip):
-                    raise LedgerError(f"{id}: checkpoint {ticket['checkpoint'][:7]} is not on {style_branch or 'the style branch'}")
             checkpoint = commit if target == "checkpointed" else ticket["checkpoint"]
+            building = target == "merged" and ticket["kind"] == "proposal"
+            findings = self.filed_build_findings(id) if building else ()
+            proofs: tuple[dict[str, object], ...] = ()
+            if target == "merged":
+                at_checkpoint = False
+                if findings and self._ticket_snapshot_available():
+                    proofs, at_checkpoint = self._merge_proofs(findings, checkpoint, self._style_branch_name())
+                if not at_checkpoint:
+                    style_branch, branch_tip = self._style_branch_tip()
+                    if not branch_tip or not self._is_ancestor(checkpoint, branch_tip):
+                        raise LedgerError(f"{id}: checkpoint {checkpoint[:7]} is not on {style_branch or 'the style branch'}")
             restamps = self.checkpoint_restamps(ticket, checkpoint) if target in ("checkpointed", "merged") else NoRestamps()
             actual = _NO_CHECKPOINT_EDITS
             if target == "checkpointed":
@@ -6542,10 +6551,7 @@ class Ledger:
                 base = ticket["base"] or plan.base
                 if checkpoint != base:
                     actual = self.ticket_changed_paths({**ticket, "base": base}, checkpoint)
-            building = target == "merged" and ticket["kind"] == "proposal"
-            findings = self.filed_build_findings(id) if building else ()
-            if findings and self._ticket_snapshot_available():
-                proofs = self._merge_proofs(findings, checkpoint)
+            if proofs:
                 checks = tuple((finding.finding_id, self._built_evidence(row))
                                for finding, row in zip(findings, proofs, strict=True))
             else:
@@ -7283,13 +7289,16 @@ class Ledger:
         if not withdrawn:
             raise LedgerError(f"{id}: no findings prove rule-body withdrawal")
 
-    def _style_branch_tip(self) -> tuple[str, str]:
-        """The style branch the ledger syncs with and the full id of its tip; both empty when it names none."""
+    def _style_branch_name(self) -> str:
         if self._ticket_writer is not None:
             branch = text(_decision(self._ticket_writer, "style-branch"))
         else:
             rows = cast(list[tuple[str]], self._connection.execute("SELECT style_branch FROM sync WHERE id=1").fetchall())
             branch = rows[0][0] if rows else ""
+        return branch
+
+    def _style_branch_tip(self) -> tuple[str, str]:
+        branch = self._style_branch_name()
         return branch, _git(self.repo, "rev-parse", "--verify", f"{branch}^{{commit}}") if branch else ""
 
     def pending_publication(self, branch: str) -> PendingPublication | NoPendingPublication:
