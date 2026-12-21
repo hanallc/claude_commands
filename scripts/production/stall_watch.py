@@ -2512,16 +2512,31 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
     queue = line.rows
     if queue is None:
         return []
-    members = staff.StaffSnapshot(())
-    if any(row.destination for row in queue):
-        try:
-            members = staff.snapshot()
-        except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError) as error:
-            checkpoint_diagnostic(str(error))
-            if any(row.destination and not row.published_branch for row in queue):
-                return []
-            queue = [row for row in queue if not row.published_branch]
-    fetched: dict[Path, bool] = {}
+    try:
+        members = staff.snapshot()
+    except (*checkpoint_store.CHECKPOINT_ERRORS, staff.StaffRefused, TypeError) as error:
+        checkpoint_diagnostic(str(error))
+        return []
+    repositories: dict[Path, tuple[staff.StaffRow, ...]] = {}
+    branches: dict[staff.StaffId, str] = {}
+
+    def merge_branches(checkpoint: checkpoint_store.Checkpoint, until: float) -> tuple[str, ...]:
+        unit = members.by_id(staff.StaffId(checkpoint.unit_id))
+        parent = stranded_checkpoints.checkpoint_showrunner(unit, members)
+        owners = ((parent,) if parent is not None else
+                  checkpoint_production_owners(checkpoint, members, repositories, until))
+        names: list[str] = []
+        for owner in owners:
+            if owner.id not in branches:
+                try:
+                    name = read_production(owner, record=members).merge_branch
+                except (ProductionRefusal, staff.StaffRefused, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                    continue
+                branches[owner.id] = name.removeprefix("refs/heads/")
+            if branch := branches[owner.id]:
+                names.append(branch)
+        return tuple(dict.fromkeys(names))
+
     evidence = stranded_checkpoints.MergeEvidence(
         queue, line.deferred_repositories,
         lambda name: resolve_saved_path(read_production(name, record=members).checkout), checkpoint_diagnostic)
@@ -2539,24 +2554,15 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
             repo = resolve_saved_path(record.repository)
             if evidence.deferred(repo, record_deadline):
                 continue
-            carrier = stranded_checkpoints.Carrier.NONE
-            if record.reported is None:
-                carrier = evidence.carried(repo, commit, record_deadline)
-            if record.reported is None and carrier is not stranded_checkpoints.Carrier.QUEUED:
-                stranded_checkpoints.require_checkpoint_commit(repo, commit, record_deadline)
-                if repo not in fetched:
-                    fetched[repo] = False
-                    stranded_checkpoints.refresh_main(repo, record_deadline)
-                    fetched[repo] = True
-                if not fetched[repo]:
-                    continue
+            carried = record.reported is None and evidence.carried(
+                repo, commit, record_deadline, merge_branches=lambda: merge_branches(record, record_deadline))
             on_main = stranded_checkpoints.contains(repo, commit, stranded_checkpoints.MAIN_REF, record_deadline)
             # Unknown repository scope prevents closure. Main proves ancestry.
             if queue and on_main and record.reported is not None:
                 _ = evidence.carried(repo, commit, record_deadline, on_main=True)
             if on_main:
                 closures.append(record)
-            elif record.reported is None and carrier is stranded_checkpoints.Carrier.NONE:
+            elif record.reported is None and not carried:
                 deliveries.append(record)
         except stranded_checkpoints.CheckpointScopeUnavailable as error:
             if not scope_unavailable:

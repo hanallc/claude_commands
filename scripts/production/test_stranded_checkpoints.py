@@ -22,9 +22,7 @@ from scripts.agents.remote import local_machine
 from scripts.lib import unit_runs
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import (
-    checkpoint_store, land_queue, land_runs, merge_bisect, merge_group_record, staff, stall_watch, stranded_checkpoints,
-)
+from scripts.production import checkpoint_store, staff, stall_watch, stranded_checkpoints
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.worktree import worktree_records, worktrees
 
@@ -84,29 +82,32 @@ class StrandedCheckpointTests(StaffTestCase):
         gate = self.root / "gate"
         gate.mkdir()
         _ = (gate / "land_queue.json").write_text("[]")
+        runner = replace(self.unit(self.root / "show"), kind="showrunner")
+        unit = replace(self.unit(self.root / "unit"), parent=staff.ReportsTo(runner.id))
+        members = staff.StaffSnapshot((runner, unit))
+        production = Mock(checkout=checkout, merge_branch="staging")
+        self.git(checkout, "update-ref", "refs/remotes/origin/staging", main)
         with (patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}),
               patch.object(stall_watch, "STATE_DIR", state),
-              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(stall_watch, "read_production", return_value=Mock(checkout=checkout)),
+              patch.object(staff, "snapshot", return_value=members) as snapshot,
+              patch.object(stall_watch, "read_production", return_value=production),
               patch.object(detached_runs, "unit_gate_activity", return_value=detached_runs.GateActivity())):
-            row = land_queue.BatchCommit("unit", "phase", checkpoint)
-            member = merge_group_record.Member(row, "", "", "Checkpoint", "", "", merge_bisect.Outcome.MERGED, tip)
-            pinned = merge_group_record.Pinned("staging", "show", {}, main, main)
-            group = merge_group_record.create([member], pinned).close()
-            land_runs.record_result(commit=checkpoint, production="show", unit="unit", phase="phase",
-                                    landed=True, group_id=group.group_id)
             for commit in (checkpoint, other):
                 record = checkpoint_store.Checkpoint("unit", "phase", commit, 1, checkout, commit)
                 self.assertTrue(checkpoint_store.save(state, record))
             for now, expected, remaining in ((600, [], [checkpoint, other]), (660, [other], [checkpoint, other]),
-                                             (720, [checkpoint, other], [checkpoint, other]), (780, [other], [other])):
+                                             (720, [checkpoint, other], [checkpoint, other]), (780, [other], [other]),
+                                             (840, [], [other])):
                 with self.subTest(now=now):
                     if now == 720:
-                        self.git(checkout, "update-ref", "-d", "refs/remotes/origin/staging")
-                    if now == 780:
+                        self.git(self.root / "origin", "update-ref", "-d", "refs/heads/staging")
                         self.git(checkout, "update-ref", "refs/remotes/origin/staging", tip)
+                    if now == 780:
+                        self.git(self.root / "origin", "update-ref", "refs/heads/staging", tip)
                         self.git(checkout, "push", "origin", f"{tip}:main")
                         self.git(checkout, "update-ref", stranded_checkpoints.MAIN_REF, main)
+                    if now == 840:
+                        snapshot.side_effect = OSError("staff unavailable")
                     deliveries = stall_watch.checkpoint_deliveries(now, 1, deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
                     self.assertCountEqual([item.commit for item in deliveries], expected)
                     records, problems = checkpoint_store.read_all(state)

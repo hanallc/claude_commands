@@ -17,7 +17,6 @@ import sys
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from enum import IntEnum
 from pathlib import Path
 from typing import NamedTuple, cast, final
 from urllib.parse import unquote, urlsplit
@@ -95,13 +94,6 @@ class MergeRow(NamedTuple):
     destination: str
     tips: tuple[str, ...]
     problem: str = ""
-    published_branch: str = ""
-
-
-class Carrier(IntEnum):
-    NONE = 0
-    QUEUED = 1
-    PUBLISHED = 2
 
 
 class MergeLine(NamedTuple):
@@ -192,19 +184,6 @@ def merge_rows() -> MergeLine:
         else:
             return MergeLine([], unknown_land=True)
     evidence.extend(_queue_row(row, index) for index, row in enumerate(rows, len(evidence) + 1))
-    # Completed rows leave the queue before the merge branch reaches main.
-    groups = {group_id for result in land_runs.last_results().values()
-              if result.get("landed") and (group_id := result.get("group_id"))}
-    branches: set[tuple[str, str]] = set()
-    for group_id in groups:
-        try:
-            pinned = merge_group_record.load(group_id).pinned
-            branch = pinned.merge_branch.removeprefix("refs/heads/")
-            if branch and pinned.production and f"refs/remotes/origin/{branch}" != MAIN_REF:
-                branches.add((pinned.production, branch))
-        except (*checkpoint_store.CHECKPOINT_ERRORS, TypeError, AttributeError):
-            continue
-    evidence.extend(MergeRow(name, (), published_branch=branch) for name, branch in sorted(branches))
     return MergeLine(evidence if not problem else None, problem=problem, deferred_repositories=tuple(sorted(deferred)))
 
 
@@ -252,6 +231,8 @@ class MergeEvidence:
         self.deferred_repositories = deferred_repositories
         self.checkout = checkout
         self.diagnostic = diagnostic
+        self.fetched_main: dict[Path, bool] = {}
+        self.fetched_branches: dict[tuple[Path, str], bool] = {}
         self.exact_tips = {tip for row in rows for tip in row.tips}
         self.destinations: dict[str, Path | None] = {}
         self.identities: dict[Path, Repository | None] = {}
@@ -279,13 +260,12 @@ class MergeEvidence:
                 return True
         return False
 
-    def carried(self, repo: Path, commit: str, deadline: float, *, on_main: bool = False) -> Carrier:
+    def carried(self, repo: Path, commit: str, deadline: float, *, on_main: bool = False,
+                merge_branches: Callable[[], tuple[str, ...]] | None = None) -> bool:
         if not on_main and commit in self.exact_tips:
-            return Carrier.QUEUED
+            return True
         scoped: list[tuple[MergeRow, Path | None, tuple[str, ...]]] = []
         for row in self.rows:
-            if on_main and row.published_branch:
-                continue
             if row.destination:
                 if row.destination not in self.destinations:
                     try:
@@ -296,8 +276,6 @@ class MergeEvidence:
                         self.diagnostic(f"{row.destination}: {error}")
                 destination = self.destinations[row.destination]
                 if destination is None or self.identity(destination, deadline) is None:
-                    if row.published_branch:
-                        continue
                     raise CheckpointScopeUnavailable(f"{row.destination}: the merge destination is unavailable")
                 scoped.append((row, destination, ()))
             else:
@@ -309,9 +287,9 @@ class MergeEvidence:
                     raise CheckpointScopeUnavailable(row.problem or "the merge row has no destination and its tips are unavailable")
                 scoped.append((row, None, known))
         if on_main:
-            return Carrier.NONE
+            return False
 
-        carried = Carrier.NONE
+        carried = False
         for row, destination, known in scoped:
             if destination is not None:
                 source = self.identity(repo, deadline)
@@ -320,15 +298,6 @@ class MergeEvidence:
                 if source is None:
                     raise ValueError(f"{repo}: the repository identity is unavailable")
                 if not same_repository(source, target_repository):
-                    continue
-                if row.published_branch:
-                    if not carried:
-                        ref = f"refs/remotes/origin/{row.published_branch}"
-                        try:
-                            if contains(destination, commit, ref, deadline, local_only=True):
-                                carried = Carrier.PUBLISHED
-                        except (OSError, ValueError, subprocess.TimeoutExpired):
-                            pass
                     continue
                 known = known_tips(repo, row.tips, deadline)
             if row.problem:
@@ -340,8 +309,32 @@ class MergeEvidence:
                 if len(known) != len(row.tips) or not known_tips(target, (commit,), deadline):
                     raise ValueError(f"{row.destination}: the merge ancestry is unavailable")
             if any(contains(target, commit, tip, deadline) for tip in known):
-                carried = Carrier.QUEUED
-        return carried
+                carried = True
+        if carried or merge_branches is None:
+            return carried
+
+        require_checkpoint_commit(repo, commit, deadline)
+        if repo not in self.fetched_main:
+            self.fetched_main[repo] = False
+            refresh_main(repo, deadline)
+            self.fetched_main[repo] = True
+        if not self.fetched_main[repo]:
+            raise ValueError(f"{repo}: main fetch failed")
+        for branch in merge_branches():
+            ref = f"refs/remotes/origin/{branch}"
+            if ref == MAIN_REF:
+                continue
+            key = repo, ref
+            if key not in self.fetched_branches:
+                self.fetched_branches[key] = False
+                try:
+                    _ = _git(repo, ["fetch", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}"], deadline)
+                    self.fetched_branches[key] = True
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    continue
+            if self.fetched_branches[key] and contains(repo, commit, ref, deadline, local_only=True):
+                return True
+        return False
 
 
 def checkpoint_showrunner(unit: staff.StaffRow | None, members: staff.StaffSnapshot) -> staff.StaffRow | None:
