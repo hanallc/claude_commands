@@ -4888,7 +4888,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 progress_history.save_dispatch_delivery(self.run_dir, dispatch, following)
 
         check, transport, deliver = (
-            detached_runs.matching_finished_result, send._send, send._send_kept)  # pyright: ignore[reportPrivateUsage]
+            detached_runs.matching_finished_result, send._send, send.send_kept)  # pyright: ignore[reportPrivateUsage]
 
         def checked(worker: staff.StaffRow, run: Path, passed: dict[str, object],
                     run_id: str) -> detached_run_record.RunRecord | None:
@@ -4907,7 +4907,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             return result
 
         with (patch.object(detached_runs, "matching_finished_result", new=checked),
-              patch.object(send, "_send", new=sent), patch.object(send, "_send_kept", new=saved)):
+              patch.object(send, "_send", new=sent), patch.object(send, "send_kept", new=saved)):
             self.assertEqual(finish(path, 0), 0)
         self.assertEqual(steps, ["check", "send", "save"])
         (target, body), = self.notices
