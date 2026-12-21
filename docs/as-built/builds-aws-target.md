@@ -1036,6 +1036,17 @@ For these deployments, the controller sends an incremental bundle for commits be
 Saved launches keep their source method.
 Keep the repository public and retain `clone_url` until an AWS gate proof passes.
 
+If the first gate with a source pack fails after deployment, run this command.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py use-public-clone
+```
+
+Add `--directory DIR` to select a different deployment directory.
+The command removes only `source_tool_paths` from `gate-deployment.json`.
+The next gate uses the public clone.
+The command needs no AWS credentials and makes no AWS calls.
+
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.

@@ -710,6 +710,42 @@ class CloudTrailExportTests(CostFixture):
                     self.assertNotIn('--next-token', arguments)
 
 
+class PublicCloneTests(CostFixture):
+    def run_command(self) -> tuple[int, str, str]:
+        argv = ['deploy.py', 'use-public-clone', '--directory', str(self.state)]
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(admin_secrets, 'credentials_file', side_effect=AssertionError('admin credentials')),
+              mock.patch.object(admin_secrets, 'read_hidden', side_effect=AssertionError('passphrase prompt')),
+              mock.patch.object(deploy.Deployment, '_api', side_effect=AssertionError('AWS call')),
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+            status = deploy.main()
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_use_public_clone_without_credentials(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        saved: dict[str, object] = {'deployment_id': 'fixture', 'regions': [{'region': 'us-east-2'}]}
+        cloud_gate.save(path, {**saved, 'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-tool']})
+        self.assertEqual(self.run_command(), (0, 'Gates now use the public clone. The next gate takes the public clone.\n', ''))
+        manifest = remote.read_record(path)
+        self.assertEqual(manifest, saved)
+        self.assertIs(gate_source.deployment_source(manifest), gate_source.PUBLIC_CLONE_SOURCE)
+        with mock.patch.object(cloud_gate, 'save') as save:
+            self.assertEqual(self.run_command(), (0, 'Gates already use the public clone.\n', ''))
+            save.assert_not_called()
+
+    def test_use_public_clone_busy_lock(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        cloud_gate.save(path, {'source_tool_paths': ['fixture']})
+        before = path.read_bytes()
+        with account_stack_lock(self.state, shared=True) as access:
+            self.assertIs(access, file_lock.LockResult.ACQUIRED)
+            self.assertEqual(self.run_command(), (1, '', 'aws_deploy: use-public-clone: Gate launches hold the AWS account lock. Try again in a minute.\n'))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_use_public_clone_missing_deployment(self) -> None:
+        self.assertEqual(self.run_command(), (1, '', 'use-public-clone: no gate deployment\n'))
+
+
 class DeploymentTests(CostFixture):
     now: int = 0
     bundle: Path = Path()
