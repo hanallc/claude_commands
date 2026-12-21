@@ -4932,8 +4932,6 @@ try {
         await evaluate(`(() => {
           const pane = document.querySelector('#aws-costs');
           pane.querySelector('[data-aws-view="month"]').click();
-          pane.querySelector('tr[data-period^="week-"] button').click();
-          pane.querySelector('[data-tip="aws-cost:day-2026-11-17"]').click();
         })()`);
         await capture('aws-cost-month-open-dark');
         return ['aws-cost-day-dark.png', 'aws-cost-month-open-dark.png'];
@@ -4966,6 +4964,9 @@ try {
           const sameContent = content === pane.querySelector('.aws-rule');
           const row = id => pane.querySelector('tr[data-period="' + id + '"]');
           const open = id => row(id).querySelector('button').click();
+          const panel = id => pane.querySelector('[data-aws-period-detail="' + id + '"]');
+          const showPeriods = id => panel(id).querySelector('[data-aws-period-view="periods"]').click();
+          const chart = id => [...panel(id).querySelectorAll('.aws-bill-slot')].map(slot => slot.getAttribute('aria-label'));
           const fields = key => {
             const trigger = pane.querySelector('[data-tip="aws-cost:' + key + '"]');
             const box = trigger.getBoundingClientRect();
@@ -5009,17 +5010,42 @@ try {
           idleTimes.push(idleCharge());
           groupBy('none');
           const rawRows = detail.querySelectorAll('.aws-run-scroll tbody tr').length;
+          groupBy('bill');
+          const missingBill = detail.querySelector('.aws-run-content').textContent.trim();
           groupBy('job');
           open('day-2026-11-19');
           select('week');
           const week = [...row('week-2026-11-16').cells].slice(1,3).map(cell => cell.textContent);
+          const weekChart = chart('week-2026-11-16');
           select('month');
-          const month = [...row('month-2026-11-01').cells].slice(1,3).map(cell => cell.textContent);
-          open('week-2026-11-16');
+          const monthId = 'month-2026-11-01';
+          const weekId = 'week-2026-11-16';
+          const month = [...row(monthId).cells].slice(1,3).map(cell => cell.textContent);
+          const monthChart = chart(monthId);
+          const monthPanel = panel(monthId);
+          const monthNote = monthPanel.querySelector('.aws-bill-categories .aws-note').textContent;
+          const monthControls = [...monthPanel.querySelectorAll('[data-aws-period-view]')]
+            .map(button => [button.textContent, button.getAttribute('aria-pressed')]);
+          const categoryBars = monthPanel.querySelectorAll('.aws-bill-categories i, .aws-bill-categories .aws-bar').length;
+          showPeriods(monthId);
+          open(weekId);
+          showPeriods(weekId);
           open('day-2026-11-17');
-          const billed = pane.querySelector('.aws-day-detail').innerText.replace(/\\s+/g, ' ');
+          const billedDay = pane.querySelector('[data-aws-day="2026-11-17"]');
+          const billed = billedDay.innerText.replace(/\\s+/g, ' ');
+          const firstGroup = billedDay.querySelector('[data-aws-group-by]');
+          firstGroup.click();
+          const categoryList = billedDay.querySelector('.aws-bill-categories');
+          const billState = categoryList.querySelector('.aws-state').textContent;
+          const categoryRows = [...categoryList.querySelector('tbody').rows]
+            .map(row => [...row.cells].map(cell => cell.textContent.trim()));
+          categoryList.querySelector('tbody button').click();
+          const machineDetail = [...billedDay.querySelector('.aws-group-detail tbody tr').cells]
+            .map(cell => cell.textContent);
           select('year');
-          const year = [...row('year-2026-01-01').cells].slice(1,3).map(cell => cell.textContent);
+          const yearId = 'year-2026-01-01';
+          const year = [...row(yearId).cells].slice(1,3).map(cell => cell.textContent);
+          const yearChart = chart(yearId);
           select('day');
           const savedDay = row('day-2026-11-19').querySelector('button').getAttribute('aria-expanded');
           select('month');
@@ -5027,7 +5053,9 @@ try {
           select('day');
           open('day-2026-11-19');
           return {sameContent,dayLimit,monthLimit,dayTip,count,missing,zero,runCount,runFields,hanaTime,hanaPerRun,hanaDetails,
-            totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay};
+            totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay,
+            weekChart,monthChart,yearChart,monthNote,monthControls,categoryBars,firstGroup:firstGroup.textContent,
+            billState,categoryRows,machineDetail,missingBill};
         })()`);
         assert.equal(result.sameContent,true);
         assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],
@@ -5050,6 +5078,22 @@ try {
         assert.deepEqual(result.week,['934','~$19.87']);
         assert.deepEqual(result.month,['2,986','~$104.47']);
         assert.deepEqual(result.year,result.month);
+        assert.equal(result.weekChart.length,7);
+        assert.equal(result.weekChart[1],'2026-11-17 · $2.53 · Billed, not final');
+        assert.equal(result.monthChart.length,30);
+        assert.equal(result.monthChart[16],result.weekChart[1]);
+        assert.equal(result.monthChart[17],'2026-11-18 · No AWS amount');
+        assert.equal(result.yearChart.length,12);
+        assert.equal(result.yearChart[10],'November 2026 · $5.59 · Billed, not final');
+        assert.match(result.monthNote,/2 of 18 days billed/);
+        assert.deepEqual(result.monthControls,[['Bill categories','true'],['Weeks','false']]);
+        assert.equal(result.categoryBars,0);
+        assert.equal(result.firstGroup,'Bill category');
+        assert.equal(result.billState,'Billed, not final');
+        assert.deepEqual(result.categoryRows,[['Machines','$1.20','47.6%'],['AWS API requests','$0.89','35.3%'],
+          ['AmazonCloudWatch','$0.43','17.1%'],['Total','$2.53','100%']]);
+        assert.deepEqual(result.machineDetail,['c7i.8xlarge','us-east-1','$1.20']);
+        assert.equal(result.missingBill,'AWS has no amount for this day yet.');
         assert.match(result.billed,/Job not recorded/);
         assert.match(result.billed,/Runs before Thu Nov 19 have no unit record\./);
         assert.doesNotMatch(result.billed,/Our estimate before the AWS amount/);

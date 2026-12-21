@@ -858,9 +858,26 @@ small .aws-point { cursor: help; }
 [aria-expanded="true"] > .aws-chev { transform: rotate(90deg); }
 .aws-period .aws-dim { margin-left: 8px; }
 .aws-history-table .aws-detail-cell { padding-top: 2px; padding-bottom: 14px; }
-.aws-day-detail { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); padding: 10px 16px 12px; }
+.aws-day-detail, .aws-period-detail { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); padding: 10px 16px 12px; }
 .aws-day-detail > .aws-note { margin: 0 0 2px; }
 .aws-day-detail > .aws-unit-note { margin: 8px 0 0; }
+.aws-day-detail:has([data-aws-group-by="bill"][aria-pressed="true"]) > .aws-note { display: none; }
+.aws-period-detail { padding-top: 20px; }
+.aws-bill-chart { width: min(100%, 760px); margin: 0 0 18px; }
+.aws-bill-chart figcaption { display: flex; justify-content: space-between; gap: 8px; }
+.aws-bill-chart-grid { display: grid; grid-template-columns: repeat(var(--aws-bill-slots), minmax(0, 1fr)); gap: 2px; margin-top: 4px; }
+.aws-bill-slot { text-align: center; }
+.aws-bill-track { display: block; position: relative; height: 96px; }
+.aws-bill-track::before { content: ""; position: absolute; width: 100%; left: 0; top: var(--aws-bill-zero); border-top: 1px solid var(--accent); }
+.aws-bill-track i { position: absolute; left: 0; bottom: calc(100% - var(--aws-bill-zero)); width: 100%;
+  height: var(--aws-bill-height); background: var(--accent); border-radius: 3px 3px 0 0; }
+.aws-bill-track i.aws-credit { top: var(--aws-bill-zero); bottom: auto; border-radius: 0 0 3px 3px; }
+.aws-bill-tick { display: block; margin-top: 4px; min-height: 1em; }
+.aws-bill-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+.aws-bill-categories { width: min(100%, 520px); }
+.aws-bill-categories .aws-note { margin: 0; }
+.aws-bill-categories .aws-group-detail .aws-table { margin: 0; }
+.aws-bill-categories .aws-group-detail .aws-table th { font-weight: 400; }
 .aws-run-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 2px; }
 .aws-run-controls .aws-more { margin: 0 0 0 auto; }
 .aws-run-scroll { overflow: auto; contain: inline-size; }
@@ -1814,11 +1831,12 @@ const AWS_PERIODS = {
 const AWS_STATES = {
   final: ["Billed, final", "The amount from AWS. AWS does not change it."],
   billed: ["Billed, not final", "The amount from AWS. AWS can change it."],
-  estimate: ["Estimate", "From our run records. AWS has no amount yet."],
+  estimate: ["Estimate", "From our run records."],
 };
 const AWS_DAY_NAME = new Intl.DateTimeFormat("en-US", {timeZone:"UTC", weekday:"short", month:"short", day:"numeric"});
 const AWS_SHORT_DAY = new Intl.DateTimeFormat("en-US", {timeZone:"UTC", month:"short", day:"numeric"});
 const AWS_MONTH = new Intl.DateTimeFormat("en-US", {timeZone:"UTC", month:"long"});
+const AWS_SHORT_MONTH = new Intl.DateTimeFormat("en-US", {timeZone:"UTC", month:"short"});
 // The user zone from the feed. renderAwsCosts sets it before the pane shows a time.
 let awsZone = "UTC";
 const awsZoneFormats = new Map();
@@ -1926,6 +1944,7 @@ const awsDateRange = (label, start, end) => [field(label + " (UTC)", "", "title"
 let awsCostView = "day", awsShowAll = false, awsCostReport, awsCostGroups, awsUnitStart = null;
 const awsCostOpen = new Map(Object.keys(AWS_PERIODS).map(period => [period, new Map()]));
 const awsRunViews = new Map();
+const awsPeriodViews = new Map();
 const awsLimitTips = new Map(), awsPeriodTips = new Map();
 function awsCostTip(id) {
   return awsLimitTips.get(id) ?? awsPeriodTips.get(id) ?? [];
@@ -1985,7 +2004,7 @@ function awsCostTiles(costs, monthTotal, tips) {
     </div>`;
 }
 
-const AWS_RUN_GROUPS = {job:"Job", unit:"Unit", region:"Region", machine:"Machine", none:"None"};
+const AWS_RUN_GROUPS = {bill:"Bill category", job:"Job", unit:"Unit", region:"Region", machine:"Machine", none:"None"};
 const awsRunHeaders = () =>
   [`Start (${awsZoneName()})`, "Job", "Unit", "Region", "Zone", "Machine type", "Mode", "Time on AWS", "Cost"];
 const AWS_CSV_TIME = {timeZoneName:"longOffset", year:"numeric", month:"2-digit", day:"2-digit",
@@ -2024,6 +2043,82 @@ function awsTable(headers, rows, numeric) {
   }).join("");
   return `<table class="aws-table"><thead><tr>${headers.map((value,index) => cell("th", value,index)).join("")}</tr></thead>
     <tbody>${body}</tbody></table>`;
+}
+
+function awsGroupToggle(key, label, open) {
+  return `<button type="button" class="aws-toggle" aria-expanded="${open}" data-aws-focus="group:${esc(key)}"><span class="aws-chev"
+    aria-hidden="true"></span>${esc(label)}</button>`;
+}
+
+function awsBillOrder(a, b) {
+  return b.cents - a.cents || a.name.localeCompare(b.name);
+}
+
+function awsBillSum(values) {
+  // Use the smallest decimal unit in the period. BigInt division truncates toward zero.
+  const amounts = values.map(value => String(value).split("."));
+  const digits = amounts.reduce((max, [, fraction = ""]) => Math.max(max, fraction.length), 2);
+  const unit = 10n ** BigInt(digits - 2);
+  let sum = 0n;
+  for (const [whole, fraction = ""] of amounts) sum += BigInt(whole + fraction.padEnd(digits, "0"));
+  return {sum, unit};
+}
+
+function awsBillCents(values) {
+  const {sum, unit} = awsBillSum(values);
+  return Number((sum + (sum < 0n ? -unit : unit) / 2n) / unit);
+}
+
+function awsBillGroups(bills) {
+  const groups = new Map();
+  for (const bill of bills) {
+    for (const {name, detail, usage, parts} of bill.categories) {
+      const key = JSON.stringify(["bill", name, detail, usage]);
+      if (!groups.has(key)) groups.set(key, {key, name, detail, parts:new Map()});
+      const group = groups.get(key);
+      for (const part of parts) {
+        const partKey = JSON.stringify([part.name, part.location]);
+        if (!group.parts.has(partKey)) group.parts.set(partKey, {...part, amounts:[]});
+        group.parts.get(partKey).amounts.push(part.amount_usd);
+      }
+    }
+  }
+  for (const group of groups.values()) {
+    const parts = [...group.parts.values()];
+    group.amounts = parts.flatMap(part => part.amounts);
+    group.cents = awsBillCents(group.amounts);
+    for (const part of parts) part.cents = awsBillCents(part.amounts);
+  }
+  return [...groups.values()].sort(awsBillOrder);
+}
+
+function awsBillCategories(bills, openGroups, periodDays = 0, history = null) {
+  if (!bills.length) return `<p class="aws-note">AWS has no amount for this ${periodDays ? "period" : "day"} yet.</p>`;
+  const groups = awsBillGroups(bills);
+  const total = history?.cents ?? bills.reduce((sum, bill) => sum + awsBillCents([bill.amount_usd]), 0);
+  const amount = cents => awsMoney(cents === 0 ? 0 : cents);
+  const saved = awsBillSum(groups.flatMap(group => group.amounts));
+  const share = amounts => {
+    if (!saved.sum) return "—";
+    const {sum, unit} = awsBillSum(amounts);
+    return `${(Number(sum * saved.unit) / Number(saved.sum * unit) * 100).toFixed(1)}%`;
+  };
+  const rows = groups.map(({key, name, cents, detail, parts, amounts}) => {
+    const open = openGroups.has(key);
+    const columns = detail === "route" ? ["From", "To"] :
+      [detail === "machine" ? "Machine type" : "AWS charge name", "Region"];
+    const children = open ? awsTable([...columns, "Amount"],
+      [...parts.values()].sort(awsBillOrder).map(part =>
+        ({values:[esc(part.name), esc(part.location), amount(part.cents)]})), [2]) : "";
+    return {group:key, values:[awsGroupToggle(key, name, open), amount(cents), share(amounts)], detail:children};
+  });
+  const shown = history?.cents != null ? awsAmount(history) : amount(total);
+  rows.push({total:true, values:["Total", shown, total ? "100%" : "—"]});
+  const note = periodDays ? `Amounts from the AWS bill. A new kind of charge gets its own row.${
+    bills.length < periodDays ? ` ${bills.length} of ${periodDays} days billed.` : ""}` : "";
+  const state = !periodDays && bills[0].state === "billed" ? awsState("billed") : "";
+  return `<div class="aws-bill-categories">${note ? `<p class="aws-note">${note}</p>` : ""}${state}
+    ${awsTable(["Bill category", "Amount", "Share"], rows, [1,2])}</div>`;
 }
 
 function awsRunTable(runs, estimated, extraRows, units, group = "") {
@@ -2065,7 +2160,9 @@ function awsRunGroups(runs, groupBy, hanaIdle) {
   return [...groups.values()].sort((a,b) => a.name.localeCompare(b.name));
 }
 
-function awsDayRuns(day, view) {
+function awsDayRuns(day, view, bill) {
+  if (view.groupBy === "bill") return awsBillCategories(bill ? [bill] : [], view.openGroups, 0, awsSum([day]));
+  if (day.state === "none") return '<p class="aws-note">no record</p>';
   const estimated = day.state === "estimate";
   const amount = usd => awsMoney(usd == null ? null : awsCents(usd), estimated);
   const hanaIdle = awsCents(day.hana?.idle_usd ?? (day.hana?.runs === 0 ? day.hana.cost_usd : "0.00"));
@@ -2089,8 +2186,7 @@ function awsDayRuns(day, view) {
 
   const rows = awsRunGroups(day.runs_list, groupBy, hanaIdle).map(group => {
     const open = openGroups.has(group.key), count = group.runs.length;
-    const name = `<button type="button" class="aws-toggle" aria-expanded="${open}" data-aws-focus="group:${esc(group.key)}"><span class="aws-chev"
-      aria-hidden="true"></span>${esc(group.name)}</button>`;
+    const name = awsGroupToggle(group.key, group.name, open);
     const note = group.unitUnknown ?
       '<span class="aws-dim aws-hint">Run records before this release have no unit.</span>' : "";
     const time = count ? awsRunTime(group.seconds) : "—";
@@ -2109,11 +2205,13 @@ function awsDayRuns(day, view) {
     ${awsTable([groupLabel, "Runs", "Run time", "Cost", "For one run"], rows, [1,2,3,4])}</div>`;
 }
 
-function awsDayDetail(day, priceDay, view = awsNewRunView(), unitStart = null) {
-  if (day.state === "none") return '<div class="aws-day-detail"><p class="aws-note">no record</p></div>';
+function awsDayDetail(day, priceDay, view = awsNewRunView(), unitStart = null, bill) {
+  if (day.state === "none" && !bill) {
+    return '<div class="aws-day-detail"><p class="aws-note">AWS has no amount for this day yet.</p></div>';
+  }
   const price = priceDay ? ` and the prices from the newest AWS amount (${AWS_SHORT_DAY.format(awsDate(priceDay))})` : "";
   const estimate = day.state === "estimate" ? `<p class="aws-note">This amount is our estimate. It uses our run records${price}.
-    AWS has no amount for this day yet.</p>` : "";
+    ${bill ? "Select Bill category for the saved AWS amount." : "AWS has no amount for this day yet."}</p>` : "";
   const units = awsDayHasUnits(day);
   const controls = Object.entries(AWS_RUN_GROUPS).filter(([group]) => units || group !== "unit").map(([group, label]) => {
     const color = globalThis.staffNames?.roleLabels[group]?.css;
@@ -2124,7 +2222,7 @@ function awsDayDetail(day, priceDay, view = awsNewRunView(), unitStart = null) {
     <div class="aws-run-controls"><span class="aws-dim">Group by</span>
       <div class="filter" role="group" aria-label="Group by">${controls}</div>
       <button type="button" class="aws-more" data-aws-focus="csv" data-aws-csv>Download CSV</button></div>
-    <div class="aws-run-content">${awsDayRuns(day, view)}</div>${awsUnitNote(day, unitStart)}</div>`;
+    <div class="aws-run-content">${awsDayRuns(day, view, bill)}</div>${awsUnitNote(day, unitStart)}</div>`;
 }
 
 function awsRunsCsv(days) {
@@ -3234,7 +3332,7 @@ function captureReportView() {
   const active = document.activeElement;
   const focus = active?.closest('[data-move-id], [data-tip], [data-owner-key], [id]');
   const awsFocus = active?.dataset?.awsFocus;
-  const day = awsFocus && active.closest('[data-aws-day]');
+  const awsDetail = awsFocus && active.closest('[data-aws-day], [data-aws-period-detail]');
   const selector = element => element?.dataset.moveId ? `.queue-grip[data-move-id="${CSS.escape(element.dataset.moveId)}"]`
     : element?.dataset.tip ? `${element.tagName.toLowerCase()}${element.classList.contains("wrow") ? ".wrow" : ""}[data-tip="${CSS.escape(element.dataset.tip)}"]`
     : element?.dataset.ownerKey ? `[data-owner-key="${CSS.escape(element.dataset.ownerKey)}"]`
@@ -3252,7 +3350,9 @@ function captureReportView() {
   const focusedRow = active?.closest('.wrow, tr[data-tip]');
   const candidates = [...document.querySelectorAll('.wrow[data-tip], main > section[id]')];
   const anchor = [tipRow, focusedRow].find(inView) || candidates.find(element => inView(element) && element.getBoundingClientRect().top >= 0);
-  const focusSelector = day ? `[data-aws-day="${CSS.escape(day.dataset.awsDay)}"] [data-aws-focus="${CSS.escape(awsFocus)}"]`
+  const detailSelector = awsDetail?.dataset?.awsDay ? `[data-aws-day="${CSS.escape(awsDetail.dataset.awsDay)}"]`
+    : awsDetail ? `[data-aws-period-detail="${CSS.escape(awsDetail.dataset.awsPeriodDetail)}"]` : "";
+  const focusSelector = detailSelector ? `${detailSelector} [data-aws-focus="${CSS.escape(awsFocus)}"]`
     : active?.matches?.('.row-add') ? selector(focus) + ' .row-add' : active !== document.body ? selector(focus) : '';
   return {anchor: selector(anchor), top: anchor?.getBoundingClientRect().top,
     active, focus: focusSelector,
@@ -3882,6 +3982,61 @@ function awsCurrentNote(row, today, recordsStart) {
   if (recordsStart == null || recordsStart <= awsIso(row.start)) return label;
   return `${label}, from ${AWS_SHORT_DAY.format(awsDate(recordsStart))}`;
 }
+function awsBillChart(row, billDays) {
+  const yearly = row.period === "year";
+  const unit = yearly ? "month" : "day";
+  const title = yearly ? "Bill of each month" : "Bill of each day";
+  const totals = new Map();
+  for (const day of row.days) {
+    const bill = billDays[day.day];
+    if (!bill) continue;
+    const key = awsIso(awsPeriodStart(unit, day.day));
+    const entry = totals.get(key) ?? {cents:0, provisional:false};
+    entry.cents += awsBillCents([bill.amount_usd]);
+    entry.provisional ||= bill.state === "billed";
+    totals.set(key, entry);
+  }
+  const amounts = [...totals.values()].map(entry => entry.cents);
+  const largest = Math.max(...amounts);
+  const top = Math.max(0, largest);
+  const range = top - Math.min(0, ...amounts);
+  const zero = range ? awsPercent(top, range) : 100;
+  const slots = [];
+  for (let date = row.start; date < row.end; date = awsPeriodEnd(unit, date)) {
+    const key = awsIso(date);
+    const number = date.getUTCDate();
+    const tick = yearly ? AWS_SHORT_MONTH.format(date)
+      : row.period === "week" || (number - 1) % 7 === 0 ? String(number) : "";
+    const entry = totals.get(key);
+    const height = entry ? awsPercent(Math.abs(entry.cents), range) : 0;
+    const dateLabel = yearly ? AWS_MONTH.format(date) + " " + key.slice(0, 4) : key;
+    const value = entry ? awsMoney(entry.cents) + (entry.provisional ? " · " + AWS_STATES.billed[0] : "") : "No AWS amount";
+    const label = esc(`${dateLabel} · ${value}`);
+    slots.push(`<div class="aws-bill-slot" role="listitem" aria-label="${label}" title="${label}">
+      <span class="aws-bill-track" aria-hidden="true"><i${entry?.cents < 0 ? ' class="aws-credit"' : ""} style="--aws-bill-height:${height}%"></i></span>
+      <span class="aws-bill-tick" aria-hidden="true">${tick}</span></div>`);
+  }
+  const highest = totals.size ? `<span>highest ${unit} ${awsMoney(largest)}</span>` : "";
+  return `<figure class="aws-bill-chart aws-dim">
+    <figcaption><span>${title}</span>${highest}</figcaption>
+    <div class="aws-bill-chart-grid" role="list" aria-label="${title}" style="--aws-bill-slots:${slots.length};--aws-bill-zero:${zero}%">${slots.join("")}</div>
+  </figure>`;
+}
+
+const awsNewPeriodView = () => ({showPeriods:false, openGroups:new Set()});
+function awsPeriodDetail(row, billDays, view) {
+  const lower = AWS_PERIODS[row.period][2];
+  const bills = row.days.flatMap(day => billDays[day.day] ? [billDays[day.day]] : []);
+  const controls = [["bill", "Bill categories"], ["periods", AWS_PERIODS[lower][0] + "s"]].map(([choice, label]) =>
+    `<button type="button" data-aws-period-view="${choice}" data-aws-focus="period-view:${choice}"
+      aria-pressed="${(choice === "periods") === view.showPeriods}">${label}</button>`).join("");
+  return `<div class="aws-period-detail" data-aws-period-detail="${row.id}">
+    ${awsBillChart(row, billDays)}
+    <div class="aws-bill-controls"><span class="aws-dim">Show</span>
+      <div class="filter" role="group" aria-label="Period details">${controls}</div></div>
+    ${view.showPeriods ? "" : awsBillCategories(bills, view.openGroups, row.days.length, row)}</div>`;
+}
+
 function awsHistoryRow(row, depth, costs, largest, openPeriods, tips) {
   const name = awsPeriodName(row), note = awsCurrentNote(row, costs.today, costs.records_start);
   const open = openPeriods.get(row.id) ?? (depth === 0 && note !== "");
@@ -3897,14 +4052,23 @@ function awsHistoryRow(row, depth, costs, largest, openPeriods, tips) {
     `<i class="${state}" style="width:${awsPercent(row.states.get(state).cents, largest[row.period])}%"></i>`).join("");
   let children = "";
   if (open) {
+    const billDays = costs.bill_days ?? {};
     if (row.period === "day") {
       const day = row.days[0];
+      const bill = billDays[day.day];
+      const view = awsRunViews.get(day.day) ?? (day.state === "none" && bill
+        ? {groupBy:"bill", openGroups:new Set()} : awsNewRunView());
       children = `<tr><td class="aws-detail-cell" colspan="5" style="padding-left:${indent + 30}px">
-        ${awsDayDetail(day, costs.price_day, awsRunViews.get(day.day), awsUnitStart)}</td></tr>`;
+        ${awsDayDetail(day, costs.price_day, view, awsUnitStart, bill)}</td></tr>`;
     } else {
-      const lower = AWS_PERIODS[row.period][2];
-      children = awsPeriods(lower, row.days, row).map(child =>
-        awsHistoryRow(child, depth + 1, costs, largest, openPeriods, tips)).join("");
+      const view = awsPeriodViews.get(row.id) ?? awsNewPeriodView();
+      children = `<tr><td class="aws-detail-cell" colspan="5" style="padding-left:${indent + 30}px">
+        ${awsPeriodDetail(row, billDays, view)}</td></tr>`;
+      if (view.showPeriods) {
+        const lower = AWS_PERIODS[row.period][2];
+        children += awsPeriods(lower, row.days, row).map(child =>
+          awsHistoryRow(child, depth + 1, costs, largest, openPeriods, tips)).join("");
+      }
     }
   }
   return `<tr data-period="${row.id}">
@@ -3985,7 +4149,28 @@ function renderAwsCosts(costs) {
       </div><button type="button" class="aws-more" id="aws-older" hidden></button>${records}</div>${kept}`;
   renderAwsHistory();
 }
+function toggleAwsGroup(openGroups, key) {
+  if (!openGroups.delete(key)) openGroups.add(key);
+}
+function restoreAwsFocus(detail, key) {
+  if (key) detail?.querySelector(`[data-aws-focus="${CSS.escape(key)}"]`)?.focus({preventScroll:true});
+}
 $("aws-costs").addEventListener("click", event => {
+  const periodDetail = event.target.closest("[data-aws-period-detail]");
+  if (periodDetail) {
+    const choice = event.target.closest("[data-aws-period-view]");
+    const group = event.target.closest("tr[data-aws-group]");
+    if (!choice && !group) return;
+    const id = periodDetail.dataset.awsPeriodDetail;
+    const view = awsPeriodViews.get(id) ?? awsNewPeriodView();
+    if (choice) view.showPeriods = choice.dataset.awsPeriodView === "periods";
+    else toggleAwsGroup(view.openGroups, group.dataset.awsGroup);
+    awsPeriodViews.set(id, view);
+    const focus = periodDetail.contains(document.activeElement) ? document.activeElement.dataset.awsFocus : "";
+    renderAwsHistory();
+    restoreAwsFocus(document.querySelector(`[data-aws-period-detail="${CSS.escape(id)}"]`), focus);
+    return;
+  }
   const dayDetail = event.target.closest("[data-aws-day]");
   if (dayDetail) {
     if (event.target.closest("[data-aws-csv]")) {
@@ -3997,7 +4182,9 @@ $("aws-costs").addEventListener("click", event => {
     if (!groupBy && !group) return;
     const date = dayDetail.dataset.awsDay;
     const day = awsCostReport.days.find(row => row.day === date);
-    const view = awsRunViews.get(date) ?? awsNewRunView();
+    const bill = awsCostReport.bill_days?.[date];
+    const view = awsRunViews.get(date) ?? {groupBy:dayDetail.querySelector("[data-aws-group-by][aria-pressed=true]").dataset.awsGroupBy,
+      openGroups:new Set()};
     if (groupBy) {
       if (view.groupBy === groupBy.dataset.awsGroupBy) return;
       view.groupBy = groupBy.dataset.awsGroupBy;
@@ -4006,16 +4193,13 @@ $("aws-costs").addEventListener("click", event => {
         control.setAttribute("aria-pressed", String(control === groupBy));
       }
     } else {
-      const key = group.dataset.awsGroup;
-      if (!view.openGroups.delete(key)) view.openGroups.add(key);
+      toggleAwsGroup(view.openGroups, group.dataset.awsGroup);
     }
     awsRunViews.set(date, view);
     const content = dayDetail.querySelector(".aws-run-content");
-    const focused = group?.contains(document.activeElement);
-    content.innerHTML = awsDayRuns(day, view);
-    if (focused) {
-      content.querySelector(`[data-aws-group="${CSS.escape(group.dataset.awsGroup)}"] button`)?.focus({preventScroll:true});
-    }
+    const focus = group?.contains(document.activeElement) ? document.activeElement.dataset.awsFocus : "";
+    content.innerHTML = awsDayRuns(day, view, bill);
+    restoreAwsFocus(content, focus);
     return;
   }
   const button = event.target.closest("[data-aws-view]");

@@ -168,7 +168,20 @@ def aws_cost_fixture() -> dict[str, object]:
             "next_read_at": int(datetime(2026, 11, 19, 17, 43, tzinfo=UTC).timestamp()), "read_error": None,
             "price_day": "2026-11-17", "records_start": "2026-11-02", "today": "2026-11-19",
             "limits": {"day_usd": "35.00", "month_usd": "400.00"},
-            "days": days, "kept": {"month_usd": "28.20", "items": [
+            "days": days, "bill_days": {
+                "2026-11-17": {"state": "billed", "amount_usd": "2.53", "categories": [
+                    {"name": "Machines", "detail": "machine", "amount_usd": "1.204", "parts": [
+                        {"name": "c7i.8xlarge", "location": "us-east-1", "amount_usd": "1.204"}]},
+                    {"name": "AWS API requests", "detail": "charge", "parts": [
+                        {"name": "APIRequest", "location": "us-east-1", "amount_usd": "0.894"}]},
+                    {"name": "AmazonCloudWatch", "detail": "charge", "parts": [
+                        {"name": "AmazonCloudWatch-AlarmMonitorUsage", "location": "us-west-2", "amount_usd": "0.432"}]},
+                ]},
+                "2026-11-16": {"state": "final", "amount_usd": "3.06", "categories": [
+                    {"name": "Disks", "detail": "charge", "parts": [
+                        {"name": "EBS:SnapshotUsage", "location": "us-east-1", "amount_usd": "3.06"}]},
+                ]},
+            }, "kept": {"month_usd": "28.20", "items": [
                 {"name": "Hana data disk", "month_usd": "27.20"},
                 {"name": "shared storage for AWS runs", "month_usd": "1.00"}]}}
 
@@ -3978,6 +3991,128 @@ document.querySelector('#result').textContent = JSON.stringify(results);
 """)
         self.assertEqual(json.loads(output), [[True, True, True]] * 4)
 
+    def test_aws_bill_period_rounds_exact_charges_once(self) -> None:
+        result = self.page_expression("""(() => {
+          const category = (name, amount_usd) => ({name, detail:"charge",
+            parts:[{name, location:"here", amount_usd}]});
+          const period = (values, disk) => {
+            const bills = values.map((value,i) => ({amount_usd:(Number(value) + (i ? 0 : disk)).toFixed(2),
+              categories:[category("Machines", value), ...(!i && disk ? [category("Disks","0.01")] : [])]}));
+            const groups = awsBillGroups(bills);
+            const html = awsBillCategories(bills, new Set(groups.map(group => group.key)), bills.length);
+            return [groups.map(group => group.cents), html.split('Total</td><td class="num">')[1].split("<")[0]];
+          };
+          return [period(["0.006","0.006","-0.012"],0), period(["1.006","1.006","-2.012"],0),
+            period(Array(3).fill("1.004"),0.01), period(Array(7).fill("1.004"),0),
+            period(Array(3).fill("0.014"),0), period(Array(7).fill("-1.004"),0)];
+        })()""", {}, walk=True)
+        self.assertEqual(result, [[[0], "$0.01"], [[0], "$0.01"], [[301, 1], "$3.01"],
+                                  [[703], "$7.00"], [[4], "$0.03"], [[-703], "$-7.00"]])
+
+    def test_aws_bill_half_cents_match_python_and_expanded_charges(self) -> None:
+        from decimal import Decimal
+        from scripts.aws_target import ledger
+        from scripts.build_queue import aws_bill_categories
+
+        for raw, count, daily, period in (("0.025", 28, "0.03", 70), ("-0.025", 28, "-0.03", -70),
+                                          ("0.125", 7, "0.13", 88), ("1.005", 1, "1.01", 101)):
+            with self.subTest(raw=raw):
+                usd = Decimal(raw)
+                bill = ledger.ChargeRead("2026-11-01", 86400, 0, 86400, usd, usd, Decimal(0),
+                                         (ledger.UsageTypeCost("USE2-EBS:Disk", usd),))
+                day = aws_bill_categories.category_day(bill)
+                self.assertEqual(day["categories"][0]["amount_usd"], raw)
+                self.assertEqual(day["amount_usd"], raw)
+                self.assertEqual(aws_bill_categories.history_amount(usd), daily)
+                result = self.page_expression("""(() => {
+                  const measure = n => {
+                    const [group] = awsBillGroups(Array(n).fill(data.bill));
+                    return [group.cents, [...group.parts.values()][0].cents];
+                  };
+                  return [measure(1), measure(data.count)];
+                })()""", {"bill": day, "count": count}, walk=True)
+                self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
+
+    def test_aws_bill_shares_use_saved_charges_and_keep_the_history_estimate(self) -> None:
+        day, month = cast(list[str], self.page_expression("""(() => {
+          const bill = {state:"final", amount_usd:"12.00", categories:[{name:"Disks", detail:"charge",
+            parts:[{name:"EBS:Disk", location:"us-east-1", amount_usd:"12.00"}]}]};
+          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"4.00"};
+          const days = [day, {...day, day:"2026-11-02", amount_usd:"12.00"}];
+          return [awsDayRuns(day, {groupBy:"bill", openGroups:new Set()}, bill),
+            awsPeriodDetail(awsPeriods("month", days)[0], {[day.day]:bill}, awsNewPeriodView())];
+        })()""", {}, walk=True, history=True))
+        for table, total in ((day, "~$4.00"), (month, "~$16.00")):
+            self.assertIn('Disks</button></td><td class="num">$12.00</td><td class="num">100.0%</td>', table)
+            self.assertIn(f'Total</td><td class="num">{total}</td>', table)
+
+    def test_aws_bill_small_charges_keep_the_history_total(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["Machines","Disks"].map(name => ({name, detail:"charge",
+            parts:[{name, location:"here", amount_usd:"0.004"}]}));
+          const bills = Array(28).fill({categories, amount_usd:"0.008"});
+          const days = Array(28).fill({amount_usd:"0.01", state:"final", runs:0});
+          const groups = awsBillGroups(bills);
+          const html = awsBillCategories(bills, new Set(groups.map(group => group.key)), 28, awsSum(days));
+          return [groups.map(group => group.cents), html];
+        })()""", {}, walk=True)
+        cents, html = cast(tuple[list[int], str], result)
+        self.assertEqual(cents, [11, 11])
+        self.assertEqual(html.count("$0.11"), 4)
+        self.assertIn('Total</td><td class="num">$0.28', html)
+        self.assertNotIn("adjustment", html)
+
+    def test_aws_bill_unknown_charges_expand_separately(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["Alarm","Dashboard"].map(usage => ({name:"AmazonCloudWatch", usage,
+            detail:"charge", parts:[{name:usage, location:"here", amount_usd:"1.00"}]}));
+          const bills = [{categories, amount_usd:"2.00"}];
+          const groups = awsBillGroups(bills);
+          const html = awsBillCategories(bills, new Set([groups[0].key]));
+          return [groups.length, html.includes(">Alarm<"), html.includes(">Dashboard<")];
+        })()""", {}, walk=True)
+        self.assertEqual(result, [2, True, False])
+
+    def test_aws_bill_chart_draws_credits_below_zero(self) -> None:
+        chart = cast(str, self.page_expression("""(() => {
+          const row = awsPeriods("week", data.days)[0];
+          return awsBillChart(row, {[row.days[0].day]:{amount_usd:"-5.00"},
+                                    [row.days[1].day]:{amount_usd:"1.00"}});
+        })()""", aws_cost_fixture(), walk=True, history=True))
+        self.assertIn("highest day $1.00", chart)
+        self.assertIn('class="aws-credit"', chart)
+        self.assertIn("--aws-bill-zero:16.666", chart)
+
+    def test_aws_bill_rounding_keeps_charge_signs_and_the_total(self) -> None:
+        result = self.page_expression("""(() => {
+          const categories = ["0.006","0.006","-0.012"].map((amount_usd,i) => ({name:String(i),
+            detail:"charge", parts:[{name:String(i), location:"here", amount_usd}]}));
+          const bills = [{categories, amount_usd:"0.00"}];
+          return [awsBillGroups(bills).map(row => row.cents), awsBillCategories(bills, new Set())];
+        })()""", {}, walk=True)
+        cents, html = cast(tuple[list[int], str], result)
+        self.assertEqual(cents, [1, 1, -1])
+        self.assertIn('Total</td><td class="num">$0.00', html)
+
+    def test_aws_bill_categories_show_saved_amounts_and_calendar_bars(self) -> None:
+        day, week, month, year = cast(list[str], self.page_expression("""(() => {
+          const bill = data.bill_days["2026-11-17"];
+          const day = {...data.days[2], state:"estimate"};
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayDetail(day, data.price_day, view, null, bill),
+            ...["week","month","year"].map(period =>
+              awsPeriodDetail(awsPeriods(period, data.days)[0], data.bill_days, awsNewPeriodView()))];
+        })()""", aws_cost_fixture(), walk=True, history=True))
+        self.assertIn("Billed, not final", day)
+        self.assertIn('Total</td><td class="num">~$2.53', day)
+        self.assertNotIn("no amount", day)
+        for detail, bars in ((week, 7), (month, 30), (year, 12)):
+            self.assertEqual(detail.count('class="aws-bill-slot"'), bars)
+            self.assertIn("Bill categories", detail)
+            self.assertIn('Total</td><td class="num">~$', detail)
+        self.assertIn("2026-11-17 · $2.53", week)
+        self.assertIn("November 2026 · $5.59", year)
+
     def test_aws_cost_breakdowns_use_bill_day_states_and_recorded_job_and_unit_names(self) -> None:
         estimate, units, billed, no_attempt, older, zero = cast(list[str], self.page_expression(
             "[awsDayDetail(data.days[0], data.price_day, {groupBy:'job', openGroups:new Set(['[\"hana\"]'])}),"
@@ -4006,7 +4141,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         self.assertRegex(no_attempt, r'Compute with no run record</td>.*\$4\.24</td>')
         self.assertRegex(no_attempt, r'Costs with no run.*<td class="num">\$1\.60</td>')
         self.assertNotIn("with no run", zero)
-        self.assertIn("no record", older)
+        self.assertIn("AWS has no amount for this day yet.", older)
         for detail in (estimate, billed, older):
             self.assertNotRegex(detail, r"(?i)\bgate\b|targeted test")
 

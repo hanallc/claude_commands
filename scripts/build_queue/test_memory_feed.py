@@ -3906,6 +3906,188 @@ document.getElementById("result").textContent =
                     self.assertIsNone(holder.poll())
                 self.assertTrue(any(folder.name.startswith("builds-page-chrome-") for folder in run.iterdir()))
 
+    def test_aws_bill_change_during_recovery_keeps_both_days_until_refresh(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        book = write_aws_cost_fixture(self.root)
+        bill, = book.read_bills()
+        older = replace(bill, day=datetime.fromtimestamp(bill.period_start - 86400, UTC).date().isoformat(),
+                        period_start=bill.period_start - 86400, period_end=bill.period_start,
+                        actual_usd=Decimal("14"), usage_types=(ledger.UsageTypeCost("EBS:Disk", Decimal("14")),))
+        path = book.directory / "charges" / (older.day + ".json")
+        _ = path.write_text(json.dumps(ledger.charge_record(older)))
+        saved = cast(aws_bill_categories.CostReport, memory_feed.refresh_aws_costs(AWS_COST_TIME, None))
+        self.assertEqual([row["amount_usd"] for row in saved["days"][-2:]], ["12.00", "14.00"])
+        self.assertCountEqual(saved["bill_days"], [bill.day, older.day])
+        changed = ledger.SpendingInputsChanged("bill changed")
+        with (mock.patch.object(ledger.CostLedger, "report_day_inputs", side_effect=changed) as attempts,
+              mock.patch.object(ledger.GateSpendingReader, "_read_bills", side_effect=changed),
+              redirect_stderr(io.StringIO())):
+            current = memory_feed.refresh_aws_costs(AWS_COST_TIME, saved)
+        self.assertEqual(attempts.call_count, 2)
+        self.assertIs(current, saved)
+        updated = replace(older, actual_usd=Decimal("15"), usage_types=(ledger.UsageTypeCost("EBS:Disk", Decimal("15")),))
+        _ = path.write_text(json.dumps(ledger.charge_record(updated)))
+        fresh = cast(aws_bill_categories.CostReport, memory_feed.refresh_aws_costs(AWS_COST_TIME, current))
+        self.assertEqual(fresh["days"][-1]["amount_usd"], "15.00")
+        self.assertEqual(fresh["bill_days"][older.day]["amount_usd"], "15")
+
+    def test_aws_bill_categories_include_the_first_bill_during_refresh(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        book = write_aws_cost_fixture(self.root)
+        paths = book.bill_paths()
+        first = True
+
+        def arriving() -> tuple[Path, ...]:
+            nonlocal first
+            if first:
+                first = False
+                return ()
+            return paths
+
+        with mock.patch.object(ledger.CostLedger, "bill_paths", side_effect=arriving):
+            costs = cast(aws_bill_categories.CostReport, aws_bill_categories.read_report(AWS_COST_TIME))
+        self.assertEqual(costs["days"][-1]["amount_usd"], "12.00")
+        self.assertEqual(costs["bill_days"][paths[0].stem]["amount_usd"], "12")
+
+    def test_aws_bill_recovery_reads_each_bill_once_for_amount_and_state(self) -> None:
+        from scripts.aws_target.ledger_test_support import account_fixture_path, numeric_settings
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        book = write_aws_cost_fixture(self.root)
+        numeric_settings(account_fixture_path(self.root), {"cost_explorer_unchanged_reads": "2"})
+        path, = book.bill_paths()
+        with (mock.patch.object(ledger.CostLedger, "report_day_inputs", side_effect=ledger.LedgerUnavailable("cache")),
+              mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as reads):
+            costs = cast(aws_bill_categories.CostReport, aws_bill_categories.read_report(AWS_COST_TIME))
+        self.assertEqual(sum(call.args[0] == path for call in reads.call_args_list), 1)
+        self.assertEqual(costs["days"][-1]["state"], "estimate")
+        self.assertEqual(costs["bill_days"][path.stem]["amount_usd"], "12")
+
+    def test_aws_bill_categories_survive_report_failures(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+        from scripts.buildlog import aws_costs
+
+        book = write_aws_cost_fixture(self.root)
+        for method, error in (
+            ("kept_build_report", ledger.LedgerUnavailable("cache")),
+            ("require_current_report_inputs", ledger.SpendingInputsChanged("bill")),
+            ("report_launch_rows", OSError("journal")),
+            ("read_settings", ValueError("settings")),
+            ("read_account_evidence", ledger.LedgerUnavailable("ledger")),
+        ):
+            with self.subTest(method=method):
+                if method == "read_account_evidence":
+                    book.path.unlink()
+                owner = aws_config if method == "read_settings" else ledger.CostLedger
+                with mock.patch.object(owner, method, side_effect=error):
+                    expected = aws_costs.read_saved_costs(AWS_COST_TIME)
+                    costs = cast(aws_bill_categories.CostReport, aws_bill_categories.read_report(AWS_COST_TIME))
+                self.assertEqual(costs["days"], expected["days"])
+                billed = next(row for row in costs["days"] if row["state"] == "final")
+                self.assertEqual(costs["bill_days"][billed["day"]]["amount_usd"], "12")
+
+    def test_aws_bill_categories_use_the_completed_day_when_the_read_is_later(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        book = write_aws_cost_fixture(self.root)
+        path, = book.bill_paths()
+        bill = replace(ledger.read_charge(path), at=AWS_COST_TIME + 1)
+        _ = path.write_text(json.dumps(ledger.charge_record(bill)))
+        costs = cast(aws_bill_categories.CostReport, aws_bill_categories.read_report(AWS_COST_TIME))
+        self.assertEqual(costs["days"][-1]["amount_usd"], "12.00")
+        self.assertEqual(costs["bill_days"][bill.day]["amount_usd"], "12")
+
+    def test_aws_bill_categories_keep_similar_unknown_names_separate(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        book = write_aws_cost_fixture(self.root)
+        bill, = book.read_bills()
+        names = ("NewUsage", "New-Usage", "AmazonCloudWatch-AlarmMonitorUsage", "AmazonCloudWatch-DashboardsUsage")
+        charges = tuple(ledger.UsageTypeCost("USE2-" + name, Decimal(3)) for name in names)
+        rows = aws_bill_categories.category_day(replace(bill, usage_types=charges))["categories"]
+        self.assertCountEqual([row["name"] for row in rows], ["AWS service · New usage", "AmazonCloudWatch"] * 2)
+        self.assertCountEqual([row["parts"][0]["name"] for row in rows], names)
+        self.assertCountEqual([row.get("usage") for row in rows], names)
+
+    def test_aws_bill_categories_match_history_before_and_after_the_cache_read(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+        from scripts.buildlog import aws_costs
+
+        _ = write_aws_cost_fixture(self.root)
+        first = cast(aws_bill_categories.CostReport, aws_bill_categories.read_report(AWS_COST_TIME))
+        expected = aws_costs.read_saved_costs(AWS_COST_TIME)
+        self.assertEqual({key: value for key, value in first.items() if key != "bill_days"}, expected)
+        self.assertEqual(aws_bill_categories.read_report(AWS_COST_TIME), first)
+        _, billed = first["days"]
+        day = first["bill_days"][billed["day"]]
+        self.assertEqual(day["state"], billed["state"])
+        self.assertEqual(aws_bill_categories.history_amount(Decimal(day["amount_usd"])), billed["amount_usd"])
+
+    def test_aws_bill_categories_keep_unknown_usage_and_the_saved_total(self) -> None:
+        from scripts.build_queue import aws_bill_categories
+        from scripts.build_queue.test_memory_feed_history import write_aws_cost_fixture
+
+        book = write_aws_cost_fixture(self.root)
+        path, = book.bill_paths()
+        bill = ledger.read_charge(path)
+        usage = (
+            ("USE2-SpotUsage:m7a.8xlarge", "6.75"),
+            ("USE2-BoxUsage:m7a.8xlarge", "2.25"),
+            ("USE1-BoxUsage:c7a.4xlarge", "1.27"),
+            ("USE2-EBS:SnapshotUsage", "2.20"),
+            ("USE2-Requests-Tier2", "1.34"),
+            ("USE2-PublicIPv4:InUseAddress", ".62"),
+            ("EUS1-USE2-AWS-Out-Bytes", ".72"),
+            ("USE1-APIRequest", "31.77"),
+            ("USE2-TimedStorage-ByteHrs", ".39"),
+            ("USE2-AmazonCloudWatch-AlarmMonitorUsage", "3.11"),
+            ("USE2-NewUsage", ".01"),
+        )
+        charges = tuple(ledger.UsageTypeCost(name, Decimal(amount)) for name, amount in usage)
+        saved = replace(bill, actual_usd=Decimal("50.43"), usage_types=charges, provisional=True)
+        _ = path.write_text(json.dumps(ledger.charge_record(saved)))
+        read_text = Path.read_text
+        with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read_text) as reads,
+              mock.patch.object(subprocess, "run", side_effect=AssertionError("Use only the saved bill.")),
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Use only the saved bill."))):
+            costs = cast(aws_bill_categories.CostReport, aws_bill_categories.read_report(AWS_COST_TIME))
+            report = memory_feed.report_file(charts.IndexUnavailable("no index"), costs)
+        self.assertEqual(cast(dict[str, object], json.loads(report.text))["aws_costs"], costs)
+        self.assertEqual(sum(call.args[0] == path for call in reads.call_args_list), 1)
+        self.assertNotIn(costs["today"], costs["bill_days"])
+        day = costs["bill_days"][bill.day]
+        self.assertEqual((day["state"], day["amount_usd"]), ("billed", "50.43"))
+        categories = {row["name"]: row["parts"] for row in day["categories"]}
+        self.assertEqual(categories["Machines"], [
+            {"name": "c7a.4xlarge", "location": "us-east-1", "amount_usd": "1.27"},
+            {"name": "m7a.8xlarge", "location": "us-east-2", "amount_usd": "9.00"},
+        ])
+        self.assertEqual(categories["Data transfer"], [
+            {"name": "eu-south-1", "location": "us-east-2", "amount_usd": "0.72"},
+        ])
+        self.assertEqual(categories["AmazonCloudWatch"], [
+            {"name": "AmazonCloudWatch-AlarmMonitorUsage", "location": "us-east-2", "amount_usd": "3.11"},
+        ])
+        self.assertEqual(categories["AWS service · New usage"], [
+            {"name": "NewUsage", "location": "us-east-2", "amount_usd": "0.01"},
+        ])
+        self.assertEqual({name: sum(Decimal(part["amount_usd"]) for part in parts) for name, parts in categories.items()},
+                         {"Machines": Decimal("10.27"), "Disks": Decimal("2.20"), "S3 requests": Decimal("1.34"),
+                          "IPv4 addresses": Decimal(".62"), "Data transfer": Decimal(".72"),
+                          "AWS API requests": Decimal("31.77"), "S3 storage": Decimal(".39"),
+                          "AmazonCloudWatch": Decimal("3.11"), "AWS service · New usage": Decimal(".01")})
+        self.assertEqual(sum(Decimal(part["amount_usd"]) for parts in categories.values() for part in parts),
+                         Decimal(day["amount_usd"]))
+
     def test_live_aws_cost_proof_starts_chrome_without_python_fixture_setup(self) -> None:
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         source = self.root / "live"
