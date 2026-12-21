@@ -532,7 +532,8 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase laterun — a late worker result reaches the worker or the director (List 5860)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-laterun-r1 8aab17f454, main 8ef48ad90c): a pane change during a resume is retried; restore defers worker anomalies; worker.end prints its close reason; one line for each unreadable pane.
-2. morty's four gaps are in phase laterun2.
+2. Second row (phase laterun2, postmaster-laterun2-r1 965d06f15d) is on main f7ea600960: each unmatched stopped run reports its reason and one director notice; worker results stay after staff read errors; one director attempt per drain.
+3. morty's low points L1 and L2 are in phase laterun3.
 
 ## Phase waittest — release log rows of two recipients are not lost (List 5857)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-waittest-r1 0b3db76c3a, main 8ef48ad90c): log_release_wait writes under one lock; the test gives each thread its own clock.
