@@ -11,6 +11,8 @@ import json
 import os
 import re
 import runpy
+import selectors
+import socket
 import subprocess
 import shlex
 import sys
@@ -1751,18 +1753,20 @@ class SendTests(SendFixture):
         shared = send.STATE / ".lock"
         order = send.new_queue_order
         acquire = file_lock.exclusive_within
-        with ExitStack() as holder, mock.patch.object(send, "now", return_value=due) as clock:
+        current = due
+        with ExitStack() as holder, mock.patch.object(send, "now", new=lambda: current):
             def contend() -> send.QueueOrder:
-                if clock.return_value < due + timedelta(seconds=3):
+                if current < due + timedelta(seconds=3):
                     self.assertIs(holder.enter_context(file_lock.exclusive(shared, wait=False)), file_lock.LockResult.ACQUIRED)
                 return order()
 
             def unlock(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
-                if path == shared and seconds > 0 and clock.return_value < due + timedelta(seconds=3):
+                nonlocal current
+                if path == shared and seconds > 0 and current < due + timedelta(seconds=3):
                     with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as available:
                         self.assertTrue(available)
                     self.assertGreaterEqual(seconds, 1.5)
-                    clock.return_value += timedelta(seconds=1.5)
+                    current += timedelta(seconds=1.5)
                     holder.close()
                 return acquire(path, seconds)
 
@@ -1771,7 +1775,7 @@ class SendTests(SendFixture):
                   send.recipient_release_budget()):
                 send.release_inbox_batch(key, timer.callback, timer.unit)
             self.assertEqual(attempts.call_count, 3)
-            self.assertLess(clock.return_value - due, timedelta(minutes=1))
+            self.assertLess(current - due, timedelta(minutes=1))
         delivered, = self.relayed
         self.assertIn("Contended report.", self.batch_text(delivered))
 
@@ -1786,6 +1790,7 @@ class SendTests(SendFixture):
             self.outcome = send.UncertainRelayDelivery("failed", "timeout")
             self.assertEqual(send.deliver_kept(owner), send.KeptBatchRetry(send.EXIT["failed"]))
             entry, = send.read_queue(send.queue_for(owner))
+            assert "kept_receipt" in entry
             receipt = entry["kept_receipt"]
             pending = send.pending_deliveries(send.read_key_states()[receipt])
             self.assertIn(owner, pending)
@@ -1859,23 +1864,25 @@ class SendTests(SendFixture):
         message = send.Message(owner, "send.py", "Group", "Report.", "producer-batch:timeout",
                                review_batch=True, once_per_key=True)
         retries: dict[staff.StaffId, float] = {}
+        current = at
         with (mock.patch.object(review_hold, "request_kept_delivery"),
-              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "now", new=lambda: current),
               mock.patch.object(send, "report_late_kept", return_value=None),
               mock.patch.object(send, "relay_transcript_received", return_value=False) as received):
             send.enqueue(message, "timeout", at, recipient=send.StableRecipient(owner), kept_after_busy=True,
                          attempted=True, initial_receipt=send.relay_body_receipt(message, "recipient", at.isoformat()))
 
             def transport(_entry: send.QueuedMessage, _receipt: str) -> send.Result:
-                if clock.return_value == at:
-                    clock.return_value += timedelta(seconds=10)
+                nonlocal current
+                if current == at:
+                    current += timedelta(seconds=10)
                     return send.UncertainRelayDelivery("failed", "timeout")
                 return send.Result("sent", "accepted")
 
-            with mock.patch.object(send, "_send_kept", side_effect=transport) as submit:
+            with mock.patch.object(send, "send_kept", side_effect=transport) as submit:
                 send.release_kept(owner, retries)
                 self.assertLess(retries[owner] - at.timestamp(), 60)
-                clock.return_value = datetime.fromtimestamp(retries[owner], timezone.utc)
+                current = datetime.fromtimestamp(retries[owner], timezone.utc)
                 received.return_value = late_receipt
                 send.release_kept(owner, retries)
                 send.release_kept(owner, retries)
@@ -3300,7 +3307,7 @@ class SendTests(SendFixture):
         key = review_hold.BatchRecipientKey("recipient")
         scanned = Event()
         order: list[str] = []
-        reader, writer = send.socket.socketpair()
+        reader, writer = socket.socketpair()
 
         def slow() -> None:
             write_text_atomic(folder / "invalid.json", "[]")
@@ -3343,7 +3350,7 @@ class SendTests(SendFixture):
 
         with (mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
               mock.patch.object(review_hold, "renew_release_timer"),
-              mock.patch.object(send.selectors.DefaultSelector, "select", return_value=[]),
+              mock.patch.object(selectors.DefaultSelector, "select", return_value=[]),
               mock.patch.object(send, "release_batch_from_timer", side_effect=transport),
               (folder / "lock").open("wb") as lock):
             self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
@@ -3369,8 +3376,11 @@ class SendTests(SendFixture):
             send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
             _ = send.deliver_kept(owner)
             row, = send.read_queue(send.queue_for(owner))
+            assert "kept_receipt" in row
             receipt = row["kept_receipt"]
-            first = send.pending_deliveries(send.read_key_states()[receipt])[owner]["postmaster"]["entry_id"]
+            pending = send.pending_deliveries(send.read_key_states()[receipt])[owner]
+            assert "postmaster" in pending
+            first = pending["postmaster"]["entry_id"]
             _ = send.deliver_kept(owner)
             _ = send.deliver_kept(owner)
             self.assertEqual(len(self.relayed), 3)
@@ -3378,7 +3388,11 @@ class SendTests(SendFixture):
                 with mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)):
                     self.assertIsInstance(send.deliver_kept(owner), send.KeptBatchRetry)
             arrival = at + timedelta(seconds=200 if final_scan else 0)
-            scan.side_effect = lambda item: send.now() >= arrival and item.get("delivery_id") == first
+
+            def arrived(item: send.RelayTranscriptReceipt) -> bool:
+                return send.now() >= arrival and item.get("delivery_id") == first
+
+            scan.side_effect = arrived
             with mock.patch.object(send, "now", return_value=at + timedelta(seconds=360 if final_scan else 1)):
                 self.assertEqual(send.deliver_kept(owner), 0)
         self.assertEqual(len(self.relayed), 3)
@@ -4441,6 +4455,7 @@ class SendTests(SendFixture):
         temporary = "kept:temporary"
         claim = send.kept_claim_path(owner)
         claim.parent.mkdir(parents=True, exist_ok=True)
+        assert "kept_id" in entry
         write_text_atomic(claim, json.dumps({entry["kept_id"]: temporary}))
         with send.key_states() as states:
             address = "session:recipient" if unreadable else owner
@@ -4565,6 +4580,8 @@ class SendTests(SendFixture):
             review_hold.batch_event(send.STATE, "a", "relay", "recipient", entry_id="second")
             review_hold.batch_event(send.STATE, "b", "relay", "recipient", entry_id="other")
             review_hold.batch_event(send.STATE, "c", "release", "recipient")
+        with journal.open("a") as handle:
+            _ = handle.write('{"event":"relay","key":["invalid"],"time":"1"}\n')
         first = review_hold.first_batch_relays(send.STATE)
         self.assertEqual({key: row["entry_id"] for key, row in first.items()}, {"a": "first", "b": "other"})
 

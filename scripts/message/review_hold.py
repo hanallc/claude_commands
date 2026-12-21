@@ -2419,16 +2419,20 @@ def first_batch_relays(directory: Path) -> dict[str, dict[str, str]]:
         with suppress(FileNotFoundError), path.open("rb") as rows:
             for line in rows:
                 try:
-                    row = cast(dict[str, str], json.loads(line))
+                    value = cast(object, json.loads(line))
                 except ValueError:
                     continue
-                if not isinstance(row, dict) or row.get("event") != "relay":
+                if not isinstance(value, dict):
+                    continue
+                row = cast(dict[str, object], value)
+                if row.get("event") != "relay":
                     continue
                 key = row.get("key")
-                if not key or not isinstance(row.get("time"), str):
+                timestamp = row.get("time")
+                if not isinstance(key, str) or not key or not isinstance(timestamp, str):
                     continue
-                if key not in first or row["time"] < first[key]["time"]:
-                    first[key] = row
+                if key not in first or timestamp < first[key]["time"]:
+                    first[key] = cast(dict[str, str], row)
     return first
 
 
