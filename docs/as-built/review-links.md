@@ -4298,6 +4298,14 @@ The browser keeps editable drafts separate from saved answer attempts.
 The tab saves drafts with words or a pending action, including approval without words.
 An empty feedback or question field shows its error on the open card.
 The error alone does not create a draft when the picture disappears.
+The Feedback field uses the shared paste script in `pasted_image.py`.
+A paste shows a thumbnail at once. Each saved image adds an `Image: <path>` line to the draft and the message.
+A refresh keeps pending uploads and failed uploads with the editable draft.
+The paste status shows why the browser refused a file.
+Delete image removes one attachment. Retry starts the failed upload again.
+Approved, Send Feedback and Ask question hide the form at the press and wait for pending uploads.
+A failed upload restores the form and prevents the send.
+A read-only box keeps saved previews and drops failed and pending uploads.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
