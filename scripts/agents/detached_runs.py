@@ -2908,10 +2908,10 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
 
 
 def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
-    from scripts.message import review_hold
+    from scripts.message import send
 
     try:
-        review_hold.request_kept_delivery(worker)
+        send.request_result_delivery(worker)
     except (Exception, SystemExit) as error:
         print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
 

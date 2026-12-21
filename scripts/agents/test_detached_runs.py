@@ -4745,6 +4745,27 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_finish_sends_one_ordinary_message_to_the_worker(self) -> None:
         self.check_one_send("open")
 
+    def test_failed_release_request_still_delivers_the_finished_result(self) -> None:
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                self.inputs.clear()
+                name = f"wake-{int(retry)}"
+                row = self.fixture.worker(name, family="codex")
+                record = self.record(row, name)
+                record["pid"] = DEAD_PID
+                path = Path(record["log"]).with_suffix(".json")
+                write_text_atomic(path, json.dumps(record))
+                with patch.object(review_hold, "request_kept_delivery", return_value=False):
+                    if retry:
+                        with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                            self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+                        self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                    else:
+                        self.assertEqual(finish(path, 23), 0)
+                (recipient, body), = self.inputs
+                self.assertEqual(recipient, row.id)
+                self.assertIn(f"Detached run: {name}", body)
+
     def test_a_result_that_ended_before_done_reaches_the_worker_once(self) -> None:
         # Use the real sender and its key store. Simulate only the transport.
         self.result_sender.close()
