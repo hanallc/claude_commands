@@ -5957,10 +5957,12 @@ class SendTests(SendFixture):
                     f'Sender native id: unavailable\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n'
                     'Details.\n</cross-session-message>')
 
-        consumed, absorbed, first, copied, second = map(peer, ("Read", "Absorbed", "First", "Copied", "Second"))
+        consumed, absorbed, popped, first, copied, second, queued = map(
+            peer, ("Read", "Absorbed", "Popped", "First", "Copied", "Second", "Queued"))
         with old.open("w") as stream:
             for operation, content in (("enqueue", consumed), ("dequeue", ""), ("enqueue", first),
                                        ("enqueue", absorbed), ("remove", absorbed), ("enqueue", "Timer"),
+                                       ("enqueue", popped), ("popAll", popped), ("enqueue", queued),
                                        ("enqueue", copied), ("enqueue", second)):
                 event = {"type": "queue-operation", "operation": operation}
                 if content:
@@ -5968,7 +5970,8 @@ class SendTests(SendFixture):
                 if operation == "remove":
                     event["reason"] = "absorbed_mid_turn"
                 print(json.dumps(event), file=stream)
-        write_text_atomic(current, json.dumps({"type": "user", "message": {"content": copied}}))
+        write_text_atomic(current, json.dumps({"type": "user", "message": {"content": copied}}) + "\n"
+                          + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": queued}))
         folder = review_hold.release_inbox()
         request, payload = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
         write_text_atomic(request, payload)
@@ -5976,8 +5979,20 @@ class SendTests(SendFixture):
         def locations(session: str) -> list[Path]:
             return {previous: [old], member.current_session: [current]}[session]
 
+        unlink = Path.unlink
+
+        def interrupt(path: Path, missing_ok: bool = False) -> None:
+            if path == request:
+                raise InterruptedError("The worker stopped before removal.")
+            unlink(path, missing_ok=missing_ok)
+
         with (mock.patch.object(sessions, "transcript_locations", side_effect=locations),
               mock.patch.object(review_hold, "start_kept_delivery")):
+            with mock.patch.object(Path, "unlink", interrupt):
+                _ = send.drain_release_requests(folder)
+            mailbox = send.queue_path(send.staff_queue_key(member.id))
+            self.assertEqual([item["summary"] for item in send.read_queue(mailbox)], ["First", "Second"])
+            self.assertEqual(request.read_text(), payload)
             _ = send.drain_release_requests(folder)
             for _ in range(2):
                 _ = send.deliver_kept(member.id)

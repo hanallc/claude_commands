@@ -118,6 +118,20 @@ At or after the deadline, the worker records one notice attempt per late message
 A refusal or hold ends the notice attempt. The worker continues to retry the original message.
 The worker delivers older messages without a deadline and sends no late notice for them.
 Each producer timer retry checks for late messages.
+
+When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
+The request names the staff ID and the previous session.
+The release worker reads the previous queue in order.
+A bare `dequeue` consumes the oldest item, including a timer.
+A `remove` or `popAll` row consumes the matching item.
+The worker keeps only peer messages with a Delivery ID.
+It skips IDs in user records of either session or in the current queue.
+It saves the messages in the staff mailbox before it removes the request.
+Each message retains its sender, text, Sent time and Delivery ID.
+The mailbox follows the member through later session changes.
+The worker retries a transcript read error up to the release request limit.
+At the limit, it records the failure and retains the request for inspection.
+
 One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.

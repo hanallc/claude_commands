@@ -987,8 +987,13 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 calls.append(Path(source).read_bytes())
             original(source, destination)
 
-        with mock.patch.object(os, "replace", side_effect=record_publication):
+        errors = io.StringIO()
+        with (mock.patch.object(os, "replace", side_effect=record_publication),
+              mock.patch.object(review_hold, "message_state_directory", return_value=self.staff_file),
+              redirect_stderr(errors)):
             changed = staff.update_current_session(unit.id, new_id)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("releases", errors.getvalue())
         self.assertEqual(changed, replace(unit, current_session=new_id))
         self.assertEqual(staff.by_id(runner.id), runner)
         self.assertEqual(staff.by_id(unit.id), changed)
