@@ -7882,7 +7882,7 @@ class Ledger:
         """Store strict UTF-8 splitlines counts by immutable blob identity."""
         if not paths:
             return {}
-        tip = self._tip(commit)
+        tip = self._tip(commit, facts=TipFacts.ON_DEMAND)
         blobs = {path: tip.blobs[path] for path in paths if path in tip.blobs}
         store = str(self.git_common_directory(self.repo))
         counts: dict[str, int] = {}
@@ -7906,7 +7906,7 @@ class Ledger:
                     counts[blob] = row[0]
             required = {blob: blob for blob in blobs.values() if blob not in self._refill_available_blobs or blob in unread}
         if facts.rust and required:
-            reply = _rule_request.read("line_counts", repo=str(self.repo), blobs=list(required), cached=sorted(counts))
+            reply = _rule_request.read("line_counts", repo=str(self.repo), blobs=list(required), cached=sorted(counts.keys() & required.keys()))
             if "status" in reply:
                 raise GitReadFailed(("git", "-C", str(self.repo), "cat-file", "--batch"),
                                     style_reader.json_integer(reply["status"]), style_reader.json_text(reply["stderr"]))
