@@ -27,10 +27,10 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, redire
 from io import IOBase
 from datetime import UTC, datetime
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from types import CodeType
-from typing import IO, Literal, TextIO, TypedDict, cast, override
+from typing import TYPE_CHECKING, IO, Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
@@ -47,6 +47,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import member_launch, pane_record, remote, staff_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production.development_roles import base_kind, staff_kind
+
+if TYPE_CHECKING:
+    from scripts.message import send
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
@@ -1207,11 +1210,14 @@ class SharedStaffOwner:
         self.lifetime.close()
 
 
+# A nested fixture replaces the outer guard until its own cleanup.
+_release_inbox = review_hold.release_inbox
+_release_request = review_hold.release_request
+
+
 @contextmanager
 def guard_release_paths(root: Path, failures: list[str]) -> Generator[None]:
     """Check the folder before mkdir and the request before publication."""
-    inbox = review_hold.release_inbox
-    request = review_hold.release_request
 
     def check(path: Path) -> None:
         if not path.resolve().is_relative_to(root.resolve()):
@@ -1220,12 +1226,12 @@ def guard_release_paths(root: Path, failures: list[str]) -> Generator[None]:
 
     def checked_inbox() -> Path:
         check(review_hold.message_state_directory() / "releases")
-        folder = inbox()
+        folder = _release_inbox()
         check(folder)
         return folder
 
     def checked_request(command: list[str]) -> tuple[Path, str]:
-        path, payload = request(command)
+        path, payload = _release_request(command)
         check(path)
         return path, payload
 
@@ -1242,10 +1248,12 @@ def isolated_unread_requests(root: Path) -> Generator[None]:
 
     def save(identity: staff.StaffId, previous: staff.StaffId, host: str = "") -> None:
         directory = review_hold.message_state_directory()
-        if directory == inherited and not directory.resolve().is_relative_to(root.resolve()):
+        private = _PRIVATE_STAFF_FILE.get()
+        target = private.parent if private and directory.resolve().is_relative_to(private.parent) else root
+        if directory == inherited and not directory.resolve().is_relative_to(target.resolve()):
             directory = root / "state/message"
         with (mock.patch.object(review_hold, "message_state_directory", return_value=directory),
-              guard_release_paths(root, failures)):
+              guard_release_paths(target, failures)):
             save_unread_request(identity, previous, host)
 
     with mock.patch.object(review_hold, "request_unread_delivery", save):
@@ -1255,11 +1263,18 @@ def isolated_unread_requests(root: Path) -> Generator[None]:
         raise AssertionError(failures[0])
 
 
+@cache
+def _notice_writer() -> Callable[[str, str, str, str, str], send.Result]:
+    from scripts.message import send
+
+    return send.save_failed_message
+
+
 def guard_unread_notices(test: unittest.TestCase, root: Path) -> None:
     """Refuse a notice before it can write outside the test folder."""
     from scripts.message import send
 
-    save = send.save_failed_message
+    save = _notice_writer()
     failures: list[str] = []
 
     def checked(target: str, sender: str, body: str, reason: str, receipt: str) -> send.Result:

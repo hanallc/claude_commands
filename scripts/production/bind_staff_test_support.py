@@ -32,6 +32,11 @@ def bind_staff_fixture(case: StaffTestCase, environment: dict[str, str], members
     case.staff_file = case.root / "state/staff/staff.json"
     environment.update(STAFF_FILE=str(case.staff_file), STAFF_TEST_OWNER_FILE=str(case.staff_file))
     _ = case.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, environment)))
+    from scripts.message import review_hold, send
+    from scripts.production.staff_test_support import guard_unread_notices
+
+    _ = case.enterContext(mock.patch.object(send, "STATE", review_hold.message_state_directory()))
+    guard_unread_notices(case, case.root)
     _ = case.enterContext(isolated_source_readers())
     for name, attribute, reader in (
         ("scripts.production.showrunners", "socket_for", FIXTURE_SOCKET_FOR),
