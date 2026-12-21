@@ -8465,7 +8465,7 @@ class Ledger:
         findings = _decision(writer, "finding-inputs", rule, path, crates, rule_blob, definition.blob,
                              bool(definition.judgment_identity), definition.input_scope, definition.tier, tip.blobs.get(path))
         if isinstance(findings, dict):
-            return tuple(cast(list[str], style_reader.json_object(findings)["conflicts"]))
+            return tuple(cast(list[str], cast(dict[str, object], findings)["conflicts"]))
         result = self._ticket_coverage(holdings={"rule": rule, "pin": rule_blob, "path": path,
                                                "commit": tip.commit, "findings": findings})
         return tuple(cast(list[str], result["conflicts"]))
@@ -13606,10 +13606,10 @@ class Ledger:
                 for (path, owner), state in zip(members, cast(list[CellState], states["lint_states"]), strict=True):
                     verdict = ""
                     if self._maintain_judgments:
-                        identity = cell_identity((tool, lint.run, state, component.blob, component.judgment_identity,
+                        lint_identity = cell_identity((tool, lint.run, state, component.blob, component.judgment_identity,
                                                   facts.object_store, tip.blobs.get(path), owner, component.family))
                         state, verdict = maintained.result(
-                            component.rule_id, path, lambda _: identity, self._judgment_objects_available,
+                            component.rule_id, path, lambda _: lint_identity, self._judgment_objects_available,
                             lambda: (state, verdict), lambda: CellDependencies((("lint_tool", tool, ""),)),
                             crate=owner, family=component.family, tier=component.tier)
                     yield Cell(component.rule_id, path, owner, "A", component.family, state), verdict
