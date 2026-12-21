@@ -415,7 +415,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         )
         (self.root / "config").mkdir()
         _ = write_send_config(self.root / "config/send.conf", "")
-        guard_unread_notices(self, self.root)
+        _ = self.enterContext(guard_unread_notices(self.root))
         # Send tests exercise the real request in their own guarded inbox.
         _ = self.enterContext(mock.patch.object(review_hold, "request_unread_delivery", REQUEST_UNREAD_DELIVERY))
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=""))
