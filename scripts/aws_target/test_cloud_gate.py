@@ -4040,6 +4040,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 if retry:
                     self.assertEqual(len(fake.launches), 1)
                     self.assertIn('arguments', launch)
+                    self.assertEqual(ledger.mapping(launch['arguments'])['ClientToken'], fake.launches[0]['ClientToken'])
                     self.assertIsInstance(booking.state, ledger.GateLaunchPending)
                 else:
                     self.assertEqual(fake.launches, [])

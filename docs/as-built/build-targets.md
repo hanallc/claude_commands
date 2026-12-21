@@ -15,8 +15,7 @@ A held target admits only work that its hold rules permit.
 ### Targets: `config/build_targets.conf` and `scripts/build_targets/target_config.py`
 
 - `scripts/lib/conf.py` reads the config as `key=value` lines.
-  `targets=claude-aws,cargo-aws,mac,mac-linux,natedev` gives the selection order.
-  Normal target lists omit `cargo-aws` when `enabled.cargo-aws=off`.
+  No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
   The target accepts only direct `cargo nextest run` tests for cargo-liner with the merge test mark.
   Local steps, tree writes and macOS tests cannot use it.
   The hourly Spot cap is 0.157 USD. The queue tries the next target if the box cannot run the test.

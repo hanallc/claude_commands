@@ -3,10 +3,8 @@
 ## Current model
 
 AWS runs temporary Spot boxes for gate jobs, paired AWS trials, and the GPU size trial.
-The configured build target order is `claude-aws,cargo-aws,mac,mac-linux,natedev`.
+No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
 The `cargo-aws` target uses one CPU Spot box for one direct cargo-liner merge test.
-This lane is live, not proved in the lane.
-The switch `enabled.cargo-aws` defaults to off. Only Nate enables it.
 The lane permits four simultaneous tests. The hourly Spot cap of 0.157 USD keeps 180 seconds of compute below 0.01 USD.
 If the price exceeds the cap or the box returns no verdict, the queue tries the next target.
 The queue accepts a failed test as final. It never retries this step on `cargo-aws`.
