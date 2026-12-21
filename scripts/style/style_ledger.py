@@ -12066,9 +12066,9 @@ class Ledger:
         definition = self._component_rule(rule)
         rule_blob = self._check_pin(ticket, rule, rule_blob)
         path = self._path(path)
-        revision = self.selection_revision() if self._ticket_writer is not None else None
-        if ticket and self._ticket_writer is not None:
-            _ = _decision(self._ticket_writer, "record-cell", ticket, rule, path)
+        revision = None
+        if self._ticket_writer is not None:
+            revision = number(_decision(self._ticket_writer, "record-cell", ticket, rule, path))
         elif ticket and self._connection.execute("SELECT 1 FROM tickets WHERE id=?", (ticket,)).fetchone():
             owned = self._ticket(ticket)["cells"]
             if owned and [rule, path] not in owned:

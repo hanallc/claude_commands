@@ -606,6 +606,8 @@ class _Catalog(tuple[Rule, ...]):
         catalog.classified = {}
         catalog.uncovered = {}
         for rule, row in zip(catalog, rows, strict=True):
+            if rule.rule_id in catalog.classified:
+                continue
             catalog.classified[rule.rule_id] = rule if row["classified"] else None
             if row["uncovered"] is not None:
                 catalog.uncovered[json_text(row["uncovered"])] = rule
