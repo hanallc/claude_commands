@@ -58,7 +58,10 @@ Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
-An After link sets the Blocked mark and keeps the state.
+With the new model, a Task waits for an open After item in its owner's queue.
+The link gives the reason. It does not set the Blocked mark.
+The row shows **Waits for item N**. The log shows **After**.
+For other items and the old model, an After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
@@ -352,7 +355,10 @@ The log keeps the verdicts in order. Review and Studio omit report words from th
 
 Each delivery with proof saves the words, source and delivery time.
 The item ID and delivery log position identify the proof. If that ID exists, the writer adds a unique numeric suffix.
-The List refuses a repeat while the item remains Delivered.
+The List normally refuses a repeat while the item remains Delivered.
+With the new model, the same delivery on a Delivered Task or Scheduled item succeeds without a write.
+This rule also applies while a repeat waits for its next run.
+If the run changes during delivery, the List refuses the delivery.
 A new delivery after a return to Working adds another proof.
 
 Added and Updated entries can record the parent, design, Working count and earliest start time.
@@ -408,6 +414,37 @@ Both start buttons replace a retired ETA with No ETA yet.
 A retry keeps the first message and recipient and completes any missing queue update.
 The page saves each action in the background and shows errors on the item.
 Neither action changes the design.
+
+## Studies and Tasks in the new model
+
+Investigations and Proposals start in New. Only nate can request a Proposal.
+Each study delivery needs a report URL or file path in its own proof.
+The page links a web address and shows a file path as plain text.
+Use `deliver` for studies, Tasks and Scheduled items. An update cannot set Delivered.
+A Delivered study shows **Report** with the link.
+The row offers **Turn into Enhancement**, **Turn into Bug** and **Close item**.
+The menu keeps **Plan**. A new Enhancement or Bug starts in New with the design set to needed.
+It keeps the report, proofs, text and log.
+
+A Task needs an owner. The List refuses New for a Task.
+A Task and a Scheduled item have no mockup or work buttons.
+
+- A Task starts in Working with No ETA yet if no open After item or start time delays it.
+- A Task with any open dependency enters the end of the owner's queue.
+  The List refuses a start time with an open dependency.
+- When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
+  A delay sets a scheduled start instead. The List sends the owner one message.
+- A Task with a start time keeps its type and enters Scheduled.
+
+The Scheduled choice creates a Scheduled item with a start time and instructions.
+The type filter shows the clock icon. **Start now** remains available.
+The scheduled job starts the work and sends the owner a message.
+Confirmation keeps the item Working. Delivery needs proof.
+Each delivery saves the proof and status. A repeat returns to Scheduled until the next run.
+The last delivery sets Delivered. Then nate can close the item.
+When a repeat is Working, **Close item** asks which runs to close.
+A reopened Task or Scheduled item starts again with No ETA yet unless it must wait for another item.
+The List saves the item before it updates the queue order. An order error does not stop the other starts or messages.
 
 ## Questions on a List item
 

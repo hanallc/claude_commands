@@ -122,7 +122,8 @@ class QuestionTests(unittest.TestCase):
     def test_commands(self) -> None:
         item = self.fixture.add()
         command = self.fixture.command
-        missing = the_list.add(KEEPER, "Choose an owner", owner=r.UnassignedOwner.NATE, source="nate", changes={})
+        missing = the_list.add(KEEPER, "Choose an owner", owner=r.UnassignedOwner.NATE, source="nate",
+                               changes={"item_type": r.ItemType.BUG})
         with self.assertRaisesRegex(r.ListError, "has no owner. Set the owner first"):
             _ = the_list.ask_question(KEEPER, missing.id, MORTY, "Which link?", waits=True, request="owner")
         with self.assertRaisesRegex(r.ListError, "has no owner. Set the owner first"):

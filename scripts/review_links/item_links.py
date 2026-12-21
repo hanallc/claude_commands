@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import urlencode
+from typing import NamedTuple
+from urllib.parse import SplitResult, urlencode, urlsplit
 
 from scripts.lib import conf
 from scripts.production import record_store, staff, list_records
@@ -336,3 +337,67 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
         end = reference.end
     parts.append(markup[end:])
     return "".join(parts)
+
+
+# The characters before the first scheme letter can belong to the previous URL.
+ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
+BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
+
+
+class ItemUrlMatch(NamedTuple):
+    start: int
+    text: str
+    address: SplitResult
+
+
+def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
+    if "://" not in text:
+        return
+    boundaries = ITEM_URL_BOUNDARY.finditer(text)
+    boundary = next(boundaries, None)
+    closers = code_closing_offsets(text) if "`" in text else iter(())
+    closer = next(closers, None)
+    while boundary is not None:
+        piece, boundary = boundary, next(boundaries, None)
+        scheme = piece["scheme"]
+        if scheme is None or scheme.lower() not in ("http", "https"):
+            continue
+        start, end = piece.start("scheme"), len(text)
+        if boundary is not None:
+            end = boundary.start("scheme" if boundary["scheme"] is not None else 0)
+        while closer is not None and closer < start:
+            closer = next(closers, None)
+        if closer is not None:
+            end = min(end, closer)
+        candidate = text[start:end]
+        url = candidate.rstrip(".,):!?;]*'")
+        if "[" in url and "]" not in url:
+            host = BRACKETED_URL_HOST.match(candidate)
+            if host:
+                url = host[0]
+        try:
+            address = urlsplit(url)
+        except ValueError:
+            continue
+        if address.hostname:
+            yield ItemUrlMatch(start, url, address)
+
+
+# A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
+# A bare path has two or more parts, so a command such as /new_item stays searchable.
+# A cut title can end inside an open quote.
+PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)[^\n]*?"
+                                     + r"\.(?i:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
+
+
+def report_link(words: str) -> str:
+    """Read the first web address or a pasted file path."""
+    address = next(iter(http_item_url_matches(words)), None)
+    if address:
+        return address.text
+    path = PASTED_PATH.search(words)
+    if not path:
+        return ""
+    return path[0].strip("\"'`").rstrip(".,):;").replace(r"\ ", " ")

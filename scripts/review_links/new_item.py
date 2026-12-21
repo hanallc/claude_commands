@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.agents import catch_up, staff_record
 from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
 from scripts.lib.file_lock import exclusive
@@ -888,9 +888,11 @@ class ScheduledFiling:
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
              before_save: Callable[[int], None] | None = None, source: str = SOURCE,
              requested_by: list_records.ListRequester = list_records.RequestedBy.NATE) -> list_records.ListItem:
+        model = list_settings.read_model(list_records.folder(self.keeper))
         changes: the_list.ItemChanges = {
             "state": list_records.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
-            "unit": self.member.name if base_kind(self.member.kind) == "unit" else "", "item_type": list_records.ItemType.TASK,
+            "unit": self.member.name if base_kind(self.member.kind) == "unit" else "",
+            "item_type": list_records.ItemType.SCHEDULED if model is list_settings.Model.NEW else list_records.ItemType.TASK,
         }
         return the_list.add(self.keeper, self.title, owner=self.member.id, source=source, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,

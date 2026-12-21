@@ -3,7 +3,7 @@ from dataclasses import replace
 from datetime import datetime
 from enum import StrEnum
 
-from scripts.production import list_settings
+from scripts.production import list_settings, list_workflows
 from scripts.production.list_records import (
     Design, DesignNeeded, DesignReady, DesignSkipped, DesignStarted, ItemMark, ItemState,
     ItemType, ListError, ListItem, NoDesign, validate_one_line,
@@ -22,7 +22,7 @@ def new_item_design(kind: ItemType, choice: MockupChoice, model: list_settings.M
         return NoDesign.ABSENT
     if kind is ItemType.PLAN:
         return DesignNeeded()
-    if kind in (ItemType.BUG, ItemType.ENHANCEMENT, ItemType.FEATURE):
+    if kind in list_workflows.DESIGN_TYPES:
         return DesignNeeded() if choice is MockupChoice.FIRST else DesignSkipped()
     return NoDesign.ABSENT
 

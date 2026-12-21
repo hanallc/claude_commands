@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
-from scripts.production import list_design, list_questions, list_records, list_settings
+from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -74,49 +74,7 @@ FIELD_LABELS = {
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], FIELD_LABELS["eta"], "Item",
            FIELD_LABELS["state"], FIELD_LABELS["next_step"])
-# The characters before the first scheme letter can belong to the previous URL.
-ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
-BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
 RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?|\?page=(?:review|studio)&)[^\s<>]+)[ \t]*$")
-
-
-class ItemUrlMatch(NamedTuple):
-    start: int
-    text: str
-    address: SplitResult
-
-
-def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
-    if "://" not in text:
-        return
-    boundaries = ITEM_URL_BOUNDARY.finditer(text)
-    boundary = next(boundaries, None)
-    closers = item_links.code_closing_offsets(text) if "`" in text else iter(())
-    closer = next(closers, None)
-    while boundary is not None:
-        piece, boundary = boundary, next(boundaries, None)
-        scheme = piece["scheme"]
-        if scheme is None or scheme.lower() not in ("http", "https"):
-            continue
-        start, end = piece.start("scheme"), len(text)
-        if boundary is not None:
-            end = boundary.start("scheme" if boundary["scheme"] is not None else 0)
-        while closer is not None and closer < start:
-            closer = next(closers, None)
-        if closer is not None:
-            end = min(end, closer)
-        candidate = text[start:end]
-        url = candidate.rstrip(".,):!?;]*'")
-        if "[" in url and "]" not in url:
-            host = BRACKETED_URL_HOST.match(candidate)
-            if host:
-                url = host[0]
-        try:
-            address = urlsplit(url)
-        except ValueError:
-            continue
-        if address.hostname:
-            yield ItemUrlMatch(start, url, address)
 
 
 def has_item_link_text(text: str) -> bool:
@@ -128,14 +86,14 @@ def has_picture_link_text(text: str) -> bool:
             or html.escape(picture_links.CONSOLE_LINK) in text)
 
 
-def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
-    http = http_item_url_matches(text)
+def item_url_matches(text: str) -> Iterable[item_links.ItemUrlMatch]:
+    http = item_links.http_item_url_matches(text)
     pictures = tuple(picture_links.relative_picture_links(text)) if has_picture_link_text(text) else ()
     reviews = tuple((match.start(1), match[1]) for match in RELATIVE_REVIEW_URL.finditer(text)) if '/console/' in text else ()
     if not pictures and not reviews:
         yield from http
         return
-    relative = (ItemUrlMatch(start, url, urlsplit(url)) for start, url in (*pictures, *reviews))
+    relative = (item_links.ItemUrlMatch(start, url, urlsplit(url)) for start, url in (*pictures, *reviews))
     end = 0
     for link in sorted((*http, *relative), key=lambda match: match.start):
         if link.start >= end:
@@ -153,7 +111,7 @@ class StudioLink(NamedTuple):
     review_key: str = ""
 
 
-def studio_link(match: ItemUrlMatch) -> StudioLink:
+def studio_link(match: item_links.ItemUrlMatch) -> StudioLink:
     """Use the Studio card route on the host named by the saved link."""
     saved = route = match.address
     if saved.path.rstrip("/") in ("/console", "/console/console.html", "/console/index.html"):
@@ -188,7 +146,7 @@ def studio_link(match: ItemUrlMatch) -> StudioLink:
     return StudioLink(match.text)
 
 
-def studio_review_href(match: ItemUrlMatch) -> str:
+def studio_review_href(match: item_links.ItemUrlMatch) -> str:
     return studio_link(match).href
 
 
@@ -428,6 +386,11 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
             if other is not effective:
                 show_counts[other] += 1
     return matches
+
+
+def studio_model(members: staff.StaffSnapshot) -> list_settings.Model:
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
+    return list_settings.read_model(list_records.folder(keeper.id)) if keeper else list_settings.Model.OLD
 
 
 def new_model(keeper: staff.StaffId) -> bool:
@@ -878,9 +841,20 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                         body += f'<p>Run {exception.number} · {html.escape(short_list_time(exception.run.start, today.tzinfo))}</p>'
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
-            body += '<dl>' + ''.join(
-                f'<dt>{names.role_label(field, FIELD_LABELS[field])}</dt><dd>{log_field_html(field, value, today, names, evidence_id, record)}</dd>'
-                for field, value in visible_fields) + '</dl>'
+            body += '<dl>'
+            for field, value in visible_fields:
+                label = names.role_label(field, FIELD_LABELS[field])
+                text = log_field_html(field, value, today, names, evidence_id, record)
+                if (field == "blocked_by" and list_records.item_type(record.item) is list_records.ItemType.TASK
+                        and new_model(keeper)):
+                    dependencies = cast(tuple[list_records.ItemDependency, ...], value)
+                    if dependencies and all(link.condition == the_list.AFTER_CONDITION for link in dependencies):
+                        label = "After"
+                        text = item_names(tuple(link.number for link in dependencies))
+                    else:
+                        label = "Dependencies"
+                body += f'<dt>{label}</dt><dd>{text}</dd>'
+            body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
         if not content.can_deliver():
             return ""
@@ -1048,18 +1022,25 @@ type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSigne
 NO_TYPE = "no-type"
 
 
+def type_artwork(kind: list_records.ItemType, draw_icon: Callable[[str], str]) -> tuple[str, str]:
+    if kind is list_records.ItemType.SCHEDULED:
+        return CLOCK_ICON, "light-dark(#12666d,#62d7dd)"
+    icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
+    return draw_icon(icon), color
+
+
 def type_icon(kind: list_records.ItemType | list_records.NoItemType, *, linked_icon_id: str = "",
-              draw_icon: Callable[[str], str] = page_frame.item_type_icon) -> str:
+              draw_icon: Callable[[str], str] = page_frame.item_type_icon, model: list_settings.Model = list_settings.Model.OLD) -> str:
     """Draw the icon before the title if the item has a type."""
     if isinstance(kind, list_records.NoItemType):
         return ""
-    if kind not in list_records.OFFERED_TYPES:
+    if kind not in list_workflows.offered_types(model):
         return f'<span data-item-type="{kind.value.lower()}">{kind.value}</span> '
-    icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
+    artwork, color = type_artwork(kind, draw_icon)
     tooltip = (f'id="{html.escape(linked_icon_id, quote=True)}" aria-description="{kind.value}" tabindex="0"'
                if linked_icon_id else f'title="{kind.value}"')
     return (f'<span class="list-type" role="img" aria-label="{kind.value}" {tooltip} '
-            + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + draw_icon(icon) + '</span>')
+            + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + artwork + '</span>')
 
 
 def type_value(kind: list_records.ItemType | list_records.NoItemType) -> str:
@@ -1067,16 +1048,13 @@ def type_value(kind: list_records.ItemType | list_records.NoItemType) -> str:
     return NO_TYPE if isinstance(kind, list_records.NoItemType) else kind.value.lower()
 
 
-TYPE_VALUES = frozenset(type_value(kind) for kind in list_records.OFFERED_TYPES)
-
-
-def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip]:
+def type_chips(counts: Counter[str], *, untyped: bool, model: list_settings.Model = list_settings.Model.OLD) -> list[record_table.Chip]:
     """Show All, then each type with its icon and count, then No type while an item has no type (item 753)."""
     chips = [record_table.Chip("all", "All", counts["all"])]
-    for kind in list_records.OFFERED_TYPES:
+    for kind in list_workflows.offered_types(model):
         value = type_value(kind)
-        icon, color = page_frame.ITEM_TYPE_STYLES[value]
-        label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.item_type_icon(icon) + '</span>' + kind.value
+        artwork, color = type_artwork(kind, page_frame.item_type_icon)
+        label = f'<span class="list-type-chip" style="color:{color}">' + artwork + '</span>' + kind.value
         chips.append(record_table.Chip(value, label, counts[value]))
     if untyped:
         chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
@@ -1525,6 +1503,11 @@ FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 CLOSE_ITEM_BUTTON = '<button name="action" value="remove">Close item</button>'
 
 
+def delivered_study(entry: ListRecord) -> bool:
+    return (entry.item.state is list_records.ItemState.DELIVERED
+            and list_records.item_type(entry.item) in list_workflows.STUDY_TYPES and new_model(entry.keeper))
+
+
 def work_buttons(entry: ListRecord) -> str:
     item = entry.item
     if (item.state not in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
@@ -1583,7 +1566,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + (CLOSE_ITEM_BUTTON if the_list.is_refusal_question(entry.item) else '')
                 + menu + '</div></div></div></form>')
     bug = list_records.item_type(entry.item) is list_records.ItemType.BUG
-    has_report = isinstance(entry.item.report, list_records.ListReport)
+    study = delivered_study(entry)
+    has_report = not study and isinstance(entry.item.report, list_records.ListReport)
     repaired = has_report and entry.item.state is list_records.ItemState.DELIVERED
     works_shown = bug or repaired
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
@@ -1598,11 +1582,19 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     start_now = ('<button name="action" value="start-now">Start now</button>'
                  if isinstance(schedule, (list_records.ScheduledRun, UpcomingSeriesRun)) else '')
     zone = user_zone()
+    # A Working repeat needs the scope choices for Close item.
+    if (entry.item.state is list_records.ItemState.WORKING
+            and isinstance(entry.item.schedule, list_records.ScheduledSeries) and new_model(entry.keeper)):
+        schedule = schedule_display(replace(entry.item, state=list_records.ItemState.SCHEDULED))
     schedule_editor = ('' if question else '<template data-schedule-template>'
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
     close = ''
-    if bug:
+    if study:
+        close = ''.join(f'<button name="action" value="turn-into" data-target="{kind.value}">Turn into {kind.value}</button>'
+                        for kind in the_list.turn_targets(entry.item) if kind is not list_records.ItemType.PLAN)
+        close += CLOSE_ITEM_BUTTON
+    elif bug:
         close = verdict_buttons(entry, members, works_shown=True, suggested=suggestion is SuggestedAction.WORKS)
     elif entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
         close = CLOSE_ITEM_BUTTON
@@ -2389,7 +2381,7 @@ class PlainItemLink(Enum):
 
 @dataclass(frozen=True)
 class ItemLinkRow:
-    match: ItemUrlMatch
+    match: item_links.ItemUrlMatch
     field: str
     picture: image_store.ImageRecord | PlainItemLink
 
@@ -2591,21 +2583,28 @@ def item_names(numbers: Sequence[int]) -> str:
             else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
 
 
-def waits_line_html(numbers: Sequence[int], delay_hours: int = 0) -> str:
+def queued_task(item: list_records.ListItem | list_records.ListSummary, model: list_settings.Model) -> bool:
+    return (item.state is list_records.ItemState.QUEUED and list_records.item_type(item) is list_records.ItemType.TASK
+            and model is list_settings.Model.NEW and bool(the_list.after_numbers(item)))
+
+
+def waits_line_html(numbers: Sequence[int], delay_hours: int = 0, *, task: bool = False) -> str:
     """Name the items that an item still waits for, and the wait after them (List 1126)."""
     if not numbers:
         return ''
+    attribute = "data-start-delay-note" if task else "data-list-waits"
     if delay_hours:
         complete = "is complete" if len(numbers) == 1 else "are complete"
-        return (f'<small data-list-waits>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
+        return (f'<small {attribute}>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
                 + f' {complete}</small>')
-    return f'<small data-list-waits>Waits for {item_names(numbers)}</small>'
+    return f'<small {attribute}>Waits for {item_names(numbers)}</small>'
 
 
-def waits_html(item: list_records.ListItem, links: ListLinks) -> str:
-    if list_records.ItemMark.BLOCKED not in item.marks:
+def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settings.Model) -> str:
+    task = queued_task(item, model)
+    if not task and list_records.ItemMark.BLOCKED not in item.marks:
         return ''
-    return waits_line_html(waiting_befores(item, links), item.start_delay_hours)
+    return waits_line_html(waiting_befores(item, links), item.start_delay_hours, task=task)
 
 
 def delay_note_html(item: list_records.ListItem) -> str:
@@ -2683,8 +2682,9 @@ class SequenceGroup:
 
 
 def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.StaffSnapshot,
-                  secret: str) -> str:
+                  secret: str, *, model: list_settings.Model | Literal["read"] = "read") -> str:
     """Show the linked group and its controls from this item."""
+    group_model = model if isinstance(model, list_settings.Model) else list_settings.read_model(list_records.folder(entry.keeper))
 
     held_numbers = {unlink.target.number for unlink in sequence.held_unlinks}
 
@@ -2708,7 +2708,8 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
         dialog = '' if here else ' data-list-linked-card aria-haspopup="dialog"'
         link = f'<a class="list-number-reference"{dialog} href="{href}">#{number}</a>'
         identity = f"linked-type-{entry.key.replace('/', '-')}-{number}"
-        icon = type_icon(list_records.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
+        icon = type_icon(list_records.item_type(found), model=group_model, linked_icon_id=identity,
+                         draw_icon=page_frame.icon_svg)
         title = html.escape(found.title, quote=True)
         eta = "—" if the_list.before_done(found) else html.escape(item_eta_text(found, sequence.today))
         label = owner_name(members, found.owner)
@@ -2720,7 +2721,8 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
         if here:
             delay = start_delay_html(found, waiting)
         else:
-            waits = waits_line_html(waiting, found.start_delay_hours) if found.start_delay_hours or state_pill_hidden(found) else ''
+            show_wait = found.start_delay_hours or state_pill_hidden(found) or queued_task(found, group_model)
+            waits = waits_line_html(waiting, found.start_delay_hours) if show_wait else ''
             delay = f'<div class="sequence-start">{CLOCK_ICON}{waits}</div>' if waits else ''
         check = sequence.checks.get(number, '')
         return (container + f'<span class="sequence-top">{icon}{link}{you}{remove}</span>'
@@ -3237,10 +3239,23 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     unread_list_answer = any(isinstance(identity, str) for identity in replies.list_ids)
     lead = (exchanges + status) if question_is_newest or question or unread_list_answer else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
+    study = delivered_study(entry)
+    report_url = the_list.study_report_link(item) if study else ""
+    lines: list[str] = []
+    for line in delivered:
+        label, _, text = line.partition(": ")
+        if report_url and label == "Proof":
+            continue
+        lines.append(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>')
+    if report_url:
+        report_text = item.proofs[-1].words
+        anchor = html.escape(report_text)
+        if report_url.lower().startswith(("http://", "https://")):
+            before, _, after = report_text.partition(report_url)
+            anchor = html.escape(before) + item_url_html(report_url, report_url) + html.escape(after)
+        lines.append('<p><span>Report</span><span>' + anchor + '</span></p>')
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
-            + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
-                      for label, _, text in (line.partition(": ") for line in delivered))
-            + '</section>') if delivered else ''
+            + ''.join(lines) + '</section>') if lines else ''
     count = log.markup.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
     reply = item_reply(item, parked=parked, unread_reply=False,
@@ -3823,11 +3838,12 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     secret = form_secret(root)
     held = () if held_unlinks is None else held_unlinks.get(list_records.list_folder_identity(entry.keeper), ())
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
+    model = list_settings.read_model(list_records.folder(entry.keeper))
     body = details(entry, today, secret, reviews, names, visibility, replies,
                    parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing, root=root,
-                   linked_items=sequence_html(entry, links.group(item, today), names.members, secret), links=links,
+                   linked_items=sequence_html(entry, links.group(item, today), names.members, secret, model=model), links=links,
                    # List 2929: a Closed item shows its changes too; most old finished items are Closed.
                    changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
                                                     frozenset(reply.change.key for reply in replies.linked), names.members),
@@ -3836,25 +3852,16 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     row = ""
     if item.state is list_records.ItemState.CLOSED:
         facts, _ = project_studio_row(entry.keeper, item, detail_revision(item, body, secret))
-        markup = linked_closed_row(entry, 0, names=names, today=today, secret=secret,
+        markup = linked_closed_row(entry, 0, model=model, names=names, today=today, secret=secret,
                                    owner_display=owner_displays(names, {entry.key: facts}), links=links,
                                    pictures=PictureLinkStore(root), facts=facts)
         row = f'<template data-linked-row><table>{markup}</table></template>'
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>{row}'.encode())
 
 
-# A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
-# A bare path has two or more parts, so a command such as /new_item stays searchable.
-# A cut title can end inside an open quote.
-_PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
-                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)[^\n]*?"
-                                     + r"\.(?i:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
-                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
-
-
 def request_search_words(item: list_records.ListItem) -> str:
     """Read the request words that the text search matches, without pasted file paths."""
-    return _PASTED_PATH.sub(" ", the_list.added_words(item))
+    return item_links.PASTED_PATH.sub(" ", the_list.added_words(item))
 
 
 def description_body_html(item: list_records.ListItem, links: AnswerLinks) -> str:
@@ -3901,7 +3908,8 @@ OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-t
 
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
-              reviews: ReviewDisplay, *, pictures: PictureLinkStore, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
+              reviews: ReviewDisplay, *, model: list_settings.Model, pictures: PictureLinkStore,
+              owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_followup: bool, open_ask: bool, asked_after_park: bool = False,
               agent_question: bool = False,
               visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
@@ -3988,11 +3996,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                                         aria_controls=panel, id=f"list-toggle-{row_id}",
                                         **({"aria_description": created} if created else {}))
     row_id = html.escape(row_id)
-    title = type_icon(list_records.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
+    title = type_icon(list_records.item_type(item), model=model) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
-    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links)
+    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links, model)
     if late_reason:
         attributes["late-reason"] = late_reason
         state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
@@ -4814,6 +4822,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
     kind = None
+    model = list_settings.Model.OLD
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
@@ -4904,6 +4913,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         saved_request = the_list.answer_request(changed_item, question_id)
         delivery = _notice_delivery(keeper, changed_item, saved_request, status or change_page.DeliveryStatus(root))
     elif action == "turn-into":
+        model = list_settings.read_model(list_records.folder(keeper))
         kind = list_records.ItemType(fields["target"][0])
         assignment = (the_list.TaskAssignment(staff.StaffId(fields["assignee_id"][0]), request)
                       if kind is list_records.ItemType.TASK else the_list.WorkItemAssignment.KEEP)
@@ -4915,7 +4925,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             if isinstance(former, ListFeedbackDelivery):
                 delivery = ListActionWithWords(delivery, former)
     elif (kind := work_item_kind(action)) is not None:
-        if new_model(keeper):
+        model = list_settings.read_model(list_records.folder(keeper))
+        if model is list_settings.Model.NEW:
             raise list_records.ListError("Use Turn into on this item.")
         assignment = (the_list.TaskAssignment(staff.StaffId(fields["assignee_id"][0]), request)
                       if kind is the_list.WorkItemKind.TASK else the_list.WorkItemAssignment.KEEP)
@@ -4953,7 +4964,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if kind is not None:
             current_type = list_records.item_type(item)
             state["item_type"] = type_value(current_type)
-            state["type_icon_html"] = type_icon(current_type)
+            state["type_icon_html"] = type_icon(current_type, model=model)
             state["tags"] = [tag.text for tag in item.tags]
         if kind is the_list.WorkItemKind.TASK or kind in (list_records.ItemType.TASK, list_records.ItemType.PLAN):
             names = staff_names.StaffNames(staff.snapshot())
@@ -5640,7 +5651,7 @@ class ListQuery:
 
     @classmethod
     def read(cls, query: str, items: list[ListRecord], producers: set[list_records.ItemOwner],
-             aliases: Mapping[str, str], *, untyped: bool) -> ListQuery:
+             aliases: Mapping[str, str], *, untyped: bool, model: list_settings.Model) -> ListQuery:
         """Read the place query. A No type query counts only while an item has no type."""
         fields = {name: values for name, values in parse_qs(query, keep_blank_values=True).items()
                   if name in LIST_QUERY_FIELDS}
@@ -5663,7 +5674,7 @@ class ListQuery:
                 keys -= {item}
         kind = first("type")
         return cls({
-            "type": kind if kind in TYPE_VALUES or (untyped and kind == NO_TYPE) else "",
+            "type": kind if kind in (type_value(t) for t in list_workflows.offered_types(model)) or (untyped and kind == NO_TYPE) else "",
             "show": show if show in ListChip and show != ListChip.ALL else "",
             "owner": owner if owner and any(entry.item.owner == owner for entry in items) else "",
             "producer": producer if producer in producers else "",
@@ -5933,7 +5944,8 @@ def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> 
     return tuple(versions.values())
 
 
-def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *, verdicts: Mapping[str, str],
+def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *, model: list_settings.Model,
+               verdicts: Mapping[str, str],
                names: staff_names.StaffNames, today: datetime, secret: str,
                owner_display: OwnerDisplay, links: ListLinks,
                pictures: PictureLinkStore) -> str:
@@ -5971,7 +5983,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     number = page_frame.list_row_toggle(str(item.number), f"Show item {item.number}",
                                         aria_controls=panel, id=f"list-toggle-{row_id}",
                                         **({"aria_description": created} if created else {}))
-    title = type_icon(item.kind) + '<strong>' + html.escape(item.title) + '</strong>'
+    title = type_icon(item.kind, model=model) + '<strong>' + html.escape(item.title) + '</strong>'
     state = item_state_badges(item, pill, show_saved_answer=False)
     if display["report"] and display["report_since"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(display["report_since"]), today) + '</small>'
@@ -5998,13 +6010,14 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True)
 
 
-def linked_closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
-               owner_display: OwnerDisplay, links: ListLinks,
-               pictures: PictureLinkStore, facts: the_list.StudioRowFacts) -> str:
+def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Model,
+                      names: staff_names.StaffNames, today: datetime, secret: str,
+                      owner_display: OwnerDisplay, links: ListLinks,
+                      pictures: PictureLinkStore, facts: the_list.StudioRowFacts) -> str:
     owner_cell, owner_sort, owner_search = owner_display(entry)
     reply = ListReply(ListChip.CLOSED, reply_pill(entry.item, ListChip.CLOSED))
     return item_rows(
-        entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
+        entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, model=model, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
         open_question=False, open_followup=False, open_ask=False,
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
@@ -6078,7 +6091,8 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     selected = ((row, row.closed) for row in closed if row.closed is not the_list.NoClosedRow.OPEN
                 and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
                             for _ in review_page.unread_linked_change_answers(change)))
-    body = ''.join(closed_row(row, display, index, verdicts=verdicts, names=names, today=today, secret=secret,
+    model = studio_model(members)
+    body = ''.join(closed_row(row, display, index, model=model, verdicts=verdicts, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)])
                    for index, (row, display) in enumerate(selected)).encode()
     if scan.unindexed:
@@ -6215,7 +6229,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
     untyped = any(isinstance(list_records.item_type(entry.item), list_records.NoItemType) for entry in (*items, *closed))
-    selection = ListQuery.read(query, items, producers, aliases, untyped=untyped)
+    model = studio_model(members)
+    selection = ListQuery.read(query, items, producers, aliases, untyped=untyped, model=model)
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     search = normalize_search_text(selection.words.strip(QUERY_WHITESPACE))
@@ -6283,7 +6298,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         ):
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True
-        row = item_rows(entry, names, today, index, secret, row_reviews, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
+        row = item_rows(entry, names, today, index, secret, row_reviews, model=model, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, asked_after_park=asked_after_park,
                         open_question=open_question, open_followup=open_followup,
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
@@ -6311,16 +6326,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         # A link can open its Closed item before the Closed rows load.
         if (folder_identity(entry.keeper), entry.item.number) in targets or selection.reveals(entry, False):
             row_owners.add(entry.item.owner)
-            rows.append(linked_closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
+            rows.append(linked_closed_row(entry, index, model=model, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
                                    links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key]))
     owner_labels = json.dumps(sorted(owner_name(members, owner) for owner in row_owners))
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
-    keeper_row = record_store.list_keeper(conf.read_or_repository("console"), members)
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
-                       show_closed=show_closed, questions_to_me=keeper_row is not None and new_model(keeper_row.id))
+                       show_closed=show_closed, questions_to_me=model is list_settings.Model.NEW)
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
     producer_chips = staff_chips(members, producers, chip_totals["producer"])
     owner_selected = f'staff:{selection.selected["owner"]}' if selection.selected["owner"] else "all"
@@ -6395,7 +6409,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                   status_companion=studio_page.view_switch(), warning=change_record_alert.studio_line())
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, selection.tags)
-               + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
+               + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped, model=model), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + _delivered_news_markup() + '</div>'
                + page_frame.action_failure("delivered-seen-failure")

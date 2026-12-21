@@ -50,8 +50,11 @@ class DesignTests(unittest.TestCase):
 
     def add(self, kind: records.ItemType = records.ItemType.BUG,
             choice: MockupChoice = MockupChoice.FIRST) -> records.ListItem:
+        changes: the_list.ItemChanges = {"item_type": kind}
+        if kind is records.ItemType.SCHEDULED:
+            changes["schedule"] = records.ScheduledRun(START, "Check the page.")
         return the_list.add(KEEPER, "Repair the page", owner=RUNNER.id, source="nate",
-                            changes={"item_type": kind}, mockup=choice)
+                            changes=changes, mockup=choice)
 
     def test_creation(self) -> None:
         for kind in records.ItemType:

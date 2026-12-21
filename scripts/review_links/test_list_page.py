@@ -27,7 +27,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
-    showrunners, staff, the_list, update_registration,
+    repeat_rule, showrunners, staff, the_list, update_registration,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -77,6 +77,98 @@ class ListPageTests(ListPageFixture):
         _ = list_page.save_action(root, urlencode(fields))
         plan = list_records.load(MORTY.id, study.id)
         self.assertEqual((plan.owner, plan.item_type), (study.producer, list_records.ItemType.PLAN))
+
+    def test_delivered_study_actions_and_report_by_model(self) -> None:
+        for kind, url in ((list_records.ItemType.INVESTIGATION, "https://example.org/study"),
+                          (list_records.ItemType.PROPOSAL, "/tmp/study  notes.md")):
+            item = self.add("Study the page", item_type=kind)
+            report = list_records.ListReport(list_records.ReportKind(kind.value), "investigation/L1", "Study the page")
+            facts = the_list.DeliveryFacts("Read the report", "Studio", url)
+            delivered = replace(the_list.deliver(MORTY.id, item.id, facts, source="morty").item, report=report)
+            for model in list_settings.Model:
+                with self.subTest(model=model, kind=kind):
+                    list_settings.write_model(list_records.folder(MORTY.id), model)
+                    detail = self.render_sequence_detail(delivered)
+                    actions = detail.split('<div class="list-actions">', 1)[1].split('<div class="list-parking-actions">', 1)[0]
+                    buttons = re.findall(r'>(Turn into [^<]+|Close item)</button>', actions)
+                    if model is list_settings.Model.OLD:
+                        self.assertEqual(buttons, ["Close item"])
+                        self.assertIn('value="works"', detail)
+                        self.assertIn('value="not works"', detail)
+                        self.assertIn('<span>Proof</span>', detail)
+                    else:
+                        self.assertEqual(buttons, ["Turn into Enhancement", "Turn into Bug", "Close item"])
+                        self.assertEqual(re.findall(r'role="menuitem" name="action" value="turn-into" data-target="(.*?)"', detail),
+                                         ["Plan"])
+                        self.assertNotIn('value="works"', detail)
+                        self.assertNotIn('value="not works"', detail)
+                        self.assertNotIn('<span>Proof</span>', detail)
+                        if url.startswith("/"):
+                            self.assertIn(f'<span>Report</span><span>{url}</span>', detail)
+                            self.assertNotIn('file:///tmp/study', detail)
+                        else:
+                            self.assertIn(f'<span>Report</span><span><a class="item-url" href="{url}"', detail)
+
+    def test_browser_study_buttons_keep_the_draft_after_a_failed_save(self) -> None:
+        item = self.add("Study the page", list_records.ItemState.DELIVERED, item_type=list_records.ItemType.INVESTIGATION)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        self.browser_action_sequence("""
+ form.elements.words.value='Keep this draft';
+ for(const target of ['Enhancement','Bug']){
+  form.querySelector('.list-actions [data-target="'+target+'"]').click();
+  const request=requests.at(-1);
+  check(request.get('action')==='turn-into' && request.get('target')===target && request.get('request'),target);
+  finishPost({reason:'Cannot save '+target});
+  await flush();await finishRowMotion();
+  check(form.querySelector('[data-send-status]').textContent.includes('Cannot save '+target),'failure '+target);
+  check(form.elements.words.value==='Keep this draft','draft '+target);
+ }
+""", add_item=False, open_number=item.number)
+
+    def test_queued_task_shows_the_wait_without_a_blocked_mark(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        first = self.add("Read the page")
+        link = list_records.ItemDependency(first.number, the_list.AFTER_CONDITION)
+        task = the_list.add(MORTY.id, "Send the result", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.TASK, "blocked_by": (link,)})
+        with patch.object(list_settings, "read_model", wraps=list_settings.read_model) as reads:
+            studio = list_page.render(self.root / "reviews", include_counts=False).decode()
+        self.assertIn(first.title, studio)
+        self.assertIn(task.title, studio)
+        reads.assert_called_once_with(list_records.folder(MORTY.id))
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        row = page.split(f'data-key="{MORTY.id}/{task.id}"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn('data-state="Queued"', row)
+        self.assertIn(f'Waits for item {first.number}', row)
+        self.assertNotIn('Blocked', row)
+
+    def test_scheduled_type_filter_and_start_now(self) -> None:
+        root = self.root / "reviews"
+        _ = self.add("Working task")
+        self.assertNotIn('id="filter-type-scheduled"', self.render_card_fixture(root, include_counts=False).decode())
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Check the page", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+                                     "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the page")})
+        page = self.render_card_fixture(root, include_counts=False, query="type=scheduled").decode()
+        self.assertRegex(page, r'id="filter-type-scheduled" data-filter-value="scheduled" aria-pressed="true" data-filter-count="1"')
+        self.assertIn('role="img" aria-label="Scheduled"', page)
+        self.assertIn(list_page.CLOCK_ICON, page.split('aria-label="Scheduled"', 1)[1].split('</span>', 1)[0])
+        detail = self.render_sequence_detail(item)
+        self.assertIn('value="start-now">Start now', detail)
+        self.assertIn('value="remove">Close item', detail)
+        self.assertNotRegex(detail, r'value="(work-on-now|add-to-queue|choose-mockup)"')
+
+    def test_working_repeat_close_scope(self) -> None:
+        run = list_records.ScheduledRun(NOW, "Check the page")
+        series = list_records.ScheduledSeries(run, repeat_rule.parse("FREQ=DAILY;COUNT=3"), 730).finish_runs((1,))
+        item = self.add("Check the page")
+        working = replace(item, schedule=series)
+        for model in list_settings.Model:
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            detail = self.render_sequence_detail(working)
+            self.assertEqual('data-rule="FREQ=DAILY;COUNT=3"' in detail, model is list_settings.Model.NEW)
+            self.assertIn('value="remove">Close item', detail)
 
     def test_turn_conversation_into_work(self) -> None:
         root = self.root / "reviews"
@@ -362,7 +454,7 @@ class ListPageTests(ListPageFixture):
         root = self.root / "reviews"
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         item = self.add("Repair the queue", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
-        other = self.add("Next item", list_records.ItemState.NEW)
+        other = self.add("Next item", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
         queue = urlencode(self.fields(item, "add-to-queue"))
         with patch.object(queue_order, "write", side_effect=OSError("Disk full")), self.assertRaises(OSError):
             _ = list_page.save_action(root, queue)
