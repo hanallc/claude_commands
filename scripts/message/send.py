@@ -2547,7 +2547,10 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
         entry["seconds"] = round(route.seconds, 3)
     asks = STATE / review_hold.REVIEW_ASK_LOG
     try:
-        with locked():
+        with ExitStack() as locks:
+            # Keep the first Ask scan in sync when possible. A busy state lock must not discard the message row.
+            with suppress(review_hold.MessageStateBusy):
+                _ = locks.enter_context(locked())
             repeat_guard.append_jsonl(STATE / "log.jsonl", entry,
                                       durable=require_saved or message.key is not None and message.key.startswith("socket-recovery:"))
             # Before its first read, the Ask log does not exist; that read takes this entry from the message log.
