@@ -742,13 +742,15 @@ This also applies when the worker did not park or the run has no dispatch.
 A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
 The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
 At the deadline, the sender contacts the director only if the director has not accepted the result.
-If the staff record is unreadable at the deadline, the sender queues one notice with the reason for the director.
-If the staff record is unreadable when the result enters the queue, the sender saves the run owner's ID.
-This also works for runs without a dispatch. The sender can also read the owner ID from a linked run.
-If the request fails, the next retry requests delivery of the same notice.
-If the staff record omits the worker during an outage, the sender uses the saved director ID at the deadline.
-The result stays active until the director accepts it or the worker becomes available.
-The worker queue keeps the result and the timer retries delivery during the outage.
+At completion, the sender saves the director ID and a fixed result key in the worker queue.
+If staff data lacks the parent, the sender uses the run owner when available.
+Before delivery, the sender records that the director needs a copy.
+The sender records acceptance under the message lock after the director or the director's queue accepts the copy.
+A crash between delivery and this update can cause a duplicate.
+The release worker recovers parked results that lack director acceptance.
+The sender retries the same director even if the worker returns or reaches the copy limit.
+If staff data becomes unreadable at the deadline, the sender also requests a notice for the director.
+A failed request causes another attempt. A duty notice cannot confirm director delivery.
 After a successful handoff, the timer stops. The worker queue keeps the result while its pass remains open.
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 A failed handoff keeps the worker copy and the run record.
