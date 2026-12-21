@@ -248,7 +248,7 @@ status.accounts.age_limit_seconds=45
             self.assertTrue(label)
             details = "</tr>".join(rest.split("</tr>", 3)[1:3])
             for account, busy in (("codex2", codex_busy), ("claude1", 1)):
-                self.assertRegex(details, rf'>{account}</span></td><td[^>]*>[^\n]*?</td><td class="right">{busy}</td>')
+                self.assertRegex(details, rf'>{account}</span></td><td class="right">{busy}</td>')
             self.assertNotIn('data-model-sort="designer"', markup)
             self.assertNotIn('data-model-sort="reviewer"', markup)
             for model in ("gpt-6.2-astra-xhigh", "claude-sonnet-fixture-medium", "gpt-6.2-sol-high"):

@@ -871,7 +871,7 @@ accounts.py next hold units 1 half-point --expect 1 claude4
 
 The list shows showrunners, units, producers, and workers in that order. Positions start at 1 within each group. Position 1 runs next; an empty log prints “nothing set up”. `move GROUP N M` moves position N to M, `remove GROUP N` removes it, and `add … --at N` inserts at positions 1 through the group’s size plus 1 (omission appends). Edits preserve other groups’ order and internal entry identities; ids are never shown or accepted in these commands. The Mac forwards group positions to natedev, which resolves and edits them under the watch and log locks; install both machines together. A head change immediately clears the displaced head’s hold and notice keys, so the new head starts its own hold on a later pass; an unchanged head keeps its hold.
 
-The console Accounts page has a `next` column after the role color swatch.
+Only the Accounts table has a `next` column after the role color swatch.
 Selected Claude groups show their first target, or `none` when the group has no entry.
 Press the arrow button on a selected Claude group line to choose its next account.
 The menu marks the current target.
