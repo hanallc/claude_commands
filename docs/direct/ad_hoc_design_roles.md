@@ -29,6 +29,7 @@ Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
 A designer can edit only the canonical plan paths in the saved job.
 A Codex designer reads the checkout through its read-only shell.
 The designer uses `edit_plan` and `write_plan` to edit only its listed plan files.
+The brief of a Codex designer names these tools.
 A producer can give a Codex reviewer writable paths with `assign.sh --role reviewer --paths "$plan_paths"`.
 A producer's `/astra_review` job can write `review.md` in the run folder.
 Use `/astra_review --paths <file> <document>` to allow more paths.

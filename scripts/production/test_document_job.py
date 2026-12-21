@@ -308,6 +308,24 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
             "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
 
+    def test_only_a_codex_designer_brief_names_the_plan_write_tools(self) -> None:
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        cases: tuple[tuple[staff.NativeFamily, Literal["designer", "reviewer"], bool], ...] = (
+            ("codex", "designer", True), ("codex", "reviewer", False), ("claude", "designer", False))
+        for family, role, named in cases:
+            with self.subTest(family=family, role=role):
+                brief = astra_work.DocumentBrief(parent.id, f"tools-{family}-{role}", role, "", str(self.root.resolve()),
+                                                "Write the plan.", (), (str(self.root.resolve() / "plan.md"),))
+                folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
+                profile = astra_work.JobProfile(family, "fixture-model", "medium", "", f"{family}1")
+                with (patch.object(document_job, "document_job_profile", return_value=profile),
+                      patch.object(document_job, "start_document_job") as start):
+                    _ = document_job.open_document_job(folder, brief, parent)
+                start.assert_called_once_with(folder, parent)
+                sentence = ("Edit them with the plan_write tools write_plan and edit_plan. "
+                            + "These tools work in the read-only sandbox.")
+                self.assertEqual(sentence in (folder / "brief.md").read_text(encoding="utf-8"), named)
+
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         config = Path(os.environ["CONF_DIR"])

@@ -285,6 +285,8 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
     context = json.dumps({"caller": brief.caller, "documents": [item.path for item in brief.documents],
                           "allowed_plan_paths": brief.plan_paths, "prior_findings": brief.prior_findings,
                           "rulings": brief.rulings, "nate_decisions": brief.nate_decisions}, indent=2)
+    if job.profile.family == "codex" and brief.role == "designer":
+        task += " Edit them with the plan_write tools write_plan and edit_plan. These tools work in the read-only sandbox."
     if job.profile.family == "codex" and brief.documents:
         documents_path = folder / "documents.md"
         bodies: list[str] = []
