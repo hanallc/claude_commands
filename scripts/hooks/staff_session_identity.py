@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import json
 import os
+import subprocess
 import sys
 from typing import cast
 
@@ -21,7 +22,8 @@ from scripts.message import sessions
 from scripts.production import staff
 
 
-def rebind_copy(row: staff.StaffRow, *, entries: Mapping[str, pane_record.PaneLaunch] | None = None) -> staff.StaffRow:
+def rebind_copy(row: staff.StaffRow, *, entries: Mapping[str, pane_record.PaneLaunch] | None = None,
+                reports: Mapping[str, str | None] | None = None) -> staff.StaffRow:
     """Follow a Claude copy only in the same staffed pane and process."""
     from scripts.herdr import herdr
 
@@ -47,25 +49,38 @@ def rebind_copy(row: staff.StaffRow, *, entries: Mapping[str, pane_record.PaneLa
     # The registry parser keeps only display names. Only a former sessionId proves the copy.
     history = raw.get("formerNames")
     if (isinstance(session, sessions.UnreadableSessionRecord) or session["pid"] != pid
-            or session.get("procStart") != started or session["sessionId"] == row.current_session
-            or not isinstance(history, list)
-            or not any(isinstance(item, dict) and cast(dict[str, object], item).get("sessionId") == row.current_session
-                       for item in cast(list[object], history))):
+            or session.get("procStart") != started or not isinstance(history, list)):
         return row
+    former = {value for item in cast(list[object], history) if isinstance(item, dict)
+              and isinstance(value := cast(dict[str, object], item).get("sessionId"), str) and value}
     pane = entry["pane_id"]
+    current = session["sessionId"] == row.current_session
+    if not former or (not current and row.current_session not in former):
+        return row
+    if current and reports is not None and reports.get(pane) not in former:
+        return row
     info = pane_reader.session_socket_request(host, "pane.process_info", pane_id=pane)
     owner = pane_reader.foreground_pane_owner(pane_reader.json_object(info.get("process_info"), "Claude pane"))
     if (not isinstance(owner, pane_reader.ProvedClaudeForeground) or owner.pid != pid
             or sessions.process_start(pid) != started or staff.runtime_id(pid) != session["sessionId"]):
         return row
     native = staff.native_id(session["sessionId"])
-    start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
-    changed = staff.update_current_session(row.current_session, native, expected_owner=row, owner_start=start)
+    changed = row
+    if not current:
+        start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
+        changed = staff.update_current_session(row.current_session, native, expected_owner=row, owner_start=start)
     try:
-        _ = herdr.Herdr(host).run("pane", "report-agent-session", pane, "--source", "herdr:claude",
-                                  "--agent", "claude", "--agent-session-id", native)
-    except (OSError, herdr_types.HerdrFailure) as error:
-        print(f"{row.name}: Herdr session report failed: {error}", file=sys.stderr)
+        client = herdr.Herdr(host)
+        if reports is None:
+            reports = {item["pane_id"]: item["session_id"] for item in client.panes()}
+        reported = reports.get(pane)
+        if reported == native or ((current or reported) and reported not in former):
+            return changed
+        _ = client.run("pane", "report-agent-session", pane, "--source", "herdr:claude",
+                       "--agent", "claude", "--agent-session-id", native)
+        _ = client.retitle_row(row.id)
+    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure, staff.StaffRefused) as error:
+        print(f"{row.name}: Herdr copy repair failed: {' '.join(str(error).splitlines())}", file=sys.stderr)
     return changed
 
 

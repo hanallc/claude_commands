@@ -21,7 +21,7 @@ from scripts.message import review_hold, sessions
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.statusline import adhoc_items
-from scripts.herdr import herdr, pane_launch, pane_reader
+from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.agents import pane_record, remote, stop_resume
 from scripts.agents.launch_names import LaunchNames
@@ -99,12 +99,65 @@ class StaffSessionIdentityTests(StaffTestCase):
         proof = ClaudeForegroundSocket("agents", pane, pid)
         _ = self.enterContext(proof.installed(self.root / "copy-processes"))
         _ = self.enterContext(mock.patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "panes", return_value=[
+            {"pane_id": pane, "session_id": row.current_session, "workspace_id": "w1"}]))
+        _ = self.enterContext(mock.patch.object(herdr.Herdr, "retitle_row"))
         return self.session_record(self.fixture.new_id, row.name).rename(sessions.sessions_dir() / f"{pid}.json")
 
     def record_copy(self, path: Path, previous: str) -> None:
         record = cast(dict[str, object], json.loads(path.read_text()))
         record["formerNames"] = [{"name": "old label", "until": 1, "sessionId": previous}]
         self.write_json(path, record)
+
+    def copied_unit(self) -> staff.StaffRow:
+        row = self.fixture.unit
+        self.record_copy(self.copy_registry(row), row.current_session)
+        return replace(row, current_session=staff.native_id(self.fixture.new_id))
+
+    def test_copy_repairs_the_former_pane_id_without_a_staff_write(self) -> None:
+        row = self.copied_unit()
+        with (mock.patch.object(staff, "update_current_session") as update,
+              mock.patch.object(herdr.Herdr, "run") as report,
+              mock.patch.object(herdr.Herdr, "retitle_row") as retitle):
+            self.assertIs(staff_session_identity.rebind_copy(row), row)
+        update.assert_not_called()
+        report.assert_called_once_with("pane", "report-agent-session", "w1:p1", "--source", "herdr:claude",
+                                       "--agent", "claude", "--agent-session-id", row.current_session)
+        retitle.assert_called_once_with(row.id)
+
+    def test_copy_leaves_current_and_unrelated_pane_ids_alone(self) -> None:
+        row = self.copied_unit()
+        with (mock.patch.object(staff, "update_current_session") as update,
+              mock.patch.object(herdr.Herdr, "run") as report,
+              mock.patch.object(herdr.Herdr, "retitle_row") as retitle):
+            for value in (row.current_session, self.fixture.sibling.current_session, None):
+                self.assertIs(staff_session_identity.rebind_copy(row, reports={"w1:p1": value}), row)
+        update.assert_not_called()
+        report.assert_not_called()
+        retitle.assert_not_called()
+
+    def test_copy_requires_the_same_foreground_process_and_start_time(self) -> None:
+        row = self.copied_unit()
+        other = ClaudeForegroundSocket("agents", "w1:p1", os.getpid() + 1)
+        with (mock.patch.object(staff, "update_current_session") as update,
+              mock.patch.object(herdr.Herdr, "run") as report,
+              mock.patch.object(herdr.Herdr, "retitle_row") as retitle):
+            with other.installed(self.root / "other-processes"):
+                self.assertIs(staff_session_identity.rebind_copy(row), row)
+            with mock.patch.object(sessions, "process_start", return_value="another start"):
+                self.assertIs(staff_session_identity.rebind_copy(row), row)
+        update.assert_not_called()
+        report.assert_not_called()
+        retitle.assert_not_called()
+
+    def test_copy_reports_a_herdr_failure_once(self) -> None:
+        row = self.copied_unit()
+        with (mock.patch.object(herdr.Herdr, "run", side_effect=herdr_types.HerdrFailure("report\nfailed")),
+              mock.patch.object(herdr.Herdr, "retitle_row") as retitle,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertIs(staff_session_identity.rebind_copy(row), row)
+        self.assertEqual(errors.getvalue().splitlines(), [f"{row.name}: Herdr copy repair failed: report failed"])
+        retitle.assert_not_called()
 
     def test_upkeep_recognizes_a_copied_producer_in_the_same_process(self) -> None:
         producer = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree("natedev", self.root))
