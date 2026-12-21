@@ -10,6 +10,8 @@ from typing import ClassVar, override
 import unicodedata
 import unittest
 
+from scripts.copies import copy_guard, remote_copy_records, test_copy_guard_sources as copy_policy
+from scripts.lib import live_state_tests, test_live_state_tests as live_policy, test_process_launch_policy as launch_policy
 from scripts.lib.py_floor_test_support import floor
 from scripts.lib.source_scan_test_support import module_nodes, parse_module, repository_scan
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
@@ -111,6 +113,9 @@ class SourceCacheTests(unittest.TestCase):
 class SourceScanTests(unittest.TestCase):
     """Each scan keeps its own test; the pass in setUpClass gives each one its results."""
 
+    copy_findings: ClassVar[list[copy_guard.TreeCreation]] = []
+    live_findings: ClassVar[list[live_state_tests.Finding]] = []
+    test_launches: ClassVar[list[tuple[launch_policy.LaunchSite, int]]] = []
     floor_failures: ClassVar[list[str]] = []
     group_signals: ClassVar[list[str]] = []
     launches: ClassVar[list[UnguardedLaunch]] = []
@@ -129,6 +134,8 @@ class SourceScanTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         scripts = Path(__file__).resolve().parents[1]
         version = floor()
+        copy_allow_list = remote_copy_records.load_config().allow_list
+        cls.copy_findings, cls.live_findings, cls.test_launches = [], [], []
         cls.floor_failures, cls.group_signals, cls.launches, cls.transcript_readers = [], [], [], []
         cls.hang_guard_copies, cls.origin_mutations = [], []
         cls.mirror_lease_uses, cls.mirror_unheld_readers, cls.stream_fallbacks = [], [], []
@@ -138,9 +145,15 @@ class SourceScanTests(unittest.TestCase):
                 continue
             relative = path.relative_to(scripts.parent).as_posix()
             group, launch, transcript = scans_group_signals(path), scans_launches(path), reads_transcripts(path, relative)
-            if path.suffix != ".py" and not group and not launch:
+            script = path.relative_to(scripts)
+            copies = copy_policy.scans_copies(path, script.as_posix(), copy_allow_list)
+            live = live_policy.scans_live_state(path)
+            if path.suffix != ".py" and not group and not launch and not copies and not live:
                 continue
-            source = path.read_text(encoding="utf-8")
+            # The launch policy needs the original bytes for Python encoding declarations.
+            raw = path.read_bytes() if launch_policy.scans_test_launches(path) else None
+            source = (path.read_text(encoding="utf-8") if raw is None else
+                      raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
             tree: ast.Module | None = None
             if path.suffix == ".py":
                 parsed: ast.Module | str
@@ -172,15 +185,46 @@ class SourceScanTests(unittest.TestCase):
                     if "local_path" in source:
                         cls.mirror_unheld_readers.extend(scan_tree(parsed,
                                                                    lambda module: module_unheld_readers(relative, module)))
+            if copies:
+                cls.copy_findings.extend(copy_policy.copy_findings(path, source, tree))
+            if live:
+                cls.live_findings.extend(live_policy.live_state_findings(relative, source, tree))
+            if raw is not None:
+                cls.test_launches.extend(launch_policy.file_launches(path, script.as_posix(), raw, tree))
             if group:
-                cls.group_signals.extend(group_signal_findings(path, path.relative_to(scripts), source, tree))
+                cls.group_signals.extend(group_signal_findings(path, script, source, tree))
             if launch:
-                cls.launches.extend(file_launches(path, path.relative_to(scripts).as_posix(), source, tree))
+                cls.launches.extend(file_launches(path, script.as_posix(), source, tree))
             if transcript and ".jsonl" in source:
                 start = perf_counter()
                 cls.transcript_files += 1
                 cls.transcript_readers.extend(direct_enumerations(relative, source, tree))
                 cls.transcript_seconds += perf_counter() - start
+
+        cls.copy_findings = sorted(set(cls.copy_findings), key=lambda item: (str(item.path), item.line, item.operation))
+
+    def test_repository_uses_private_state_or_named_kept_places(self) -> None:
+        repository = Path(__file__).resolve().parents[2]
+        violations = live_policy.live_state_violations(repository, self.live_findings)
+        self.assertEqual([finding.message() for finding in violations], [])
+
+    def test_repository_scripts_use_the_single_checkout_service(self) -> None:
+        scripts = Path(__file__).resolve().parents[1]
+        settings = remote_copy_records.load_config()
+        findings = [finding for finding in self.copy_findings
+                    if finding.path.relative_to(scripts).as_posix() not in settings.allow_list]
+        self.assertEqual(findings, [], "\n".join(str(finding) for finding in findings))
+
+    def test_repository_build_copy_makers_have_no_transitional_exemptions(self) -> None:
+        settings = remote_copy_records.load_config()
+        transitional = copy_policy.TRANSITIONAL
+        findings = self.copy_findings
+        self.assertEqual(findings, [], "\n".join(str(finding) for finding in findings))
+        self.assertEqual(set(settings.allow_list) & transitional, set())
+
+    def test_isolated_test_launches_have_a_guardian(self) -> None:
+        failures = launch_policy.launch_failures(self.test_launches)
+        self.assertFalse(failures, "\n".join(sorted(failures)))
 
     def test_every_script_parses_at_the_interpreter_floor(self) -> None:
         self.assertEqual(self.floor_failures, [],
