@@ -645,6 +645,23 @@ class RosterTests(unittest.TestCase):
             else f"review:{entry.assignment.slot}" if isinstance(entry.assignment, roster.WorkerAssignment) else ""
         ): entry for entry in found.entries}
 
+    def test_fresh_client_cannot_claim_a_stale_thread_by_folder(self) -> None:
+        self._herdr_process(991097, 1, ["codex"], CODEX_HOME=str(self.root.parent))
+        stale = codex_daemon.DaemonSession("stale", str(self.home), "idle", user_thread=True)
+        live = replace(self._daemon_sessions()[1], user_thread=True)
+        with mock.patch.object(codex_daemon, "loaded_sessions", return_value=[live, stale]):
+            for readable in (True, False):
+                with self.subTest(readable=readable):
+                    if not readable:
+                        link = Path(os.environ["HERDR_PROC"]) / "991097/cwd"
+                        link.unlink()
+                        link.mkdir()
+                    found = roster.roster(os.environ, roster.ThisMachine())
+                    entry = next(row for row in found.entries if row.thread == roster.CodexThread("stale"))
+                    expected = roster.WaitingForCodexClient if readable else roster.Messageable
+                    self.assertEqual(entry.reach, expected("codex:stale"))
+                    self.assertTrue(any(isinstance(warning, roster.CodexClientWarning) for warning in found.warnings))
+
     def test_other_resume_claim_does_not_open_a_stale_thread(self) -> None:
         self._herdr_process(991097, 1, ["codex", "resume", "00000000-0000-4000-8000-000000000012"],
                             CODEX_HOME=str(self.root.parent))

@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import struct
+import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -479,6 +480,30 @@ class ConfiguredQueueTimeout(Enum):
     CURRENT = "current"
 
 
+def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False) -> bool:
+    """Check the account again before a daemon write or a hook drain."""
+    from scripts.herdr import pane_reader
+    from scripts.herdr.herdr_types import HerdrFailure
+
+    def warn(reason: str) -> None:
+        print(f"Cannot check Codex clients: {reason}", file=sys.stderr)
+
+    scan = pane_reader.codex_process_scan()
+    if hook:
+        try:
+            if pane_reader.standalone_hook_client(scan, daemon.home, thread):
+                return True
+        except (OSError, ValueError, HerdrFailure) as error:
+            warn(str(error))
+            return True
+    by_home, errors = scan.client_claims
+    if errors:
+        warn(", ".join(errors))
+        return True
+    clients = by_home.get(daemon.home, {})
+    return thread in clients.values() or not pane_reader.client_folders_readable(clients, warn)
+
+
 def queue(
     daemon: CodexDaemon,
     thread_id: str,
@@ -490,11 +515,16 @@ def queue(
 ) -> QueueResult:
     """Queue only through the live daemon that supplied the recipient's row."""
     seconds = queue_timeout_seconds() if isinstance(timeout, ConfiguredQueueTimeout) else timeout
-    if before_request is not None:
+
+    def check_client() -> None:
+        if not client_attached(daemon, thread_id):
+            raise ConnectionError(f"codex:{thread_id} waits for a Codex client")
+        if before_request is not None:
+            before_request()
+
+    if message_id or before_request is not None:
         return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
-                             before_request=before_request)
-    if message_id:
-        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id)
+                             before_request=check_client)
     return _queue_socket(daemon.socket, thread_id, text, seconds)
 
 

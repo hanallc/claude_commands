@@ -49,6 +49,32 @@ class CodexQueueDrainTests(StaffTestCase):
         fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", THREAD],
                                {"CODEX_HOME": os.environ["CODEX_HOME"]})
 
+    def test_live_standalone_client_reads_its_messages(self) -> None:
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "--no-daemon", "resume", THREAD],
+                               {"CODEX_HOME": os.environ["CODEX_HOME"]})
+        for event in ("SessionStart", "PostToolUse"):
+            with self.subTest(event=event):
+                _ = self.keep(THREAD, "Standalone message.")
+                self.assertIn("Standalone message.", self.invoke(event))
+
+    def test_disconnect_during_queue_read_preserves_the_message(self) -> None:
+        queue = self.keep(THREAD, "Read on return.")
+        before = queue.read_bytes()
+        read = Path.read_text
+
+        def disconnect(path: Path, encoding: str | None = None, errors: str | None = None,
+                       newline: str | None = None) -> str:
+            text = read(path, encoding=encoding, errors=errors, newline=newline)
+            if path == queue:
+                fake_unit_host.process(os.environ, 1234, 1, ["sh"], {})
+            return text
+
+        with mock.patch.object(Path, "read_text", disconnect):
+            self.assertEqual(self.invoke("PostToolUse"), "")
+        self.assertEqual(queue.read_bytes(), before)
+        self.attach()
+        self.assertIn("Read on return.", self.invoke("SessionStart"))
+
     def test_disconnect_leaves_the_message_for_the_next_client(self) -> None:
         queue = self.keep(THREAD, "Read after resume.")
         before = queue.read_bytes()

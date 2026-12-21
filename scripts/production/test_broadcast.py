@@ -1022,7 +1022,7 @@ class BroadcastTests(unittest.TestCase):
         with (patch.object(subprocess, "run", side_effect=run_delivery),
               patch.object(send, "STATE", self.root / "send-state"),
               patch.object(send, "machine", return_value="natedev"),
-              patch.object(send, "codex_client_attached", return_value=True),
+              patch.object(codex_daemon, "client_attached", return_value=True),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             args = ("--showrunners", "Finish this work")
             result, output, errors = self.run_main(*args, FIXTURE_BROADCAST_RECEIPTS="1")

@@ -28,6 +28,7 @@ class CodexDaemonTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=True))
         with (tempfile.TemporaryDirectory() as configuration,
               mock.patch.dict(os.environ, {"CONF_DIR": configuration}, clear=True)):
             directory = short_socket_directory()

@@ -364,7 +364,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
     @override
     def setUp(self) -> None:
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
-        _ = self.enterContext(mock.patch.object(send, "codex_client_attached", return_value=True))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=True))
         super().setUp()
         self.staff_rows: dict[str, staff.StaffRow] = {}
         def read_membership() -> staff.StaffSnapshot:

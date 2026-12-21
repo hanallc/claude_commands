@@ -58,7 +58,7 @@ from scripts.message import codex_daemon
 from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply, write_codex_account
 from scripts.message import roster
 from scripts.message.roster import roster as read_roster
-from scripts.message.send import codex_client_attached
+from scripts.message.codex_daemon import client_attached
 from scripts.message import sessions
 from scripts.accounts import accounts, role_map
 from scripts.agents import remote, shutdown, worker_lifecycle
@@ -5959,8 +5959,39 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
+    def test_client_exits_during_daemon_initialization(self) -> None:
+        thread = fixture_runtime_id("exit-at-initialize")
+        address = f"codex:{thread}"
+        environment = fake_unit_host.environment(self.root)
+        daemon = self.daemon_owner()
+        daemon.socket.parent.mkdir(parents=True, exist_ok=True)
+        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(daemon.home)})
+        observed = roster.Roster([self.daemon_row(thread)], [])
+        submissions: list[str] = []
+
+        def disconnect(connection: socket.socket) -> None:
+            initialize = receive_frame(connection)
+            fake_unit_host.process(environment, 1234, 1, ["sh"], {})
+            reply(connection, initialize, {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            try:
+                request = receive_frame(connection)
+            except EOFError:
+                return
+            submissions.append(str(request["method"]))
+            reply(connection, request, {})
+
+        with (mock.patch.dict(os.environ, environment), FakeDaemon(daemon.socket, disconnect),
+              mock.patch.object(codex_daemon, "client_attached", client_attached),
+              mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Thread report."]))
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(submissions, [])
+        self.assertEqual(len(send.read_queue(send.queue_for(staff.StaffId(address)))), 1)
+
     def test_client_exits_after_the_roster_read(self) -> None:
-        _ = self.enterContext(mock.patch.object(send, "codex_client_attached", codex_client_attached))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
         thread = fixture_runtime_id("disconnect")
         address = f"codex:{thread}"
         environment = fake_unit_host.environment(self.root)
@@ -5980,7 +6011,7 @@ with open(sys.argv[1], "a") as log:
             queue.assert_called_once()
 
     def test_known_thread_waits_for_the_codex_daemon_to_restart(self) -> None:
-        _ = self.enterContext(mock.patch.object(send, "codex_client_attached", codex_client_attached))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
         home = self.daemon_owner().home
         environment = {**fake_unit_host.environment(self.root), "ROSTER_RUN_ROOT": str(self.root / "runs"),
                        "ROSTER_CODEX_SOCKET": str(self.daemon_owner().socket)}
@@ -7652,6 +7683,7 @@ class ReadRelayTests(ShutdownTestCase):
 
 
 class AccountDaemonRoutingTests(unittest.TestCase):
+    thread: str = fixture_runtime_id("account-thread")
     members: list[staff.StaffRow] = []
     root: Path = Path()
     homes: tuple[Path, Path] = (Path(), Path())
@@ -7664,8 +7696,8 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.homes = (self.root / ".codex", self.root / ".codex2")
         notes = self.root / "agents"
         self.queue_contents, self.queued = {}, []
-        self.members = [staff.StaffRow(staff.StaffId("account-thread"), "unit", "Account window", staff.StaffRoot(),
-                                      current_session=staff.StaffId("account-thread"), unit_type=staff.UnitDetails("direct"))]
+        self.members = [staff.StaffRow(staff.StaffId(self.thread), "unit", "Account window", staff.StaffRoot(),
+                                      current_session=staff.StaffId(self.thread), unit_type=staff.UnitDetails("direct"))]
         for home, label in zip(self.homes, ("codex1", "codex2")):
             write_codex_account(home, notes, label)
             (home / "app-server-control").mkdir()
@@ -7683,7 +7715,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         binaries.mkdir()
         for pid, home in enumerate(self.homes, 1001):
             fake_unit_host.process({"HERDR_PROC": str(self.root / "proc")}, pid, 1,
-                                   ["codex", "resume", "account-thread"], {"CODEX_HOME": str(home)})
+                                   ["codex", "resume", self.thread], {"CODEX_HOME": str(home)})
         # The fake ps prints an empty process table.
         # On macOS, the start of one process comes from /bin/ps, because process_start reads it with ps.
         ps = binaries / "ps"
@@ -7737,10 +7769,10 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             method = request["method"]
             params = cast(dict[str, object], request["params"])
             if method == "thread/loaded/list":
-                reply(connection, request, {"data": ["account-thread"]})
+                reply(connection, request, {"data": [self.thread]})
             elif method == "thread/read":
                 reply(connection, request, {"thread": {
-                    "id": "account-thread", "name": name, "cwd": str(self.root),
+                    "id": self.thread, "name": name, "cwd": str(self.root),
                     "threadSource": "user", "ephemeral": False,
                     "status": {"type": "idle"},
                 }})
@@ -7773,7 +7805,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
 
     def assert_daemon_payload(self, words: str) -> None:
         row, = self.queued
-        self.assertEqual(row["threadId"], "account-thread")
+        self.assertEqual(row["threadId"], self.thread)
         inputs = cast(list[dict[str, str]], row["input"])
         payload, = inputs
         self.assertEqual({**payload, "text": without_sent_header(payload["text"])},
@@ -7827,7 +7859,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
 
     def test_a_thread_loaded_in_two_accounts_receives_one_message(self) -> None:
         with self.daemon(self.homes[0]), self.daemon(self.homes[1]):
-            delivered = self.command("send.py", "--here", "--to", "codex:account-thread", "--from", "sdlc", "--text", "reply")
+            delivered = self.command("send.py", "--here", "--to", f"codex:{self.thread}", "--from", "sdlc", "--text", "reply")
         self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
         self.assert_daemon_payload("reply")
         self.assert_queues_unchanged()
@@ -7837,14 +7869,14 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             listed = self.command("roster.py", "--here", "--snapshot")
         entry, = roster.RosterSnapshot.decode(listed.stdout).result.entries
         duplicate = replace(entry, daemon=roster.NotDaemonSession())
-        target = send.resolve_recipient("codex:account-thread", send.LocalOnly(), roster.Roster([duplicate, entry], []),
+        target = send.resolve_recipient(f"codex:{self.thread}", send.LocalOnly(), roster.Roster([duplicate, entry], []),
                                         membership=staff.StaffSnapshot(tuple(self.members)))
         assert isinstance(target, send.CodexSessionRecipient)
         self.assertEqual(target.daemon, entry.daemon)
 
     def test_a_process_reply_without_a_process_home_reaches_the_loaded_account_socket(self) -> None:
         with self.daemon(self.homes[1]):
-            delivered = self.command("send.py", "--to", "codex:account-thread", "--from", "sdlc", "--text", "survey reply")
+            delivered = self.command("send.py", "--to", f"codex:{self.thread}", "--from", "sdlc", "--text", "survey reply")
         self.assertEqual(delivered.returncode, 0, delivered.stderr)
         self.assertEqual(delivered.stdout, "SENT: queued on Codex session Account window\n")
         self.assert_daemon_payload("survey reply")
@@ -7888,7 +7920,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
                                                current_session=staff.StaffId(sender_id), unit_type=staff.UnitDetails("direct")))
             sender.settimeout(5)
             with mock.patch.dict(os.environ, {"CLAUDE_CODE_MESSAGING_SOCKET": address}):
-                delivered = self.command("send.py", "--to", "codex:account-thread", "--from", "sdlc", "--text", question)
+                delivered = self.command("send.py", "--to", f"codex:{self.thread}", "--from", "sdlc", "--text", question)
             self.assertEqual(delivered.returncode, 0, delivered.stderr)
             self.assertEqual(delivered.stdout, "SENT: queued on Codex session Account window\n")
             self.assert_daemon_payload(question)
@@ -7902,14 +7934,14 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             _ = (self.root / "claude-sessions" / f"{pid}.json").write_text(json.dumps({
                 "pid": pid, "sessionId": sender_id, "name": "sdlc", "updatedAt": 1,
                 "procStart": started, "messagingSocketPath": address.removeprefix("uds:")}))
-            with mock.patch.dict(os.environ, {**host, "CODEX_THREAD_ID": "account-thread"}):
+            with mock.patch.dict(os.environ, {**host, "CODEX_THREAD_ID": self.thread}):
                 returned = self.command("send.py", "--to", address, "--from", "Account window", "--text", response)
             self.assertEqual(returned.returncode, 0, returned.stderr)
             self.assertTrue(returned.stdout.startswith("SENT:"), returned.stdout)
             with sender.accept()[0] as connection:
                 connection.settimeout(5)
                 with connection.makefile("r", encoding="utf-8") as inbox:
-                    expected = response + "\nSender native id: codex:account-thread\nShown sender: codex:account-thread"
+                    expected = response + f"\nSender native id: codex:{self.thread}\nShown sender: codex:{self.thread}"
                     wire = cast(dict[str, object], json.loads(inbox.read()))
                     message = cast(dict[str, str], wire["message"])
                     message["content"] = without_sent_header(message["content"])

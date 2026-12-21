@@ -1283,22 +1283,48 @@ def use_codex_scan(scan: CodexProcessScan) -> Generator[None]:
 
 def attached_codex_threads(home: Path, clients: Mapping[int, str], sessions: list[codex_daemon.DaemonSession],
                            warn: Callable[[str], None]) -> set[str]:
-    """Use explicit claims first. Only a fresh client can take the one remaining thread."""
-    from scripts.message import codex_daemon
-
+    """A new client can share a folder with a thread that the daemon still lists."""
     loaded = {session.thread_id for session in sessions}
     claimed = {thread for thread in clients.values() if thread}
     if claimed - loaded:
         warn(f"A Codex client in {home} claims a thread outside the loaded list")
-        return claimed & loaded
+    return claimed & loaded if client_folders_readable(clients, warn) else loaded
+
+
+def client_folders_readable(clients: Mapping[int, str], warn: Callable[[str], None]) -> bool:
+    """Report unclaimed clients separately from failures to read client state."""
     for pid, thread in clients.items():
-        if not thread:
-            try:
-                claimed.add(codex_daemon.prove_thread(home, pid, clients, sessions, lambda: _client_cwd(pid)).id)
-            except ValueError as error:
-                warn(str(error))
-            break
-    return claimed
+        if thread:
+            continue
+        try:
+            folder = _client_cwd(pid)
+        except (ProcessLookupError, DarwinProcessGone):
+            continue
+        except (OSError, ValueError, HerdrFailure) as error:
+            warn(f"Cannot read the working folder of Codex client {pid}: {error}")
+            return False
+        warn(f"Codex client {pid} in {folder} has no thread claim")
+    return True
+
+
+def standalone_hook_client(scan: CodexProcessScan, home: Path, thread: str) -> bool:
+    """A standalone client resumes this thread or starts the hook itself."""
+    from scripts.lib.process_start import running_ancestor_starts
+
+    for pid, arguments in scan.candidates:
+        if "--no-daemon" not in arguments or not is_codex_process(arguments):
+            continue
+        try:
+            if _client_home(process_environment(pid)) != str(home):
+                continue
+        except (FileNotFoundError, ProcessLookupError, DarwinProcessGone):
+            continue
+        launch = _launch_argument(pid, arguments)
+        if isinstance(launch, LaunchArgument) and launch.id == thread:
+            return True
+        if pid in running_ancestor_starts():
+            return True
+    return False
 
 
 def _client_cwd(pid: int) -> str:
