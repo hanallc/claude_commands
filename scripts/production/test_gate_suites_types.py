@@ -1088,7 +1088,9 @@ class NightlyPushTests(unittest.TestCase):
 
     def test_hand_type_check_on_main_sends_no_notices_or_result(self) -> None:
         run, _ = self.type_failure()
+        # The placement file marks the run as placed, so main() reads no gate parent or reservation of the test runner.
         with (self.execution(run) as sent, mock.patch.object(showrunners, "send_to_address") as author,
+              mock.patch.dict(os.environ, BUILDLOG_PLACEMENT_FILE=str(self.root / "placement")),
               nightly_gate(), redirect_stdout(io.StringIO())):
             self.assertEqual(gate.main(["--types-only", "--repo", str(self.root),
                                         "--merge-branch", TYPE_CHECK_BRANCH, "--production", "sdlc"]), 1)
