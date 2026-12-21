@@ -4310,14 +4310,49 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
-        row = self.fixture.worker("impl", family="codex")
+        for case in ("changing", "interrupted", "parent-absent"):
+            with self.subTest(case=case):
+                self.check_parked_retry(case)
+
+    def check_parked_retry(self, case: str) -> None:
+        self.inputs.clear()
+        self.notices.clear()
+        row = self.fixture.worker(case, family="codex")
         dispatch, _ = self.begin_pane_pass(row)
         launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
         self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
-        record = self.record(row, "parent-absent")
+        record = self.record(row, case)
         record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
+        if case == "changing":
+            world = self.fixture.world
+            pane = "w1:p9"
+            world.add(self.fixture.parent, pane, live=False, label="changing")
+            world.activate(self.fixture.parent.current_session, pane, "claude")
+            world.foreground[pane] = (world.foreground[pane][0], "claude", [])
+            read = world.result
+
+            def change(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+                reply = read(*arguments, deadline=deadline)
+                if arguments == ("pane", "process-info", "--pane", pane):
+                    _ = world.foreground.pop(pane, None)
+                return reply
+
+            with patch.object(world, "result", side_effect=change):
+                self.assertEqual(finish(path, 23), 0)
+            self.assertFalse(self.notices)
+            self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+            self.assertEqual(len(self.inputs), 1)
+            return
+        if case == "interrupted":
+            with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+            self.assertEqual(send.deliver_kept(row.id), 0)
+            self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+            self.assertEqual(len(self.inputs), 1)
+            self.assertFalse(self.notices)
+            return
         self.fixture.world.remove_pane("w1:p0")
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(finish(path, 23), 0)
@@ -4329,7 +4364,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
             for detail in (reason, record["run_id"], "exit 23", record["log"]):
                 self.assertIn(detail, text)
+            self.assertEqual(text.count("exit 23"), 1)
+            self.assertEqual(text.count(record["log"]), 1)
             self.assertEqual(self.inputs, [])
+        with contextlib.redirect_stderr(io.StringIO()) as manual:
+            self.assertEqual(worker.restore(self.fixture.parent.id, only=frozenset({row.id})), worker.ExitCode.UNCERTAIN)
+        self.assertIn(reason, manual.getvalue())
         with contextlib.redirect_stderr(io.StringIO()):
             _ = send.deliver_kept(row.id)
         self.assertEqual(len(self.notices), 1)
