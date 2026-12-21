@@ -252,17 +252,20 @@ class _SubprocessBoundary:
 def _guard_test_children() -> None:
     # A test can replace the environment and keep only its run folder.
     import subprocess
-    from inspect import signature
     from typing import cast
 
     initialize = cast(Callable[..., None], subprocess.Popen.__init__)
-    position = tuple(signature(initialize).parameters).index("env") - 1
     directory = os.path.dirname(os.path.realpath(__file__))
     alias = os.path.join(os.path.dirname(directory), "session_python_startup")
     hook = alias if os.path.isdir(alias) else directory
 
     @wraps(initialize)
     def launch(self: object, *args: object, **options: object) -> None:
+        position = len(args)
+        if len(args) > 1:
+            from inspect import signature
+
+            position = tuple(signature(initialize).parameters).index("env") - 1
         positional = len(args) > position
         supplied = args[position] if positional else options.get("env")
         environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
