@@ -8847,6 +8847,29 @@ class ReadingAlertTests(unittest.TestCase):
                         self.finish_delivery(fixture)
                         os.close(child)
 
+    def test_close_waits_for_the_running_alert_operation(self) -> None:
+        guard = test_hang_guard.TEST_HANG_GUARD_SECS
+        with AdmissionFixture() as fixture:
+            running, release, finished, closed = (threading.Event() for _ in range(4))
+
+            def operation() -> None:
+                running.set()
+                self.assertTrue(release.wait(guard))
+                finished.set()
+
+            _ = fixture.server.alerts.submit(operation)
+            self.assertTrue(running.wait(guard))
+            closer = close_in_thread(fixture.server, closed)
+            try:
+                closer.start()
+                self.assertFalse(closed.wait(0.2), "Close returned while an alert operation ran.")
+                release.set()
+                self.assertTrue(closed.wait(guard))
+                self.assertTrue(finished.is_set())
+            finally:
+                release.set()
+                closer.join(guard)
+
     def test_close_does_not_wait_for_the_alert_ledger_lock(self) -> None:
         for status in (0, 2):
             with self.subTest(status=status), AdmissionFixture() as fixture:

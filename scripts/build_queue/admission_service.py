@@ -12864,6 +12864,9 @@ done
         # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
         # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
         joins = [recovery.thread for recovery in recoveries]
+        if self.alerts.thread is not None:
+            # A ledger or action write that runs at close ends before close returns.
+            joins.append(self.alerts.thread)
         if self.mac_off_probe is not None:
             self.mac_off_probe.controller.close_captures()
             joins.append(self.mac_off_probe.thread)
