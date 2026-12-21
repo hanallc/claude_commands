@@ -70,6 +70,23 @@ class PythonShimTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), "ran command")
 
+    def test_marked_command_stops_before_a_write_when_startup_fails(self) -> None:
+        library = self.folder / "scripts/lib"
+        library.mkdir(parents=True)
+        (library / "py").touch()
+        _ = (library.parent / "__init__.py").write_text("raise RuntimeError('fixture startup failure')")
+        target = self.folder / "message"
+        environment = dict(self.environment, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target))
+        _ = environment.pop("VERIFY_SCRIPT_PIN", None)
+        _ = environment.pop("VERIFY_PY_ENTRY", None)
+        for options in ([], ["-I"], ["-E"], ["-S"]):
+            with self.subTest(options=options):
+                result = subprocess.run([str(SHIM), *options, "-c", "open('message', 'w').close()"],
+                                        cwd=self.folder, env=environment, capture_output=True, text=True)
+                self.assertIn("fixture startup failure", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(target.exists())
+
     def test_stdin_ignores_a_local_scripts_folder(self) -> None:
         self.check_import(["-"], stale=False)
 

@@ -117,13 +117,17 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
         environment = startup_environment({"DEVTOOLS_TEST_RUN_FOLDER": str(self.private),
                                            "DEVTOOLS_TEST_MESSAGE_ROOT": str(self.outside)}, inherit=False)
         environment["PYTHONPATH"] = str(Path(environment["PYTHONPATH"]).resolve())
-        result = subprocess.run([sys.executable, "-c", """import os, sys
+        marked = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
+        del marked["PYTHONPATH"]
+        for child in (environment, marked):
+            with self.subTest(marker=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")):
+                result = subprocess.run([sys.executable, "-c", """import os, sys
 os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
-""", str(self.outside)], env=environment, capture_output=True, text=True)
-        self.assertIn("Unsafe message write", result.stderr)
-        self.assertFalse(self.outside.exists())
-        with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
-            check_failures()
+""", str(self.outside)], env=child, capture_output=True, text=True)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertFalse(self.outside.exists())
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+                    check_failures()
 
     def test_old_checkout_runs_a_case_without_a_guard_module(self) -> None:
         from scripts.lib.python_startup.sitecustomize import startup_environment
@@ -147,7 +151,7 @@ unittest.main()
         environment = startup_environment(inherit=False)
         _ = environment.pop("DEVTOOLS_TEST_MESSAGE_REPORT", None)
         environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
-        result = subprocess.run([sys.executable, "-c", """import os, subprocess, sys, unittest
+        program = """import os, subprocess, sys, unittest
 class Example(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -160,10 +164,46 @@ except AssertionError:
     def test_sample(self):
         pass
 unittest.main()
+"""
+        for phase in ("setUpClass", "tearDownClass"):
+            with self.subTest(phase=phase):
+                result = subprocess.run([sys.executable, "-c", program.replace("setUpClass", phase)],
+                                        env=environment, capture_output=True, text=True)
+                self.assertIn("caught", result.stdout)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_configured_message_state_stays_protected_after_test_setup(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment({"XDG_STATE_HOME": str(self.outside), "HOME": str(self.private),
+                                           "TMPDIR": str(self.private)}, inherit=False)
+        self.outside.mkdir()
+        result = subprocess.run([sys.executable, "-c", """import os, sys, unittest
+from pathlib import Path
+from scripts.message.review_hold import message_state_directory
+live = message_state_directory()
+class Example(unittest.TestCase):
+    def test_write(self):
+        os.environ["XDG_STATE_HOME"] = os.environ["HOME"]
+        live.mkdir()
+unittest.main()
 """], env=environment, capture_output=True, text=True)
-        self.assertIn("caught", result.stdout)
         self.assertIn("Unsafe message write", result.stderr)
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_child_cannot_change_live_file_attributes(self) -> None:
+        if not hasattr(os, "setxattr"):
+            self.skipTest("This platform has no os.setxattr")
+        self.outside.touch()
+        key = "user.message"
+        os.setxattr(self.outside, key, b"original")
+        for operation in ("setxattr(sys.argv[1], 'user.message', b'changed')",
+                          "removexattr(sys.argv[1], 'user.message')"):
+            with self.subTest(operation=operation):
+                self.check_child_write("import os, sys; os." + operation, self.outside)
+                self.assertEqual(os.getxattr(self.outside, key), b"original")
 
     def test_child_cannot_create_a_socket_or_database_in_live_state(self) -> None:
         self.outside.mkdir()
