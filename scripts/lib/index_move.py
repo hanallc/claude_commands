@@ -72,18 +72,29 @@ def end(checkout: Path, held: IndexLock, *, moved: bool) -> None:
         lock.unlink()
 
 
-@contextmanager
-def one_lock_move(checkout: Path) -> Generator[dict[str, str]]:
-    """Give Git an environment with the private index; the ref must move inside the block.
+def _head(checkout: Path) -> str:
+    shown = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--verify", "-q", "HEAD"],
+                           capture_output=True, text=True, check=False)
+    return shown.stdout.strip()
 
-    When the block ends without an error, the private index replaces the live index. After an error, the live index
-    stays and the private index is dropped.
+
+@contextmanager
+def one_lock_move(checkout: Path, target: str) -> Generator[dict[str, str]]:
+    """Give Git an environment with the private index; HEAD must move to `target` inside the block.
+
+    When the block ends without an error, the private index replaces the live index. After an error, the private
+    index replaces the live index only when HEAD moved to `target`; otherwise the live index stays.
     """
     held = take(checkout)
     moved = False
     try:
+        start = _head(checkout)
         environment = private_environment(checkout)
-        yield environment
+        try:
+            yield environment
+        except BaseException:
+            moved = start != target and _head(checkout) == target
+            raise
         moved = True
     finally:
         end(checkout, held, moved=moved)

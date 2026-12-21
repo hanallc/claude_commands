@@ -3607,7 +3607,7 @@ def rollback_merge(repo: Path, baseline: str, *, checkpoint: str = "", recorded_
             recovery.save()
         pending = git(repo, "rev-parse", "--verify", "MERGE_HEAD")
         # The index lock stays held until HEAD moves back (List 5889).
-        with index_move.one_lock_move(repo) as private, hold_rollback_head(repo, baseline, head):
+        with index_move.one_lock_move(repo, baseline) as private, hold_rollback_head(repo, baseline, head):
             if pending.returncode == 0:
                 if pending.stdout.strip() != checkpoint or git(repo, "rev-parse", "--verify", "MERGE_AUTOSTASH").returncode == 0:
                     raise GateRefused("rollback kept the pending merge: the gate cannot undo it")

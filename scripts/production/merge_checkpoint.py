@@ -737,7 +737,7 @@ def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip
                 if git(checkout, "symbolic-ref", "-q", "HEAD").stdout.strip() != branch:
                     raise Refusal(f"HEAD no longer names {branch}")
                 # The index lock stays held until the branch moves (List 5889).
-                with index_move.one_lock_move(checkout) as private:
+                with index_move.one_lock_move(checkout, tip) as private:
                     _ = good(git(checkout, "update-index", "--refresh", environment=private), "showrunner checkout")
                     _ = good(git(checkout, "read-tree", "-m", "-u", before, tip, environment=private),
                              "showrunner checkout")

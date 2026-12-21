@@ -48,7 +48,7 @@ class IndexMoveTests(unittest.TestCase):
         return index_move.index_path(self.checkout).with_suffix(".lock")
 
     def test_a_reader_sees_the_old_index_until_the_ref_moves(self) -> None:
-        with index_move.one_lock_move(self.checkout) as private:
+        with index_move.one_lock_move(self.checkout, self.new) as private:
             _ = subprocess.run(["git", "-C", str(self.checkout), "read-tree", "-m", "-u", self.old, self.new],
                                env=private, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((self.checkout / "file.txt").read_text(), "new\n")
@@ -60,16 +60,27 @@ class IndexMoveTests(unittest.TestCase):
         self.assertFalse(index_move.private_index(self.checkout).exists())
 
     def test_an_error_before_the_ref_moves_keeps_the_live_index(self) -> None:
-        with self.assertRaisesRegex(OSError, "fixture"), index_move.one_lock_move(self.checkout):
+        with self.assertRaisesRegex(OSError, "fixture"), index_move.one_lock_move(self.checkout, self.new):
             raise OSError("fixture")
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.assertFalse(self.lock().exists())
+        self.assertFalse(index_move.private_index(self.checkout).exists())
+
+    def test_an_error_after_the_ref_moves_puts_the_new_index_in_place(self) -> None:
+        with self.assertRaisesRegex(KeyboardInterrupt, "fixture"), \
+                index_move.one_lock_move(self.checkout, self.new) as private:
+            _ = subprocess.run(["git", "-C", str(self.checkout), "read-tree", "-m", "-u", self.old, self.new],
+                               env=private, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+            _ = self.git("update-ref", "HEAD", self.new, self.old)
+            raise KeyboardInterrupt("fixture")
+        self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertFalse(self.lock().exists())
         self.assertFalse(index_move.private_index(self.checkout).exists())
 
     def test_a_held_lock_refuses_the_move_and_stays(self) -> None:
         _ = self.lock().write_text("")
         with self.assertRaisesRegex(OSError, "another Git command changes the index"):
-            with index_move.one_lock_move(self.checkout):
+            with index_move.one_lock_move(self.checkout, self.new):
                 self.fail("the move started")
         self.assertTrue(self.lock().exists())
 
