@@ -3560,7 +3560,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
                             prepare: Callable[[], object] | None = None,
                             recover: Callable[[StaffSnapshot], StaffRow | None] | None = None,
                             lock_row: StaffId | None = None, wait: bool = True,
-                            before_replace: Callable[[], None] | None = None,
+                            unit_process: UnitProcess | None = None,
                             remote_write: Callable[[list[str]], StaffRow] = _remote_row,
                             local_write: Callable[[StaffPublication | OrdinaryStaffWrite], StaffRow] | None = None
                             ) -> StaffRow:
@@ -3571,6 +3571,8 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         with row_operation(lock_row) if lock_row is not None else nullcontext():
             if local_write is not None:
                 return local_write(publication)
+            # Check the process after the location checks and before the staff lock.
+            before_replace = unit_process.publication_check(destination.machine) if unit_process is not None else None
             return _transaction(edit, publication=publication, before_replace=before_replace)
 
     purpose = _publication_purpose(command)
@@ -3853,24 +3855,6 @@ class UnitProcess:
             raise StaffRefused("the Codex process generation changed before publication")
         return None
 
-    def confirm_peer(self, machine: str, published: StaffRow) -> None:
-        """Check the peer outside the staff lock. Fence only the publication that lost proof."""
-        try:
-            _ = self.publication_check(machine)
-        except (StaffRefused, StaffUnreadable):
-            def fence(rows: list[StaffRow]) -> None:
-                row = _row_by_id(rows, published.id)
-                if (row is None or row.kind != "test_unit" or row.current_session != published.current_session
-                        or row.ownership != published.ownership or row.owner_receipts != published.owner_receipts):
-                    return
-                owner = row.ownership
-                if isinstance(owner, LegacyOwnership):
-                    owner = RecordedOwnership(1, "codex", machine)
-                rows[rows.index(row)] = replace(row, ownership=replace(owner, fenced=True))
-
-            _transaction(fence)
-            raise
-
     def require_here(self) -> None:
         probe = self.local_probe if self.local_probe is not None else self.matches_here
         if not probe():
@@ -3924,13 +3908,13 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     if not isinstance(worktree, WorktreeUnfilled):
         arguments.extend(("--worktree", worktree.machine, str(worktree.path),
                           "present" if isinstance(worktree, PresentWorktree) else "removed"))
-    before_replace = None
+    observed = None
     if unit_process is not None:
         if kind != "test_unit" or not isinstance(worktree, PresentWorktree):
             raise StaffRefused("unit process proof requires a test unit with a present worktree")
         arguments.extend(("--unit-process", unit_process.encode()))
         if is_owner():
-            before_replace = unit_process.publication_check(worktree.machine)
+            observed = _admission_member(_load(initial=True).all_rows, kind, name, parent)
     if not isinstance(doc, DocUnfilled):
         arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
     if isinstance(showrunner_log, ShowrunnerLog):
@@ -3954,16 +3938,22 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
                                expected_owner)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
-        return _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
-                           unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
-                           owner_start=producer_start, recover_committed=recover_committed)
+        if unit_process is not None:
+            existing = _admission_member(rows, kind, name, parent)
+            if existing is None or observed is None:
+                if existing is not observed:
+                    raise StaffRefused(f"{name}: owner changed")
+            else:
+                _check_unit_owner(existing, observed)
+        admitted = _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
+                               unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
+                               owner_start=producer_start, recover_committed=recover_committed)
+        if unit_process is not None and admitted.kind != "test_unit":
+            raise StaffRefused("unit process proof requires a test unit")
+        return admitted
 
     if not isinstance(worktree, WorktreeUnfilled):
-        admitted = _publish_staff_location(arguments, worktree, edit, remote_write=remote_write,
-                                           before_replace=before_replace)
-        if unit_process is not None and before_replace is None and is_owner():
-            unit_process.confirm_peer(worktree.machine, admitted)
-        return admitted
+        return _publish_staff_location(arguments, worktree, edit, remote_write=remote_write, unit_process=unit_process)
     return _transaction(edit) if is_owner() else remote_write(arguments)
 
 
@@ -4439,6 +4429,12 @@ def _check_owner_version(row: StaffRow, expected: StaffRow) -> None:
     if ((row.id, row.current_session, row.ownership, row.parent, row.exited)
             != (expected.id, expected.current_session, expected.ownership, expected.parent, expected.exited)):
         raise StaffRefused(f"{row.id}: owner changed")
+
+
+def _check_unit_owner(row: StaffRow, expected: StaffRow) -> None:
+    if row.kind != "test_unit" or row.owner_receipts != expected.owner_receipts:
+        raise StaffRefused(f"{row.id}: owner changed")
+    _check_owner_version(row, expected)
 
 
 def _check_handoff_owner(row: StaffRow, expected: StaffRow | None) -> None:
@@ -4950,9 +4946,14 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, expected.id)
-        if not is_test_kind(row.kind):
+        if unit_process is not None:
+            _check_unit_owner(row, expected)
+            if row.worktree != expected.worktree:
+                raise StaffRefused(f"{row.id}: worktree changed")
+        elif not is_test_kind(row.kind):
             return row
-        _check_owner_version(row, expected)
+        else:
+            _check_owner_version(row, expected)
         current = _resolve_owner(row, row.id)
         if isinstance(current, OwnerUnproved):
             raise StaffRefused(current.reason)
@@ -4981,19 +4982,18 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
         return changed
 
     if unit_process is not None:
+        before_replace = unit_process.publication_check(host)
         committed = edit([expected])
         current = local_snapshot().by_id(expected.id)
-        if (current is not None and current.kind == committed.kind
-                and current.current_session == committed.current_session
+        if (current is not None and current.kind == committed.kind and current.parent == committed.parent
+                and current.worktree == committed.worktree and current.current_session == committed.current_session
                 and current.ownership == committed.ownership and current.exited == committed.exited
                 and current.owner_receipts == committed.owner_receipts):
+            if before_replace is not None:
+                before_replace()
             return current
-        before_replace = unit_process.publication_check(host)
-    published = _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False,
-                                    before_replace=before_replace)
-    if unit_process is not None and before_replace is None:
-        unit_process.confirm_peer(host, published)
-    return published
+    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False,
+                               before_replace=before_replace)
 
 
 def update_current_session(old_session: StaffId, new_session: StaffId, *,
@@ -6602,34 +6602,31 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         previous.extend(("--expected-branch", expected.branch.value))
     command = ["set-worktree", unit, "--machine", worktree.machine, "--path", str(worktree.path),
                "--state", "present" if isinstance(worktree, PresentWorktree) else "removed", *branch, *previous]
-    before_replace = None
+    observed = None
     if unit_process is not None:
         if not isinstance(worktree, PresentWorktree):
             raise StaffRefused("unit process proof requires a present worktree")
         command.extend(("--unit-process", unit_process.encode()))
         if is_owner():
-            if _required(local_snapshot().all_rows, unit).kind != "test_unit":
+            observed = _required(local_snapshot().all_rows, unit)
+            if observed.kind != "test_unit":
                 raise StaffRefused("unit process proof requires a test unit")
-            before_replace = unit_process.publication_check(worktree.machine)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, unit)
+        if observed is not None:
+            _check_unit_owner(row, observed)
         if base_kind(row.kind) not in ("unit", "producer"):
             raise StaffRefused("set-worktree requires a unit or producer")
         if row.worktree == worktree:
             return row
         if row.worktree != expected:
             raise StaffRefused(f"{unit}: worktree differs from the expected value {expected!r}; found {row.worktree!r}")
-        if unit_process is not None and row.kind != "test_unit":
-            raise StaffRefused("unit process proof requires a test unit")
         changed = replace(row, worktree=_keep_location_fields(worktree, row.worktree))
         rows[rows.index(row)] = changed
         return changed
 
-    published = _publish_staff_location(command, worktree, edit, previous=expected, before_replace=before_replace)
-    if unit_process is not None and before_replace is None and is_owner():
-        unit_process.confirm_peer(worktree.machine, published)
-    return published
+    return _publish_staff_location(command, worktree, edit, previous=expected, unit_process=unit_process)
 
 
 def set_code_mode(identity: StaffId) -> StaffRow:
