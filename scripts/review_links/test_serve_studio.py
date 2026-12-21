@@ -376,6 +376,44 @@ document.body.append(frame);
         for alias in (key, investigation_key, scope):
             self.assertEqual(links[alias], studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, 1))
 
+        state = list_records.ItemState
+        early = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        late = early + timedelta(days=1)
+
+        def saved(number: int, status: list_records.ItemState, time: datetime, direct: bool) -> the_list.ListReviewRow:
+            reviews = (investigation_key,) if direct else ()
+            return replace(first, item=replace(row.item, number=number, opened=time, state=status, reviews=reviews,
+                                            report=report))
+
+        for left, right, expected in (
+            (saved(495, state.WORKING, early, True), saved(509, state.CLOSED, late, True), 495),
+            (saved(1, state.CLOSED, early, True), saved(2, state.CLOSED, late, False), 1),
+            (saved(3, state.DELIVERED, early, False), saved(4, state.CLOSED, late, True), 3),
+            (saved(5, state.NEW, early, True), saved(6, state.WORKING, late, False), 5),
+            (saved(8, state.NEW, early, False), saved(7, state.WORKING, late, False), 7),
+            (saved(9, state.CLOSED, late, False), saved(10, state.CLOSED, late, False), 10),
+        ):
+            with self.subTest(expected=expected):
+                mention = replace(first, item=replace(row.item, number=99, title=investigation_key, reviews=(),
+                                                    report=list_records.NoListReport.ABSENT))
+                links = review_page.saved_item_links([right, mention, left], ())
+                for alias in (investigation_key, scope):
+                    self.assertIn(page_frame.list_item_fragment(row.keeper, expected), links[alias])
+
+        later = replace(report, evidence_key="later", original_evidence_key="original")
+        extra = replace(first, item=replace(first.item, later_reports=(later,)))
+        original = replace(newest, item=replace(newest.item, number=11, reviews=("original",), opened=late))
+        extra = replace(extra, item=replace(extra.item, opened=early))
+        links = review_page.saved_item_links([newest, extra, original], ())
+        self.assertIn(page_frame.list_item_fragment(row.keeper, 11), links[investigation_key])
+        for alias in ("later", "original", scope):
+            self.assertEqual(links[alias], links[investigation_key])
+        stored = case.question("Stored without an item")
+        question = update_registration.read_question_record(case.question_path(stored))
+        update_registration.write_question_record(replace(question, status="closed"))
+        snapshot = review_page.build_snapshot(case.root)
+        self.assertEqual(snapshot.saved_item_url(stored), studio_page.PAGE_PATH + "#" + urlencode({"stored-question": stored}))
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_saved_review_fragments_open_the_list_item(self) -> None:
         case = self.review_fixture(changes=1)
@@ -425,6 +463,29 @@ document.body.append(frame);
             legacy = self.request('/console/investigations.html?' + urlencode({'item': active.records[investigation_key].id}))
             self.assertEqual((legacy.status, legacy.headers.get('location')),
                              (303, studio_page.PAGE_PATH + '?' + urlencode({'report': investigation_key})))
+
+        first = replace(active.records[investigation_key], id="first/I82", key="investigation/first/I82")
+        second = replace(first, id="second/I82", key="investigation/second/I82", state=review_items.ReviewState.DONE)
+        targets = {first.key: "L495", second.key: "L509"}
+        snapshot = replace(active, records={first.key: first}, saved_links=targets)
+        for query, completed, expected in (
+            ("item=I82", [], "L495"),
+            ("item=I82", [second], ""),
+            ("I82", [second], None),
+            ("owner=first&item=I82", [second], "L495"),
+            ("item=second/I82", [second], "L509"),
+        ):
+            with (self.subTest(query=query, expected=expected),
+                  patch.object(review_items, "completed_records_by_shown_id", return_value=completed)):
+                if expected is None:
+                    with self.assertRaises(LookupError):
+                        _ = snapshot.linked_card(case.root, query, legacy="investigation")
+                    continue
+                self.assertEqual(review_page.legacy_completed_item(
+                    case.root, "/console/investigations.html", query, snapshot), expected)
+        renamed = replace(second, id="shown/C1", key="saved/C1", type=review_items.ReviewType.CHANGE)
+        with patch.object(review_items, "records_by_key", return_value=[renamed]):
+            self.assertEqual(review_page.legacy_number_item(case.root, "saved/C1", "change", snapshot), renamed)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_review_proposal_jump_opens_studio(self) -> None:

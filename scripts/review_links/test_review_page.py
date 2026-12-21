@@ -3502,6 +3502,31 @@ function installCardTransport(view){
         self.assertEqual(item.title, 'Can we preserve the old answer?')
         self.assertTrue(item.log)
 
+        request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, record.owner)
+        origin = new_item_dialog.ReviewSubmission(request.request_id, "a" * 64, request.evidence, ())
+        update_registration.write_question_record(replace(record, status="closed", item={
+            **record.item, "review_id": "Q554",
+            "review_submission": new_item_dialog.stored_submission(origin)}))
+        snapshot = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
+            self.root, question_queue=review_items.QuestionQueueCache()))
+        cold, = (item for item in snapshot.numbered_reviews if item.key == key)
+        self.assertIsInstance(cold.source, review_items.ColdQuestionSource)
+        self.assertFalse(cold.text or cold.log or cold.title)
+        self.assertEqual(review_items.submission_origin(cold), origin)
+        short = "submission/question/" + request.request_id
+        scoped = new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION, record.owner,
+                                                cold.id.rpartition("/")[2], request.request_id)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "First", owner=record.owner, source="test", changes={})
+        closed = replace(item, state=list_records.ItemState.CLOSED, reviews=(key,))
+        for alias in (short, scoped):
+            with self.subTest(alias=alias):
+                opened = replace(item, number=item.number + 1, reviews=(alias,))
+                links = review_page.saved_item_links([the_list.ListReviewRow(owner, row, "")
+                                                      for row in (closed, opened)], (cold,))
+                for name in (key, short, scoped):
+                    self.assertEqual(links[name], page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(owner, opened.number))
+
     def test_linked_done_question_checks_its_copy_and_search_folders(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
         current.path.unlink()

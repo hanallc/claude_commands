@@ -2056,7 +2056,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if any(name in parse_qs(route.query) for name in ('item', 'row', 'jump')):
                 with server.staff_read_scope():
                     try:
-                        location = review_page.legacy_completed_item(root, route.path, route.query, staff.snapshot())
+                        snapshot = server.review_cache.get()
+                        location = review_page.legacy_completed_item(root, route.path, route.query, snapshot)
                     except (OSError, ValueError):
                         pass
             self.redirect(location or review_page.legacy_url(route.path, route.query))

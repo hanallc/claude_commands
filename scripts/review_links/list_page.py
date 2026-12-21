@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
@@ -486,7 +486,8 @@ STATE_TONES = {list_records.ItemState.NEW: "state-new", list_records.ItemState.Q
                list_records.ItemState.DELIVERED: "state-delivered",
                list_records.ItemState.CLOSED: "state-closed", list_records.ItemState.ANSWERED: "room",
                list_records.ItemState.SCHEDULED: "scheduled"}
-MARK_TONES = {list_records.ItemMark.NEEDS_ME: "state-needs-me", list_records.ItemMark.BLOCKED: "state-blocked",
+MARK_TONES = {list_records.ItemMark.WAITING_ON_QUESTION: "state-needs-me",
+              list_records.ItemMark.NEEDS_ME: "state-needs-me", list_records.ItemMark.BLOCKED: "state-blocked",
               list_records.ItemMark.PAUSED: "state-paused", list_records.ItemMark.NEW_ANSWER: "state-answered"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
@@ -1021,6 +1022,8 @@ def type_icon(kind: list_records.ItemType | list_records.NoItemType, *, linked_i
     """Draw the icon before the title if the item has a type."""
     if isinstance(kind, list_records.NoItemType):
         return ""
+    if kind not in list_records.OFFERED_TYPES:
+        return f'<span data-item-type="{kind.value.lower()}">{kind.value}</span> '
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
     tooltip = (f'id="{html.escape(linked_icon_id, quote=True)}" aria-description="{kind.value}" tabindex="0"'
                if linked_icon_id else f'title="{kind.value}"')
@@ -1033,13 +1036,13 @@ def type_value(kind: list_records.ItemType | list_records.NoItemType) -> str:
     return NO_TYPE if isinstance(kind, list_records.NoItemType) else kind.value.lower()
 
 
-TYPE_VALUES = frozenset(type_value(kind) for kind in list_records.ItemType)
+TYPE_VALUES = frozenset(type_value(kind) for kind in list_records.OFFERED_TYPES)
 
 
 def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip]:
     """Show All, then each type with its icon and count, then No type while an item has no type (item 753)."""
     chips = [record_table.Chip("all", "All", counts["all"])]
-    for kind in list_records.ItemType:
+    for kind in list_records.OFFERED_TYPES:
         value = type_value(kind)
         icon, color = page_frame.ITEM_TYPE_STYLES[value]
         label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.item_type_icon(icon) + '</span>' + kind.value
@@ -2161,6 +2164,8 @@ class ItemLinkSource(NamedTuple):
 
 def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
     for field, value in fields.items():
+        if field not in FIELD_LABELS:
+            continue
         if isinstance(value, str):
             if has_item_link_text(value):
                 yield FIELD_LABELS[field], value
@@ -3319,16 +3324,18 @@ def validation_result(report: list_records.ListReport, number: int, review: revi
 
 def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, *,
                            change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
-    report = item.report
-    if (not isinstance(report, list_records.ListReport) or report.evidence_key in change_keys
-            or (review := reviews.get(report.evidence_key)) is None):
-        return ''
-    words = review_items.list_reply(review)
-    if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
-        # The report already shows the native investigation answer.
-        words = ''
-    details = review_page.answer_section(words) if words else ''
-    return details + validation_result(report, item.number, review)
+    for report in list_records.item_reports(item):
+        if report.evidence_key in change_keys or (review := reviews.get(report.evidence_key)) is None:
+            continue
+        words = review_items.list_reply(review)
+        if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
+            # The report already shows the native investigation answer.
+            words = ''
+        details = review_page.answer_section(words) if words else ''
+        details += validation_result(report, item.number, review)
+        if details:
+            return details
+    return ''
 
 
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
@@ -3347,8 +3354,9 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
         if event.who == 'nate' and event.words.partition(':')[0] == 'validate':
             problem = review_items.validation_problem(change, item.number, review_items.ValidationLogStart(index + 1))
             return review_page.section('Validation result', problem) if problem else ''
-    if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == change.key:
-        return validation_result(item.report, item.number, change)
+    for report in list_records.item_reports(item):
+        if report.kind is list_records.ReportKind.VALIDATION and report.evidence_key == change.key:
+            return validation_result(report, item.number, change)
     return ''
 
 
@@ -3403,7 +3411,12 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
 
 def review_version(item: list_records.ListItem) -> str:
     key = item.report.evidence_key if isinstance(item.report, list_records.ListReport) else ''
-    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews, key)), quote=True)
+    version: tuple[object, ...] = (str(item.updated), len(item.log), item.reviews, key)
+    if item.later_reports:
+        # Keep the report words out of the page data.
+        history = json.dumps([asdict(report) for report in item.later_reports])
+        version += (hashlib.sha256(history.encode()).hexdigest(),)
+    return html.escape(json.dumps(version), quote=True)
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,

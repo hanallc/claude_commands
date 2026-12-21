@@ -589,8 +589,9 @@ class ListPageTests(ListPageFixture):
 
     def investigation_detail(self, *titles: str, closed: bool = True, other_link: str = "",
                              missing: bool = False, answer: str = "") -> str:
-        reports = [investigation.write_record(OWNER.id, title, "What happened?", waiting_why="Work continues.")
-                   for title in titles]
+        reports = [investigation.write_record(OWNER.id, title, "What happened?" if index == 0 else "Which worker ran?",
+                                              waiting_why="Work continues.")
+                   for index, title in enumerate(titles)]
         if answer:
             _ = investigation.answer(OWNER.id, reports[0].id, answer)
         keys = [review_items.investigation_record_key(report) for report in reports]
@@ -629,6 +630,11 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(detail.count("<h3>Investigation</h3>"), 1)
         self.assertEqual(detail.count('class="investigation-state"'), 2)
         self.assertLess(detail.index("First question"), detail.index("Second question"))
+        first, second = detail.split('<section class="list-investigations">')[1].split("</section>")[0].split("</li>")[:2]
+        self.assertIn("The queue stopped.", first)
+        self.assertNotIn("Which worker ran?", first)
+        self.assertIn("Which worker ran?", second)
+        self.assertNotIn("The queue stopped.", second)
 
     def test_closed_investigation_keeps_other_links(self) -> None:
         detail = self.investigation_detail("Check the queue", other_link="https://example.invalid/report")
