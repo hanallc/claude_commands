@@ -9,13 +9,14 @@ import os
 import runpy
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from collections.abc import Callable
-from typing import cast, override
+from collections.abc import Callable, Mapping
+from typing import TextIO, cast, override
 from unittest import mock
 
 from scripts.berth import work_name
@@ -67,6 +68,73 @@ def acquired(reservation: str = RESERVATION) -> dict[str, str]:
 
 def patch_text(*headers: str) -> str:
     return "\n".join(["*** Begin Patch", *headers, "+line", "*** End Patch"])
+
+
+# Only the private interpreter imports the hook dependencies. It never runs a case itself.
+HOOK_PARENT = r"""
+import importlib, io, json, sys, types
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parents[2]))
+from scripts.lib.fork_test_support import forked_main
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+programs = {}
+for name in sys.argv[1:]:
+    if name.endswith(".py"):
+        programs[name] = compile(Path(name).read_bytes(), name, "exec")
+    else:
+        importlib.import_module(name)
+
+def run():
+    sys.stdin = io.StringIO(payload)
+    module = types.ModuleType("__main__")
+    module.__file__ = script
+    sys.modules["__main__"] = module
+    sys.path.insert(0, str(Path(script).parent))
+    exec(programs[script], vars(module))
+
+for line in sys.stdin:
+    script, payload, environment, folder = json.loads(line)
+    result = forked_main(run, [script], environment, Path(folder), timeout=TEST_HANG_GUARD_SECS)
+    print(json.dumps([result.returncode, result.stdout, result.stderr]), flush=True)
+"""
+
+
+class HookParent:
+    """Keep one clean interpreter for a module. Give each hook its own child."""
+
+    def __init__(self, *imports: str) -> None:
+        self.channel: TextIO | None = None
+        self.imports: tuple[str, ...] = imports
+        self.resources: contextlib.ExitStack = contextlib.ExitStack()
+
+    def call(self, script: Path, payload: Mapping[str, object], environment: dict[str, str], folder: Path,
+             *, real: bool) -> subprocess.CompletedProcess[str]:
+        command = [sys.executable, str(script)]
+        data = json.dumps(payload)
+        if real:
+            return subprocess.run(command, input=data, capture_output=True, text=True, check=False,
+                                  env=environment, cwd=folder, timeout=TEST_HANG_GUARD_SECS)
+        if self.channel is None:
+            client, server = socket.socketpair()
+            _ = self.resources.enter_context(client)
+            with server:
+                parent = subprocess.Popen([sys.executable, "-c", HOOK_PARENT, *self.imports],
+                                          stdin=server.fileno(), stdout=server.fileno(), env=environment, cwd=script.parents[2])
+            _ = self.resources.callback(parent.wait, timeout=TEST_HANG_GUARD_SECS)
+            _ = self.resources.callback(client.shutdown, socket.SHUT_WR)
+            client.settimeout(TEST_HANG_GUARD_SECS)
+            self.channel = self.resources.enter_context(client.makefile("rw", encoding="utf-8"))
+        print(json.dumps([str(script), data, environment, str(folder)]), file=self.channel, flush=True)
+        code, output, errors = cast(tuple[int, str, str], json.loads(self.channel.readline()))
+        return subprocess.CompletedProcess(command, code, output, errors)
+
+
+BERTH = HookParent(str(HOOK), str(SHELL_HOOK), "scripts.hooks.berth_edit_check")
+
+
+def tearDownModule() -> None:
+    BERTH.resources.close()
 
 
 class BerthHookTests(unittest.TestCase):
@@ -185,10 +253,10 @@ class BerthHookTests(unittest.TestCase):
         self.assertIn("outside the named plan paths", refused.stdout)
         self.assertEqual(self.berth_calls(), [])
 
-    def hook(self, patch: str, tool: str = "apply_patch", cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def hook(self, patch: str, tool: str = "apply_patch", cwd: Path | None = None, *,
+             real: bool = False) -> subprocess.CompletedProcess[str]:
         payload = {"tool_name": tool, "cwd": str(cwd or self.repo), "tool_input": {"command": patch}}
-        return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True,
-                              text=True, check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+        return BERTH.call(HOOK, payload, self.environment, Path.cwd(), real=real)
 
     def test_a_path_a_sibling_phase_holds_allows_the_edit_and_records_nothing(self) -> None:
         # The engine names the sibling's reservation and leaves this phase's session unmapped.
@@ -340,7 +408,7 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(self.state(phase="16"), {"kind": "enrolled_awaiting_first_touch", "phase": "16"})
 
     def test_a_seat_first_touch_checks_its_paths_and_records_active(self) -> None:
-        result = self.hook(patch_text("*** Add File: new.rs", "*** Update File: lib.rs"), cwd=self.repo / "src")
+        result = self.hook(patch_text("*** Add File: new.rs", "*** Update File: lib.rs"), cwd=self.repo / "src", real=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/new.rs", "src/lib.rs", "--json"],
                                                "cwd": str(self.repo), "session": work_name.legacy_work_name(DIRECTOR, "15")}])
@@ -445,15 +513,14 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((outside.returncode, outside.stdout), (0, ""), outside.stderr)
         self.assertEqual(self.berth_calls(), [])
 
-    def shell_hook(self, cwd: Path | None = None, remote: bool = False) -> subprocess.CompletedProcess[str]:
+    def shell_hook(self, cwd: Path | None = None, remote: bool = False, *, real: bool = False) -> subprocess.CompletedProcess[str]:
         # Every required field of Codex 0.177's post-tool-use.command.input schema, for a shell command.
         payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(cwd or self.repo),
                    "session_id": "codex-thread-1", "model": "gpt-test", "permission_mode": "bypassPermissions",
                    "tool_input": {"command": "python3 - <<'EOF'"}, "tool_response": {"exit_code": 0},
                    "tool_use_id": "call-1", "transcript_path": None, "turn_id": "turn-1",
                    "tool_target_is_remote": remote}
-        return subprocess.run([sys.executable, str(SHELL_HOOK)], input=json.dumps(payload), capture_output=True,
-                              text=True, check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+        return BERTH.call(SHELL_HOOK, payload, self.environment, Path.cwd(), real=real)
 
     def test_a_shell_command_that_changed_no_file_asks_no_berth(self) -> None:
         result = self.shell_hook()
@@ -465,7 +532,7 @@ class BerthHookTests(unittest.TestCase):
         # List 2783: a Codex writer edited source through a python heredoc, and berth saw no path.
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
         _ = (self.repo / "src" / "new.rs").write_text("fn c() {}\n")
-        result = self.shell_hook(cwd=self.repo / "src")
+        result = self.shell_hook(cwd=self.repo / "src", real=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/new.rs", "--json"],
                                                "cwd": str(self.repo),
