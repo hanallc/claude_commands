@@ -72,7 +72,7 @@ def patch_text(*headers: str) -> str:
 
 # Only the private interpreter imports the hook dependencies. It never runs a case itself.
 HOOK_PARENT = r"""
-import importlib, io, json, sys, types
+import importlib, io, json, os, sys, types
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]).parents[2]))
 from scripts.lib.fork_test_support import forked_main
@@ -86,6 +86,8 @@ for name in sys.argv[1:]:
         importlib.import_module(name)
 
 def run():
+    # A command that the hook starts must not read the request channel.
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     sys.stdin = io.StringIO(payload)
     module = types.ModuleType("__main__")
     module.__file__ = script
