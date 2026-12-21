@@ -253,7 +253,9 @@ class CopyOrderFixture(unittest.TestCase):
     def configure_bytecode(self, environment: MutableMapping[str, str]) -> None:
         for key in ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE"):
             _ = environment.pop(key, None)
-        environment.update(self.child_bytecode)
+        # Children can write: verify.sh runs a new copy of the scripts, and only its first start compiles them.
+        if "PYTHONPYCACHEPREFIX" in self.child_bytecode:
+            environment["PYTHONPYCACHEPREFIX"] = self.child_bytecode["PYTHONPYCACHEPREFIX"]
 
     @override
     def setUp(self) -> None:
