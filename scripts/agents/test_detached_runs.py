@@ -4317,7 +4317,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
         for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
                      "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
-                     "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write"):
+                     "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write",
+                     "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
             with self.subTest(case=case):
                 self.check_parked_retry(case)
 
@@ -4327,7 +4328,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker(case, family="codex")
         record = self.record(row, case)
         record["pid"] = DEAD_PID
-        if case not in ("unlinked", "early-outage", "partial-staff", "notice-write"):
+        if case not in ("unlinked", "early-outage", "partial-staff", "notice-write",
+                     "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
             dispatch, _ = self.begin_pane_pass(row)
             record["pane_dispatch_id"] = dispatch
             if case != "active":
@@ -4340,7 +4342,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
             record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
         if case in ("lock", "refusal", "repeat", "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
-                     "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write"):
+                     "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write",
+                     "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
             with contextlib.ExitStack() as faults:
                 if case == "early-outage":
                     _ = faults.enter_context(patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("staff unavailable")))
@@ -4365,6 +4368,49 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 (recipient, body), = self.inputs
                 self.assertEqual(recipient, row.id)
                 self.assertIn(f"Detached run: {case}\n", body)
+                return
+            if case in ("worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
+                queued, = send.read_queue(queue)
+                expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
+                director = self.fixture.parent.id
+                address = send.staff_queue_key(director)
+                send.queue_path(address).unlink(missing_ok=True)
+                with (patch.object(send, "now", return_value=expiry),
+                      patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept)):
+                    if case == "old-park":
+                        _ = queued.pop("kept_after_busy")
+                        _ = queued.pop("kept_notice_at")
+                        write_text_atomic(queue, json.dumps(queued) + "\n")
+                        review_hold.clear_kept_mark(row.id)
+                    elif case.startswith("duty-"):
+                        duty = self.fixture.worker(case + "-reader", family="codex")
+                        with (patch.object(send, "queued_reader", return_value=""),
+                              patch.object(send, "notice_reader", return_value=(duty, "owner")),
+                              patch.object(review_hold, "request_kept_delivery", return_value=case == "duty-saved")):
+                            _ = send.report_late_kept(row, [queued])
+                        with (patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("outage")),
+                              self.assertRaises(staff.StaffUnreadable)):
+                            _ = send.deliver_kept(row.id)
+                        notice, = send.read_queue(send.queue_path(address))
+                        self.assertIn(record["run_id"], notice["text"])
+                    else:
+                        present = row if case == "director-back" else self.fixture.parent
+                        partial = staff.StaffSnapshot((present,), completeness=staff.StaffCompleteness.INCOMPLETE)
+                        with patch.object(send, "_send", return_value=send.Result("retry", "busy")):
+                            with patch.object(staff, "authority_snapshot", return_value=partial):
+                                _ = send.deliver_kept(row.id)
+                            if case == "worker-back":
+                                _ = send.deliver_kept(row.id)
+                    retained, = send.read_queue(queue)
+                    self.assertFalse(retained.get("result_director_accepted"))
+                    mailboxes: set[staff.StaffId] = set()
+                    _ = send.restore_kept_notices(mailboxes)
+                    self.assertIn(row.id, mailboxes)
+                    self.assertEqual(send.deliver_kept(row.id), 0)
+                    (target, body), = self.notices
+                    self.assertEqual(target, address)
+                    self.assertIn(record["run_id"], body)
+                    self.assertFalse(self.inputs)
                 return
             if case in ("partial-staff", "notice-write"):
                 queued, = send.read_queue(queue)
