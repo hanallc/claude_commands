@@ -3937,8 +3937,9 @@ A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
-Only **Mark read** clears a reply mark.
-The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
+**Mark read** clears a reply mark. An answer from Nate also clears the mark of each earlier reply.
+An answered question leaves the page at once and stays hidden until the next refresh brings its saved state.
+The reply mark stays when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
