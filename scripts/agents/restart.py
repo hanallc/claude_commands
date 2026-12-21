@@ -2542,9 +2542,9 @@ def _codex_conversations(client: herdr.Herdr) -> PaneConversations:
                         live[owner.identity] = ()
                         resolved_tabs.add(f"{tab_name} (Codex thread unknown)")
                 continue
-            if identity := pane_reader.pane_session(pane):
-                names[identity] = display
             if pane.get("agent") != "codex":
+                if pane.get("agent") == "claude" and (identity := pane_reader.pane_session(pane)):
+                    names[identity] = display
                 continue
             info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"),
                                      "native pane processes")

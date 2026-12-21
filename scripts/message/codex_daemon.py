@@ -46,6 +46,7 @@ class DaemonSession:
     thread_id: str
     cwd: str
     status: str
+    user_thread: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,48 @@ def read_daemons(environment: Mapping[str, str], *, timeout: float | None = None
     with ThreadPoolExecutor(max_workers=len(owners)) as readers:
         pending = [readers.submit(loaded_sessions, owner.socket, deadline=deadline) for owner in owners]
         return [DaemonRead(owner, result.result()) for owner, result in zip(owners, pending)]
+
+
+@dataclass(frozen=True)
+class DaemonThread:
+    """One client owns this loaded user thread."""
+
+    id: str
+
+
+def prove_thread(home: Path, pid: int, clients: Mapping[int, str], sessions: list[DaemonSession] | DaemonUnreadable,
+                 cwd: Callable[[], str], reported: str) -> DaemonThread:
+    """Match clients by loaded resume claims, then by the single remaining pair."""
+    threads = {} if isinstance(sessions, DaemonUnreadable) else {
+        session.thread_id: session.cwd for session in sessions if session.user_thread}
+
+    def refusal(reason: str) -> ValueError:
+        return ValueError(f"{home}: {reason}. Candidate pids {sorted(clients)}, threads {sorted(threads)}. "
+                          + f"Close the other Codex session of {home}, or wait until it ends, then run the command again.")
+
+    if isinstance(sessions, DaemonUnreadable):
+        raise refusal(sessions.reason)
+    if pid not in clients or len(clients) != len(threads):
+        raise refusal("The client and thread counts do not match")
+    claims = {client: thread for client, thread in clients.items() if thread in threads}
+    free = threads.keys() - set(claims.values())
+    if len(free) != len(clients) - len(claims):
+        raise refusal("Several clients claim the same thread")
+    if pid in claims:
+        identity = claims[pid]
+    else:
+        if len(free) != 1:
+            raise refusal("Several clients have no claim")
+        identity, = free
+        try:
+            folder = cwd()
+        except (OSError, ValueError) as error:
+            raise refusal(str(error)) from error
+        if not folder or threads[identity] != folder:
+            raise refusal("The working folders differ")
+    if reported and reported != identity:
+        raise refusal(f"Herdr reports another thread {reported}")
+    return DaemonThread(identity)
 
 
 def _as_dict(value: object) -> dict[str, object]:
@@ -339,7 +382,11 @@ def _read_thread(client: _DaemonClient, thread_id: str) -> DaemonSession:
     returned_id = _as_string(thread.get("id"))
     if not returned_id:
         raise ValueError(f"thread/read: thread {thread_id} has no id")
+    if returned_id != thread_id:
+        raise ValueError(f"thread/read: expected {thread_id}, received {returned_id}")
     return DaemonSession(
+        user_thread=(thread.get("threadSource") == "user" and thread.get("ephemeral") is False
+                     and thread.get("parentThreadId") is None),
         thread_id=returned_id,
         cwd=_as_string(thread.get("cwd")),
         status=_as_string(_as_dict(thread.get("status")).get("type")) or "unknown",
