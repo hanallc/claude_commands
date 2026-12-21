@@ -4881,7 +4881,7 @@ killTip.setAttribute("role", "tooltip");
 let killTipHide = 0;
 function killTipPid(control) {
   const cell = control.closest("td");
-  return cell?.dataset.pid || String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? "");
+  return String(killInfo?.offers[cell?.dataset.killRef]?.pid ?? cell?.dataset.pid ?? "");
 }
 function showKillTip(control) {
   clearTimeout(killTipHide);

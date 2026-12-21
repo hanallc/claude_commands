@@ -2211,6 +2211,16 @@ try {
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
           }
+          const target = await evaluate(`(() => {
+            const control = document.querySelector('#outside-queue .kill-run');
+            control.focus();
+            const tip = document.querySelector('#kill-tip:not([hidden]) .copy-pid').previousElementSibling.textContent;
+            control.click();
+            const dialog = document.querySelector('#kill-dialog[open] #kill-pid').textContent.split(' ')[0];
+            return {tip, dialog};
+          })()`);
+          assert.equal(target.dialog, String(everyRowOffers[outsideBelow.kill_ref].pid));
+          assert.equal(target.tip, target.dialog, 'The Kill tooltip and confirmation must show the same PID.');
           console.log(JSON.stringify({pass:true, rows:result}));
           break browserProof;
         }
@@ -4836,14 +4846,16 @@ try {
             .find(button => button.textContent.trim() === 'Hana check and lint');
           hana.click();
           const box = pane.getBoundingClientRect();
-          return {text:pane.innerText, counts:[23,22,21].map(day =>
+          const idle = [...detail.querySelectorAll('.aws-run-scroll tbody tr')]
+            .find(row => row.cells[0].textContent === 'Hana machine with no run');
+          return {text:pane.innerText, idleTime:idle.cells[idle.cells.length - 2].textContent, counts:[23,22,21].map(day =>
             [...row('2026-11-' + day).cells].slice(1,3).map(cell => cell.textContent.trim())),
             clip:{x:0,y:Math.floor(box.top+scrollY)-16,width:innerWidth,height:Math.ceil(box.height)+32,scale:1}};
         })()`);
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m(?!\s+\d+s)/);
+        assert.equal(shown.idleTime, '2h 22m');
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -4883,7 +4895,7 @@ try {
             const groupTime = hanaCells[2].textContent;
             const hanaRuns = day.runs_list.filter(run => run.kind === 'hana');
             const expectedGroupTime = hanaRuns.length
-              ? awsRunTime(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
+              ? completedDuration(hanaRuns.reduce((total, run) => total + run.seconds, 0)) : '—';
             const perRun = hanaCells[4].textContent;
             const totalTime = detail.querySelector('.aws-total-row').cells[2].textContent;
             hana.click();
@@ -4895,7 +4907,7 @@ try {
             pane.scrollIntoView({block:'start'});
             return {group:hana.textContent.trim(), runs:rows.length - idle.length, expectedRuns:day.hana.runs,
               groupTime, expectedGroupTime, perRun, totalTime, idleTimes:idle.map(row => row.cells[row.cells.length - 2].textContent),
-              expectedIdleTime:day.hana.idle_seconds == null ? '—' : awsRunTime(day.hana.idle_seconds),
+              expectedIdleTime:day.hana.idle_seconds == null ? '—' : completedDuration(day.hana.idle_seconds),
               idleRows:idle.length, expectedIdleRows:Number(awsCents(day.hana.idle_usd) !== 0), dayCents, totals,
               csvHeader:csv[0], csvRows:csv.length - 2,
               recordedRuns:new Set(ids).size, hasRunIds:ids.every(Boolean)};
