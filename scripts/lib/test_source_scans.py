@@ -24,7 +24,7 @@ from scripts.lib.source_scan_test_support import module_nodes, parse_module, rep
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
 from scripts.lib.test_one_hang_guard import file_violations, names_a_hang_guard
 from scripts.lib.test_process_failure import scans_stream_fallbacks, tree_stream_fallbacks
-from scripts.lib.test_process_group import group_signal_findings
+from scripts.lib.test_process_group import group_signal_findings, scans_group_signals
 from scripts.lib.test_transcript_reader_guard import (ALLOW_LIST, DirectTranscriptEnumeration, direct_enumerations,
                                                       guard_failures)
 from scripts.lint.test_origin_deletion_guard import origin_faults, python_tree_mutations, scans_origin_mutations
@@ -237,14 +237,10 @@ def scan_file(path: Path, *, scripts: Path, version: tuple[int, int], copy_allow
                         errors.append(f"{relative}: {error}")
         return found
     launch, transcript = scans_launches(path), reads_transcripts(path, relative)
-    # Match scans_group_signals and keep the same file open after the shebang check.
-    group = path.suffix in {".py", ".sh", ".bash"}
-    with path.open("rb") as stream:
-        prefix = b"" if group else stream.read(2)
-        group = group or prefix == b"#!"
-        if not (group or launch or copies or live):
-            return found
-        raw = prefix + stream.read()
+    group = scans_group_signals(path)
+    if not (group or launch or copies or live):
+        return found
+    raw = path.read_bytes()
     source = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     tree: ast.Module | None = None
     if path.suffix == ".py":
