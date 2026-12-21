@@ -949,7 +949,7 @@ class ShowrunnerStateTests(unittest.TestCase):
     def run_state_sandbox(self, mount: str = "") -> None:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
-            self.skipTest("The state removal test needs Bubblewrap.")
+            raise AssertionError("removal proof requires bwrap on PATH")
         with tempfile.TemporaryDirectory() as temporary:
             root = str(Path(temporary).resolve())
             script = ("import sys; from scripts.agents.test_shutdown_cli import ShowrunnerStateTests; "
