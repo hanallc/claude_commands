@@ -4795,6 +4795,16 @@ function refreshImages() {
         round_id = images.feedback_round(set())
         draft = {"words": "Keep the title.", "token": token, "round": round_id,
                  "retryAction": "feedback", "retryRound": round_id}
+        drafts = [(identity, draft)]
+        for title, fields in (("Empty feedback", {"error": "Enter feedback first."}),
+                              ("Empty question", {"error": "Enter a question first.", "words": "  "}),
+                              ("Unsent words", {"words": "Keep the border."}),
+                              ("Approval", {"retryAction": "approved", "retryRound": round_id})):
+            missing = self.register(title)["id"]
+            shutil.rmtree(images.images_root(self.root) / missing)
+            drafts.append((missing, {"words": "", "round": round_id,
+                                     "token": images.request_token(images.console_token(self.root), missing), **fields}))
+        _ = self.register("Open picture")
         browser = shared_chrome(self)
         seed = """if (location.pathname === PAGE) {
   sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringify(DRAFTS));
@@ -4806,7 +4816,7 @@ function refreshImages() {
     }
     return scroll.apply(this, options);
   };
-}""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps([[identity, draft]]))
+}""".replace("PAGE", json.dumps(images.PAGE_PATH)).replace("DRAFTS", json.dumps(drafts))
         _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": seed}, browser.session)
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={identity}")
         expression = r"""(async () => {
@@ -4825,13 +4835,25 @@ function refreshImages() {
    find();
  });
  const draft = document.getElementById('image-draft-' + identity);
- return [draft.querySelector('textarea').value, draftScrolls];
-})()""".replace("IDENTITY", json.dumps(identity))
+ const open = document.querySelector('[data-image] form[data-image-form]');
+ const errors = [];
+ for (const action of ['feedback', 'question']) {
+   open.querySelector('button[value="'+action+'"]').click();
+   errors.push(open.querySelector('[data-image-status]').innerText);
+   draft.querySelector('textarea').dispatchEvent(new Event('input', {bubbles:true}));
+   const stored = JSON.parse(sessionStorage.getItem('images.answer-drafts:' + location.pathname));
+   errors.push(stored.some(([id]) => id === open.elements.image.value));
+ }
+ const restored = MISSING.map(id => document.getElementById('image-draft-'+id)?.querySelector('textarea').value ?? null);
+ return [draft.querySelector('textarea').value, draftScrolls, restored, errors];
+})()""".replace("IDENTITY", json.dumps(identity)).replace("MISSING", json.dumps([key for key, _ in drafts[1:]]))
         result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
                                      "returnByValue": True}, browser.session)
         self.assertNotIn("exceptionDetails", result, result)
         self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
-                         ["Keep the title.", [[f"image-draft-{identity}", identity]]])
+                         ["Keep the title.", [[f"image-draft-{identity}", identity]],
+                          [None, None, "Keep the border.", ""],
+                          ["Enter feedback first.", False, "Enter a question first.", False]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_sequence_keeps_one_set_of_controls_when_it_restores_a_retry_draft(self) -> None:
@@ -5241,7 +5263,7 @@ function refreshImages() {
                 "waits": [{"recipient": "shot-owner", "wait": "held"}],
             })
             page = self.http("GET", images.PAGE_PATH)[2]
-            self.assertIn(b"Send holds the message.", page)
+            self.assertIn(b"does not have your message yet.", page)
             self.assertNotIn(b'value="retry"', page)
             key, = image_store.read_answers(directory, identity)["attempts"]
             check = urlencode({"image": identity, "token": key_token, "action": "check", "retry_key": key})
@@ -5260,18 +5282,18 @@ function refreshImages() {
             self.assertEqual(status, 200, payload)
             self.assertEqual(json.loads(payload)["waits"], [{"recipient": "shot-owner", "wait": "queued"}])
             earlier = self.http("GET", images.PAGE_PATH)[2]
-            self.assertRegex(earlier, rb'data-answer-waits="[^"]*Waits for the recipient to come online\.')
+            self.assertRegex(earlier, rb'data-answer-waits="[^"]*is offline\. It gets your message when it is online again\.')
             status, _, payload = self.legacy_answer_post(self.feedback_body(record, "Second answer."))
         self.assertEqual(status, 200, payload)
         page = self.http("GET", images.PAGE_PATH)[2]
-        self.assertRegex(page, rb'data-answer-waits="[^"]*Waits for the recipient to come online\.')
+        self.assertRegex(page, rb'data-answer-waits="[^"]*is offline\. It gets your message when it is online again\.')
         unread = send_result.send_outcome(0, f"SKIPPED: {send_result.HANDOFF_UNREAD}")
         delivered = send_result.send_outcome(0, "SENT: Delivered.")
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
               patch.object(unrouted_alert, "message_outcome", side_effect=((unread, ""), (delivered, "")))):
             self.recover_mockups_feedback(due=True)
             wait_page = self.http("GET", images.PAGE_PATH)[2]
-            self.assertRegex(wait_page, rb'data-answer-waits="[^"]*Waits for the recipient to come online\.')
+            self.assertRegex(wait_page, rb'data-answer-waits="[^"]*is offline\. It gets your message when it is online again\.')
             self.recover_mockups_feedback(due=True)
         page = self.http("GET", images.PAGE_PATH)[2]
         self.assertIn(b'data-answer-waits="{}"', page)
@@ -5656,7 +5678,7 @@ function refreshImages() {
         self.assertEqual(image_store.read_answers(directory, identity)["attempts"][key]["confirmed"], [self.owner_id()])
         page = self.http("GET", images.PAGE_PATH)[2]
         self.assertNotIn(f'data-image-answer-pending="{identity}"'.encode(), page)
-        self.assertRegex(page, rb'data-answer-waits="[^"]*Waits for the recipient to come online\.')
+        self.assertRegex(page, rb'data-answer-waits="[^"]*is offline\. It gets your message when it is online again\.')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_refresh_reads_recovery_without_posting_feedback(self) -> None:
@@ -5735,7 +5757,7 @@ function refreshImages() {
 })()""".replace("OTHER", other["id"]), "awaitPromise": True, "returnByValue": True}, browser.session)
         self.assertNotIn("exceptionDetails", result, result)
         self.assertEqual(cast(dict[str, object], result["result"])["value"],
-                         ["shot-owner · Waits for the recipient to come online.", ""])
+                         ["shot-owner is offline. It gets your message when it is online again.", ""])
         self.assertIn("Keep the action layout.", self.sent[-1][2])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -5800,9 +5822,10 @@ function refreshImages() {
             """ window.dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin,
              data:'console-shown'}));"""))
         assert isinstance(refreshed, dict)
-        self.assertEqual(cast(dict[str, object], refreshed).get("notice"), "shot-owner · Waits for the next batch.")
+        self.assertEqual(cast(dict[str, object], refreshed).get("notice"),
+                         "shot-owner gets your message with its next group of messages.")
         browser.navigate(url)
-        self.assertEqual(run(read_wait), "shot-owner · Waits for the next batch.")
+        self.assertEqual(run(read_wait), "shot-owner gets your message with its next group of messages.")
         self.recover_mockups_feedback(due=True)
         browser.navigate(url)
         self.assertEqual(run(read_wait), "")

@@ -92,6 +92,10 @@ Before it removes the checkout, it checks these conditions.
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
 
+Before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
+This includes reservations that only the Berth board lists.
+A release error keeps the checkout and its branches. The refusal names the reservation and gives the Berth message.
+
 For a fixed lease, `finish` reports `<folder>: cannot remove a fixed build folder: lease <file> holds machine <machine>, repository <repository>`.
 For a configured folder, `finish` reports `<folder>: cannot remove a fixed build folder: the build folder rules configure it`.
 If a process holds a lease lock, `finish` reports `the folder or a child holds a lease`.
@@ -120,6 +124,10 @@ Before it deletes a branch, it writes one line to `discarded.log` in the worktre
 It removes the checkout with `git worktree remove --force`, then the build output, the origin branch and the local branch.
 All other checks stay: staff use, processes, output locks and other worktrees on the branch.
 Only the producer and the showrunner decide to drop work.
+`finish --discard` first requests a normal release.
+Berth must report pending paths for that outstanding reservation before `finish` requests abandonment.
+An uncovered target keeps the checkout.
+Berth records the same line as `discarded.log` for its reason. Other release errors keep the checkout.
 
 A clean checkout can be on a branch other than its recorded branch.
 Without `--discard`, `finish` adopts that branch only when its tips are on main.
@@ -136,6 +144,8 @@ The refusal prints one finish command for each idle worktree.
 ## Remove
 
 `worktrees.py remove <path>` reports the checkout and its assigned output.
+Before the report, `remove` and `remove_named` request normal release for every checkout layout.
+A refusal stops the report. Neither command abandons work.
 Use `--repo WORD` to select the repository. The command uses the checkout at `<path>` by default.
 Give the checkout root. The command refuses main checkouts, including submodule main checkouts.
 If the checkout is missing, the command uses its recorded repository by default.

@@ -39,6 +39,7 @@ from scripts.lint import sweep
 
 from scripts.lib import conf
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import sessions
 from scripts.production import staff
@@ -87,6 +88,10 @@ class ScratchTests(unittest.TestCase):
             "CODEX_THREAD_ID": MAKER_ID, "STAFF_FILE": str(self.base / "staff.json"),
             # An absent session root: a run without the test-run folder must not reach the live root.
             session_folder.ROOT_ENV: str(self.base / "session")}, clear=True))
+        tools = self.base / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
         _ = staff.ensure("showrunner", name="maker", runtime_id=MAKER_ID)
         def registered_plan(unit: str) -> Path:
             return self.base / "registered-plans" / f"{unit}.md"
@@ -855,6 +860,18 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         self.assertNotIn("built-in: git ls-remote ", trace.read_text())
         query.assert_not_called()
         self.assertTrue(path.is_dir())
+
+    def test_release_failure_keeps_the_worktree_and_registration(self) -> None:
+        from scripts.direct.test_phase_reservation import busy_checkout_ledger
+
+        source, _ = self.copy_with_published_head("linked-source")
+        tree = self.base / "linked"
+        self.git(source, "worktree", "add", "--detach", "-q", str(tree))
+        path = busy_checkout_ledger(self.base, tree, dict(os.environ))
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            result = scratch.remove_folder(tree)
+        self.assertEqual(result, scratch.KeptFolder(tree, "reservation fixture-claim: fixture ledger busy"))
+        self.git(tree, "rev-parse", "--verify", "HEAD")
 
     def test_worktree_registration_cleanup_holds_the_transient_lease(self) -> None:
         source, _ = self.copy_with_published_head("linked-source")

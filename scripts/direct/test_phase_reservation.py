@@ -32,7 +32,7 @@ from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
 from scripts.berth import work_name
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture
+from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -42,6 +42,38 @@ from scripts.worktree import worktree_records, worktrees
 
 ACTIVE: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": "r1", "coordination_run_id": "c1", "phase": "34h", "phase_start_head": "a" * 40}}
+
+
+def checkout_board(checkout: Path) -> dict[str, object]:
+    (git_files.at(checkout).common_dir / phase_reservation.LEDGER_DIRECTORY).mkdir(exist_ok=True)
+    entry = {"reservation_id": "fixture-claim", "target": "refs/heads/main",
+             "holder": {"worktree_root": str(checkout), "branch": "topic"},
+             "source": {"kind": "explicit"}, "scopes": [{"kind": "file", "path": "code.txt"}],
+             "merge_extent": {"status": "not_derived", "protection": [{"kind": "file", "path": "code.txt"}]},
+             "lifecycle": "active", "edit_blocking_status": "blocking"}
+    empty: dict[str, object] = {"journal_position": {}, "entries": []}
+    data = {"targets": [{"reservations": [entry]}], "ready_now": empty, "waiting": empty,
+            "unresolved_overlaps": empty, "unconstrained_reservations": empty, "resolved": empty}
+    return {"output_contract_version": 6, "verb": "board", "status": "board_ready",
+             "payload": {"kind": "board", "data": data}}
+
+
+def busy_checkout_ledger(root: Path, checkout: Path, environment: dict[str, str]) -> str:
+    """Give a fixture a readable board and a busy ledger at release time."""
+    folder = root / "berth-bin"
+    folder.mkdir()
+    board = checkout_board(checkout)
+    command = folder / "cargo-berth"
+    _ = command.write_text(f"""#!/bin/sh
+if [ "$1" = board ]; then
+    echo {shlex.quote(json.dumps(board))}
+    exit 0
+fi
+echo '{{"verb":"release","status":"ledger_busy","message":"fixture ledger busy"}}'
+exit 1
+""")
+    command.chmod(0o755)
+    return str(folder) + os.pathsep + environment["PATH"]
 
 
 def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *,
@@ -1168,6 +1200,35 @@ class WorktreeAttributionTests(unittest.TestCase):
         _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
         _ = self.closed_phase_history("2", None)
         return owner, directory, checkout
+
+    def test_removal_without_cargo_berth_requires_an_absent_ledger(self) -> None:
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        snapshot = staff.StaffSnapshot((replace(owner, run=staff.OpenRun(self.session)),))
+        with mock.patch.dict(os.environ, {"PATH": str(self.case / "no-tools")}):
+            with self.subTest(ledger="absent"), mock.patch.object(phase_reservation, "release_checkout") as release:
+                self.assertEqual(phase_reservation.release_before_removal(self.first, self.main, snapshot), [])
+                release.assert_called_once()
+            ledger.mkdir()
+            with self.subTest(ledger="present"), self.assertRaisesRegex(phase_reservation.StateRefused, "board unavailable.*cargo-berth"):
+                _ = phase_reservation.release_before_removal(self.first, self.main, snapshot)
+
+    def test_discard_keeps_a_claim_when_the_ledger_is_busy(self) -> None:
+        path = busy_checkout_ledger(self.case, self.second, dict(os.environ))
+        command = self.case / "berth-bin/cargo-berth"
+        original = command.read_text()
+        for status in ("ledger_busy", "target_uncovered", "checkpointed_pending_paths_unavailable"):
+            reason = "fixture ledger busy" if status == "ledger_busy" else status
+            if status != "ledger_busy":
+                data = {"reservation_id": "fixture-claim", "status": status, "target": "refs/heads/main"}
+                answer = {"verb": "release", "status": "outstanding", "reservations": ["fixture-claim"],
+                          "message": reason, "payload": {"kind": "release", "data": data}}
+                _ = command.write_text(original.partition("fi\n")[0] + "fi\n"
+                                       + 'if [ "$2" = --abandon ]; then echo "unexpected abandonment"; exit 1; fi\n'
+                                       + f"echo {shlex.quote(json.dumps(answer))}\n")
+            with self.subTest(status=status), mock.patch.dict(os.environ, {"PATH": path}), self.assertRaisesRegex(
+                    phase_reservation.StateRefused, f"fixture-claim: {reason}"):
+                _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard="drop")
 
     def test_checkout_removal_accepts_berth_release_after_an_unrecorded_checkpoint(self) -> None:
         owner, directory, checkout = self.finished_phase_without_checkpoint()
