@@ -1104,6 +1104,8 @@ class SendTests(SendFixture):
                 if code:
                     self.assertIn("Rejected", output.getvalue())
                 self.assertNotIn(str(held), errors.getvalue() + output.getvalue())
+                raw, = (self.root / "relay").glob("*.jsonl")
+                self.assertEqual(json.loads(raw.read_text().splitlines()[0]), {"session_folder": str(held)})
 
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"})))
