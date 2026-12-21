@@ -433,7 +433,8 @@ A Task and a Scheduled item have no mockup or work buttons.
 - A Task with any open dependency enters the end of the owner's queue.
   The List refuses a start time with an open dependency.
 - When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
-  A delay sets a scheduled start instead. The List sends the owner one message.
+  A delay sets a scheduled start instead. The List saves the owner notice with the start.
+  At server start, Studio retries pending notices with the same key to prevent duplicate messages.
 - A Task with a start time keeps its type and enters Scheduled.
 
 The Scheduled choice creates a Scheduled item with a start time and instructions.

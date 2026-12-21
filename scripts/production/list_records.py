@@ -415,7 +415,7 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
                     "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
@@ -487,7 +487,7 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -3671,7 +3671,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "action-words", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")

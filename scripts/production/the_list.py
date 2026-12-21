@@ -5013,7 +5013,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
         from scripts.production import change_review
         change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit):
-        _after_task_write(keeper, result.before, result.item, automatic=source == FOLLOW_SOURCE)
+        _after_task_write(keeper, result.before, result.item)
     if before_done(result.item) and (
             isinstance(result, SavedEdit) and not before_done(result.before)
             or isinstance(result, UnchangedEdit) and _new_model(keeper) and source != FOLLOW_SOURCE):
@@ -5259,6 +5259,15 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = replace(changed, log=(*changed.log, *entries),
                               unread_since=kept_unread_since if isinstance(kept_unread_since, datetime)
                               else changed.unread_since)
+            if (source == FOLLOW_SOURCE or (
+                    item.state is ItemState.QUEUED and item.blocked_by != changed.blocked_by
+                    and changed.state in (ItemState.WORKING, ItemState.SCHEDULED)
+                    and ItemType.TASK in (item_type(item), item_type(changed)) and _new_model(keeper))):
+                if not isinstance(changed.owner, UnassignedOwner):
+                    notice = PageFeedback(f"list-follower:{keeper}:{identity}:{secrets.token_hex(16)}",
+                                          _start_words(keeper, changed, item.blocked_by),
+                                          action="follower-start", recipient=changed.owner)
+                    changed = replace(changed, log=(*changed.log, ItemChange(moment, notice, PAGE_SOURCE)))
             changed = _record_cleared_question_updates(item, changed, moment)
             validate_item(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
@@ -6799,17 +6808,15 @@ def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem) -> N
                   file=sys.stderr)
 
 
-def _after_task_write(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, automatic: bool) -> None:
+def _after_task_write(keeper: staff.StaffId, before: ListItem, changed: ListItem) -> None:
     if (ItemType.TASK in (item_type(before), item_type(changed)) and _new_model(keeper)
             and (before.owner != changed.owner or before.blocked_by != changed.blocked_by
                  or before.state is ItemState.QUEUED and changed.state is not ItemState.QUEUED
                  or before.state is ItemState.CLOSED or item_type(before) != item_type(changed))):
         _task_order(keeper, before, changed)
-        if (before.state is ItemState.QUEUED and before.blocked_by != changed.blocked_by
-                and changed.state in (ItemState.WORKING, ItemState.SCHEDULED)):
-            automatic = True
-    if automatic:
-        _notify_started_follower(keeper, changed, (link.number for link in before.blocked_by))
+    for entry in changed.log[len(before.log):]:
+        if isinstance(entry.what, PageFeedback) and entry.what.action == "follower-start":
+            deliver_start_notice(keeper, changed.id, entry.what)
 
 
 def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
@@ -6840,30 +6847,38 @@ def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
             _ = _change(keeper, follower.id, start, _start_event, FOLLOW_SOURCE)
 
 
-def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Iterable[int]) -> None:
-    """List 1114, nate Dec 1: "notify". The owner gets one message when its waiting item starts."""
-    if isinstance(item.owner, UnassignedOwner):
-        return
-
+def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_records.ItemDependency, ...]) -> str:
+    """Save the titles and start time before another edit can change them."""
     def before_text(number: int) -> str:
         try:
             return f"item {number} ({list_records.load(keeper, f'L{number}').title})"
         except (OSError, ListError):
             return f"item {number}"
 
-    try:
-        owner = staff.snapshot().by_id(item.owner)
+    done = ", ".join(before_text(number) for number in sorted(link.number for link in links))
+    run = follow_scheduled(item)
+    when = ("The item is Working now." if run is None
+            else f"The item starts at {shown_time(run.start, labeled=True)}.")
+    return (f"Item {item.number} can start: {item.title}\n"
+            + f"The items before it are done: {done}. {when}")
+
+
+def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedback) -> None:
+    """Use the same key if the process stops before it saves the receipt."""
+    def send(item: ListItem, saved: PageFeedback) -> PageFeedback:
+        owner = staff.snapshot().by_id(saved.recipient_id(keeper))
         if owner is None:
             raise ListError("the owner has no staff row")
-        done = ", ".join(before_text(number) for number in sorted(befores))
-        run = follow_scheduled(item)
-        when = ("The item is Working now." if run is None
-                else f"The item starts at {shown_time(run.start, labeled=True)}.")
-        _send_assignment_notice(owner, f"Item {item.number} can start: {item.title}\n"
-                                + f"The items before it are done: {done}. {when}")
+        if saved.action != "follower-start":
+            raise ListError(f"{item.id} has a different notice for this start")
+        _send_assignment_notice(owner, saved.words, once_key=saved.request)
+        return replace(saved, state="sent")
+
+    try:
+        deliver_feedback(keeper, identity, notice.request, send)
     except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
         details = " ".join(str(error).splitlines())
-        print(f"the_list: {item.id} started. The notice to its owner {item.owner} failed. {details}", file=sys.stderr)
+        print(f"the_list: {identity} started. The notice to its owner {notice.recipient} failed. {details}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -7357,11 +7372,11 @@ def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
-def _save_sequence_links(store: _LockedListStore, item: ListItem, request: PageRequest) -> None:
+def _save_sequence_links(store: _LockedListStore, item: ListItem, request: PageRequest) -> ListItem:
     change, event = _link_edit(lambda _: item)
-    _ = _change_locked(store.records().owner, item.id, change, event, PAGE_SOURCE, unread=True, page_action=request,
-                       assigned_to=AllItems.INCLUDED, question_move=QuestionMove.OTHER, action_words="",
-                       follow=None, review_keys=(), locked_store=store)
+    return _change_locked(store.records().owner, item.id, change, event, PAGE_SOURCE, unread=True, page_action=request,
+                          assigned_to=AllItems.INCLUDED, question_move=QuestionMove.OTHER, action_words="",
+                          follow=None, review_keys=(), locked_store=store).item
 
 
 def _readable_sequence_members(keeper: staff.StaffId, numbers: Iterable[int]) -> Iterator[ListItem]:
@@ -7413,10 +7428,10 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
             if step >= len(proposed) or not {number, *column}.issubset(proposed[step]):
                 raise ListError(f"Item {number} cannot run in parallel with all items in step {step + 1}.")
             changed = replace(anchor, related_to=(*anchor.related_to, number))
-        _save_sequence_links(store, changed, request)
+        changed = _save_sequence_links(store, changed, request)
         result = list_records.load(keeper, identity) if changed.number == item.number else item
     if order is LinkOrder.AFTER:
-        _after_task_write(keeper, added, changed, automatic=False)
+        _after_task_write(keeper, added, changed)
     return result
 
 
@@ -7501,9 +7516,9 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
                     path, path.read_bytes(), mode=stat.S_IMODE(path.stat().st_mode)))
             attempted: list[Path] = []
             try:
-                for changed in edits:
+                for index, changed in enumerate(edits):
                     attempted.append(records.path(changed.id))
-                    _save_sequence_links(store, changed, request)
+                    edits[index] = _save_sequence_links(store, changed, request)
             except BaseException as error:
                 failed: list[str] = []
                 for path in reversed(attempted):
@@ -7521,7 +7536,7 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
                 raise
         result = list_records.load(keeper, identity)
     for changed in edits:
-        _after_task_write(keeper, items[changed.number], changed, automatic=False)
+        _after_task_write(keeper, items[changed.number], changed)
     return result
 
 
@@ -11245,6 +11260,10 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             # The delivery result keeps the latest words after cleanup.
             if replace(latest, words=feedback.words, form_words=feedback.form_words) != feedback:
                 return
+            if latest.action == "follower-start":
+                # Remove the pending notice so the start remains the last event.
+                _save(store, replace(current, log=tuple(entry for entry in current.log if entry.what != latest)))
+                return
             result = replace(result, words=latest.words, form_words=latest.form_words)
             moment = now()
             if latest.action in (ReportVerdict.NOT_FIXED, "unpause") or latest.studio_save_notice:
@@ -11922,6 +11941,11 @@ def _cli_item_id(text: str) -> str:
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
                             accept_deferred: bool = False, once_key: str = "") -> None:
     """An urgent notice passes the recipient's review hold at once."""
+    if once_key.startswith("list-follower:"):
+        send = cast(Callable[[staff.StaffId, str, str], None],
+                    import_module("scripts.review_links.list_page").send_start_notice)
+        send(recipient.id, text, once_key)
+        return
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
                                      "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
