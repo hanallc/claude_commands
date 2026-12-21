@@ -1361,10 +1361,7 @@ class StaffTestCase(unittest.TestCase):
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
-        from scripts.message import send
-
-        _ = self.enterContext(mock.patch.object(send, "STATE", review_hold.message_state_directory()))
-        guard_unread_notices(self, self.root)
+        self.bind_message_state()
         owner_lock = self.enterContext((review_hold.release_inbox() / "owner").open("a"))
         fcntl.flock(owner_lock, fcntl.LOCK_EX)
         _ = self.enterContext(self.machine("natedev"))
@@ -1372,6 +1369,12 @@ class StaffTestCase(unittest.TestCase):
         # A session change starts a detached send worker for unread messages. The worker outlives the test
         # and writes into the test folder after its removal, so the fixture saves the request and starts no worker.
         _ = self.enterContext(mock.patch.object(review_hold, "request_unread_delivery", side_effect=save_unread_request))
+
+    def bind_message_state(self) -> None:
+        from scripts.message import send
+
+        _ = self.enterContext(mock.patch.object(send, "STATE", review_hold.message_state_directory()))
+        guard_unread_notices(self, self.root)
 
     @property
     def source_root(self) -> Path:

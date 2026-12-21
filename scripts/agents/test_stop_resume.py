@@ -64,7 +64,7 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
     fixture_list_producer,
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
-    isolated_staff_file, write_staff_launch_accounts,
+    isolated_staff_file, isolated_unread_requests, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
@@ -3650,6 +3650,7 @@ class StopResumeTests(unittest.TestCase):
         install_launch_accounts(self.root)
         sessions.sessions_dir().mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(isolated_unread_requests(self.root))
         read_local_staff = staff.local_snapshot
 
         def local_staff() -> staff.StaffSnapshot:
