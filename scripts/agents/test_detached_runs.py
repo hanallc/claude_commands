@@ -4328,14 +4328,15 @@ class PaneRunDeliveryTests(unittest.TestCase):
         if case == "changing":
             world = self.fixture.world
             pane = "w1:p9"
-            world.add(self.fixture.parent, pane, live=False, label="changing")
+            world.add(self.fixture.parent, pane, live=False, label="sibling")
             world.activate(self.fixture.parent.current_session, pane, "claude")
             world.foreground[pane] = (world.foreground[pane][0], "claude", [])
+            initial = world.foreground[pane]
             read = world.result
 
             def change(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
                 reply = read(*arguments, deadline=deadline)
-                if arguments == ("pane", "process-info", "--pane", pane):
+                if arguments == ("pane", "process-info", "--pane", pane) and world.foreground.get(pane) == initial:
                     _ = world.foreground.pop(pane, None)
                 return reply
 
