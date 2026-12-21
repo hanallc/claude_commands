@@ -53,7 +53,7 @@ def active_run(session_id: str) -> Path | None:
 def _text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return ""
 
 
