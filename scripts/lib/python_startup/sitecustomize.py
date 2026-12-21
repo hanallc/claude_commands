@@ -32,6 +32,10 @@ if not _proof_package:
     sys.dont_write_bytecode = True
 try:
     from . import runtime_test_proof
+except Exception as error:
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        raise SystemExit(f"Test startup failed: {error}") from error
+    raise
 finally:
     __package__, __spec__ = _proof_package, _proof_spec
     sys.dont_write_bytecode = _proof_bytecode
@@ -475,6 +479,7 @@ def _unittest_boundary(module: ModuleType) -> None:
                     enforce_case_count = not has_runtime_limit and not _has_inherited_test_folder()
                     if not has_runtime_limit:
                         direct_folder = _begin_direct_test()
+                    _message_guard().share_report()
                     started = True
 
     def check(test: TestCase | BaseTestSuite, *, entering: bool = False) -> None:
@@ -611,10 +616,12 @@ def _message_guard() -> _MessageGuard:
     previous = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        try:
-            module = import_module("scripts.lib.python_startup.message_guard_test_support")
-        except ModuleNotFoundError:
-            module = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
+        module = sys.modules.get("_devtools_active_guard")
+        if module is None:
+            try:
+                module = import_module("scripts.lib.python_startup.message_guard_test_support")
+            except ModuleNotFoundError:
+                module = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
         if TYPE_CHECKING:
             from typing import cast
 

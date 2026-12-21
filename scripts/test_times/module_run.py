@@ -1537,10 +1537,16 @@ def run_with_descendant_cleanup(
     """Use kernel events while the supervisor reaps every adopted descendant."""
     global startup_cpu_s
     from scripts.lib.descendants import adopt_descendants
+    from scripts.lib.python_startup.message_guard_test_support import check_failures, private_report
 
     if not adopt_descendants():
         start_collection()
-        run(owner, cleanup.enter_context(private_run_roots(owner)))
+        run_root = cleanup.enter_context(private_run_roots(owner))
+        with private_report(str(run_root)):
+            try:
+                run(owner, run_root)
+            finally:
+                check_failures()
         return
     parent = gate_parent(consume=True)
     libc = ctypes.CDLL(None, use_errno=True)
@@ -1561,6 +1567,7 @@ def run_with_descendant_cleanup(
         if cast(int, libc.prctl(1, 0, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot watch the gate parent")
     run_root = cleanup.enter_context(private_run_roots(owner))
+    _ = cleanup.enter_context(private_report(str(run_root)))
     watch = (start_watch(owner.root, run_root / "used-reads.log") if isinstance(owner, GateModuleLease)
              else NoChildReadWatch())
     watch_fds = [watch.descriptor] if isinstance(watch, ChildReadWatch) else []
@@ -1641,6 +1648,12 @@ def run_with_descendant_cleanup(
         add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
                        Path(__file__).absolute().parents[2], watch.root / "config-reads" / "reads")
         watch.close()
+    try:
+        check_failures()
+    except (OSError, AssertionError) as error:
+        print(f"module_run.py: {error}", file=sys.stderr, flush=True)
+        if exit_code == 0:
+            exit_code = 1
     cleanup.close()
     if received or exit_code < 0:
         number = received or -exit_code

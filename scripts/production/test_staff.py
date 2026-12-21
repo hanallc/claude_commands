@@ -50,7 +50,7 @@ from scripts.production.staff_test_support import (
     previous_main_staff_store,
 )
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.python_startup.message_guard_test_support import check_failures, protect_fixture
+from scripts.lib.python_startup.message_guard_test_support import check_failures, private_report, protect_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 
@@ -95,14 +95,15 @@ class UnreadRequestIsolationTests(unittest.TestCase):
         environment["PYTHONPATH"] = str(Path(environment["PYTHONPATH"]).resolve())
         environment.update(HOME=str(self.private), XDG_STATE_HOME=str(self.private / "state"),
                            DEVTOOLS_TEST_MESSAGE_ROOT=str(self.outside))
-        result = subprocess.run([sys.executable, "-c", program, str(path)], env=environment,
-                                capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Unsafe", result.stderr)
-        self.assertIn(str(self.outside), result.stderr)
-        self.assertIn("caller", result.stderr)
-        with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
-            check_failures()
+        with private_report():
+            result = subprocess.run([sys.executable, "-c", program, str(path)], env=environment,
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Unsafe", result.stderr)
+            self.assertIn(str(self.outside), result.stderr)
+            self.assertIn("caller", result.stderr)
+            with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+                check_failures()
 
     def test_importing_send_keeps_the_guard_for_a_grandchild(self) -> None:
         self.check_child_write("""import os, sys
@@ -121,7 +122,7 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
         del marked["PYTHONPATH"]
         replaced = dict(marked, PYTHONPATH=str(self.private))
         for child in (environment, marked, replaced):
-            with self.subTest(marker=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")):
+            with self.subTest(marker=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")), private_report():
                 result = subprocess.run([sys.executable, "-c", """import os, sys
 os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
 """, str(self.outside)], env=child, capture_output=True, text=True)
@@ -178,7 +179,6 @@ unittest.main()
         from scripts.lib.python_startup.sitecustomize import startup_environment
 
         environment = startup_environment(inherit=False)
-        _ = environment.pop("DEVTOOLS_TEST_MESSAGE_REPORT", None)
         environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
         program = """import os, subprocess, sys, unittest
 class Example(unittest.TestCase):
@@ -195,7 +195,7 @@ except AssertionError:
 unittest.main()
 """
         for phase in ("setUpClass", "tearDownClass", "load_tests"):
-            with self.subTest(phase=phase):
+            with self.subTest(phase=phase), private_report():
                 source = program.replace("setUpClass", phase)
                 if phase == "load_tests":
                     source = source.replace("unittest.main()", """def load_tests(loader, tests, pattern):
@@ -219,7 +219,7 @@ unittest.main()""")
         default = self.private / ".local/state"
         default.mkdir(parents=True)
         for child, folder in ((environment, self.outside), (home, default)):
-            with self.subTest(folder=folder):
+            with self.subTest(folder=folder), private_report():
                 result = subprocess.run([sys.executable, "-c", """import os, sys, unittest
 from pathlib import Path
 from scripts.message.review_hold import message_state_directory
@@ -311,7 +311,7 @@ unittest.main()
         replacement = self.private / "report"
         _ = replacement.write_text("private")
         for child in (environment, missing, dict(environment, DEVTOOLS_TEST_MESSAGE_REPORT=str(replacement))):
-            with self.subTest(report=child.get("DEVTOOLS_TEST_MESSAGE_REPORT")):
+            with self.subTest(report=child.get("DEVTOOLS_TEST_MESSAGE_REPORT")), private_report():
                 result = subprocess.run([sys.executable, "-c", """import sys
 try:
     open(sys.argv[1], "w").close()

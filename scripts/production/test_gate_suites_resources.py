@@ -321,7 +321,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
         lines = output.getvalue().splitlines()
         peak_line = next(index for index, line in enumerate(lines) if line.startswith("Largest module peak:"))
         self.assertEqual(lines[peak_line + 1],
-                         f"Most CPU: {expected}; total {sum(job.cpu_seconds for job in run.jobs):.2f} s")
+                         f"Most CPU: {expected}; total {sum(attempts.values()):.2f} s")
 
     def test_cpu_report_counts_both_attempts_but_the_record_keeps_the_whole_first_run(self) -> None:
         path = self.checkout / "scripts" / "hooks" / "test_first.py"
