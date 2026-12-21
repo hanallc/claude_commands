@@ -886,6 +886,7 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
     expected["session_id"] = owner.id
     expected["kind"] = (request.kind if test_role and isinstance(request, ProducerLaunchRequest) else
                         models_registry.producer_launch_settings(
+                            name=owner.name, staff_id=owner.id, kind=owner.kind,
                             configuration=_producer_publication_configuration.get()).kind)
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:

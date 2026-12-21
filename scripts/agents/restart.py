@@ -581,9 +581,11 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
     work = export_profile_work(launch)
     command = ""
     if base_kind(published.kind) == "unit":
-        command = f"Resume the unit with {staff.unit_command(published)}."
+        unit = command_for_family(staff.unit_command(published), launch.settings.kind)
+        command = f"Resume the unit with {unit}."
     elif base_kind(published.kind) == "showrunner" and isinstance(published.doc, staff.LiveDoc):
-        command = f"Resume the production with /showrunner:produce {published.doc.path} resume."
+        produce = command_for_family("/showrunner:produce", launch.settings.kind)
+        command = f"Resume the production with {produce} {published.doc.path} resume."
     elif base_kind(published.kind) == "producer":
         produce = command_for_family("/producer:produce", launch.settings.kind)
         command = f"Resume the producer with {produce}."

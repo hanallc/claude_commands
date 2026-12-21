@@ -597,7 +597,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                     publication = pane_record.read_strict(client.session).get(entry["pane_id"])
                     if (publication is None or publication.get("staff_id") != row.id
                             or not publication.get("producer_binding", False)
-                            or publication.get("profile_revision") != expectation.revision):
+                            or publication.get("profile_revision", "") != expectation.revision):
                         raise ValueError("producer adoption needs pane publication; retain its native conversation")
                     if row.home != home:
                         row = staff.set_home(row.id, home)
@@ -2633,6 +2633,10 @@ def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
     return unresolved
 
 
+class ProducerCastMessage(str):
+    """Use the cast instruction as the opening message for this resume."""
+
+
 def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
                      configuration: models_registry.LaunchModelConfiguration | None = None,
                      mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
@@ -3545,7 +3549,8 @@ def _resume_opening_message(identity: str, row: StaffRow | None, record: StaffSn
         if detached:
             message += "\n" + detached
     else:
-        message = resume_message(why, move=AccountMove(source_label, label) if source_label != label else NO_ACCOUNT_MOVE,
+        message = resume_message(why, context=why if isinstance(why, ProducerCastMessage) else "",
+                                 move=AccountMove(source_label, label) if source_label != label else NO_ACCOUNT_MOVE,
                                  workers=workers, own_pass=own, unit=row, detached=detached) if (kind != "codex" or row is not None) and (
                                      row is None or base_kind(row.kind) != "worker" or isinstance(own, BusyPass) or detached) else ""
     return message
@@ -3610,6 +3615,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             if saved is not None:
                 original = pane_launch.LaunchPublication(pane_record.record_path(client.session), saved)
         entry = original.entry if original is not None else None
+        if isinstance(why, ProducerCastMessage) and (entry is None or identity != session):
+            return ResumeFailed(session, f"No saved launch for conversation {session}. Keep the original pane.")
         source_client = client
         if original is not None:
             source_client = client if original.path == pane_record.record_path(client.session) else herdr.Herdr(original.path.stem)
@@ -3627,12 +3634,12 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         configuration = None
         if row is not None and base_kind(row.kind) == "producer":
             configuration = models_registry.launch_snapshot()
-            if is_test_kind(row.kind):
-                kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration).kind
-            else:
-                kind = models_registry.producer_launch_settings(configuration=configuration).kind
+            kind = models_registry.producer_launch_settings(
+                name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration).kind
             current_kind = _producer_current_kind(row, entry)
             if isinstance(current_kind, str) and current_kind != kind:
+                if isinstance(why, ProducerCastMessage):
+                    return ResumeFailed(identity, "The producer family changed. Keep the original conversation.")
                 request = _producer_start_request(row)
                 old_pane: pane_reader.PaneIdentity | pane_reader.NoPane = pane_reader.NoPane(row.name)
                 if isinstance(tab, herdr.TabSession):
