@@ -28,7 +28,7 @@ from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
-from scripts.lib.source_scan_test_support import repository_scan, selected_nodes
+from scripts.lib.source_scan_test_support import selected_nodes
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
 from scripts.whoami import note_file
@@ -527,10 +527,30 @@ def _python_launch_lines(tree: ast.Module, path: str) -> tuple[set[int], dict[in
     return found, scopes
 
 
-def codex_launch_bypasses(path: str, source: str) -> list[str]:
+def codex_launch_files(root: Path) -> set[Path]:
+    """Select tracked production scripts across the whole repository."""
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
+    selected: set[Path] = set()
+    for relative in filter(None, os.fsdecode(files).split("\0")):
+        path = root / relative
+        if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
+                or not path.is_file()):
+            continue
+        if path.suffix not in {".py", ".sh", ".bash", ".zsh"}:
+            if path.suffix or not path.stat().st_mode & 0o111:
+                continue
+            with path.open("rb") as script:
+                if not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", script.readline()):
+                    continue
+        selected.add(path)
+    return selected
+
+
+def codex_launch_bypasses(path: str, source: str, tree: ast.Module | None = None) -> list[str]:
     lines = source.splitlines()
     if path.endswith(".py") or (lines and re.match(r"^#!.*\bpython[0-9.]*\b", lines[0])):
-        tree = ast.parse(source)
+        if tree is None:
+            tree = ast.parse(source, filename=path)
         found, scopes = _python_launch_lines(tree, path)
     else:
         scopes = _shell_scopes(lines)
@@ -543,34 +563,6 @@ def codex_launch_bypasses(path: str, source: str) -> list[str]:
 
 
 class CodexCommandTests(unittest.TestCase):
-    @repository_scan()
-    def test_one_module_builds_codex_start_arguments(self) -> None:
-        """Check tracked production Python and sh, Bash, and Zsh scripts.
-
-        Check command vectors, direct process calls, shell commands, and Python here documents.
-        Check visible aliases and CodexCommand construction.
-        Report shell commands that exceed the nesting limit.
-        Generated commands and indirect uses can escape this scan. They must use the builder.
-        """
-        root = Path(__file__).resolve().parents[2]
-        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
-        script_suffixes = {".py", ".sh", ".bash", ".zsh"}
-        bypasses: list[str] = []
-        for relative in filter(None, os.fsdecode(files).split("\0")):
-            path = root / relative
-            if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
-                    or not path.is_file() or (path.suffix not in script_suffixes
-                                              and (path.suffix or not path.stat().st_mode & 0o111))):
-                continue
-            with path.open("rb") as script:
-                header = script.readline()
-                if path.suffix not in script_suffixes and not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", header):
-                    continue
-                source = header + script.read()
-            if source:
-                bypasses.extend(codex_launch_bypasses(relative, source.decode("utf-8")))
-        self.assertEqual(bypasses, [], "\n".join(bypasses))
-
     def test_guard_finds_commands_with_different_program_forms(self) -> None:
         examples = (
             ("launcher.py", 'command = ("codex", "resume", thread)', 1),
