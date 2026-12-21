@@ -3383,8 +3383,8 @@ def scan_kept_receipt(receipt: RelayTranscriptReceipt, started: str) -> bool | N
 
 
 def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float, *,
-                       retry_kept: bool = False, batch_key: str | None = None) -> bool | None:
-    """Return None when an incomplete receipt check prevents a retry."""
+                       retry_kept: bool = False, batch_key: str | None = None) -> bool:
+    """Retry a kept copy on an unreadable transcript if the previous owner released its claim."""
     key = message.key
     if key is None:
         return False
@@ -3415,8 +3415,6 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
                 continue
             if retry_kept:
                 received = scan_kept_receipt(receipt, attempt["started"])
-                if received is None:
-                    return None
             else:
                 received = relay_transcript_received(receipt)
             if not received and not (retry_kept and (_owns_attempt(reservation) or _owner_released(reservation))):
@@ -11397,10 +11395,8 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
         native = (conversation_recipient(recipient).address if isinstance(recipient, StaffClaudeRecipient)
                   else SESSION_PREFIX + str(director.current_session))
         addresses = tuple(dict.fromkeys((attempt.value, staff_queue_key(director.id), native)))
-        recovered = recover_relay_body(message, stable, addresses, options.timeout, retry_kept=kept is not None,
-                                       batch_key=kept["key"] if kept else None)
-        if recovered is None:
-            return Result("pending", POSTMASTER_UNCONFIRMED)
+        _ = recover_relay_body(message, stable, addresses, options.timeout, retry_kept=kept is not None,
+                               batch_key=kept["key"] if kept else None)
     with key_states() as states:
         state = states.get(key, {"last": {}})
         if kept is not None and isinstance(kept_key_status(kept, state, addresses), RepeatAccepted):
@@ -11824,7 +11820,6 @@ def check_kept_batch(key: str, receipt: str, entry: QueuedMessage, at_limit: boo
                 receipts.append(claim["transcript_receipt"])
                 started = attempt["started"]
     final_scan = at_limit and receipt_scan_expired(started)
-    incomplete = False
     deadline = shared_deadline(time.monotonic() + delivery_timeout(), 3)
     for index, saved in enumerate(receipts):
         if not at_limit and receipt_scan_expired(started if saved is initial else saved.get("sent_at", started)):
@@ -11835,11 +11830,10 @@ def check_kept_batch(key: str, receipt: str, entry: QueuedMessage, at_limit: boo
             record_once(receipt)
             review_hold.batch_event(STATE, key, "relay", saved["session"], entry_id=saved.get("delivery_id", ""))
             return True
-        incomplete |= found is None
     # A retry can cross the deadline between two scans. Always check the last interval.
     if final_scan:
         return False
-    return None if incomplete or (at_limit and receipts) else False
+    return None if at_limit and receipts else False
 
 
 def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str) -> int:
@@ -12236,8 +12230,6 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
         previous = Message(owner, entry["from"], entry["summary"], entry["text"], receipt)
         recovered = recover_relay_body(previous, StableRecipient(owner), (owner,), options.timeout,
                                        retry_kept=True, batch_key=entry["key"])
-        if recovered is None:
-            return Result("pending", POSTMASTER_UNCONFIRMED)
         if recovered:
             return Result("skipped", ONCE_ACCEPTED)
     if entry.get("urgent"):

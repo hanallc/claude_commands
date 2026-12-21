@@ -328,7 +328,8 @@ Send retries a kept message when the conversation lock opens or the recipient en
 If Send misses the event, the timer normally retries after one minute.
 For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
 Send checks the saved receipts before it submits another copy.
-If a batch receipt check is incomplete, Send waits up to `receipt_scan_max_seconds` before it permits another submission.
+If Send cannot read a kept receipt, it retries in the same turn when it owns the claim or the previous owner released it.
+The recipient can receive a duplicate. A readable confirmation prevents another submission.
 The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
 Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
 After the deadline, Send skips the scan and permits another copy. The copy limit still applies.

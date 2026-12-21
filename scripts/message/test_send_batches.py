@@ -1829,7 +1829,7 @@ class SendTests(SendFixture):
             self.assertNotIn(owner, retries)
             self.assertFalse(send.read_queue(send.queue_for(owner)))
 
-    def test_unreadable_initial_receipt_allows_delivery_after_the_deadline(self) -> None:
+    def test_unreadable_initial_receipt_allows_immediate_delivery(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "receipt_scan_max_seconds=300")
         self.session("recipient", "Recipient")
         owner = staff.StaffId("session:recipient")
@@ -1839,12 +1839,9 @@ class SendTests(SendFixture):
         with (mock.patch.object(review_hold, "request_kept_delivery"),
               mock.patch.object(sessions, "transcript_locations", side_effect=OSError("unreadable")),
               mock.patch.object(send, "report_late_kept", return_value=None),
-              mock.patch.object(send, "now", return_value=at) as clock):
+              mock.patch.object(send, "now", return_value=at)):
             send.enqueue(message, "timeout", at, recipient=send.StableRecipient(owner), kept_after_busy=True,
                          attempted=True, initial_receipt=send.relay_body_receipt(message, "recipient", at.isoformat()))
-            self.assertEqual(send.deliver_kept(owner), send.KeptBatchRetry(send.EXIT["failed"]))
-            self.assertFalse(self.relayed)
-            clock.return_value = at + timedelta(seconds=301)
             self.assertEqual(send.deliver_kept(owner), 0)
             self.assertEqual(len(self.relayed), 1)
             self.assertFalse(send.read_queue(send.queue_for(owner)))
