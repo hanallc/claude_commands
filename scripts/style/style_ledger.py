@@ -7382,10 +7382,15 @@ class Ledger:
 
     def unsynced_merges(self, proposal: Path) -> tuple[TicketRecord, ...]:
         """The merged tickets of the proposal whose checkpoint the synced commit does not hold."""
-        commit = self.synced_commit()
         if self._ticket_writer is not None:
-            candidates = cast(list[tuple[str, str]], _decision(self._ticket_writer, "handoff", {"proposal": str(proposal)}))
-            return tuple(self._ticket(id) for id, checkpoint in candidates if not self._is_ancestor(checkpoint, commit))
+            commit, candidates = cast(tuple[str, list[tuple[str, str]]],
+                                      _decision(self._ticket_writer, "handoff", {"proposal": str(proposal)}))
+            evidence = [(id, checkpoint, self._is_ancestor(checkpoint, commit)) for id, checkpoint in candidates]
+            if not evidence:
+                return ()
+            ids = cast(list[str], _decision(self._ticket_writer, "handoff", {"unsynced": evidence}))
+            return tuple(self._ticket(id) for id in ids)
+        commit = self.synced_commit()
         return tuple(ticket for ticket in self.proposal_tickets()
                      if ticket["state"] == "merged" and proposal in self.ticket_proposals(ticket["id"])
                      and not self._is_ancestor(ticket["checkpoint"], commit))
@@ -7507,7 +7512,14 @@ class Ledger:
 
     def _first_merge(self, checkpoint: str, branch_point: str) -> str:
         branch_tip = pushed_branch_point_tip(self.repo, branch_point)
-        for commit in _git(self.repo, "rev-list", "--first-parent", "--reverse", "--merges", branch_tip).splitlines():
+        merges = _git(self.repo, "rev-list", "--first-parent", "--reverse", "--merges", branch_tip).splitlines()
+        if self._ticket_writer is not None:
+            descendants = (_git(self.repo, "rev-list", "--merges", "--ancestry-path",
+                                f"{checkpoint}..{branch_tip}").splitlines() if merges else [])
+            return text(_decision(self._ticket_writer, "handoff", {"first_merge": {
+                "tip": branch_tip, "checkpoint": checkpoint, "merges": merges, "descendants": descendants,
+            }}))
+        for commit in merges:
             if self._is_ancestor(checkpoint, commit):
                 return commit
         # A fast-forward has no merge commit; its containing branch-point tip is the evidence.
@@ -11650,7 +11662,7 @@ class Ledger:
                         self._merge_handoff(checkpoint, self._first_merge(checkpoint, branch_point))
                     changes.append(f"hand-off {checkpoint}: {previous} -> merged")
         if self._ticket_writer is not None:
-            tickets = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "handoff", "tickets"))
+            tickets = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "handoff", {"tickets": {}}))
         else:
             tickets = cast(list[tuple[str, str, str, str]], self._connection.execute(
                 "SELECT id,branch,state,checkpoint FROM tickets WHERE state IN ('assigned','checkpointed') "
@@ -11658,7 +11670,11 @@ class Ledger:
             ).fetchall())
         with self.git_operation(f"reconcile {style_branch}"):
             predecessors = {id: self._ticket_merge_predecessors(self._ticket(id)) for id, _, _, _ in tickets}
-            tickets.sort(key=lambda row: len(predecessors[row[0]]))
+            if self._ticket_writer is not None and len(tickets) > 1:
+                tickets = cast(list[tuple[str, str, str, str]],
+                               _decision(self._ticket_writer, "handoff", {"tickets": predecessors}))
+            elif self._ticket_writer is None:
+                tickets.sort(key=lambda row: len(predecessors[row[0]]))
         pending_merges: set[str] = set()
         for id, branch, state, checkpoint in tickets:
             with self.git_operation(f"ticket {id} reconcile"):

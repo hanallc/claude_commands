@@ -1257,6 +1257,34 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_first_merge(self) -> None:
+        seed, _, issue, _, checkpoint = self.checkpointed_decision_ticket()
+        self.assertEqual(seed.ticket_merge("1"), ())
+        _ = self.git("branch", "style/main", checkpoint)
+        _ = self.git("checkout", "-q", "-b", "integration", self.initial_tip)
+        _ = self.git("merge", "--no-ff", "-q", "style/main", "-m", "Integrate the checkpoint")
+        first = self.git("rev-parse", "HEAD")
+        self.write(self.sources[0], "pub fn later() {}\n")
+        _ = self.commit("Advance the branch")
+        seed.set_tip(self.initial_tip, "main")
+        _ = seed.reconcile("integration", "main")
+        seed.handoff_add(checkpoint)
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "UPDATE ON handoffs", lambda: copy.handoff_merged(checkpoint))
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    self.assertEqual(copy.unsynced_merges(issue), (copy.ticket_get("1"),))
+                    result = self.cli("handoff", "merged", "--checkpoint", checkpoint)
+                    replies.append((result.returncode, result.stdout, result.stderr))
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute("SELECT merge_commit FROM handoffs").fetchall(), [(first,)])
+
+        self.compare_ticket_writers(seed, ("handoff",) * 2, exercise)
+        self.assertEqual(replies[:2], replies[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_handoff(self) -> None:
         ledger = self.ledger()
         tip = self.initial_tip
