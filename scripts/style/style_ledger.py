@@ -7548,7 +7548,7 @@ class Ledger:
                             raise LedgerError(f"{worktree}: the saved holder path changed")
                         if self._ticket_writer is None:
                             claim_rows = cast(list[tuple[str]], self._connection.execute(
-                                "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
+                                "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (current[0],)).fetchall())
                             values = [row[0] for row in claim_rows]
                         candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for value in values}
                         live = self._holder_has_live_ticket(ticket, unit, holder)
