@@ -733,11 +733,15 @@ The worker queue keeps the result. Each delivery attempt checks the same pass an
 The sender uses one director receipt for the result across retries.
 Worker restore uses the queued result to open the pane.
 It restores the pane and clears the park marker before it requests delivery at unlock.
-A repeated finish can restore a still parked pass for the same queued result. If this fails, the finisher requests delivery again for the same queue entry.
+A repeated finish requests delivery at once for the same queue entry.
+This also applies when the worker did not park or the run has no dispatch.
 A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
 The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
 At the deadline, the sender contacts the director only if the director has not accepted the result.
-The timer stops. The worker queue keeps the result while its pass remains open.
+If the staff record is unreadable at the deadline, the sender queues one notice with the reason for the director.
+The sender uses the saved director ID or the owner ID from the linked run.
+The worker queue keeps the result and the timer retries delivery during the outage.
+After a successful handoff, the timer stops. The worker queue keeps the result while its pass remains open.
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.

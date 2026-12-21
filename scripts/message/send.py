@@ -10010,17 +10010,17 @@ def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: s
     except staff.StaffRefused as error:
         return archive_failed_message(target, sender, body, f"{reason} {error}", receipt)
     key = f"missing-recipient:{role}:{receipt}"
-    return queue_reader_notice(reader, membership, key, target, sender, reason, body)
+    return queue_reader_notice(reader.id, membership, key, target, sender, reason, body)
 
 
-def queue_reader_notice(reader: staff.StaffRow, membership: staff.StaffSnapshot, key: str, target: str,
+def queue_reader_notice(reader: staff.StaffId, membership: staff.StaffSnapshot, key: str, target: str,
                         sender: str, reason: str, body: str) -> Result:
-    address = staff_queue_key(reader.id)
+    address = staff_queue_key(reader)
     text = f"Delivery to {target} from {sender}. {reason}\n{body}"
     notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
     enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
             membership=membership, kept_after_busy=True, notice_targets=target)
-    review_hold.request_kept_delivery(reader.id)
+    review_hold.request_kept_delivery(reader)
     return Result("kept", f"Saved the message for {address}. {reason}")
 
 
@@ -11727,10 +11727,45 @@ class KeptBatchRetry(NamedTuple):
     exit_code: int
 
 
+def report_result_staff_error(entry: QueuedMessage, error: staff.StaffUnreadable) -> None:
+    """Use the saved director ID when the staff record cannot supply a route."""
+    if (entry["reason"] != RUN_RESULT or not active_kept(entry) or "kept_id" not in entry
+            or entry.get("result_director_accepted") or now().timestamp() < entry.get("kept_notice_at", 0)):
+        return
+    notice_key = "group-delay:" + entry["kept_id"]
+    if once_accepted(notice_key):
+        return
+    director = entry.get("director_id")
+    if not director:
+        from scripts.direct import progress_history
+        from scripts.lib import unit_runs
+
+        worker = staff.StaffId(entry["to"].removeprefix(STAFF_PREFIX))
+        run = progress_history.recorded_dispatch_run(worker)
+        if not isinstance(run, progress_history.RecordedDispatchRun):
+            return
+        owner = worker_lifecycle.read_json_object(run.directory / unit_runs.STATE_FILE).get(unit_runs.OWNER_FIELD)
+        if not isinstance(owner, str) or not owner:
+            return
+        director = staff.StaffId(owner)
+    if staff_queue_key(director) == entry["to"]:
+        return
+    membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
+    key = "missing-recipient:director:" + notice_key
+    reason = f"The staff record is unreadable. {error}. The worker result stays in the queue."
+    _ = queue_reader_notice(director, membership, key, entry["to"], entry["from"], reason, entry["text"])
+    record_once(notice_key)
+
+
 def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
     review_hold.prepare_message_keys(STATE)
-    member = kept_member(identity)
+    try:
+        member = kept_member(identity)
+    except staff.StaffUnreadable as error:
+        for entry in read_queue(queue_path(staff_queue_key(identity))):
+            report_result_staff_error(entry, error)
+        raise
     with kept_turn(kept_owner(member)) as acquired:
         if not acquired:
             return 0
@@ -12149,7 +12184,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         except staff.StaffRefused:
             return EXIT["failed"]
         key = f"missing-recipient:{role}:" + (entry["key"] or "").removeprefix("missing-recipient:pending:")
-        result = queue_reader_notice(reader, membership, key, target, entry["from"], entry["reason"], entry["text"])
+        result = queue_reader_notice(reader.id, membership, key, target, entry["from"], entry["reason"], entry["text"])
     elif entry.get("after_stop"):
         result = Result("retry", "The worker pass stopped before the result was ready.")
     elif worker_expired:
@@ -12256,7 +12291,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 return EXIT["failed"]
             if not reader_matches(alternate, owner) and not reader_matches(alternate, entry.get("notice_targets", "")):
                 alternate_key = "missing-recipient:alternate:" + notice_key.removeprefix("missing-recipient:owner:")
-                _ = queue_reader_notice(alternate, membership, alternate_key, owner, entry["from"], result.detail, entry["text"])
+                _ = queue_reader_notice(alternate.id, membership, alternate_key, owner, entry["from"], result.detail, entry["text"])
         park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
         accepted = park
     elif not accepted and isinstance(result, (KeptLookupMiss, RecipientNotReached)) and bounded_socket_fault(result.detail):
@@ -12461,7 +12496,11 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
             if deadline > at:
                 due.append(deadline)
                 continue
-            membership = staff.authority_snapshot()
+            try:
+                membership = staff.authority_snapshot()
+            except staff.StaffUnreadable as error:
+                report_result_staff_error(entry, error)
+                raise
             if "broadcast_notice" in entry:
                 queue_delivery_notice(entry, membership, "The retry deadline passed.")
                 record_once(notice_key)

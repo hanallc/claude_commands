@@ -2957,7 +2957,7 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
             print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
     if timeout is not None:
         raise timeout
-    if not wake_after_unlock and (not retry or failure):
+    if not wake_after_unlock:
         _request_result_delivery(path, staff.StaffId(record["staff_id"]))
 
 
@@ -3231,7 +3231,7 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
     # A previous finisher can exit after the queue and record writes but before the pane opens.
     if not retry:
         _send_result(path, record)
-    elif record.get("pane_dispatch_id"):
+    else:
         _send_result(path, record, retry=True)
     return 0
 
