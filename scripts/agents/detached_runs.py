@@ -1453,10 +1453,13 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     dispatch = record.get("pane_dispatch_id")
     if isinstance(dispatch, str) and dispatch and progress_history.worker_pass_stopped(path.parent.parent, identity, dispatch):
         record["after_stop"] = True
-    if dispatch and not record.get("after_stop"):
-        send.queue_run_result(identity, record["run_id"], text,
-                              result_pass=send.LinkedResultPass(dispatch) if isinstance(dispatch, str)
-                              else send.ResultWithoutLink.UNKNOWN)
+    if (dispatch or record.get("done_message_file")) and not record.get("after_stop"):
+        link: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS
+        if dispatch:
+            link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
+        # A custom completion message can omit the exit status and log path.
+        send.queue_run_result(identity, record["run_id"], text, result_pass=link,
+                              result_details=resume_details(record) if record.get("done_message_file") else "")
     else:
         send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
     record["status"] = "finished"

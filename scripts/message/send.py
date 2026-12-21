@@ -423,6 +423,7 @@ KeyedMessage = TypedDict(
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
         "resume_failure": NotRequired[str],
+        "result_details": NotRequired[str],
         "initial_receipt": NotRequired[RelayTranscriptReceipt],
     },
 )
@@ -468,6 +469,7 @@ UnkeyedMessage = TypedDict(
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
         "resume_failure": NotRequired[str],
+        "result_details": NotRequired[str],
         "initial_receipt": NotRequired[RelayTranscriptReceipt],
     },
 )
@@ -1729,7 +1731,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     if "shown_sender" in values and not isinstance(values["shown_sender"], str):
         return None
     if any(field in values and not isinstance(values[field], str)
-           for field in ("stable_recipient", "review_recipient", "resume_failure")):
+           for field in ("stable_recipient", "review_recipient", "resume_failure", "result_details")):
         return None
     if "claude_recipient" in values and not _valid_queued_mailbox(values["claude_recipient"]):
         return None
@@ -1931,6 +1933,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION,
             director_group: bool = False,
             result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS,
+            result_details: str = "",
             kept_after_busy: bool = False,
             after_stop: bool = False,
             attempted: bool = False,
@@ -2002,6 +2005,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                     and isinstance(target.parent, staff.ReportsTo)):
                 entry["director_id"] = target.parent.id
         entry["kept_id"] = uuid.uuid4().hex
+        if result_details:
+            entry["result_details"] = result_details
         if isinstance(result_pass, LinkedResultPass):
             entry["result_pass"] = result_pass.instance
         elif result_pass is ResultWithoutLink.UNKNOWN:
@@ -11341,6 +11346,7 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
 
 
 def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
+                     result_details: str = "",
                      result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS) -> None:
     """A repeated finish must not replace a queued result or reset its retry budget."""
     address = staff_queue_key(identity)
@@ -11350,7 +11356,7 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
     except staff.StaffUnreadable:
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     enqueue(message, RUN_RESULT, now(), recipient=StableRecipient(address), membership=membership,
-            kept_after_busy=True, result_pass=result_pass, after_stop=after_stop)
+            kept_after_busy=True, result_pass=result_pass, result_details=result_details, after_stop=after_stop)
     review_hold.mark_kept(identity)
 
 
@@ -11370,7 +11376,7 @@ def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, det
             if entry.get("result_director_accepted"):
                 return True
             if "resume_failure" not in entry:
-                status, _, log = details.partition("\n")
+                status, _, log = (details or entry.get("result_details", "")).partition("\n")
                 extra = [line for line in (status, log) if line not in entry["text"]]
                 entry["resume_failure"] = "\n".join([reason, *extra])
                 rows[index] = _new_queue_row(entry)
@@ -12108,6 +12114,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     # A run after a stop has no pass to resume. Only the director can accept its result.
     worker_result = entry["reason"] == RUN_RESULT and not entry.get("after_stop") and ("result_pass" in entry or
                      isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker")
+    director_attempted = False
     worker_expired = (entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)
                       and now().timestamp() >= entry.get("kept_notice_at", 0))
     initial = entry.get("initial_receipt")
@@ -12158,6 +12165,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             if worker_result:
                 if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
                     if entry.get("resume_failure") and not entry.get("result_director_accepted"):
+                        director_attempted = True
                         _notify_result_director(member, entry)
                     result = send_worker_result(member, entry, receipt)
             else:
@@ -12192,13 +12200,16 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         # After escalation only a resume can trigger another worker attempt.
         park = accepted = True
         event = "parked"
-        # A previous handoff attempt can fail. Only acceptance stops the next handoff.
         if not entry.get("result_director_accepted"):
-            if hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
-                event = "handoff"
-            else:
-                _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
-                                    kept_attempt_key(entry), staff.authority_snapshot())
+            try:
+                if not director_attempted and hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
+                    event = "handoff"
+                else:
+                    _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
+                                        kept_attempt_key(entry), staff.authority_snapshot())
+            except staff.StaffUnreadable as error:
+                print(f"Worker result for {owner} remains queued: {error}", file=sys.stderr)
+                return EXIT["failed"]
     elif not accepted and entry.get("socket_reply"):
         if copies < limit and isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             _ = record_copy(keys, owner)

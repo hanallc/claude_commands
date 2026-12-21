@@ -4366,9 +4366,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                         _ = send.deliver_kept_group(row, paths, entries, receipt)
                         self.assertTrue(entries[0].get("result_director_accepted"))
                 if case == "copy-limit":
+                    pending, = send.read_queue(queue)
                     attempts: list[str] = []
 
                     def refuse(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+                        del membership
                         attempts.append(options.key or "")
                         return send.Result("retry", "director unavailable")
 
@@ -4376,7 +4378,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     with (patch.object(send, "_send", refuse), patch.object(send, "delivery_copy_limit", return_value=1),
                           patch.object(send, "send_kept", return_value=uncertain), patch.object(send, "keep_for_reader")):
                         self.assertEqual(send.deliver_kept(row.id), 0)
-                    self.assertEqual(attempts, ["kept-handoff:" + send.kept_attempt_key(refused)])
+                    self.assertEqual(attempts, ["kept-handoff:" + send.kept_attempt_key(pending)])
                     return
                 if case == "custom":
                     for detail in ("exit 0", record["log"], "The custom check passed."):
