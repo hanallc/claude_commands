@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inventory the live Claude work belonging to one account on this machine."""
+"""Report live sessions on this machine."""
 
 from __future__ import annotations
 try:
@@ -902,12 +902,7 @@ def inventory(
             host=_host(record, units.get(session_id), plans), timers=_timers(session_id),
             environment=_process_environment(entry.pid), worker_owner=DirectorOwner(kind="director", session_id=worker_owners[session_id]) if session_id in worker_owners else NoDirector(kind="no director")))
 
-    folders = list(dict.fromkeys(session["cwd"] for session in found if isinstance(session["cwd"], str)))
-    checkouts = _checkouts(folders)
-    for session in found:
-        folder = session["cwd"]
-        if isinstance(folder, str):
-            session["checkout"] = checkouts[folder]
+    _fill_checkouts(found)
 
     return {
         "machine": _machine(),
@@ -936,3 +931,54 @@ def _session_details(record: SessionFile, entry: ListedSession, *, directories: 
     elif entry.kind in ("worker", "test_worker"):
         common["owner"] = worker_owner
     return parse_session(common, "observed session")
+
+
+def _fill_checkouts(found: list[Session]) -> None:
+    folders = list(dict.fromkeys(session["cwd"] for session in found if isinstance(session["cwd"], str)))
+    checkouts = _checkouts(folders)
+    for session in found:
+        folder = session["cwd"]
+        if isinstance(folder, str):
+            session["checkout"] = checkouts[folder]
+
+
+def add_codex_roles(report: Inventory, membership: staff.StaffSnapshot, *, homes_only: bool, label: str = "") -> None:
+    """Append live staff threads to status without changing the restart inventory."""
+    from scripts.message import roster
+    from scripts.whoami import agent_accounts
+
+    seen = {session["session_id"] for session in report["sessions"]}
+    found: list[Session] = []
+    problems: list[str] = []
+    for pane in roster.codex_panes(problems):
+        if not isinstance(pane.thread, roster.CodexThread) or pane.home is None:
+            continue
+        identity = pane.thread.thread_id
+        member = membership.by_current_session(identity)
+        if (identity in seen or member is None or isinstance(member.worktree, staff.RemovedWorktree)
+                or base_kind(member.kind) not in ("producer", "showrunner", "unit", "worker")):
+            continue
+        display = agent_accounts.codex_home_display(pane.home)
+        if not homes_only:
+            account_label = pane.account()
+            if isinstance(account_label, roster.AccountLabel):
+                display = account_label.label
+        if label and display != label:
+            continue
+        parent = membership.parent_of(member)
+        session = parse_session({
+            "kind": member.kind, "name": member.name, "session_id": identity, "pid": pane.pid,
+            "proc_start": pane.started, "cwd": pane.cwd, "config_dir": str(pane.home),
+            "status": pane.status, "timers": _timers(identity), "model": {"kind": "no reply yet"},
+            "checkout": {"kind": "not a checkout"},
+            "host": {"kind": "herdr", "herdr_session": pane.place.session, "pane_id": pane.place.pane},
+            "production": member.name,
+            "doc": str(member.doc.path) if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) else "",
+            "owner": ({"kind": "director", "session_id": parent.current_session} if parent else {"kind": "no director"}),
+        }, "Codex role")
+        found.append(cast(Session, cast(object, {**session, "codex_account": display})))
+        seen.add(identity)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    _fill_checkouts(found)
+    report["sessions"].extend(found)
