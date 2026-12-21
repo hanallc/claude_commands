@@ -10,9 +10,10 @@ import argparse
 import codecs
 import json
 from collections.abc import Generator
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 import io
+from inspect import currentframe
 import math
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ from scripts.build_queue.queue_place import QueuePlace
 from scripts.lib import build_folders, conf
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.terminal_cells import print_table, seconds
-from scripts.production.gate import CHECKOUT_TEST_RUNS, compile_bytecode, gate_suite_parent, test_module_environment
+from scripts.production.gate import CHECKOUT_TEST_RUNS, GateBoxParent, compile_bytecode, gate_suite_parent, test_module_environment
 from scripts.test_times import task_cpu
 from scripts.test_times.measurement_gate import MeasurementBlocked, measurement_child, measurement_place
 
@@ -126,7 +127,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
             command_rows: bool) -> ModuleCost | StageTimeout:
     command = runner_command(tree, module)
     # Each module gets its folder under the gate's test-runs parent, as in a gate. A session caller's TMPDIR is a protected root.
-    with build_folders.tool_folder("module-cost", gate_suite_parent(tree, CHECKOUT_TEST_RUNS)) as temporary:
+    with build_folders.tool_folder("module-cost", gate_suite_parent(tree, box or CHECKOUT_TEST_RUNS)) as temporary:
         root = Path(temporary)
         environment = test_module_environment(root, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         report = root / "times.json"
@@ -136,36 +137,43 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
         _ = environment.pop("PYTHONPATH", None)
         lock_fd = build_folders.build_folder_lock_fd(root)
         environment, descriptors = measurement_child(place, environment, (lock_fd,))
-        with (root / "time.log").open("w+") as output:
-            started = time.monotonic()
-            _ = os.write(stage_updates, STAGE_START.pack(started))
-            print(f"{module}: starting time run", file=sys.stderr, flush=True)
-            pid = os.fork()
-            if pid == 0:
+        if box:
+            # The gate runs the untraced suite after the measurements.
+            test_status, cpu_s, wall_s = 0, 0.0, 0.0
+            tests: list[MeasuredTest] = []
+        else:
+            with (root / "time.log").open("w+") as output:
+                started = time.monotonic()
+                _ = os.write(stage_updates, STAGE_START.pack(started))
+                print(f"{module}: starting time run", file=sys.stderr, flush=True)
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(stage_updates)
+                        task_cpu.exec_stage(command, tree, environment, descriptors, output.fileno())
+                    except BaseException:
+                        traceback.print_exc(file=output)
+                        output.flush()
+                    finally:
+                        os._exit(127)
                 try:
-                    os.close(stage_updates)
-                    task_cpu.exec_stage(command, tree, environment, descriptors, output.fileno())
-                except BaseException:
-                    traceback.print_exc(file=output)
-                    output.flush()
-                finally:
-                    os._exit(127)
-            try:
-                test_status, cpu_s = wait_for_stage(pid, started + timeout_s, timeout_s)
-            except task_cpu.MeasurementTimeout as error:
-                print(f"module_cost: {module} time run: {error}", file=sys.stderr, flush=True)
-                return StageTimeout(module, "time", timeout_s)
-            wall_s = time.monotonic() - started
-            if test_status:
-                _ = output.seek(0)
-                _ = shutil.copyfileobj(output, sys.stderr)
-        tests: list[MeasuredTest] = []
-        if report.is_file():
-            data = cast(TimeReport, json.loads(report.read_text()))
-            tests = [row for row in data["tests"] if row["kind"] == "test"] + data["fixtures"]
+                    test_status, cpu_s = wait_for_stage(pid, started + timeout_s, timeout_s)
+                except task_cpu.MeasurementTimeout as error:
+                    print(f"module_cost: {module} time run: {error}", file=sys.stderr, flush=True)
+                    return StageTimeout(module, "time", timeout_s)
+                wall_s = time.monotonic() - started
+                if test_status:
+                    _ = output.seek(0)
+                    _ = shutil.copyfileobj(output, sys.stderr)
+            tests = []
+            if report.is_file():
+                data = cast(TimeReport, json.loads(report.read_text()))
+                tests = [row for row in data["tests"] if row["kind"] == "test"] + data["fixtures"]
         _ = environment.pop("TEST_TIMES_OUT")
-        with (root / "trace.log").open("w+") as output:
-            _ = os.write(stage_updates, STAGE_START.pack(time.monotonic()))
+        with ((root / "trace.log").open("w+") as output,
+              trace_details(install_clock(root, environment)) if box else nullcontext()):
+            trace_start = time.monotonic()
+            _ = os.write(stage_updates, STAGE_START.pack(trace_start))
             print(f"{module}: starting trace run", file=sys.stderr, flush=True)
             try:
                 trace = task_cpu.measure(command, cwd=tree, environment=environment, timeout_s=timeout_s,
@@ -182,6 +190,8 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
                     _ = output.seek(0)
                     _ = shutil.copyfileobj(output, sys.stderr)
     # The time run is not traced; it leaves out the CPU that the trace run measured for the scope checks.
+    if box:
+        return ModuleCost(module, trace.cpu_s, time.monotonic() - trace_start, trace.status, trace, tests)
     return ModuleCost(module, max(0.0, cpu_s - trace.left_out_cpu_s), wall_s, test_status, trace, tests)
 
 
@@ -428,7 +438,7 @@ def run_measurements(request: CostArguments, timeout_s: float, stage_updates: in
     _ = adopt_descendants()
     try:
         tree = request.tree.resolve()
-        with measurement_place(tree, tree) as place:
+        with (measurement_place(tree, tree) if box is None else nullcontext(None)) as place:
             try:
                 status = report_costs(request, timeout_s, stage_updates, place)
                 if place is not None:
@@ -477,11 +487,206 @@ def report_costs(request: CostArguments, timeout_s: float, stage_updates: int, p
     if request.commands:
         for cost in costs:
             tasks = cost.trace
+            print("Trace CPU", tasks.cpu_s)
             print_table([cost.module + " command", "starts", "CPU s"],
                         [[row.command, str(row.starts), seconds(row.cpu_s)]
                          for row in tasks.commands[:request.commands]])
             print(f"unassigned {tasks.cpu_s - sum(row.cpu_s for row in tasks.commands):+.6f} CPU s")
     return int(not passed)
+
+
+box: GateBoxParent | None = None
+
+
+def box_cost() -> None:
+    """Use the parent folder and the reservation of the AWS gate."""
+    global box
+    box = GateBoxParent(Path(sys.argv.pop(1)))
+    parent = gate_suite_parent(Path.cwd(), box)
+    with build_folders.use_gate_publication_root(parent), build_folders.use_box_publication_home(Path.home()):
+        raise SystemExit(main())
+
+
+# Measure only outer import calls on each thread. Count the module bodies once.
+IMPORT_TIMER = r"""
+def _l3165_install():
+    import _thread, atexit, os, sys, time
+    if hasattr(sys, "_l3165_imports"):
+        return
+    sys._l3165_imports = 0
+    bootstrap = sys.modules["_frozen_importlib"]
+    original = bootstrap._find_and_load
+    active = set()
+    pid = os.getpid()
+    saved = 0
+    def save():
+        nonlocal saved
+        saved = sys._l3165_imports
+        try:
+            with open(LOG_PATH, "a") as output:
+                output.write(f"import {os.getpid()} {saved}\n")
+        except OSError:
+            pass
+    def load(name, import_):
+        nonlocal pid, saved
+        if os.getpid() != pid:
+            pid = os.getpid()
+            saved = sys._l3165_imports = 0
+            active.clear()
+        key = _thread.get_ident()
+        if key in active:
+            return original(name, import_)
+        active.add(key)
+        start = time.thread_time_ns()
+        try:
+            return original(name, import_)
+        finally:
+            sys._l3165_imports += time.thread_time_ns() - start
+            active.remove(key)
+            if sys._l3165_imports - saved > 5000000:
+                save()
+    bootstrap._find_and_load = load
+    def finish():
+        if pid == os.getpid():
+            save()
+    atexit.register(finish)
+    sys._l3165_finish = finish
+_l3165_install()
+"""
+
+# The fixture filters PYTHONPATH. Give its temporary copies the same clock as the trace runner.
+RUNNER_TIMER = r"""
+def _l3165_fixture():
+    import os, sys
+    if not sys.argv[0].endswith("module_run.py"):
+        return
+    from scripts.lib import helper_tree_test_support as helpers
+    import subprocess
+    from pathlib import Path
+    hook = os.path.dirname(__file__)
+    launch = subprocess.Popen.__init__
+    from functools import wraps
+    @wraps(launch)
+    def observed(self, *args, **kwargs):
+        env = kwargs.get("env")
+        if env is not None and all(isinstance(key, str) for key in env):
+            path = env.get("PYTHONPATH", "")
+            if isinstance(path, str) and hook not in path.split(os.pathsep):
+                kwargs["env"] = dict(env, PYTHONPATH=path + os.pathsep + hook if path else hook)
+        launch(self, *args, **kwargs)
+    subprocess.Popen.__init__ = observed
+    if "test_real_aws_cli.py" in sys.argv:
+        write = Path.write_text
+        def timed_driver(path, text, *args, **kwargs):
+            if path.name == "cli_driver.py" and path.resolve().is_relative_to(ROOT_PATH):
+                text = TIMER_CODE + text.replace("        os._exit(0)", "        sys._l3165_finish()\n        os._exit(0)")
+            return write(path, text, *args, **kwargs)
+        Path.write_text = timed_driver
+    copy = helpers.copy_helpers
+    def measured(home, *folders):
+        scripts = copy(home, *folders)
+        if not scripts.resolve().is_relative_to(ROOT_PATH):
+            return scripts
+        startup = scripts / "lib/python_startup/sitecustomize.py"
+        if not startup.is_file() or not startup.resolve().is_relative_to(ROOT_PATH):
+            return scripts
+        marker = "from __future__ import annotations"
+        text = startup.read_text()
+        startup.write_text(text.replace(marker, marker + "\n" + TIMER_CODE, 1))
+        return scripts
+    helpers.copy_helpers = measured
+_l3165_fixture()
+"""
+
+def install_clock(root: Path, environment: dict[str, str]) -> Path:
+    log = root / "imports.log"
+    log.touch()
+    hook = root / "clock"
+    hook.mkdir()
+    timer = IMPORT_TIMER.replace("LOG_PATH", repr(str(log)))
+    code = RUNNER_TIMER.replace("ROOT_PATH", repr(str(root.resolve()))).replace(
+        "TIMER_CODE", repr(timer))
+    _ = (hook / "sitecustomize.py").write_text(timer + code)
+    environment["PYTHONPATH"] += os.pathsep + str(hook)
+    return log
+
+
+original_command_name = task_cpu.command_name
+
+def short_command(arguments: Sequence[str]) -> str:
+    if Path(arguments[0]).name.startswith(("python", "pypy")) and "-c" in arguments:
+        i = arguments.index("-c")
+        if len(arguments) > i + 2 and arguments[i+2].endswith("process_supervisor.py"):
+            return "python process_supervisor.py"
+        if len(arguments) > i + 4 and "_shim_python_startup" in arguments[i+1] and arguments[i+3] == "file":
+            return "python " + Path(arguments[i+4]).name
+    name = original_command_name(arguments)
+    program, _, script = name.partition(" ")
+    if program.startswith(("python", "pypy")):
+        program = "python"
+    return (program + " " + Path(script).name).strip() if script else program
+
+
+@contextmanager
+def trace_details(log: Path) -> Generator[None]:
+    """Use the same task stops as task_cpu. Keep each stage before the tracer combines its samples."""
+    read_clock = task_cpu.schedstat_cpu_s
+    stages: list[tuple[int, str, float, bool, bool]] = []
+
+    def clock(pid: int) -> float:
+        cpu = read_clock(pid)
+        frame = currentframe()
+        if frame is None or frame.f_back is None:
+            return cpu
+        state = cast(dict[str, object], frame.f_back.f_locals)
+        del frame
+        names = cast(dict[int, str], state["commands"])
+        starts = cast(dict[int, float], state["stage_starts"])
+        if pid not in cast(set[int], state["left_out"]):
+            event = cast(int, state["event"])
+            if event != 4 or not state["leaves"]:
+                leader = pid in cast(set[int], state["leaders"])
+                started = leader and (event == 6 or pid in cast(set[int], state["exec_stages"]))
+                stages.append((pid, names[pid], cpu - starts.get(pid, 0.0), started, event == 6))
+        return cpu
+
+    name = task_cpu.command_name
+    task_cpu.schedstat_cpu_s = clock
+    task_cpu.command_name = short_command
+    try:
+        yield
+    finally:
+        task_cpu.schedstat_cpu_s = read_clock
+        task_cpu.command_name = name
+    imports: dict[int, float] = {}
+    for line in log.read_text().splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0] == "import":
+            imports[int(fields[1])] = int(fields[2]) / 1e9
+    split = [0.0] * 6
+    commands: dict[str, float] = {}
+    starts: dict[str, int] = {}
+    import_cost: dict[str, float] = {}
+    missed = 0
+    missing_cpu = 0.0
+    for pid, program, cpu, started, final in stages:
+        executable = program.split(" ", 1)[0]
+        commands[program] = commands.get(program, 0.0) + cpu
+        starts[program] = starts.get(program, 0) + int(started)
+        column = 5 if program == "python module_run.py" else {"python": 1, "git": 2, "bash": 3}.get(executable, 4)
+        if started and executable == "python":
+            if not final or pid not in imports:
+                missed += 1
+                missing_cpu += cpu
+            else:
+                elapsed = min(cpu, imports[pid])
+                import_cost[program] = import_cost.get(program, 0.0) + elapsed
+                split[0] += elapsed
+                cpu -= elapsed
+        split[column] += cpu
+    rows = [[key, starts[key], cpu, import_cost.get(key, 0.0)] for key, cpu in commands.items()]
+    print("SPLIT", *(f"{value:.9f}" for value in split), missed, missing_cpu, "|",
+          json.dumps(rows, separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":
