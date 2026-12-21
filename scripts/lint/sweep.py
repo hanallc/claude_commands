@@ -10,7 +10,7 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-phase-data, finished-worktree, old-unit or session.
+Use prove <rule> <list> <list> <list> for ended-phase-data, finished-worktree, old-unit, retired-unit-run or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -5893,7 +5893,8 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
     from scripts.lint import session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.ENDED_PHASE_DATA: tmp_sweep.ENDED_PHASE_DATA_RULE,
+    return {kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
+            kinds.ENDED_PHASE_DATA: tmp_sweep.ENDED_PHASE_DATA_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
             kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
@@ -5927,6 +5928,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
     if row.tool is removal_guard.Tool.TEMPORARY:
+        if row.reason == tmp_sweep.RETIRED_RUN_REASON:
+            return kinds.RETIRED_UNIT_RUN
         if row.reason == tmp_sweep.ENDED_PHASE_DATA_REASON:
             return kinds.ENDED_PHASE_DATA
         return kinds.SCRATCH
@@ -5948,7 +5951,7 @@ FULL_SWEEP_REPORT = "newest-full-sweep"
 # The tmp sweep publishes its own list.
 TEMPORARY_KINDS = frozenset({
     removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE,
-    removal_approval.RemovalKind.ENDED_PHASE_DATA,
+    removal_approval.RemovalKind.ENDED_PHASE_DATA, removal_approval.RemovalKind.RETIRED_UNIT_RUN,
 })
 
 

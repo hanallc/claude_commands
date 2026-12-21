@@ -207,6 +207,8 @@ An old `?page=for-you` link opens the same place and keeps the saved locations o
 The Needs me rows that stop work now show each open action.
 Copy writes the command to the clipboard and leaves the action open.
 The group names unavailable sources and shows Retry.
+When the List item of a refusal question cannot be read, the group names the item and the damage.
+The readable rows stay, and the count is partial.
 
 The shell uses `page_refresh_seconds` for timed reads.
 It pauses the timer while the tab is hidden.

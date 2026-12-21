@@ -35,7 +35,7 @@ ORDER_PATH = "config/settings-orders.json"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
-CLI_TIER_LIMIT = "# one of: fast, flex, default, pace"
+CLI_TIER_LIMIT = "# one of: fast, flex, default"
 CLI_TIER_COMMENT = "# Codex service tier for this CLI task."
 
 

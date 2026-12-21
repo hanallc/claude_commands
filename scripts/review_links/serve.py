@@ -875,7 +875,7 @@ class AccountsPageCache:
     rendered_at: float = 0.0
     page_revision: AccountsRevision | None = None
     render_failed: bool = False
-    recent_times: deque[float] = field(default_factory=lambda: deque(maxlen=10))
+    recent_times: deque[float] = field(default_factory=page_frame.recent_render_times)
     rendering: bool = False
     render_attempt: AccountsRenderAttempt | NoAccountsRender = NoAccountsRender.YET
     condition: threading.Condition = field(default_factory=threading.Condition)
@@ -1862,6 +1862,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     @override
     def send_head(self) -> BinaryIO | None:
+        request_started = time.monotonic()
         server = cast(ReviewLinksServer, self.server)
         root = server.root
         route = urlsplit(self.path)
@@ -2186,7 +2187,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                  prepared=prepared, cache_gzip=cache_gzip)
             return None
         if route.path in LIST_ACTION_PATHS:
-            self.list_document(route.path, route.query)
+            self.list_document(route.path, route.query, request_started)
             return None
         if route.path.startswith(f"{studio_page.AVATAR_PATH}/"):
             return self.studio_avatar(route.path.removeprefix(f"{studio_page.AVATAR_PATH}/"))
@@ -3847,7 +3848,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = with_saved_link(body, saved_link)
         self.send_detail(key, body, started, version=version, status=status, content_type=media)
 
-    def list_document(self, path: str, query: str) -> None:
+    def list_document(self, path: str, query: str, request_started: float) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
@@ -3938,7 +3939,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         seen = self.studio_delivered_seen()
         if isinstance(page, studio_cache.StudioPage):
-            self.studio_response(page, delivery, conditional="delivery" not in fields, seen=seen)
+            self.studio_response(page, delivery, request_started, conditional="delivery" not in fields, seen=seen)
         else:
             self.html_response(200, self.with_delivered_seen(self.studio_picture_deletes(page), seen),
                                delivery_pending=delivery)
@@ -3952,7 +3953,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         state = html.escape(json.dumps(deletes), quote=True)
         return content.replace(b'<div data-list ', f'<div data-list data-picture-deletes="{state}" '.encode(), 1)
 
-    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
+    def studio_timing(self, headers: dict[str, str], request_started: float) -> bytes:
+        """Send the request time and build history without changing a cached body."""
+        cache = cast(ReviewLinksServer, self.server).studio_cache
+        median, count = cache.render_history()
+        elapsed = time.monotonic() - request_started
+        headers[studio_page.RENDER_HEADER] = f"{elapsed:.6f},{median:.6f},{count}"
+        return (f'data-render-seconds="{elapsed:.6f}" data-render-median="{median:.6f}" '
+                f'data-render-count="{count}"').encode()
+
+    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
+                        *, conditional: bool, seen: str) -> None:
         """Send the current Studio page, its changes, or an empty confirmation."""
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
         if seen:
@@ -3976,6 +3987,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.send_encoded_response(200, rows, "text/html; charset=utf-8", headers, b"")
             return
         if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
+            _ = self.studio_timing(headers, request_started)
             self.send_response(304)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Vary", "Accept-Encoding")
@@ -3987,6 +3999,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 and (base := self.headers.get("If-None-Match"))
                 and isinstance(delta := cast(ReviewLinksServer, self.server).studio_cache.prepared_delta(page, base),
                                studio_cache.StudioDelta)):
+            _ = self.studio_timing(headers, request_started)
             self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
         body = page.body
@@ -3996,6 +4009,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         # A page refresh reads the keys from the header, so only a navigation compresses the page again.
         if self.is_page_load():
             content = self.with_delivered_seen(content, seen)
+            content = re.sub(rb'data-render-seconds="[^"]*"', self.studio_timing(headers, request_started), content, count=1)
+        else:
+            _ = self.studio_timing(headers, request_started)
         prepared = page.gzip_body if content is page.body else b""
         self.encoded_response(200, content, "text/html; charset=utf-8", headers, prepared, apply_theme=False)
 

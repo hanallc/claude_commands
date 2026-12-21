@@ -1916,6 +1916,56 @@ def join_move_retries(history: Sequence[moves.MoveProgress]) -> tuple[moves.Move
     return tuple(visible.values())
 
 
+def _selection_move(batches: list[moves.MoveProgress]) -> moves.MoveProgress:
+    if len(batches) == 1:
+        return batches[0]
+    batches.sort(key=lambda batch: batch.started)
+    first = batches[0]
+    observations: list[tuple[datetime, moves.MoveProgress, moves.MoveMemberProgress]] = []
+    for batch in batches:
+        for row in batch.members:
+            state = row.state
+            if isinstance(state, moves.MoveQueued):
+                at = batch.started
+            elif isinstance(state, (moves.MemberWaiting, moves.MemberMoving)):
+                at = state.started
+            else:
+                at = state.ended
+            observations.append((at, batch, row))
+
+    rows: dict[str, moves.MoveMemberProgress] = {}
+    sources: dict[str, str] = {}
+    for _, batch, row in sorted(observations, key=lambda item: item[0]):
+        key = row.member.reference
+        previous = rows.get(key)
+        if row.writer_ended is None:
+            row = replace(row, writer_ended=batch.ended_at is not None or batch.writer_dead)
+        # An observation on the same account does not start the session again.
+        if (isinstance(row.state, moves.MemberAlreadyOnTarget) and previous is not None
+                and isinstance(previous.state, (moves.MemberMoved, moves.MemberAlreadyOnTarget))
+                and previous.state.target == row.state.target):
+            row = replace(row, resume_message=previous.resume_message, writer_ended=previous.writer_ended)
+        sources[key] = batch.batch_id
+        rows[key] = row
+    live = any(batch.active for batch in batches)
+    return moves.MoveProgress(
+        first.batch_id, first.group, first.target, first.reason, first.initiator, first.started, tuple(rows.values()),
+        cause=first.cause, selection_id=first.selection_id, machine=first.machine,
+        card_selection=moves.MoveCardSelection(live, sources),
+        ended_at=None if live else max(map(_move_ended_at, batches)),
+        stopped=next((batch.stopped for batch in reversed(batches) if batch.stopped is not None), None),
+        stop_allowed=any(batch.stop_allowed and batch.active for batch in batches),
+        stop_requested=any(batch.stop_requested for batch in batches))
+
+
+def move_cards(history: Sequence[moves.MoveProgress]) -> tuple[moves.MoveProgress, ...]:
+    """Keep the position of the newest batch and the identity of the first batch."""
+    groups: dict[str | int, list[moves.MoveProgress]] = {}
+    for index, move in enumerate(history):
+        groups.setdefault(move.selection_id or index, []).append(move)
+    return tuple(_selection_move(group) for group in groups.values())
+
+
 def checked_move_history(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading
                           ) -> tuple[tuple[moves.MoveProgress, ...], set[tuple[str, str]]]:
     history = join_move_retries(history)
@@ -2096,11 +2146,12 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
                 return _move_refusal(move, state)
             continue
         action = ""
-        if isinstance(state, moves.MemberMoved) and (
+        if isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) and (
             row.resume_message is moves.MoveResumeMessage.UNCONFIRMED
             or (row.resume_message is moves.MoveResumeMessage.PENDING and (ended if row.writer_ended is None else row.writer_ended))
         ):
-            status = '<strong>Runs.</strong> The resume message is not confirmed.'
+            account = f" on {html.escape(state.target)}" if isinstance(state.target, str) else ""
+            status = f'<strong>Moved and running{account}.</strong> Resume message delivery is unknown.'
         elif isinstance(state, moves.MemberMoveFailed):
             detail = move_failure_text(state.failure_kind, member.name, source="move row")
             if state.failure_kind is moves.MoveFailureKind.ROW_HELD and row.waited_for:
@@ -2118,8 +2169,10 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
                 status = f'<strong>Not moved.</strong> Runs on {html.escape(source)}.'
             else:
                 status = '<strong>Not moved.</strong>' + (f" {html.escape(detail)}" if detail else "")
-            if (move.batch_id, member.reference) in retryable:
-                action = (f'<button type="button" class="mv-action" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
+            source = (move.card_selection.member_batches[member.reference]
+                      if move.card_selection is not None else move.batch_id)
+            if (source, member.reference) in retryable:
+                action = (f'<button type="button" class="mv-action" data-retry-move="{html.escape(source, quote=True)}"'
                           f' data-move-member="{html.escape(member.reference, quote=True)}">'
                           f'Move {html.escape(member.name)} again</button>')
         else:
@@ -2153,16 +2206,60 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
                  and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
     if durations:
         return max(durations)
+    return _move_default_seconds()
+
+
+def _move_default_seconds() -> int:
     account_config = conf.read_or_repository("accounts", missing_keys_from_repository=True)
     return account_config.whole("move.start_default_seconds")
 
 
-def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
+def _move_gap(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float | None:
+    selection = move.selection_id or move.batch_id
+    previous = [past for past in history
+                if past.group == move.group and past.machine == move.machine and past.cause == move.cause
+                and (past.selection_id or past.batch_id) != selection and not past.retry_of
+                and not past.writer_dead and past.stopped is None and not past.active
+                and past.ended_at is not None and past.ended_at <= move.started
+                and not any(row.retry_batch for row in past.members)]
+    if not previous:
+        return None
+    latest = max(previous, key=_move_ended_at)
+    key = latest.selection_id or latest.batch_id
+    gaps: list[float] = []
+    for past in previous:
+        if (past.selection_id or past.batch_id) != key:
+            continue
+        ends = [row.state.ended for row in past.members if row.kind is not moves.MoveMemberKind.REQUEST
+                and (isinstance(row.state, moves.MemberAlreadyOnTarget)
+                     or isinstance(row.state, moves.MemberMoved) and not row.state.later)]
+        if len(ends) >= 2 and (span := max(ends) - min(ends)) > timedelta():
+            gaps.append(span.total_seconds() / (len(ends) - 1))
+    return sum(gaps) / len(gaps) if gaps else None
+
+
+def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime,
+                    history: Sequence[moves.MoveProgress], counts: Counter[str]) -> str:
+    if any(isinstance(row.state, moves.MemberWaiting) for row in move.members):
+        return ""
+    total = counts.total()
+    unfinished = counts["waiting"] + counts["stopping"] + counts["starting"]
+    if not unfinished:
+        return ""
+    if total > 1 and not move.retry_of and not any(row.retry_batch for row in move.members):
+        gap = _move_gap(move, history)
+        budget = total * gap if gap is not None else _move_default_seconds()
+        age = (now - move.started).total_seconds()
+        seconds = ceil(min(unfinished * budget / total, budget - age))
+        if seconds <= 0:
+            return "Taking longer than expected"
+        duration = f"{seconds // 60} min {seconds % 60} s" if seconds > 90 else f"{seconds} s"
+        return f"about {duration} left"
     remaining = 0.0
     for row in move.members:
         state = row.state
-        if isinstance(state, moves.MemberWaiting):
-            return ""
+        if row.kind is moves.MoveMemberKind.REQUEST:
+            continue
         if isinstance(state, moves.MoveQueued):
             remaining = max(remaining, usual)
         elif isinstance(state, moves.MemberMoving):
@@ -2199,9 +2296,13 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
 
 
 def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]],
-                  usual: float = 0, now: datetime | None = None) -> str:
-    time_left = _move_time_left(move, usual, now) if now is not None and move.active else ""
+                  history: Sequence[moves.MoveProgress] = (), now: datetime | None = None) -> str:
     counts = _move_counts(move)
+    usual = 0.0
+    time_left = ""
+    if now is not None and move.active:
+        usual = _move_start_seconds(move, history)
+        time_left = _move_time_left(move, usual, now, history, counts)
     total = counts.total()
     group_name = move.group.removesuffix("s") if total == 1 else move.group
     units = f"{total} {group_name} · " if total else ""
@@ -2264,6 +2365,8 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
 
 def _move_ended_at(move: moves.MoveProgress) -> datetime:
     """Use the stop time, batch end, last member result or start time, in that order."""
+    if move.card_selection is not None and move.ended_at is not None:
+        return move.ended_at
     if move.stopped is not None:
         return move.stopped.ended
     if move.ended_at is not None:
@@ -2277,28 +2380,20 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
                 retryable: Collection[tuple[str, str]] = (), *,
                 shown_after_end: timedelta | Literal["configured"] = "configured",
                 saved: Sequence[moves.MoveProgress] | None = None) -> str:
-    """Show running and recent moves. Keep earlier results available to the open page."""
-    if shown_after_end == "configured":
-        shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
-    newest = next((move for move in history if move.active or
-                   (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)), None)
-    if newest is None:
-        return ""
+    """Show running moves or the most recent result until it expires."""
+    samples = history if saved is None else saved
+    history = move_cards(history)
+    visible = [move for move in history if move.active]
+    if not visible:
+        if shown_after_end == "configured":
+            shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
+        if not history or shown_after_end <= timedelta() or now - _move_ended_at(history[0]) >= shown_after_end:
+            return ""
+        visible.append(history[0])
     current: list[str] = []
-    for move in history:
-        if move is newest or move.active:
-            active = " data-move-active" if move.active else ""
-            usual = _move_start_seconds(move, history if saved is None else saved) if move.active else 0
-            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, usual, now) + "</div>")
-        elif shown_after_end > timedelta():
-            result = _move_count_text(_move_counts(move))
-            if not result and any(isinstance(row.state, moves.MemberMoveFailed) for row in move.members):
-                result = '<span class="mv-count">Did not move</span>'
-            batch = html.escape(move.batch_id, quote=True)
-            current.append(f'<p class="mv-older"><span data-move-batch="{batch}"><strong>{_move_target(move)}</strong>'
-                           + f' <small>· {_move_cause(move)}</small></span>'
-                           + f'<span class="mv-older-result"><small>{_move_stage(move, zone)}'
-                           + (' · ' if result else '') + f'</small>{result}</span></p>')
+    for move in visible:
+        active = " data-move-active" if move.active else ""
+        current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, samples, now) + "</div>")
     return ('<section class="card mv-card" aria-label="Moves">'
             + '<header class="lg-heading"><h2>Moves</h2><button type="button" class="console-close"'
             + ' data-close-move-progress aria-label="Close" title="Close">×</button></header>'
@@ -2364,6 +2459,7 @@ def active_faults(reading: accounts.StatusReading) -> str:
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
                  retryable: Collection[tuple[str, str]] = ()) -> str:
     """Show running moves first in the table. Show the latest stopped move above the table."""
+    history = move_cards(history)
     latest = history[0] if history and history[0].stopped is not None and not history[0].active else None
     running = [move for move in history if move.active]
     earlier = [move for move in history if not move.active and move is not latest]
@@ -2642,13 +2738,6 @@ section.mv-card{width:100%;box-sizing:border-box}
 .mv-attention :is(th,td){padding-block:6px}
 .mv-attention td:nth-child(3){color:var(--ink-2);white-space:nowrap}
 .mv-attention td:last-child{white-space:nowrap}
-.mv-older{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 16px;border-top:1px solid var(--line);
-margin:0;padding:9px 0;font-size:.88rem}
-.mv-older[hidden]{display:none}
-.mv-older:last-child{padding-bottom:0}
-.mv-older small{color:var(--ink-2);font-size:inherit}
-.mv-older-result .mv-count:first-of-type{border-inline-start:0;padding-inline-start:0}
-.mv-older-result .mv-count:last-child{padding-inline-end:0}
 .mv-action,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-card>.lg-heading{margin-bottom:8px}

@@ -33,18 +33,17 @@ This document describes the implementation and its constraints.
 Shared whoami modules use canonical `scripts.whoami` imports.
 Loading the same module under two names creates distinct runtime types and breaks state checks across callers.
 
-The agent-notes job runs these parts in separate processes:
+The agent-notes job runs each part in a separate process.
 
 1. Notes.
 2. Quota alerts.
-3. Pacing.
-4. Refusal moves.
-5. Unit recovery.
-6. Login reminders.
-7. Phase note pruning.
-8. Producer folder size checks.
-9. Vault commits.
-10. Vault text saves (`vault_save`).
+3. Refusal moves.
+4. Unit recovery.
+5. Login reminders.
+6. Phase note pruning.
+7. Producer folder size checks.
+8. Vault commits.
+9. Vault text saves (`vault_save`).
 
 `scripts/maintenance/agent_notes_job.py` owns that job.
 `config/agent_notes.conf` supplies its schedules and process limits.
@@ -1441,8 +1440,13 @@ Each note shows its roles and live session count.
 Existing session rows remain as history and supply no current staff facts.
 Unchanged notes are not rewritten.
 Usage reads retain account identity and reading outcome; a failed read never becomes a zero-percent reading.
-Recent usage can be reused, but low quota, resets, queued moves, and identity changes require fresh checks.
-One Codex app-server serves each home within a pass.
+The notes timer subtracts two `parts.notes.interval_seconds` intervals from the `usage_stale_minutes` limit in `config/accounts.conf`.
+It reuses a reading only while its age is below that limit after subtraction.
+A reused reading never becomes stale before the next normal pass.
+The quota part uses the full age limit.
+The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
+A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
+The timer starts one Codex app-server per numbered home on a live read.
 
 ## Machine-local settings and promotion
 
@@ -1577,17 +1581,46 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
-**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+The Moves card on the Accounts page shows all running moves and hides earlier results.
+When no move runs, the card shows only the most recent move until the card expires.
+The Moves dialog keeps the earlier results.
 
-Older retries without an original batch ID stay on separate lines.
+The card and the dialog show one entry per selection ID.
+A batch without a selection ID keeps its own entry.
+An entry starts at the first batch start and stays live while any batch runs.
+It ends at the last batch end.
+
+The page counts each member once. It uses the latest member timestamp across all batches.
+A later observation on the same account preserves the resume message receipt.
+The card and dialog read the delivery result from the saved move record.
+They count each running session once, whether the receipt arrives on time or late.
+Only an unknown delivery result adds a message to the attention table.
+
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+Older retries without an original batch ID or selection ID stay on separate lines.
 The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
 The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
 
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
-The card uses the longest successful start for this group on this machine before the move or latest retry.
-Without a sample, it uses `move.start_default_seconds` in `config/accounts.conf` (72 seconds).
-It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
+For a group, the card uses the previous completed selection with the same cause, group and machine.
+It excludes the current selection, retries, stopped batches and batches whose writer died.
+Only batches that ended by the start of this move qualify.
+Each batch needs two or more successful results at distinct times.
+The card counts members already on the target and excludes later recoveries.
+It divides the span from the first success to the last by the number of gaps.
+It averages those values with equal weight for each batch.
+
+Each member adds one average gap to the time budget.
+Without a sample, the whole group gets `move.start_default_seconds` from `config/accounts.conf`.
+The card divides this budget equally among the members.
+It shows the smaller of the unfinished members’ share and the budget minus the time since the first batch started.
+It rounds up to seconds and shows minutes and seconds above 90 seconds.
+When the budget expires, the card shows **Taking longer than expected** until all members finish.
+
+For one member or a linked retry, the card uses the longest successful start for this group on this machine before the move or latest retry.
+Without a sample, it uses `move.start_default_seconds`.
+It subtracts each row's elapsed time and shows the largest time left.
 While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
 A late row shows how much longer it takes than usual.
 

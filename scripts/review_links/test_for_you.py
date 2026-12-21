@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Iterator
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, nullcontext, redirect_stderr
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -297,6 +297,50 @@ class ForYouTests(unittest.TestCase):
                 markup = for_you_page._render(snapshot, 0, 0).decode()  # pyright: ignore[reportPrivateUsage]
                 self.assertIn('data-count="1"', markup)
                 self.assertNotIn(' data-refusal-read-complete', markup)
+
+    def test_unreadable_studio_item_keeps_every_card_and_names_the_item(self) -> None:
+        self.check_unreadable_studio_item(False)
+
+    def test_unreadable_item_of_an_old_question_keeps_every_card(self) -> None:
+        self.check_unreadable_studio_item(True)
+
+    def check_unreadable_studio_item(self, legacy: bool) -> None:
+        members, unit = self.refusal_members()
+        _ = self.add_action(f"access-{legacy}")
+        with legacy_question_store() if legacy else nullcontext(), patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        key = update_registration.staff_question_source_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        identity = f"L{route.destination.number}"
+        item_path = list_records.folder(route.destination.keeper) / f"{identity}.md"
+        before = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual(before.unavailable, ())
+        load = list_records.load
+
+        def damaged(keeper: staff.StaffId, name: str, *, sources: list[Path] | None = None) -> list_records.ListItem:
+            if name == identity:
+                raise list_records.ListError(f"{identity}: invalid List item: line 14 has no exchange id.")
+            return load(keeper, name, sources=sources)
+
+        with patch.object(list_records, "load", side_effect=damaged):
+            snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual([row.key for row in snapshot.open_rows], [row.key for row in before.open_rows])
+        source, = snapshot.unavailable
+        self.assertEqual(source.source, f"Studio: List item {identity} could not be read: line 14 has no exchange id")
+        self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
+            len(before.open_rows), (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
+        with patch.object(list_records, "load", side_effect=PermissionError(13, "Permission denied", str(item_path))):
+            source, = for_you.read(self.config, members=members, include_running_revision=False).unavailable
+        self.assertEqual(source.source, f"Studio: List item {identity} could not be read: Permission denied")
+        if legacy:
+            return
+        self.assertEqual(question.path, item_path)
+        _ = item_path.write_text("Damaged record.", encoding="utf-8")
+        snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertTrue(any(source.source.startswith(f"Studio: List item {identity} could not be read")
+                            for source in snapshot.unavailable), snapshot.unavailable)
+        self.assertEqual([row.title for row in snapshot.open_rows], ["Restore access"])
 
     def write_comparison(self, machines: str = "", due: str = "9999999999", *,
                          running_paths: dict[str, str] | None = None,

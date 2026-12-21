@@ -43,6 +43,15 @@ It releases build holds, berth reservations, and Mac claims.
 It reports cleanup failures and preserved work after staff removal.
 Conversation files stay on disk for search.
 
+When workers remain after `wrap`, staff records the unit ID in `pending_retire`.
+After staff removes the last worker row, it retries retirement for that unit alone.
+The retry checks the checkout, branch evidence and session state under the usual retirement locks.
+If a check fails, staff keeps the unit and its pending ID.
+`worker.py list` shows one line for each pending unit under the showrunner or for the director's own unit.
+`worker.py list --all-parents` shows all pending units, including units with no workers.
+The JSON list still contains only workers.
+A removed worktree alone does not start a retry.
+
 Status, the board, status reports, waits, and the stall watch omit old retired units.
 `unit_lookup.doc_units(doc, record)` includes their rows for merge and production checks.
 Resume refuses an old retired unit.
@@ -1277,6 +1286,7 @@ Pane labels do not identify a consultation.
   A read waits `codex.reply_wait_ms` for a new footer, then gives the last good footer of its thread and folder.
   The first read of a thread and folder waits `codex.first_wait_ms`, then shows "Status line unavailable".
   A failed render keeps the last good footer. The next render starts after `codex.retry_delay` seconds.
+  A footer older than one minute ends its first row with a gray age, such as "| 3 min old" (L5670).
   The next read after a render shows its footer.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.

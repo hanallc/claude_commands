@@ -4168,7 +4168,7 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_failed_timer_refresh_keeps_refusal_placement_and_watchdog(self) -> None:
         from scripts.accounts import unit_watchdog
-        from scripts.whoami import agent_notes, codex_pacer
+        from scripts.whoami import agent_notes
 
         selection = accounts.claude_account_selection()
         readings = quota_alert.codex_alert_pass(agent_accounts.NoWorkersHome("fixture"), [], NOW)
@@ -4186,7 +4186,6 @@ class RefusalWatchTests(unittest.TestCase):
                           patch.object(agent_notes, "live_reports", return_value=[]) as live,
                           patch.object(usage_store, "save") as save,
                           patch.object(agent_notes, "alert", return_value=[]),
-                          patch.object(codex_pacer, "tick"), patch.object(agent_notes, "mark_tier"),
                           patch.object(unit_watchdog, "run", return_value=[]) as watchdog,
                           patch.object(sys, "argv", ["agent_notes.py"]),
                           redirect_stderr(output), redirect_stdout(io.StringIO())):
