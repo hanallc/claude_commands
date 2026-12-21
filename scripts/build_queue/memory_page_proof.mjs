@@ -4836,7 +4836,7 @@ try {
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m 52s/);
+        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m(?!\s+\d+s)/);
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -5038,12 +5038,12 @@ try {
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
         assert.deepEqual([result.count,result.missing,result.runCount,result.rawRows], [18,'no record',84,196]);
         assert.deepEqual(result.zero, ['$0.00','Billed, not final']);
-        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m 34s','~$0.02']);
+        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m','~$0.02']);
         assert.equal(result.hanaTime, '21s');
         assert.equal(result.hanaPerRun, '—');
-        assert.equal(result.totalTime, '29h 39m 45s');
-        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m 55s']);
-        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m 55s'));
+        assert.equal(result.totalTime, '1d 5h');
+        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m']);
+        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m'));
         assert.deepEqual(result.regions, ['us-east-1','us-west-2']);
         assert.deepEqual(result.machines, ['c7i.8xlarge','m7a.8xlarge']);
         assert.deepEqual(result.units, ['report','Unit not recorded']);

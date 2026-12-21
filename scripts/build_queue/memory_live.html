@@ -2010,11 +2010,6 @@ function awsUnitNote(day, unitStart) {
   return `<p class="aws-note aws-unit-note">Runs${before} have no unit record.</p>`;
 }
 
-function awsRunTime(seconds) {
-  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
-  return [hours && `${hours}h`, minutes && `${minutes}m`, `${seconds % 60}s`].filter(Boolean).join(" ");
-}
-
 function awsTable(headers, rows, numeric) {
   const cell = (tag, value, index) => `<${tag}${tag === "th" ? ' scope="col"' : ""}${numeric.includes(index) ? ' class="num"' : ""}>${value}</${tag}>`;
   const body = rows.map(({values, total, group, detail}) => {
@@ -2035,7 +2030,7 @@ function awsRunTable(runs, estimated, extraRows, units, group = "") {
       `<span class="aws-dim aws-hint">Transfer estimate ${awsMoney(awsCents(transfer.usd))}</span>` : "");
     return {values:[awsDateTime(new Date(run.start * 1000)), esc(awsJob(job)), unit == null ? esc(awsUnit(unit)) : staffName(unit),
       ...[region, zone, machine, mode].map(value => value ? esc(value) : "—"),
-      awsRunTime(run.seconds), cost]};
+      completedDuration(run.seconds), cost]};
   });
   const tableRows = [...rows, ...extraRows].map(row => ({...row, values:columns(row.values)}));
   const headers = awsRunHeaders().map((label, index) => index === AWS_UNIT_COLUMN ? roleLabel("unit", label) : esc(label));
@@ -2072,7 +2067,7 @@ function awsDayRuns(day, view) {
   const {groupBy, openGroups} = view;
   const units = awsDayHasUnits(day);
   const idleSeconds = day.hana?.idle_seconds;
-  const idleCharge = {name:AWS_HANA_IDLE, cents:hanaIdle, time:idleSeconds == null ? "—" : awsRunTime(idleSeconds)};
+  const idleCharge = {name:AWS_HANA_IDLE, cents:hanaIdle, time:idleSeconds == null ? "—" : completedDuration(idleSeconds)};
   const charges = [
     ...(groupBy === "job" ? [] : [idleCharge]),
     {name:"Compute with no run record", cents:awsCents(day.unrecorded_compute_usd ?? "0.00"), time:"no record"},
@@ -2093,7 +2088,7 @@ function awsDayRuns(day, view) {
       aria-hidden="true"></span>${esc(group.name)}</button>`;
     const note = group.unitUnknown ?
       '<span class="aws-dim aws-hint">Run records before this release have no unit.</span>' : "";
-    const time = count ? awsRunTime(group.seconds) : "—";
+    const time = count ? completedDuration(group.seconds) : "—";
     const idleRows = group.idle ? [runCharge(idleCharge)] : [];
     return {group:group.key, detail:open ? awsRunTable(group.runs, estimated, idleRows, units, group.key) : "",
       values:[name + note, count ? awsCount(count) : "—", time,
@@ -2103,7 +2098,7 @@ function awsDayRuns(day, view) {
   rows.push(...charges.map(({name, cents, time}) => ({values:[name, "—", time, awsMoney(cents, estimated), "—"]})));
   const seconds = day.runs_list.reduce((total, run) => total + run.seconds, 0);
   rows.push({total:true, values:["Total", day.runs ? awsCount(day.runs) : "—",
-    day.runs_list.length ? awsRunTime(seconds) : "—", amount(day.amount_usd), ""]});
+    day.runs_list.length ? completedDuration(seconds) : "—", amount(day.amount_usd), ""]});
   const groupLabel = roleLabel(groupBy, AWS_RUN_GROUPS[groupBy]);
   return `<div class="aws-scroll aws-group-scroll" tabindex="0" aria-label="Run groups" data-aws-focus="groups">
     ${awsTable([groupLabel, "Runs", "Run time", "Cost", "For one run"], rows, [1,2,3,4])}</div>`;
@@ -2910,6 +2905,10 @@ function cloudStatus(row, tip) {
 }
 function reserveDescription(description, reserve) {
   return description + (reserve.short ? ` Needs ${reserve.targetAmount.text}; free RAM covers ${reserve.covered.text}.` : "");
+}
+// Completed runs keep the whole minutes shown before the seconds were removed.
+function completedDuration(seconds) {
+  return durationMinutes(seconds < 60 ? seconds / 60 : Math.floor(seconds / 60));
 }
 function ago(then, now) {
   return durationMinutes((now - then) / 60);
@@ -4061,12 +4060,6 @@ function scheduledStamp(seconds, zone = false) {
   return scheduledDate(seconds, { weekday: "short", month: "short", day: "numeric" }) + " " + scheduledTime(seconds, zone);
 }
 
-function scheduledDuration(seconds) {
-  const whole = Math.max(0, Math.round(seconds));
-  const parts = [Math.floor(whole / 3600), Math.floor(whole / 60) % 60, whole % 60];
-  return parts.map((amount, index) => amount ? amount + ["h", "m", "s"][index] : "").filter(Boolean).join(" ") || "0s";
-}
-
 function renderScheduledRows() {
   const until = scheduledTimeline.read_at;
   const span = scheduledDays * scheduledDay;
@@ -4136,12 +4129,12 @@ function scheduledLogEntry(selection, run) {
   const assigned = (run.assigned_unit ? `<span class="scheduled-assignee">${esc(run.assigned_unit)}</span>` : missing)
     + (run.assigned_at == null ? "" : ` at ${esc(scheduledStamp(run.assigned_at))}`);
   const fixed = run.fixed_at == null ? missing : esc(scheduledStamp(run.fixed_at));
-  const timeToFix = run.fixed_at == null ? "—" : scheduledDuration(run.fixed_at - run.end);
+  const timeToFix = run.fixed_at == null ? "—" : completedDuration(run.fixed_at - run.end);
   const fix = failed && selection.timer === "claude-nightly.timer"
     ? `<span>Assigned to ${assigned}</span><span>Fixed: ${fixed}</span><span>Time to fix: ${esc(timeToFix)}</span>` : "";
   return `<article class="scheduled-run-log"><header class="scheduled-run-head"><strong>${esc(scheduledStamp(run.start))}</strong>
     <span class="scheduled-${failed ? "failed" : "passed"}">● ${failed ? "Failed" : "Passed"}</span>
-    <span>${esc(scheduledDuration(run.end - run.start))}</span>${fix}</header>
+    <span>${esc(completedDuration(run.end - run.start))}</span>${fix}</header>
     <pre>${esc(run.lines.length ? run.lines.join("\n") : "Log unavailable.")}</pre></article>`;
 }
 
