@@ -92,6 +92,13 @@ class WorkFolderTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = phase_paths.phase_directory(self.run_folder, "/")
 
+    def test_a_unit_named_phases_has_its_own_run_folder(self) -> None:
+        unit = self.unit.with_name(phase_paths.PHASES_DIR)
+        for name in ("L2899", "L2899/reviewer"):
+            self.assertEqual(phase_paths.run_directory(unit / name), unit / session_folder.UNIT)
+        for run in (self.unit, unit, unit / session_folder.RUN / "old"):
+            self.assertEqual(phase_paths.run_directory(run / phase_paths.PHASES_DIR / "48"), run)
+
     def test_a_saved_path_from_before_a_move_names_the_present_file(self) -> None:
         for saved, present in (("/session/phases/run/saved/phases/48/reply.md", f"{self.unit}/L2899/reply.md"),
                                ("/tmp/claude/unit/saved/phases/49/prompts/a.txt", f"{self.unit}/L2899/reviewer/prompts/a.txt")):

@@ -339,6 +339,8 @@ class StatusDiscoveryTests(StaffTestCase):
         document = checkout / "production.md"
         _ = document.write_text("# Production\n")
         self.assertEqual(labels.showrunner_git(document), labels.CheckoutGit(checkout, repository, "production"))
+        with self.assertRaisesRegex(Refusal, "must be in a Git checkout"):
+            _ = labels.showrunner_folder(repository / ".git" / "config")
         _ = git(checkout, "switch", "--detach")
         with self.assertRaisesRegex(Refusal, f"{checkout}: .*detached HEAD"):
             _ = labels.showrunner_git(document)

@@ -154,8 +154,7 @@ class KillActionTests(unittest.TestCase):
             record.update(fields)
             _ = path.write_text(json.dumps(record))
 
-        with (patch.object(detached_runs, "_finish_command_slice"),
-              patch.object(detached_runs, "_complete_stopped_run")):
+        with patch.object(detached_runs, "_finish_command_slice"):
             self.assertEqual(waiter_fixture.finish(path, 143), 0)
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
 
@@ -2129,7 +2128,6 @@ from scripts.lib import process_stop
 from scripts.message import review_hold, send
 
 with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent / "cgroups"),
-      patch.object(detached_runs, "_complete_stopped_run"),
       patch.object(send, "STATE", Path(sys.argv[2]).parent.parent / "message"),
       patch.object(review_hold, "request_kept_delivery")):
     status = detached_runs.main(sys.argv[1:])
@@ -2342,7 +2340,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
               patch.object(kill_action, "live_targets", return_value={reference: target}),
               patch.object(kill_action, "stop_route", return_value=target.route),
               patch.object(memory_admit, "process_table", return_value={}),
-              patch.object(turn_end, "stop_pass", wraps=turn_end.stop_pass) as complete,
+              patch.object(progress_history, "stop_dispatch", wraps=progress_history.stop_dispatch) as cancel,
               patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             pending = actions.stop(reference, offers[reference]["handle"], "")
@@ -2361,7 +2359,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(record["status"], "running")
             self.assertEqual(record["pending_hold_stop_requests"], [hold_request])
             self.assertNotIn("finished_at", record)
-            complete.assert_not_called()
+            cancel.assert_not_called()
             send.assert_not_called()
 
             connection.shutdown(socket.SHUT_WR)
@@ -2388,7 +2386,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertIn("finished_at", record)
             self.assert_queued_result(path)
 
-        complete.assert_called_once()
+        cancel.assert_not_called()
         send.assert_called_once()
 
     def test_reaper_checks_the_supervisor_start_time_for_the_saved_pid(self) -> None:
@@ -2401,7 +2399,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         route = target.route
 
         with (patch.object(detached_run_process, "supervises", return_value=True),
-              patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture") as complete):
+              patch.object(detached_runs, "_send_result", wraps=detached_runs._send_result) as complete):
             detached_runs.reap_orphan(path)
             self.assertEqual(path.read_bytes(), original)
             complete.assert_not_called()

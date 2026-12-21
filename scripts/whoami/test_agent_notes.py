@@ -840,7 +840,7 @@ class AgentNotesTests(unittest.TestCase):
     def test_timer_checks_the_selected_accounts_before_reuse(self) -> None:
         from scripts.accounts import next_moves
 
-        _ = write_config_fixture(self.job_config, "usage_reuse.low_percent=10\n")
+        _ = write_config_fixture(self.job_config, "usage.fast_read_percent=10\n")
         home = self.root / ".codex1"
         home.mkdir()
         worker = agent_accounts.KnownCodexAccount(home, "worker@example.invalid", "codex1")
@@ -892,7 +892,7 @@ class AgentNotesTests(unittest.TestCase):
             queue.return_value = (units(0),)
             reports = [Report("Claude", email=login, quotas=[Quota("Weekly", 50, self.future)])]
             self.assertFalse(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now))
-            _ = write_config_fixture(self.job_config, "usage_reuse.low_percent=50\n")
+            _ = write_config_fixture(self.job_config, "usage.fast_read_percent=50\n")
             self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now))
             queue.return_value = ()
             self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, [], self.now))

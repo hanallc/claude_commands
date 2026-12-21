@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, time as local_time, timezone
 from difflib import get_close_matches
 from enum import StrEnum
 from functools import cache, cached_property
@@ -2415,9 +2415,55 @@ def views_path(given: str | None, *,
     return Path(given).expanduser().resolve() if given else default_views_file(hana_shot_settings=hana_shot_settings)
 
 
+@dataclass(frozen=True)
+class RefusedView:
+    raw: object
+    reason: str
+
+
+@dataclass
+class ViewRegistry:
+    entries: dict[str, ViewValue | RefusedView] = field(default_factory=dict)
+
+    def named(self, name: str) -> ViewValue:
+        if name not in self.entries:
+            raise Refused(f"no view named {name}")
+        view = self.entries[name]
+        if isinstance(view, RefusedView):
+            raise Refused(view.reason)
+        return view
+
+    def select(self, requested: list[str], path: Path, failures: list[CaptureFailure]) -> list[str]:
+        if requested and requested != ["all"]:
+            missing: list[str] = []
+            for name in requested:
+                if name in self.entries:
+                    _ = self.named(name)
+                else:
+                    missing.append(name)
+            if missing:
+                raise Refused(f"no view named {', '.join(missing)} in {path}; known: {', '.join(self.entries)}")
+            return requested
+        names: list[str] = []
+        for name, view in self.entries.items():
+            if isinstance(view, RefusedView):
+                label = name if VIEW_NAME.fullmatch(name) else repr(name)
+                reason = view.reason.removeprefix(f"view {name}: ")
+                message = f"FAIL {label}: {reason}"
+                failures.append(CaptureFailure(FailureReason.INVALID_REQUEST, message))
+            else:
+                names.append(name)
+        if not names and failures:
+            reasons = "\n".join(failure.error for failure in failures)
+            raise Refused(f"0 passed, {len(failures)} failed in {path}\n{reasons}")
+        for failure in failures:
+            print(failure.error, file=sys.stderr)
+        return names
+
+
 def load_views(path: Path, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-) -> dict[str, ViewValue]:
+) -> ViewRegistry:
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     if not path.exists():
@@ -2432,9 +2478,15 @@ def load_views(path: Path, *,
     raw = document.get("views", {})
     if not isinstance(raw, dict):
         raise Refused(f"{path}: views must be a table")
-    views: dict[str, ViewValue] = {}
+    views = ViewRegistry()
     for name, value in cast(dict[str, object], raw).items():
-        views[name] = validate_view(name, value, hana_shot_settings=hana_shot_settings)
+        try:
+            views.entries[name] = validate_view(name, value, hana_shot_settings=hana_shot_settings)
+        except Refused as exc:
+            reason = str(exc)
+            if not reason.startswith("view "):
+                reason = f"view {name}: {reason}"
+            views.entries[name] = RefusedView(value, reason)
     return views
 
 
@@ -2449,7 +2501,7 @@ def validate_view(name: str, value: object, *,
     if VIEW_NAME.fullmatch(name) is None:
         raise view_name_refusal(name)
     if not isinstance(value, dict):
-        raise Refused(f"view {name} must be a table")
+        raise Refused(f"view {name} must be a table, got {value!r}")
     table = cast(dict[str, object], value)
     unknown = [key for key in table if key not in VIEW_KEYS]
     if unknown:
@@ -2457,7 +2509,7 @@ def validate_view(name: str, value: object, *,
 
     def expect(key: str, kind: type | tuple[type, ...]) -> None:
         if key in table and (not isinstance(table[key], kind) or isinstance(table[key], bool)):
-            raise Refused(f"view {name}: {key} has the wrong type")
+            raise Refused(f"view {name}: {key} has the wrong type, got {table[key]!r}")
 
     for key in ("target", "mode", "face", "crop", "window", "setup", "note"):
         expect(key, str)
@@ -2471,13 +2523,13 @@ def validate_view(name: str, value: object, *,
         and len(cast(list[object], focus)) == 3
         and all(isinstance(item, (int, float)) for item in cast(list[object], focus))
     ):
-        raise Refused(f"view {name}: focus must be three numbers")
+        raise Refused(f"view {name}: focus must be three numbers, got {focus!r}")
     verified = table.get("verified")
     if verified is not None and not (
         isinstance(verified, dict)
         and all(isinstance(cast(dict[str, object], verified).get(key), str) for key in ("sha", "date"))
     ):
-        raise Refused(f"view {name}: verified must be {{ sha = \"...\", date = \"...\" }}")
+        raise Refused(f"view {name}: verified must be {{ sha = \"...\", date = \"...\" }}, got {verified!r}")
     view = cast(ViewValue, cast(object, table))
     _ = shot_from_view(name, view, hana_shot_settings=hana_shot_settings)
     return view
@@ -2550,48 +2602,58 @@ def validate_shot(shot: Shot, *,
     max_margin = hana_shot_settings.number("max_margin")
     if not 0.0 <= shot.margin <= max_margin:
         raise Refused(
-            f"{where}: --margin must be 0 to {max_margin}; "
+            f"{where}: --margin must be 0 to {max_margin}; got {shot.margin}; "
             + "fraction of the viewport kept clear on each side (0.1 = 10%)"
         )
     if shot.padding < 0 or shot.settle < 0:
-        raise Refused(f"{where}: padding and settle cannot be negative")
+        raise Refused(f"{where}: padding and settle cannot be negative, got padding={shot.padding}, settle={shot.settle}")
     if shot.target is not None:
         _ = parse_selector(shot.target)
     if shot.window is not None and WINDOW_SIZE.fullmatch(shot.window) is None:
-        raise Refused(f"{where}: window must look like 1440x900")
+        raise Refused(f"{where}: window must look like 1440x900, got {shot.window!r}")
 
 
-def toml_value(value: object) -> str:
+def toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else toml_value(key)
+
+
+def toml_value(value: object, *, refused: bool = False) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
+        if not refused and not math.isfinite(value):
             raise Refused("views hold finite numbers only")
         return repr(value)
     if isinstance(value, str):
-        return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False).replace(chr(127), r"\u007f")
+    if isinstance(value, (date, local_time)):
+        return value.isoformat()
     if isinstance(value, list):
-        return "[" + ", ".join(toml_value(item) for item in cast(list[object], value)) + "]"
+        return "[" + ", ".join(toml_value(item, refused=refused) for item in cast(list[object], value)) + "]"
     if isinstance(value, dict):
         items = cast(dict[str, object], value)
-        return "{ " + ", ".join(f"{key} = {toml_value(item)}" for key, item in items.items()) + " }"
+        return "{ " + ", ".join(f"{toml_key(key)} = {toml_value(item, refused=refused)}" for key, item in items.items()) + " }"
     raise Refused(f"cannot write {value!r} to TOML")
 
 
-def format_view(name: str, view: ViewValue) -> str:
-    table = cast(dict[str, object], cast(object, view))
-    lines = [f"[views.{name}]"]
+def format_view(name: str, view: ViewValue | RefusedView) -> str:
+    table = cast(dict[str, object], view.raw if isinstance(view, RefusedView) else cast(object, view))
+    lines = [f"[views.{toml_key(name)}]"]
     width = max((len(key) for key in table), default=0)
-    # Sorted, as taplo's reorder_keys leaves them, so a push's format pass never rewrites the file.
-    for key in sorted(table):
-        lines.append(f"{key.ljust(width)} = {toml_value(table[key])}")
+    # Match taplo for valid views. Keep the original key order for refused views.
+    for key in table if isinstance(view, RefusedView) else sorted(table):
+        lines.append(f"{toml_key(key).ljust(width)} = {toml_value(table[key], refused=isinstance(view, RefusedView))}")
     return "\n".join(lines) + "\n"
 
 
-def write_views(path: Path, views: dict[str, ViewValue]) -> None:
-    text = VIEWS_HEADER + "".join("\n" + format_view(name, view) for name, view in views.items())
+def write_views(path: Path, views: ViewRegistry) -> None:
+    entries = views.entries
+    for name, view in entries.items():
+        if isinstance(view, RefusedView) and not isinstance(view.raw, dict):
+            raise Refused(f"{view.reason}. Repair it with views add {name} --replace.")
+    text = VIEWS_HEADER + "".join("\n" + format_view(name, view) for name, view in entries.items())
     temporary = path.with_name(f".{path.name}.{os.getpid()}")
     _ = temporary.write_text(text)
     _ = temporary.replace(path)
@@ -3235,14 +3297,13 @@ def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
         hana_shot_settings = conf.read("hana_shot")
     if args.view and args.target:
         raise Refused("give --view or --target, not both")
+    refusals: list[CaptureFailure] = []
     if args.view:
         path = views_path(args.views_file, hana_shot_settings=hana_shot_settings)
         views = load_views(path, hana_shot_settings=hana_shot_settings)
-        names = list(views) if args.view == ["all"] else args.view
-        missing = [name for name in names if name not in views]
-        if missing:
-            raise Refused(f"no view named {', '.join(missing)} in {path}; known: {', '.join(views)}")
-        shots = [with_overrides(shot_from_view(name, views[name], hana_shot_settings=hana_shot_settings), args, hana_shot_settings=hana_shot_settings) for name in names]
+        names = views.select(args.view, path, refusals)
+        shots = [with_overrides(shot_from_view(name, views.named(name), hana_shot_settings=hana_shot_settings),
+                                args, hana_shot_settings=hana_shot_settings) for name in names]
         if not shots:
             raise Refused(f"no views to shoot in {path}")
     else:
@@ -3254,7 +3315,8 @@ def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
     invocation.shot = shots[0]
     with capture_instance(args, hana_shot_settings=hana_shot_settings) as session:
         _ = run_shots(session, shots, args.out, report, invocation)
-    return 0
+    invocation.failures.extend(refusals)
+    return 2 if refusals else 0
 
 
 def command_pose(args: Arguments, *,
@@ -3413,16 +3475,22 @@ def command_views(args: Arguments, invocation: InProgressCaptureInvocation | Non
         hana_shot_settings = conf.read("hana_shot")
     path = views_path(args.views_file, hana_shot_settings=hana_shot_settings)
     if args.action == "list":
-        for name, view in load_views(path, hana_shot_settings=hana_shot_settings).items():
+        views = load_views(path, hana_shot_settings=hana_shot_settings)
+        status = 0
+        for name, view in views.entries.items():
+            if isinstance(view, RefusedView):
+                status = 2
+                print(f"hana_shot: refused: {view.reason}", file=sys.stderr)
+                continue
             verified = view.get("verified")
             stamp = f"{verified['sha']} {verified['date']}" if verified else "never verified"
             print(f"{name:<24}{view.get('mode', 'fit'):<11}{view.get('target', '-'):<52}{stamp}  {view.get('note', '')}")
-        return 0
+        return status
     if args.action == "show":
         views = load_views(path, hana_shot_settings=hana_shot_settings)
-        if args.name not in views:
-            raise Refused(f"no view named {args.name}")
-        print(format_view(args.name, views[args.name]), end="")
+        if args.name is None:
+            raise Refused("views show needs a view name")
+        print(format_view(args.name, views.named(args.name)), end="")
         return 0
     if args.action == "add":
         return views_add(args, path, hana_shot_settings=hana_shot_settings)
@@ -3441,8 +3509,8 @@ def views_add(args: Arguments, path: Path, *,
     name = args.name or ""
     if VIEW_NAME.fullmatch(name) is None:
         raise view_name_refusal(name)
-    views = load_views(path, hana_shot_settings=hana_shot_settings) if path.exists() else {}
-    if name in views and not args.replace:
+    views = load_views(path, hana_shot_settings=hana_shot_settings) if path.exists() else ViewRegistry()
+    if name in views.entries and not args.replace:
         raise Refused(f"view {name} exists; pass --replace to overwrite it")
     shot = shot_from_arguments(args, hana_shot_settings=hana_shot_settings) if not args.from_current else None
     view: ViewValue = {}
@@ -3480,7 +3548,7 @@ def views_add(args: Arguments, path: Path, *,
     if args.note:
         view["note"] = args.note
     _ = shot_from_view(name, view, hana_shot_settings=hana_shot_settings)
-    views[name] = view
+    views.entries[name] = view
     write_views(path, views)
     print(format_view(name, view), end="")
     return 0
@@ -3538,15 +3606,13 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     views = load_views(path, hana_shot_settings=hana_shot_settings)
-    names = args.view if args.view and args.view != ["all"] else list(views)
+    refusals: list[CaptureFailure] = []
+    names = views.select(args.view or [], path, refusals)
     if not names:
         raise Refused(f"no views to check in {path}")
-    missing = [name for name in names if name not in views]
-    if missing:
-        raise Refused(f"no view named {', '.join(missing)} in {path}")
-    invocation.shot = with_overrides(shot_from_view(names[0], views[names[0]], hana_shot_settings=hana_shot_settings), args, hana_shot_settings=hana_shot_settings)
+    first = shot_from_view(names[0], views.named(names[0]), hana_shot_settings=hana_shot_settings)
+    invocation.shot = with_overrides(first, args, hana_shot_settings=hana_shot_settings)
     invocation.orientation = invocation.shot.orientation
-    failures: list[str] = []
     passed: list[str] = []
     with (
         nullcontext(args.out) if args.out is not None
@@ -3556,7 +3622,9 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
             sha = git_sha(path.parent, hana_shot_settings=hana_shot_settings)
             today = datetime.now().strftime("%Y-%m-%d")
             for name, final in zip(names, output_paths(str(out), names, hana_shot_settings=hana_shot_settings), strict=True):
-                shot = with_overrides(shot_from_view(name, views[name], hana_shot_settings=hana_shot_settings), args, hana_shot_settings=hana_shot_settings)
+                view = views.named(name)
+                shot = with_overrides(shot_from_view(name, view, hana_shot_settings=hana_shot_settings),
+                                      args, hana_shot_settings=hana_shot_settings)
                 invocation.shot = shot
                 invocation.orientation = shot.orientation
                 started_ns = time.time_ns()
@@ -3570,8 +3638,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
                         if passed:
                             write_views(path, views)
                         raise
-                    failures.append(f"FAIL {name}: {exc}")
-                    print(failures[-1], file=sys.stderr)
+                    print(f"FAIL {name}: {exc}", file=sys.stderr)
                     continue
                 window = session.last_state.size if session.last_state else (0, 0)
                 try:
@@ -3580,35 +3647,33 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
                     reason = failure_reason(exc)
                     invocation.attempts.append(failed_attempt(shot, result.path, reason, started_ns, str(exc)))
                     invocation.failures.append(CaptureFailure(reason, f"{name}: {exc}"))
-                    failures.append(f"FAIL {name}: {exc}")
-                    print(failures[-1], file=sys.stderr)
+                    print(f"FAIL {name}: {exc}", file=sys.stderr)
                     continue
                 if peak < hana_shot_settings.number("black_maximum"):
                     error = f"the shot is black (brightest {peak:.3f}) at {result.path}"
                     invocation.attempts.append(failed_attempt(shot, result.path, FailureReason.BLACK_CAPTURE, started_ns, error))
                     invocation.failures.append(CaptureFailure(FailureReason.BLACK_CAPTURE, f"{name}: {error}"))
-                    failures.append(f"FAIL {name}: {error}")
-                    print(failures[-1], file=sys.stderr)
+                    print(f"FAIL {name}: {error}", file=sys.stderr)
                     continue
                 if result.width < 2 or result.height < 2:
                     error = f"the crop is empty ({result.width}x{result.height})"
                     invocation.attempts.append(failed_attempt(shot, result.path, FailureReason.EMPTY_CROP, started_ns, error))
                     invocation.failures.append(CaptureFailure(FailureReason.EMPTY_CROP, f"{name}: {error}"))
-                    failures.append(f"FAIL {name}: {error}")
-                    print(failures[-1], file=sys.stderr)
+                    print(f"FAIL {name}: {error}", file=sys.stderr)
                     continue
                 timing = timing_record(result, session.brp.port, sha, session.frame_ms, window, args.remote)
                 invocation.successful_timings.append(timing)
                 invocation.attempts.append({
                     **timing, "status": "success", "image_paths": [str(result.path)],
                 })
-                views[name]["verified"] = {"sha": sha, "date": today}
+                view["verified"] = {"sha": sha, "date": today}
                 passed.append(name)
                 print(f"PASS {name} {result.width}x{result.height} {result.phases['total_ms']:.0f} ms {result.path}")
         if passed:
             write_views(path, views)
-    print(f"hana_shot: {len(passed)} passed, {len(failures)} failed; stamped {len(passed)} in {path}", file=sys.stderr)
-    return 1 if failures else 0
+    invocation.failures.extend(refusals)
+    print(f"hana_shot: {len(passed)} passed, {len(invocation.failures)} failed; stamped {len(passed)} in {path}", file=sys.stderr)
+    return 1 if invocation.failures else 0
 
 
 def command_launch(args: Arguments, *,

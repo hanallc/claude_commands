@@ -611,13 +611,13 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(run_documented("withdraw").strip(), key)
         self.assertEqual(self.store.get(key).status, "withdrawn")
 
-    def test_card_url_uses_existing_origin_and_opens_for_you(self) -> None:
+    def test_card_url_uses_existing_origin_and_opens_needs_me(self) -> None:
         from scripts.review_links import review_link
 
         with patch.object(review_link, "review_root", return_value=self.folder), \
                 patch.dict(os.environ, {"REVIEW_LINKS_HOST": "fixture.invalid"}):
             url = action.card_url()
-        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=for-you$")
+        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=studio&at\.studio=%2Fconsole%2Fstudio\.html%23show%3Dneeds-me$")
         self.assertFalse(self.folder.exists())
 
 

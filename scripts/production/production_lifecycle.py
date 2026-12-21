@@ -45,7 +45,6 @@ from scripts.production.production_names import (
 )
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_failure import failure_detail
-from scripts.lib import berth_board
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.worktrees import main_checkout, release_worktree_pair
 
@@ -881,14 +880,14 @@ def wrap_production(name: str) -> Production:
 
 
 def retire_reservations(worktree: Path) -> None:
-    board = berth_board.read_board(worktree)
-    if isinstance(board, berth_board.BoardUnavailable):
-        report("retire", "skipped", f"board unavailable ({board.reason})")
-        return
-    for reservation in board.reservations():
-        if reservation.holder_worktree_root.resolve() == worktree.resolve():
-            _ = command("retire", worktree, "cargo-berth", "release", reservation.reservation_id, "--json")
-            report("retire", "ok", f"released reservation {reservation.reservation_id} for {worktree}")
+    from scripts.direct import phase_reservation
+
+    try:
+        released = phase_reservation.release_before_removal(worktree, worktree, staff.snapshot())
+    except phase_reservation.StateRefused as error:
+        raise LifecycleStop("retire", "failed", str(error)) from error
+    for reservation in released:
+        report("retire", "ok", f"released reservation {reservation} for {worktree}")
 
 
 def _running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> bool:

@@ -77,8 +77,9 @@ turns the hook off; it reads the switch only for a refusal, and any other value 
 
 Each outer timeout covers the largest sum of hook budgets that match one tool.
 It also covers 30 s of dispatcher overhead.
-`permissions.deny` also holds `Write(~/.claude*/projects/**/*.jsonl)` and `Edit(~/.claude*/projects/**/*.jsonl)`.
-It also holds `Write(~/.local/state/prompt-ledger/**)` and `Edit(~/.local/state/prompt-ledger/**)` for the prompt record (List 923, `worker-holds.md`).
+`permissions.deny` also holds `Edit(~/.claude*/projects/**/*.jsonl)`.
+It also holds `Edit(~/.local/state/prompt-ledger/**)` for the prompt record (List 923, `worker-holds.md`).
+An `Edit` rule applies to every built-in tool that edits files, `Write` included.
 The PostToolUse and Stop timeouts each retain 600 s from a retired hook.
 
 `scripts/hooks/test_hook_dispatch.py` checks that the tables match

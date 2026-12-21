@@ -29,6 +29,7 @@ Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
 A designer can edit only the canonical plan paths in the saved job.
 A Codex designer reads the checkout through its read-only shell.
 The designer uses `edit_plan` and `write_plan` to edit only its listed plan files.
+The brief of a Codex designer names these tools.
 A reviewer has read-only access.
 Codex keeps only `plan_write` for designers and `host_diagnostics` for reviewers.
 Each role’s server runs its tools without approval because a document job cannot approve tool calls.

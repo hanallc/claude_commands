@@ -92,7 +92,7 @@ class MoveToUnitFolderTests(AssignLauncherFixture):
     def test_the_move_keeps_the_open_work_and_the_recorder_continues(self) -> None:
         history = recorder_state.run_events_path(self.old)
         link = progress_history._dispatch_state_link(staff.StaffId("worker-1"))  # pyright: ignore[reportPrivateUsage]
-        progress_history._link_dispatch_state(staff.StaffId("worker-1"), self.old)  # pyright: ignore[reportPrivateUsage]
+        progress_history.link_dispatch_state(staff.StaffId("worker-1"), self.old)
         code, output = self.move()
         self.assertEqual(code, 0, output)
         self.assert_moved()

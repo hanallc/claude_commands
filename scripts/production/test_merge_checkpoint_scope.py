@@ -5,6 +5,8 @@ from scripts.production import checkpoint_gate
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import unit_membership
 from scripts.production import staff
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 import shutil
 import signal
@@ -15,7 +17,7 @@ from pathlib import Path
 from typing import final
 from scripts.production import merge_checkpoint
 from scripts.production import showrunners
-from scripts.production.merge_checkpoint_test_support import STUB
+from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, STUB, TRIAL
 from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
 from scripts.production.checkpoint_run_test_support import set_up_checkpoint_merge
 
@@ -147,11 +149,24 @@ raise SystemExit(1)
 
         for subject, count in (("checkpoint(alpha): final change", 1), ("queue(7): final change", 2)):
             with self.subTest(subject=subject):
-                _ = self.checkpoint(content=f"draft for {subject}\n",
-                                    subject="fix(alpha): draft\n\nChange-Review: Draft change | Read | Draft result | image 012345abcdef")
-                final = self.checkpoint(content=f"final for {subject}\n",
+                direct = subject == "queue(7): final change"
+                draft = self.checkpoint(content=f"draft for {subject}\n", push=not direct,
+                                        subject="fix(alpha): draft\n\nChange-Review: Draft change | Read | Draft result | image 012345abcdef")
+                final = self.checkpoint(content=f"final for {subject}\n", push=not direct,
                                         subject=f"{subject}\n\nChange-Review: Final change | Read | Final result | image 012345abcdef")
                 with mock.patch.object(showrunners, "timer_docs", return_value={"other": other_doc}):
+                    if direct:
+                        args = merge_checkpoint.checkpoint_parser().parse_args([
+                            "--production", "example", "alpha", "2", final, "--started", STARTED,
+                            "--review-trial", TRIAL, "--delivers", DELIVERS,
+                        ])
+                        output = StringIO()
+                        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(output):
+                            request = merge_checkpoint.request_from(args)
+                            commits = merge_checkpoint.change_review_commits(request)
+                        self.assertEqual([row.sha for row in change_review.review_commits(commits)], [final, draft])
+                        self.assertIn(f"change review: ok — {count} unit commit(s)", output.getvalue())
+                        continue
                     accepted = self.run_checkpoint(final)
                 self.assertEqual(accepted.process.returncode, 0, accepted.process.stdout + accepted.process.stderr)
                 self.assertIn(f"change review: ok — {count} unit commit(s)", accepted.process.stdout)

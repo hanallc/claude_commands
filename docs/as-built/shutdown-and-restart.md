@@ -1400,8 +1400,8 @@ The waiter forwards TERM to the group when it receives TERM, INT or HUP.
 `stop` takes the record path or a bare run ID.
 It finds a bare ID in the `detached_runs` folder of each open run in the staff file.
 When no record matches, it names each folder it searched.
-A worker that stops its own run keeps its pass active.
-A stop from another caller can end the pass and notify the director.
+A stop ends only the detached run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
 The shell saves the exit status before it invokes `finish`.
 `finish` loads the current code.
 `finish` sends one ordinary `send.py` message to the worker's staff ID.
