@@ -8,7 +8,8 @@ from scripts.lib.code_kind import is_test_code
 from scripts.notify.test_push_texts import instruction_phone_sends, literal_delivery_calls
 
 ROOT = Path(__file__).resolve().parents[2]
-EXEMPT = {"scripts/notify/push_texts.py", "scripts/notify/pushover.py", "scripts/message/send.py"}
+# list_copy/box.py names the phone program only to put a stand-in over it in the sealed copy.
+EXEMPT = {"scripts/notify/push_texts.py", "scripts/notify/pushover.py", "scripts/message/send.py", "scripts/list_copy/box.py"}
 
 
 class PushTextTests(unittest.TestCase):

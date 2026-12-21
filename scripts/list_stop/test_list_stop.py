@@ -1,0 +1,229 @@
+"""Check admission, the drain, the backup, the restore and the recovery from each state."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import IO, cast, override
+from unittest.mock import patch
+
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_copy import manifest
+from scripts.list_stop import admission, backup, list_stop
+from scripts.list_stop.admission import Admission, StopState
+
+ROOT = Path(__file__).resolve().parents[2]
+IN_FLIGHT = """
+from scripts.list_stop import admission
+with admission.operation():
+    print("held", flush=True)
+    _ = input()
+"""
+WAITS = """
+from scripts.list_stop import admission
+print("start", flush=True)
+with admission.operation():
+    print("admitted", flush=True)
+"""
+KILLED = """
+import os, signal, sys
+from pathlib import Path
+from scripts.list_stop import backup, list_stop
+state, item = sys.argv[1], Path(sys.argv[2])
+def end(): os.kill(os.getpid(), signal.SIGKILL)
+with list_stop.list_stop("test") as stop:
+    if state == "stopped": end()
+    stop.back_up()
+    if state == "backed up": end()
+    stop.start_change()
+    item.write_text("new")
+    item.with_name("L2.md").write_text("added")
+    if state == "changing": end()
+    stop.start_check()
+    if state == "checking": end()
+    if state == "restoring":
+        backup._restore_store = lambda *_: end()
+        stop.recover()
+    stop.switch()
+end()
+"""
+
+
+class ListStopTest(unittest.TestCase):
+    root: Path = Path()
+    item: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root, configs = folder / "state", folder / "config"
+        self.item = self.root / "owner/list/L1.md"
+        self.item.parent.mkdir(parents=True)
+        _ = self.item.write_text("old", encoding="utf-8")
+        _ = write_config_fixture(configs / "list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={folder / 'backups'}\n"
+            f"store.list={self.root}\nleave_out.list=*.lock list-stop.json\n"))
+        values = {"SHOWRUNNER_STATE_DIR": str(self.root), "CONF_DIR": str(configs)}
+        self.enterContext(patch.dict("os.environ", values))
+
+    def start(self, code: str, *arguments: str) -> subprocess.Popen[str]:
+        process = subprocess.Popen([sys.executable, "-c", code, *arguments], cwd=ROOT, text=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(self.end, process)
+        return process
+
+    @staticmethod
+    def end(process: subprocess.Popen[str]) -> None:
+        process.kill()
+        _ = process.communicate()
+
+    @contextmanager
+    def in_flight(self) -> Generator[subprocess.Popen[str]]:
+        process = self.start(IN_FLIGHT)
+        self.assertEqual(cast(IO[str], process.stdout).readline(), "held\n")
+        yield process
+
+    def test_an_operation_in_flight_that_does_not_end_stops_the_stop(self) -> None:
+        with self.in_flight() as process:
+            with self.assertRaisesRegex(admission.DrainExpired, str(process.pid)):
+                with list_stop.list_stop("test"):
+                    self.fail("the stop started")
+        self.assertIsNone(admission.read())
+        with admission.operation(wait=False) as answer:
+            self.assertIs(answer, Admission.ADMITTED)
+
+    def test_the_stop_waits_for_the_operation_in_flight(self) -> None:
+        with self.in_flight() as process:
+            stream = cast(IO[str], process.stdin)
+            _ = stream.write("end\n")
+            stream.flush()
+            with list_stop.list_stop("test"):
+                self.assertEqual(process.wait(timeout=10), 0)
+
+    def test_the_work_of_the_stop_is_admitted_and_other_work_waits(self) -> None:
+        with list_stop.list_stop("test") as stop:
+            with admission.operation(wait=False) as own:
+                self.assertIs(own, Admission.ADMITTED)
+            shown = subprocess.run([sys.executable, "-c", WAITS], cwd=ROOT, capture_output=True, text=True, check=True)
+            self.assertEqual(shown.stdout, "start\nadmitted\n")
+            stop.back_up()
+            stop.start_change()
+            stop.start_check()
+            stop.switch()
+        with admission.operation(wait=False) as other:
+            self.assertIs(other, Admission.STOPPED)
+        waiting = self.start(WAITS)
+        self.assertEqual(cast(IO[str], waiting.stdout).readline(), "start\n")
+        self.assertEqual(list_stop.main(["release"]), 0)
+        self.assertEqual(waiting.communicate(timeout=20)[0], "admitted\n")
+
+    def test_recovery_from_each_state_after_the_tool_dies(self) -> None:
+        for state in StopState:
+            if state is StopState.RELEASED:
+                continue
+            with self.subTest(state=state):
+                process = self.start(KILLED, state, str(self.item))
+                self.assertEqual(process.wait(timeout=30), -signal.SIGKILL)
+                record = admission.read()
+                self.assertIsNotNone(record)
+                self.assertEqual(record.state if record else None, state)
+                with self.assertRaisesRegex(list_stop.StopRefused, "Use recover first"):
+                    with list_stop.list_stop("next"):
+                        self.fail("a second stop started")
+                self.assertEqual(list_stop.main(["recover"]), 0)
+                self.assertEqual(self.item.read_text(encoding="utf-8"), "old")
+                self.assertFalse(self.item.with_name("L2.md").exists())
+                self.assertFalse(admission.is_stopped())
+
+    def test_a_change_that_fails_gives_back_the_old_data(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "the change failed"):
+            with list_stop.list_stop("test") as stop:
+                stop.back_up()
+                stop.start_change()
+                _ = self.item.write_text("new", encoding="utf-8")
+                raise RuntimeError("the change failed")
+        self.assertEqual(self.item.read_text(encoding="utf-8"), "old")
+        self.assertFalse(admission.is_stopped())
+
+    def test_a_release_before_the_switch_is_refused(self) -> None:
+        process = self.start(KILLED, "changing", str(self.item))
+        _ = process.wait(timeout=30)
+        self.assertEqual(list_stop.main(["release"]), 1)
+        self.assertTrue(admission.is_stopped())
+
+    def test_a_restore_gives_back_files_links_folders_and_modes(self) -> None:
+        folder = self.item.parent
+        (folder / "link").symlink_to("L1.md")
+        (folder / "private").mkdir(mode=0o700)
+        self.item.chmod(0o640)
+        stores = list_stop.read_settings().stores
+        before = backup.scan(stores[0])
+        saved = self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        backup.back_up(stores, saved)
+        self.assertFalse(os.access(saved / "list/owner/list/L1.md", os.W_OK))
+        self.item.unlink()
+        self.item.mkdir()
+        _ = (self.item / "note").write_text("one", encoding="utf-8")
+        (folder / "link").unlink()
+        (folder / "private").rmdir()
+        _ = (folder / "private").write_text("two", encoding="utf-8")
+        backup.restore(stores, saved)
+        self.assertEqual(backup.scan(stores[0]), before)
+
+    def test_a_store_with_patterns_restores_only_the_paths_that_match(self) -> None:
+        note = self.item.with_name("note")
+        _ = note.write_text("one", encoding="utf-8")
+        store = manifest.Store("list", self.root, ("*.lock",), ("*/list/L*.md",))
+        saved = self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        backup.back_up((store,), saved)
+        self.assertFalse((saved / "list/owner/list/note").exists())
+        old = self.item.read_text(encoding="utf-8")
+        self.item.unlink()
+        added = self.item.with_name("L99.md")
+        _ = added.write_text("new", encoding="utf-8")
+        _ = note.write_text("two", encoding="utf-8")
+        backup.restore((store,), saved)
+        self.assertEqual(self.item.read_text(encoding="utf-8"), old)
+        self.assertFalse(added.exists())
+        self.assertEqual(note.read_text(encoding="utf-8"), "two")
+
+    def test_a_restore_of_a_shared_folder_changes_only_the_named_files(self) -> None:
+        shared = self.root.parent / "shared"
+        shared.mkdir()
+        named, added, other = shared / "named", shared / "added", shared / "other"
+        for path in (named, other):
+            _ = path.write_text("one", encoding="utf-8")
+        saved = self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        stores = list_stop.read_settings().stores
+        backup.back_up(stores, saved, (named, added))
+        for path in (named, added, other):
+            _ = path.write_text("two", encoding="utf-8")
+        backup.restore(stores, saved)
+        self.assertEqual(named.read_text(encoding="utf-8"), "one")
+        self.assertFalse(added.exists())
+        self.assertEqual(other.read_text(encoding="utf-8"), "two")
+
+    def test_a_changed_backup_is_not_restored(self) -> None:
+        stores, saved = list_stop.read_settings().stores, self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        backup.back_up(stores, saved)
+        copy = saved / "list/owner/list/L1.md"
+        copy.chmod(0o600)
+        _ = copy.write_text("bad", encoding="utf-8")
+        _ = self.item.write_text("new", encoding="utf-8")
+        with self.assertRaisesRegex(backup.BackupFault, "store list is different at 1 paths"):
+            backup.restore(stores, saved)
+        self.assertEqual(self.item.read_text(encoding="utf-8"), "new")
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

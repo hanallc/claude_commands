@@ -1379,6 +1379,17 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(land_queue.return_requests(group), frozenset(member.row for member in group.members))
         self.assertIn(f"claimed by group {group.group_id}, return requested", land_queue.listing())
 
+    def test_return_member_refuses_a_row_that_its_group_publishes(self) -> None:
+        # List 5821 (Dec 21): the command promised a return, but the group published the row.
+        self._private_list()
+        label = "unit l1"
+        self._add_approved(label, "a" * 40)
+        group = self._claim().begin(merge_group_record.Step.PUSHING, tip="1" * 40)
+        status, _, error = self.run_line("return-member", label)
+        self.assertEqual(status, 1)
+        self.assertIn(f"Group {group.group_id} publishes {label} now and cannot return it.", error)
+        self.assertFalse(self._rows()[label].get("return_requested"))
+
     def test_withdraw_removes_a_free_row(self) -> None:
         self._private_list()
         self._add_approved("unit l1", "a" * 40)

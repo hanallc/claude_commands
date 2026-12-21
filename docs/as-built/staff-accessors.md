@@ -426,6 +426,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
+| `scripts/list_copy/inside.py` | read | local_snapshot, StaffRow; finds the session of a scripted role in the copied staff file |
+| `scripts/list_copy/proof.py` | read | `StaffId` identifies the keeper of the items that the seal proof makes. |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
 | `scripts/maintenance/herdr_upkeep.py` | read | StaffRefused reports a staff read failure during the scheduled List check. |
@@ -478,6 +480,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/list_destination.py` | read | `StaffId` identifies the keeper in a List destination. |
 | `scripts/production/list_exchange.py` | read | StaffId and StaffSnapshot identify the participants in a List exchange. |
 | `scripts/production/list_records.py` | read | `StaffId` identifies List producers, owners, producers, and recipients. `PriorityRequestKey` and `PriorityRequestOutcome` describe the saved priority request. |
+| `scripts/production/list_settings.py` | read | `StaffId` names the owner whose work source setting is read or written. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |

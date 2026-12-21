@@ -412,8 +412,7 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
         raise herdr_types.HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
     if settings.kind == "claude":
         home = process_account_home(process.environment, "CLAUDE_CONFIG_DIR", "claude")
-        model = claude_account_model(settings.model, home, pane_reader.PROGRAM_TIMEOUT_SECONDS)
-        wanted = session_footer.claude_model_key(model)
+        wanted = claude_account_version(settings.model, home)
         visible = (claude_pane_profile(client, pane, terminal, identity),)
     else:
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
@@ -424,6 +423,11 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
     if not any(current.model == wanted and (not settings.effort or current.effort == settings.effort)
                for current in visible):
         raise ValueError(f"{pane}: the live profile does not match {settings.model}:{settings.effort or 'native effort'}")
+
+
+def claude_account_version(model: str, home: Path) -> str:
+    """Return the model version in the format of the Claude footer."""
+    return session_footer.claude_model_key(claude_account_model(model, home, pane_reader.PROGRAM_TIMEOUT_SECONDS))
 
 
 def claude_account_model(model: str, home: Path, timeout: float) -> str:

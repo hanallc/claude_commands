@@ -3313,6 +3313,16 @@ class StaffTests(StaffCommandTestCase):
                                   [["deliver-kept", row.id, "--unread", row.current_session]
                                    for row in (producer, moved, first, second, legacy, claude)])
 
+    def test_a_fixture_session_change_saves_the_unread_request_and_starts_no_worker(self) -> None:
+        _ = self.private_publication_build_root()
+        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "message"))
+        producer = fixture_member("producer", name="reader", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
+        with mock.patch.object(review_hold, "_start_release") as launch:
+            _ = staff.update_current_session(producer.current_session, staff.native_id(fixture_runtime_id("next")))
+        launch.assert_not_called()
+        self.assertEqual([json.loads(path.read_text()) for path in review_hold.release_inbox().glob("*.json")],
+                         [["deliver-kept", producer.id, "--unread", producer.current_session]])
+
     def test_a_producer_transfer_sets_the_session_home_and_launch_folder_in_one_write(self) -> None:
         _ = self.private_publication_build_root()
 

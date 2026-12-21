@@ -36,7 +36,7 @@ from threading import Barrier, Event, Lock, Thread, local
 from typing import ClassVar, Literal, Never, TextIO, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import parse_qs
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts, moves, role_map, worker_names
@@ -12464,13 +12464,14 @@ class MoveNowTests(unittest.TestCase):
         return result
 
     def moves_at_the_limit(self, *references: str, source_account: str = "",
-                           grace_seconds: float = 0.2) -> list[stop_resume.MoveResult]:
+                           grace_seconds: float = 0.2, stuck_seconds: float = 0.01,
+                           by_hand: bool = True) -> list[stop_resume.MoveResult]:
         clock = [0.0]
         number = conf.ConfigRead.number
         text = conf.ConfigRead.text
 
         def value(settings: conf.ConfigRead, key: str) -> float:
-            return 0.01 if key == "move.stuck_seconds" else number(settings, key)
+            return stuck_seconds if key == "move.stuck_seconds" else number(settings, key)
 
         def text_value(settings: conf.ConfigRead, key: str, *, recover_invalid: bool = True) -> str:
             return f"{grace_seconds:g}" if key == "kill_grace_seconds" else text(settings, key, recover_invalid=recover_invalid)
@@ -12482,8 +12483,66 @@ class MoveNowTests(unittest.TestCase):
               patch.object(conf.ConfigRead, "text", new=text_value),
               patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]),
               patch.object(time, "sleep", side_effect=advance)):
-            return stop_resume.move_sessions(list(references), "claude3", why="by hand", user_command=True,
+            return stop_resume.move_sessions(list(references), "claude3", why="by hand" if by_hand else "weekly limit",
+                                             user_command=by_hand, cause="by hand" if by_hand else "refusal",
                                              source_accounts=dict.fromkeys(references, source_account))
+
+    def group_holder(self, child: Holder, age: int) -> moves.TrackedMove:
+        start = process_start.process_start(child.pid)
+        assert isinstance(start, process_start.Started)
+        now = datetime.now(timezone.utc)
+        began = now - timedelta(minutes=3)
+        rows = tuple(moves.MoveMemberProgress(moves.MoveMember(name, name),
+                     moves.MemberMoving(began, "claude5", stopped=True),
+                     resume_message=moves.MoveResumeMessage.PENDING,
+                     resume_command=stop_resume._resume_send_command(  # pyright: ignore[reportPrivateUsage]
+                         str(UUID(int=index)), "resume " + name))
+                     for index, name in enumerate(("alpha", "beta"), 1))
+        progress = moves.MoveProgress(uuid4().hex, "units", "claude5", "claude6 at 1%",
+                                      moves.MoveInitiator.AUTOMATIC, began, rows, cause="auto",
+                                      selection_id=uuid4().hex, stop_allowed=True)
+        record = moves.TrackedMove(progress, moves.ClaimOwner(child.pid, start.start), now - timedelta(seconds=age))
+        moves.write_move_progress(record)
+        return record
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_row_deadline_spares_a_group_mover_with_recent_progress(self) -> None:
+        with self.hung_operation("batch") as child:
+            record = self.group_holder(child, age=5)
+            result, = self.moves_at_the_limit("alpha", stuck_seconds=60, by_hand=False)
+            self.assertIsInstance(result, moves.MoveWaitingForRow)
+            self.assertIsNone(child.poll())
+            self.assertEqual(moves.read_tracked_move(record.progress.batch_id), record)
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_takeover_records_the_stopped_member_outside_the_new_batch(self) -> None:
+        with (self.hung_operation("batch") as child,
+              patch.object(stop_resume, "_deliver_move_prompt", return_value=moves.MoveResumeMessage.SENT) as relay):
+            record = self.group_holder(child, age=90)
+            self.assertEqual(self.moves_at_the_limit("alpha", stuck_seconds=60, by_hand=False), [self.up("alpha")])
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(relay.call_count, 2)
+            moves.record_ended_moves(record.owner, relay)
+            self.assertEqual(relay.call_args_list, [call(str(UUID(int=1)), "resume alpha"),
+                                                    call(str(UUID(int=2)), "resume beta")])
+        saved = moves.read_tracked_move(record.progress.batch_id)
+        self.assertIsInstance(saved.ended, datetime)
+        _, other = saved.progress.members
+        self.assertEqual(other.member.reference, "beta")
+        assert isinstance(other.state, moves.MemberMoveFailed)
+        self.assertTrue(other.state.stopped)
+        self.assertEqual(other.state.failure_kind, moves.MoveFailureKind.MOVE_ENDED)
+        self.assertEqual(other.resume_message, moves.MoveResumeMessage.SENT)
+        self.assertEqual(other.resume_command, "")
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_hand_move_keeps_priority_over_recent_group_progress(self) -> None:
+        with (self.hung_operation("batch") as child,
+              patch.object(stop_resume, "_deliver_move_prompt", return_value=moves.MoveResumeMessage.SENT),
+              patch.object(moves, "signal_stalled_holder", side_effect=AssertionError("automatic check"))):
+            _ = self.group_holder(child, age=5)
+            self.assertEqual(self.moves_at_the_limit("alpha", stuck_seconds=60), [self.up("alpha")])
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_scheduled_move_ends_the_proved_holder_at_the_limit_then_moves_the_row(self) -> None:

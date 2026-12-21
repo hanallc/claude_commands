@@ -39,6 +39,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import conf
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
+from scripts.message import review_hold
 from scripts.accounts import worker_names
 from scripts.production import staff
 from scripts.herdr import pane_launch
@@ -1221,6 +1222,13 @@ def guard_unread_notices(test: unittest.TestCase, root: Path) -> None:
     _ = test.enterContext(mock.patch.object(send, "report_unread_failure", checked))
 
 
+def save_unread_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "") -> None:
+    """Save the release request that request_unread_delivery saves, without its worker."""
+    path, payload = review_hold.release_request(
+        [*review_hold.kept_command(identity), "--unread", previous, *([host] if host else [])])
+    write_text_atomic(path, payload)
+
+
 class StaffTestCase(unittest.TestCase):
     private_model_config: bool = False
     root: Path = Path()
@@ -1290,6 +1298,9 @@ class StaffTestCase(unittest.TestCase):
         fcntl.flock(owner_lock, fcntl.LOCK_EX)
         _ = self.enterContext(self.machine("natedev"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
+        # A session change starts a detached send worker for unread messages. The worker outlives the test
+        # and writes into the test folder after its removal, so the fixture saves the request and starts no worker.
+        _ = self.enterContext(mock.patch.object(review_hold, "request_unread_delivery", side_effect=save_unread_request))
 
     @property
     def source_root(self) -> Path:

@@ -100,6 +100,17 @@ class StudioPageCacheTests(unittest.TestCase):
         self.addCleanup(made.cache.close)
         return made
 
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "This system has no O_PATH.")
+    def test_only_a_content_read_records_the_source_after_an_o_path_open(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "item.md"
+            _ = path.write_bytes(b"first")
+            with studio_cache.recorded_reads() as sources:
+                os.close(os.open(path, os.O_PATH))
+                self.assertNotIn(path, sources)
+                self.assertEqual(path.read_bytes(), b"first")
+                self.assertEqual(sources[path], record_store.file_stamp(path))
+
     def test_a_second_read_serves_the_kept_page_and_its_gzip_copy(self) -> None:
         case = self.fixture()
         with periods(60):
