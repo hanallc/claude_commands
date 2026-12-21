@@ -49,7 +49,8 @@ class GitFilesTests(unittest.TestCase):
         self.assertEqual(git_files.standard_checkout(folder), (checkout, git_files.OnBranch(branch)))
         for setting in ("[core]\nworktree = ..", "[core]\nbare = true", "[extensions]\nworktreeConfig = true",
                         "[include]\npath = other", "[core] bare = true", "[core] worktree = /tmp",
-                        "\ufeff[extensions]\nunknown = true"):
+                        "\ufeff[extensions]\nunknown = true", "[core]\nrepositoryformatversion = 2",
+                        "[core]\nrepositoryformatversion = invalid"):
             with self.subTest(setting=setting), self.assertRaises(git_files.GitFilesError):
                 _ = config.write_text(setting + "\n")
                 _ = git_files.standard_checkout(folder)
@@ -67,6 +68,29 @@ class GitFilesTests(unittest.TestCase):
             with self.assertRaises(git_files.GitFilesError):
                 _ = git_files.standard_checkout(self.main)
         self.assert_worktree_config(git_files.at(self.main), "trunk")
+
+    def test_standard_checkout_accepts_packed_and_unborn_branches_and_defers_invalid_refs_to_git(self) -> None:
+        checkout = git_files.at(self.main)
+        head = checkout.git_dir / "HEAD"
+        _ = git(self.main, "pack-refs", "--all")
+        for name in ("trunk", "unborn"):
+            with self.subTest(branch=name):
+                _ = head.write_text(f"ref: refs/heads/{name}\n")
+                self.assertEqual(git_files.standard_checkout(self.main), (checkout, git_files.OnBranch(name)))
+        with (mock.patch.dict(os.environ, GIT_REFERENCE_BACKEND="reftable:///tmp/none"),
+              self.assertRaises(git_files.GitFilesError)):
+            _ = git_files.standard_checkout(self.main)
+        for name in ("x.lock", "a//b", "a/", "a.", "a/.b", "a.lock/b"):
+            with self.subTest(branch=name), self.assertRaises(git_files.GitFilesError):
+                _ = head.write_text(f"ref: refs/heads/{name}\n")
+                _ = git_files.standard_checkout(self.main)
+        _ = head.write_text("ref: refs/heads/topic\n")
+        ref = checkout.common_dir / "refs/heads/topic"
+        ref.parent.mkdir(exist_ok=True)
+        for tip in ("", "garbage\n", "a" * 39, "b" * 41, "g" * 40):
+            with self.subTest(tip=tip), self.assertRaises(git_files.GitFilesError):
+                _ = ref.write_text(tip)
+                _ = git_files.standard_checkout(self.main)
 
     def test_worktree_file_names_git_dir_and_common_dir(self) -> None:
         worktree = self.root / "linked"
