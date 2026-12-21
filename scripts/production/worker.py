@@ -3788,6 +3788,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     restart_targets: frozenset[StaffId] = frozenset()
     if mode is RestoreMode.RESTART:
         restart_targets = (frozenset(StaffId(member) for member in shutdown_record.read()) if only == "all" else only)
+    elif not shutdown_record.active():
+        # List 3003: a unit's own restore also resumes its workers' restart entries, and removes each entry it resumes.
+        saved = frozenset(StaffId(member) for member in shutdown_record.read())
+        restart_targets = saved if only == "all" else saved & only
 
     def failed(row: staff.StaffRow, reason: str, code: ExitCode = ExitCode.UNCERTAIN, *,
                notice: str = "", action: RestoreFailureAction = RestoreFailureAction.RETRY) -> None:
@@ -3839,6 +3843,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             if isinstance(started_panes, dict):
                 started_panes[row.id] = result.pane
             changed = True
+        if mode is RestoreMode.DIRECT:
+            shutdown_record.remove_started([str(row.id)])
         report_restored(row)
         return True
 
@@ -4086,6 +4092,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     resume_sent = True
                     worker_panes.wake_worker_results(hold, row.id)
                     _ = cleanup.pop_all()
+                    if mode is RestoreMode.DIRECT and row.id in restart_targets:
+                        shutdown_record.remove_started([str(row.id)])
                     if (mode is RestoreMode.DIRECT and isinstance(plan, WorkerResume)
                             and isinstance(plan.step, UnsubmittedAssignment)
                             and isinstance(report, RestoreReport)):
