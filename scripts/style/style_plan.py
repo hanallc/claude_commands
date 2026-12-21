@@ -1477,7 +1477,7 @@ def verify_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, view:
 def _ticket_work(operation: str, **inputs: object) -> dict[str, object]:
     """Use the installed reader for one ticket plan."""
     try:
-        result = subprocess.run([str(style_reader.reader_binary()), "ticket-work"],
+        result = subprocess.run([str(style_reader.reader_binary(use="ticket")), "ticket-work"],
                                 input=json.dumps({"operation": operation, **inputs}),
                                 text=True, capture_output=True, check=False)
         if result.returncode:
