@@ -632,6 +632,31 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("listed-sites",) * 2 + ("set-tip",) * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_locked_lint(self) -> None:
+        rule = self.rule("locked", "tier: A\nmechanism: clippy\n")
+        self.set_tip(self.initial_tip)
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def publish() -> None:
+                copy.lint_record(self.initial_tip, "clippy", True, {self.sources[0]: 1})
+
+            self._check_writer_rollback(copy, "INSERT ON lint_runs", publish)
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    publish()
+                    with copy.selection_write(), copy.selection_effect():
+                        cells = tuple(copy.cells(rule))
+                        self.assertEqual([cell.path for cell in cells if cell.state == "stale"], [self.sources[0]])
+                    result = self.cli("status", "--json")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+        self.compare_ticket_writers(seed, ("lint",) * 3, exercise, coverage=True)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_lint_coverage(self) -> None:
         rule = self.rule("coverage", "tier: A\nmechanism: clippy\n")
         self.set_tip(self.initial_tip)
