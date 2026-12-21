@@ -2363,10 +2363,18 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
     def test_discard_without_a_local_branch_requires_another_origin_holder(self) -> None:
         unique = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Only on origin")
         for case, refusal in (("missing", "no local or origin branch"), ("unique", "1 commit"),
-                              ("shared", ""), ("merged", "")):
+                              ("shared", ""), ("merged", ""), ("ancestor", ""), ("symbolic", "1 commit")):
             with self.subTest(case=case):
                 ref = f"refs/heads/{case}"
                 tip = self.base if case == "merged" else unique
+                main_tip = self.base
+                if case in ("ancestor", "symbolic"):
+                    tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", case)
+                if case == "ancestor":
+                    main_tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "Later")
+                    _ = self.git(self.origin, "update-ref", "refs/heads/main", main_tip)
+                if case == "symbolic":
+                    _ = self.git(self.origin, "symbolic-ref", "refs/heads/peer", ref)
                 if case != "missing":
                     _ = self.git(self.origin, "update-ref", ref, tip)
                 if case == "shared":
@@ -2381,8 +2389,8 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 fields = cast(dict[str, object], json.loads(result.stdout))
                 self.assertEqual(fields["origin_commit"], tip)
-                holder = "main" if case == "merged" else "peer"
-                self.assertEqual(fields["held_by"], {"branch": holder, "tip": tip})
+                holder = "peer" if case == "shared" else "main"
+                self.assertEqual(fields["held_by"], {"branch": holder, "tip": tip if holder == "peer" else main_tip})
                 previews = {ref: cast(str, fields["preview_id"])}
                 if case == "shared":
                     peer = self.run_branch("branch-only-preview", self.repository, "refs/heads/peer", self.previews, "600")

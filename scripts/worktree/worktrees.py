@@ -5400,8 +5400,10 @@ class BranchOrigin:
                       env=environment).stdout
         missing = [tip for tip, line in zip(tips, objects.splitlines(), strict=True) if line == f"{tip} missing"]
         if missing:
-            _ = git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--no-prune",
-                    "--no-recurse-submodules", "--", self.push_url, *missing, env=environment)
+            _ = git(repo, "-c", "fetch.bundleURI=", "fetch", "--stdin", "--no-tags", "--no-prune",
+                    "--no-prune-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
+                    "--no-auto-gc", "-q", "--", self.push_url, env=environment,
+                    input_text="".join(f"{tip}\n" for tip in missing))
         others = sorted(self.heads.keys() - {ref}, key=lambda name: (name != self.default_ref, name))
         checked: set[str] = set()
         for name in others:
@@ -5414,7 +5416,9 @@ class BranchOrigin:
             if result.returncode != 1:
                 raise Refused(1, failure_detail(result))
             checked.add(tip)
-        count = int(git(repo, "rev-list", "--count", self.tip, "--not", *sorted(checked), env=environment).stdout)
+        exclusions = "".join(f"^{tip}\n" for tip in checked)
+        count = int(git(repo, "rev-list", "--count", self.tip, "--stdin",
+                        input_text=exclusions, env=environment).stdout)
         unit = "commit" if count == 1 else "commits"
         raise Refused(1, f"{ref}: no other origin branch holds {count} {unit} from this branch")
 
@@ -5431,12 +5435,18 @@ def branch_only_origin(repo: Path, ref: str, *, all_heads: bool) -> BranchOrigin
     lines = git(repo, "ls-remote", "--symref", "--", url, "HEAD", pattern).stdout.splitlines()
     default_ref = ""
     heads: dict[str, str] = {}
+    symbolic: set[str] = set()
     for line in lines:
         value, name = line.split("\t", 1)
-        if name == "HEAD" and value.startswith("ref: "):
-            default_ref = value.removeprefix("ref: ")
-        elif name.startswith("refs/heads/") and not value.startswith("ref: "):
+        if value.startswith("ref: "):
+            if name == "HEAD":
+                default_ref = value.removeprefix("ref: ")
+            elif all_heads:
+                symbolic.add(name)
+        elif name.startswith("refs/heads/"):
             heads[name] = value
+    for name in symbolic:
+        _ = heads.pop(name, None)
     if default_ref == ref:
         raise Refused(1, f"{ref}: protected origin default branch")
     return BranchOrigin(url, heads.get(ref, ""), default_ref, heads)
