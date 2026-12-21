@@ -1153,20 +1153,19 @@ class GateWorker:
         def upload_pack(key: str, path: Path) -> bool:
             state = target_config.build_targets_state_root()
             state.mkdir(parents=True, exist_ok=True)
-            wait_s = remaining()
-            if wait_s <= 0:
-                return False
-            # Never hold the shared stack lock while another worker uploads its pack.
-            with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, wait_s) as access:
-                if access is LockResult.BUSY:
-                    return False
-                with self._launch_access(request, deployment):
-                    seconds = remaining()
-                    if seconds <= 0:
-                        return False
-                    _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
-                                      service='s3api', timeout_s=max(self.api.timeout_s, seconds))
-            return True
+            # A smaller result margin can extend the deadline during the wait.
+            while (wait_s := remaining()) > 0:
+                with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, wait_s) as access:
+                    if access is LockResult.BUSY:
+                        continue
+                    with self._launch_access(request, deployment):
+                        seconds = remaining()
+                        if seconds <= 0:
+                            return False
+                        _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
+                                          service='s3api', timeout_s=max(self.api.timeout_s, seconds))
+                    return True
+            return False
 
         def upload_packs() -> bool:
             return all(upload_pack(key, path) for key, path in packs)

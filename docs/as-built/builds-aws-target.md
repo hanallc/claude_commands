@@ -1028,15 +1028,14 @@ The deployed ledger still uses version 2.
 
 ### Current files for a gate run
 
-A gate deploy omits `source_tool_paths` from `gate-deployment.json`.
-A new gate with this deployment record clones the public repository from `clone_url` on GitHub.
-For an ordinary gate, the guest fetches an incremental bundle if the candidate has commits beyond `origin/main`.
-The guest loads the configured packages from the saved Nixpkgs revision.
-Revert this change to restore form C when Nate approves List 187.
-Keep the repository public until an AWS gate proof passes.
-Keep `clone_url` until that proof passes.
+Gate deployment verifies the pinned Linux tool paths in the Nix binary cache.
+It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
+New gates use form C to transfer the current files in a source pack.
+Deployments without these paths use the public repository at `clone_url`.
+For these deployments, the controller sends an incremental bundle for commits beyond `origin/main`.
+Saved launches keep their source method.
+Keep the repository public and retain `clone_url` until an AWS gate proof passes.
 
-With form C, gate setup checks the pinned Linux tool paths in the Nix binary cache and records them in `source_tool_paths`.
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
@@ -1044,8 +1043,10 @@ A lock in the build-targets state folder permits one source pack upload per host
 Other inputs upload in parallel with their usual timeout.
 The scaler excludes variants that the placement history rules out.
 It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
+If the lock wait expires, the scaler reads the current result margin again.
+It waits again only if the new budget leaves time for the upload.
 The scaler takes the host lock before the shared account stack lock.
-Then it reads the current result margin and calculates the time left again.
+It checks the margin and the remaining time again before the upload.
 If the lock wait consumes the launch budget, the scaler refuses the upload and ends the run.
 Otherwise, the upload timeout is the greater of the remaining time and `api_timeout_s`.
 After the upload, the scaler reads live Spot offers and checks the launch deadline again.

@@ -390,7 +390,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
      The copy uses the local commit before the push.
-     AWS receives the commit in a Git bundle.
+     AWS receives the commit in a source pack, or in a Git bundle when the gate deployment record has no `source_tool_paths`.
      Admission uses `BUILDLOG_UNIT` or the calling session's unit from the staff record.
      Before publication, check that the detached gate still points to the tested tip.
      A moved gate tip cancels publication with status 77 and keeps the local changes.
