@@ -2746,6 +2746,7 @@ class BuildFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
     def test_verify_pin_creation_and_detached_handoff_check_the_same_folder(self) -> None:
+        import py_compile
         from scripts.lib import verify_script_pin
 
         repo = self.root / "repo"
@@ -2756,7 +2757,13 @@ class BuildFolderTests(unittest.TestCase):
             script.parent.mkdir(parents=True, exist_ok=True)
             _ = script.write_text("#!/bin/sh\n")
             script.chmod(0o700)
+        module = repo / "scripts/lib/build_folders.py"
+        _ = module.write_text("origin = __file__\n")
         commit = commit_repository(repo, "Add Verify scripts")
+        compiled = module.parent / "__pycache__" / f"build_folders.{sys.implementation.cache_tag}.pyc"
+        _ = py_compile.compile(str(module), cfile=str(compiled), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        original = compiled.read_bytes()
         root = self.root / "session"
         parent = root / "run"
         parent.mkdir(parents=True)
@@ -2781,6 +2788,15 @@ class BuildFolderTests(unittest.TestCase):
             name, identity = allocation
             pin, = created
             self.assertEqual(pin.name, name)
+            linked = pin / compiled.relative_to(repo)
+            self.assertEqual(linked.readlink(), compiled)
+            child = subprocess.run(
+                [sys.executable, "-ISBv", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import build_folders; print(build_folders.origin)",
+                 str(pin / "scripts/lib")],
+                cwd=pin, capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(child.stdout.strip(), str(pin / module.relative_to(repo)))
+            self.assertIn(f"code object from '{linked}'", child.stderr)
             proof = verify_script_pin.from_code_root(pin, {
                 "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(repo),
                 "VERIFY_SCRIPT_COMMIT": commit, "VERIFY_SCRIPT_PIN_IDENTITY": identity,
@@ -2800,6 +2816,9 @@ class BuildFolderTests(unittest.TestCase):
             proof.take_detached_ownership()
             self.assertTrue((pin / ".detached").is_file())
             self.assertFalse((pin / ".verify-owner").exists())
+            proof.remove()
+            self.assertFalse(pin.exists())
+            self.assertEqual(compiled.read_bytes(), original)
 
     @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
     def test_verify_extract_keeps_its_prefix_after_the_parent_exits(self) -> None:

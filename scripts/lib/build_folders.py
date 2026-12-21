@@ -7851,6 +7851,29 @@ def run_build(owner: str, name: str, command: Sequence[str], *, showrunner: str 
                                  publication=command_publication_hold((path,)))
 
 
+def _link_verify_bytecode(repository: Path, directory: int) -> None:
+    """Reuse the gate cache. Timestamp checks cannot validate the new extraction times."""
+    suffix = f".{sys.implementation.cache_tag}.pyc"
+    root = repository.absolute()
+    with suppress(OSError):
+        with (root / "scripts/lib/__pycache__" / ("build_folders" + suffix)).open("rb") as probe:
+            if probe.read(8)[4:] != b"\x03\x00\x00\x00":
+                return
+        for folder, _, files, parent in os.fwalk("scripts", dir_fd=directory):
+            sources = set(files)
+            with suppress(OSError), os.scandir(root / folder / "__pycache__") as entries, ExitStack() as opened:
+                cache = None
+                for entry in entries:
+                    if not entry.name.endswith(suffix) or entry.name.removesuffix(suffix) + ".py" not in sources:
+                        continue
+                    if cache is None:
+                        os.mkdir("__pycache__", mode=0o700, dir_fd=parent)
+                        cache = os.open("__pycache__", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                        _ = opened.callback(os.close, cache)
+                    with suppress(OSError):
+                        os.symlink(entry.path, entry.name, dir_fd=cache)
+
+
 def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: str) -> tuple[str, str] | None:
     """Create and fill the script copy under a checked hold."""
     path = parent_path / f"verify-scripts.{_new_suffix(8, folder_publication.folder_settings())}"
@@ -7881,6 +7904,7 @@ def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: s
                                    0o600, dir_fd=pin.directory)
                     with os.fdopen(mark, "wb") as output:
                         _ = output.write(contents)
+                _link_verify_bytecode(repository, pin.directory)
                 parent.check_current(path)
                 pin.check_linked_parent(parent)
                 return path.name, f"{info.st_dev}:{info.st_ino}"
