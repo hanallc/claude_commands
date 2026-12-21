@@ -2915,6 +2915,8 @@ def measurement_modules(paths: tuple[str, ...]) -> tuple[str, ...]:
     if len(paths) != 1:
         return ()
     key = paths[0].removeprefix("scripts/")
+    if key == "direct/test_verify_step_routes.py":
+        return (key,)
     if key == COMPILE_KEY:
         return COMPILE_MODULES
     if key == SIX_KEY:
@@ -3017,7 +3019,7 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     deadline = time.monotonic() + limit_s
-    detailed = modules == SIX_MODULES
+    detailed = modules == SIX_MODULES or len(modules) == 1
     compile_bytecode(repo)
     report_bytecode(repo)
     compilation = CompileTotals()
