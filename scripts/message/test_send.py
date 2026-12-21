@@ -6001,6 +6001,8 @@ class SendTests(SendFixture):
                     if title == "Attached":
                         print(json.dumps({"type": "attachment", "attachment": {"type": "queued_command",
                                                                               "prompt": text}}), file=stream)
+                print('{"type":"queue-operation","operation":"dequeue",', file=stream)
+            write_text_atomic(source.with_name(f"{current}.jsonl"), '{"type":"queue-operation","operation":"enqueue",')
             with redirect_stdout(io.StringIO()) as result:
                 self.assertEqual(staff.main(["update-current-session", reader.current_session, current, "--json"]), 0)
             self.staff_rows[current] = staff.StaffRow.from_json(json.loads(result.getvalue()))
@@ -6065,30 +6067,76 @@ class SendTests(SendFixture):
             self.assertEqual([missing in item["text"] for item in pending], [True], report.getvalue())
 
     def test_authority_forwards_unread_without_the_session_change_reply(self) -> None:
+        for received in (False, True):
+            with self.subTest(reply=received):
+                self.check_forwarded_delivery(received)
+
+    def check_forwarded_delivery(self, received: bool) -> None:
         folder = review_hold.release_inbox()
+        current = str(uuid4())
+        self.session(current, "Reader")
         with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            producer = fixture_member("producer", name="planner", doc=staff.LiveDoc("mac", self.root / "plan.md"))
-            previous = producer.current_session
-            current = str(uuid4())
-            with redirect_stdout(io.StringIO()):
+            reader = fixture_member("producer", name=f"reader{int(received)}",
+                                    doc=staff.LiveDoc("mac", self.root / f"{current}.md"))
+            previous = reader.current_session
+            with redirect_stdout(io.StringIO()) as result:
                 self.assertEqual(staff.main(["update-current-session", previous, current, "--json"]), 0)
-            self.staff_rows[current] = replace(producer, current_session=staff.native_id(current))
+            self.staff_rows[current] = replace(reader, current_session=staff.native_id(current))
+            source = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/private" / f"{previous}.jsonl"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            text = '<cross-session-message from-name="relay/Writer">\nForwarded\n</cross-session-message>'
+            write_text_atomic(source, json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+            if received:
+                with (mock.patch.dict(os.environ, {"SSH_SNAPSHOT": result.getvalue()}),
+                      mock.patch.object(remote, "is_staff_host", return_value=False),
+                      mock.patch.object(remote, "local_machine", return_value="mac")):
+                    changed = staff.update_current_session(previous, staff.native_id(current))
+                    self.assertEqual(changed.current_session, current)
             with mock.patch.dict(os.environ, {"SSH_SNAPSHOT": "true"}):
                 _ = send.drain_release_requests(folder)
+                _ = send.drain_release_requests(folder)
             commands = [cast(list[str], json.loads(line)) for line in (self.root / "ssh.jsonl").read_text().splitlines()]
-            command, = [args for args in commands if "request-unread" in args[-1]]
+            command, = [args for args in commands if "request-unread" in args[-1] and previous in args[-1]]
             self.assertEqual(command[-2], "mac")
             with redirect_stdout(io.StringIO()) as reply:
                 self.assertEqual(staff.main(shlex.split(command[-1])[2:]), 0)
             self.assertEqual(reply.getvalue().strip(), "true")
-            source = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/private" / f"{previous}.jsonl"
-            source.parent.mkdir(parents=True)
-            text = '<cross-session-message from-name="relay/Writer">\nForwarded\n</cross-session-message>'
-            write_text_atomic(source, json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
             _ = send.drain_release_requests(folder)
-            self.assertEqual([item["summary"] for item in send.read_queue(send.queue_path(send.staff_queue_key(producer.id)))],
+            self.assertEqual([item["summary"] for item in send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))],
                              ["Forwarded"])
+            _ = send.drain_release_requests(folder)
+            self.assertEqual([item.summary for item in self.relayed], ["Forwarded"])
+            self.relayed.clear()
+
+    def test_archive_failure_keeps_the_notice_retry_and_delivers_intact_messages(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        self.session("recipient", "Reader")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        with (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = staff.native_id(str(uuid4()))
+            review_hold.request_unread_delivery(member.id, previous)
+            source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+            source.parent.mkdir(parents=True)
+            text = '<cross-session-message from-name="relay/Writer">\nIntact\n</cross-session-message>'
+            write_text_atomic(source, '{"type":"queue-operation","operation":"enqueue",\n' +
+                              json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+            archive = self.root / "undelivered-messages"
+            archive.touch()
+            failed: dict[Path, tuple[int, int]] = {}
+            for _ in range(4):
+                deferred: dict[Path, send.DeferredRelease] = {}
+                _ = send.drain_release_requests(folder, failed=failed, deferred=deferred)
+            with self.subTest(case="intact message"):
+                self.assertEqual([item.summary for item in self.relayed], ["Intact"])
+            with self.subTest(case="retry"):
+                self.assertEqual(len(deferred), 1)
+            archive.unlink()
+            _ = send.drain_release_requests(folder, failed=failed)
+            notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertIn(f"{source}:1", notice["text"])
 
     def test_unknown_host_checks_local_codex_rollouts_and_reports_a_missing_session(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
@@ -6122,6 +6170,11 @@ class SendTests(SendFixture):
             notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
             self.assertIn(row.current_session, notice["text"])
             self.assertIn(str(request), notice["text"])
+            holder = replace(self.staff_rows["recipient"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+            self.staff_rows["recipient"] = holder
+            self.assertEqual(send.deliver_kept(send.PENDING_READER), 0)
+            delivered, = send.read_queue(send.queue_path(send.staff_queue_key(holder.id)))
+            self.assertIn(notice["text"], delivered["text"])
 
     def test_release_reads_late_messages_after_the_previous_process_exits(self) -> None:
         previous = str(uuid4())
