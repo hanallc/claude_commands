@@ -76,7 +76,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast, override
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, TypedDict, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
@@ -2592,9 +2592,83 @@ for path in paths:
 
 PROFILE_KEY = "hooks/test_session_start_ste.py"
 PROFILE_MODULES = (
-    "review_links/test_serve_new_items.py", "aws_target/test_gpu_size_trial.py",
-    "review_links/test_change_page.py", "production/test_worker.py",
+    "build_queue/test_admission_service.py",
+    "review_links/test_list_page.py",
+    "message/test_send.py",
+    "aws_target/test_real_aws_cli.py",
+    "direct/test_verify_step_routes.py",
+    "direct/test_assign_launcher.py",
+    "direct/test_verify_wait_holder.py",
+    "review_links/test_list_page_changes.py",
+    "direct/test_verify_routing_rule.py",
+    "review_links/test_serve_new_items.py",
+    "hooks/test_codex_hooks.py",
+    "review_links/test_serve_studio.py",
+    "direct/test_verify_step_list.py",
+    "direct/test_verify_tree_cancel_lint.py",
+    "review_links/test_list_page_schedule.py",
+    "agents/test_stop_resume.py",
+    "direct/test_verify_doc_checkout.py",
+    "production/test_production_lifecycle.py",
+    "aws_target/test_cloud_gate.py",
+    "aws_target/test_gpu_size_trial.py",
+    "direct/test_verify_ssh_targets_retained.py",
+    "review_links/test_change_page.py",
+    "style/test_style_proposals.py",
+    "aws_target/test_gate_box.py",
+    "lib/test_source_scans.py",
+    "production/test_worker.py",
+    "review_links/test_review_page.py",
+    "production/test_change_review.py",
+    "direct/test_verify_mac_signal_boundaries.py",
+    "direct/test_assign_claude.py",
+    "direct/test_verify_wait_recovery.py",
+    "direct/test_verify_lint_repair_grant.py",
+    "direct/test_verify_token_memory_history.py",
+    "build_targets/test_mac_linux.py",
+    "review_links/test_list_page_rows.py",
+    "lint/test_sweep.py",
+    "production/test_merge_checkpoint_bump.py",
+    "copies/test_copy_order_allocation.py",
+    "build_queue/test_placement.py",
+    "accounts/test_accounts.py",
 )
+
+
+class ModuleSamples(TypedDict):
+    module: str
+    self_s: float
+    children_s: float
+    samples: int
+    counts: dict[str, dict[str, int]]
+
+
+def runner_frame(name: str) -> bool:
+    path, _, function = name.partition(" ")
+    return ("/unittest/" in path or path.startswith("unittest/") or
+            (path == "scripts/test_times/module_run.py" and function in {
+                "run_module", "main", "<module>", "run_with_descendant_cleanup", "TimedRunner.run"}))
+
+
+def shared_samples(reports: list[ModuleSamples]) -> None:
+    for kind, limit in (("self", 150), ("inclusive", 400), ("scripts", 250)):
+        contributions: dict[str, list[float]] = {}
+        for report in reports:
+            if not report["samples"]:
+                continue
+            weight = report["self_s"] / report["samples"]
+            for name, count in report["counts"][kind].items():
+                if kind == "inclusive" and runner_frame(name):
+                    continue
+                contributions.setdefault(name, []).append(weight * count)
+        for name, costs in sorted(contributions.items(), key=lambda item: -sum(item[1]))[:limit]:
+            cpu = sum(costs)
+            share = 100 * max(costs) / cpu if cpu else 0.0
+            print("L643SHARED", kind, f"{cpu:.6f}", sum(cost >= 0.1 for cost in costs), f"{share:.2f}", name)
+    own = sum(report["self_s"] for report in reports)
+    children = sum(report["children_s"] for report in reports)
+    print("L643SHAREDTOTAL", f"{own:.6f}", f"{children:.6f}", len(reports))
+    print("L643SHAREDEND", flush=True)
 
 
 def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...], limit_s: float = 840) -> None:
@@ -2602,53 +2676,50 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
 
     deadline = time.monotonic() + limit_s
     compile_bytecode(repo)
-    print("L643 module status CPU imports Python git bash other test missing missingCPU", flush=True)
 
-    def single(module: str) -> subprocess.CompletedProcess[str]:
+    def single(module: str, output: Path) -> subprocess.CompletedProcess[str]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError
         return subprocess.run([
             sys.executable, "-c",
             "import sys; sys.path.insert(0, sys.argv[3]); from scripts.test_times.module_cost import box_cost; box_cost()",
-            str(location.path), "--tree", str(repo), str(deadline), "--no-bytecode", "--tests", "20", "--commands", "40", module,
+            str(location.path), "--tree", str(repo), str(deadline), "--no-bytecode", "--sample-only", str(output), module,
         ], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", check=False,
             timeout=remaining + 5)
 
-    programs: dict[str, list[float]] = {}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = {pool.submit(single, module): module for module in modules}
+    reports: list[ModuleSamples] = []
+    with tempfile.TemporaryDirectory(dir=location.path) as folder, ThreadPoolExecutor(max_workers=16) as pool:
+        outputs = {module: Path(folder) / f"{index}.json" for index, module in enumerate(modules)}
+        jobs = {pool.submit(single, module, output): module for module, output in outputs.items()}
         for job in as_completed(jobs):
             module = jobs[job]
             try:
                 result = job.result()
-            except (TimeoutError, OSError, subprocess.TimeoutExpired):
-                print("L643CUT", module, flush=True)
+            except TimeoutError:
+                print("L643CUT", module, "not-started", flush=True)
                 continue
-            lines = result.stdout.splitlines()
-            split = next((line[6:] for line in lines if line.startswith("SPLIT ")), "")
-            total = next((line[10:] for line in lines if line.startswith("Trace CPU ")), "")
-            for line in lines:
-                if not line.startswith("SPLIT "):
-                    print(line)
-            if not split or not total:
-                if result.stderr:
-                    print("L643ERROR", module, result.returncode, result.stderr[-400:], flush=True)
-                print("L643CUT", module, flush=True)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print("L643CUT", module, json.dumps(str(error)[-400:]), flush=True)
                 continue
-            values, commands = split.split(" | ", 1)
-            print("L643ROW", module, result.returncode, total, values, flush=True)
-            rows = cast(list[tuple[str, int, float, float]], json.loads(commands))
-            for command in sorted(rows, key=lambda entry: -entry[2]):
-                print("L643CMD", module, json.dumps(command), flush=True)
-            for name, starts, cpu, imports in rows:
-                row = programs.setdefault(name, [0, 0.0, 0.0])
-                row[0] += starts
-                row[1] += cpu
-                row[2] += imports
-    for name, row in sorted(programs.items(), key=lambda item: -item[1][1]):
-        print("L643PROGRAM", int(row[0]), round(row[1], 6), round(row[2], 6), json.dumps(name))
-    print("L643END", len(programs), flush=True)
+            status = result.returncode
+            error_tail = result.stderr[-400:]
+            try:
+                line = next(line for line in result.stdout.splitlines() if line.startswith("L643STATUS "))
+                _, code, detail = line.split(" ", 2)
+                status = int(code) or result.returncode
+                error_tail = cast(str, json.loads(detail)) or error_tail
+                report = cast(ModuleSamples, json.loads(outputs[module].read_text()))
+                if report["module"] != module:
+                    raise ValueError("wrong module")
+                print("L643MODULE", module, status, f"{report['self_s']:.6f}", f"{report['children_s']:.6f}",
+                      report["samples"], flush=True)
+                reports.append(report)
+            except (StopIteration, OSError, ValueError, KeyError, TypeError):
+                print("L643CUT", module, "incomplete", flush=True)
+            if status:
+                print("L643ERROR", module, status, json.dumps(error_tail), flush=True)
+    shared_samples(reports)
 
 
 def run_suites(repo: Path, type_dirs: Sequence[str] = (),

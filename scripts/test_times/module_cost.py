@@ -123,7 +123,7 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
     raise task_cpu.MeasurementTimeout(timeout_s, task_cpu.stop_pending())
 
 
-def sample_environment(root: Path, module: str, environment: dict[str, str]) -> dict[str, str]:
+def sample_environment(root: Path, module: str, sample_only: str, environment: dict[str, str]) -> dict[str, str]:
     hook = root / "sampler"
     hook.mkdir()
     source = Path(__file__).with_name("cpu_samples.py").read_text()
@@ -132,13 +132,19 @@ def sample_environment(root: Path, module: str, environment: dict[str, str]) -> 
     _ = (hook / "sitecustomize.py").write_text(source + f"""
 import os
 os.environ["PYTHONPATH"] = {path!r}
-arm({module!r}, Path({str(root / "samples.log")!r}))
+arm({module!r}, Path({sample_only or str(root / "samples.log")!r}), shared={bool(sample_only)!r})
 """)
     return dict(environment, PYTHONPATH=path + os.pathsep + str(hook))
 
 
+@dataclass(frozen=True)
+class SampleStatus:
+    status: int
+    error: str
+
+
 def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place: QueuePlace | None, *,
-            command_rows: bool, trace_only: bool = False) -> ModuleCost | StageTimeout:
+            command_rows: bool, trace_only: bool = False, sample_only: str = "") -> ModuleCost | StageTimeout | SampleStatus:
     command = runner_command(tree, module)
     # Each module gets its folder under the gate's test-runs parent, as in a gate. A session caller's TMPDIR is a protected root.
     with build_folders.tool_folder("module-cost", gate_suite_parent(tree, box or CHECKOUT_TEST_RUNS)) as temporary:
@@ -155,7 +161,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
             test_status, cpu_s, wall_s = 0, 0.0, 0.0
             tests: list[MeasuredTest] = []
         else:
-            timed = sample_environment(root, module, environment) if box else environment
+            timed = sample_environment(root, module, sample_only, environment) if sample_only or box else environment
             with (root / "time.log").open("w+", errors="replace") as output:
                 started = time.monotonic()
                 _ = os.write(stage_updates, STAGE_START.pack(started))
@@ -176,6 +182,9 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
                     print(f"module_cost: {module} time run: {error}", file=sys.stderr, flush=True)
                     return StageTimeout(module, "time", timeout_s)
                 wall_s = time.monotonic() - started
+                if sample_only:
+                    _ = output.seek(0)
+                    return SampleStatus(test_status, output.read()[-400:] if test_status else "")
                 if box:
                     samples = root / "samples.log"
                     if samples.is_file():
@@ -225,6 +234,7 @@ class CostArguments(argparse.Namespace):
     tests: int
     commands: int
     no_bytecode: bool
+    sample_only: str
 
 
 def stop_worker(descriptor: int) -> None:
@@ -402,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--tree", type=Path, required=True)
+    _ = parser.add_argument("--sample-only", default="", metavar="REPORT",
+                            help="sample one module during the timing pass and write JSON without tracing")
     _ = parser.add_argument("--tests", type=int, default=0, metavar="N")
     _ = parser.add_argument("--commands", type=int, default=0, metavar="N")
     _ = parser.add_argument("--no-bytecode", action="store_true",
@@ -409,6 +421,10 @@ def main(argv: list[str] | None = None) -> int:
                             + "as the gate did before 2026-11-28")
     _ = parser.add_argument("modules", nargs="+", metavar="folder/file")
     request = parser.parse_args(argv, namespace=CostArguments())
+    if request.sample_only:
+        if len(request.modules) != 1:
+            parser.error("--sample-only requires one module")
+        request.sample_only = os.path.abspath(request.sample_only)
     if sys.platform != "linux":
         print("module_cost: process and exec measurements require Linux", file=sys.stderr, flush=True)
         return 1
@@ -486,7 +502,11 @@ def report_costs(request: CostArguments, timeout_s: float, stage_updates: int, p
     results: list[ModuleCost | StageTimeout] = []
     for module in request.modules:
         result = measure(tree, module, timeout_s, stage_updates, place, command_rows=bool(request.commands),
-                         trace_only=box is not None and not request.tests)
+                         trace_only=box is not None and not request.tests and not request.sample_only,
+                         sample_only=request.sample_only)
+        if isinstance(result, SampleStatus):
+            print("L643STATUS", result.status, json.dumps(result.error), flush=True)
+            return int(result.status != 0)
         results.append(result)
         # Each row is written when its module ends, so a later stop of the worker keeps the rows before it.
         print(f"{module}: ended: " + ", ".join(result.row()[1:]), file=sys.stderr, flush=True)
