@@ -7297,7 +7297,9 @@ def relay(message: Message, timeout: float) -> Result:
             command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC,
                        str(STATE / "relay_senders"), message.sender, sender_native_id(message.stamp),
                        claude, *launch.arguments]
-            folder = resources.enter_context(session_folder.prepare_launch(launch, relay_env, Path.home()))
+            folder_warnings: list[str] = []
+            folder = resources.enter_context(session_folder.prepare_launch(
+                launch, relay_env, Path.home(), on_publication_held=folder_warnings.append))
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             if isinstance(message.acceptance, OrdinarySendAcceptance):
                 raise
@@ -7338,7 +7340,8 @@ def relay(message: Message, timeout: float) -> Result:
         try:
             raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
             raw.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(raw, out + err)
+            trace = "".join(json.dumps({"session_folder": warning}) + "\n" for warning in folder_warnings)
+            write_atomic(raw, trace + out + err)
         except OSError as error:
             print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):
