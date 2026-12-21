@@ -8988,9 +8988,21 @@ class Ledger:
                        else frozenset(blob for blob in domain.blobs if not self._judgment_objects_available((blob,))))
             locale = self._search_locale()
             if (domain.group, locale) not in results.search.indexed_domains:
-                for blob in domain.blobs:
-                    if blob not in missing:
-                        results.word_index(blob, locale, lambda blob=blob: _git_words(self.repo, blob))
+                available = tuple(blob for blob in domain.blobs if blob not in missing)
+                for batch in batched(available, FOLLOW_BATCH_SIZE):
+                    words: dict[str, frozenset[str] | style_reader.UnreadableNames] = {}
+
+                    def calculate(blob: str) -> frozenset[str]:
+                        if self._ticket_writer is None:
+                            return _git_words(self.repo, blob)
+                        if not words:
+                            with _reader_prerequisite():
+                                words.update(style_reader.read_names(self.repo, batch, self._reader_word_class))
+                        entry = words[blob]
+                        return _git_words(self.repo, blob) if isinstance(entry, style_reader.UnreadableNames) else entry
+
+                    for blob in batch:
+                        results.word_index(blob, locale, lambda blob=blob: calculate(blob))
                 if not missing:
                     results.search.indexed_domains.add((domain.group, locale))
             matches = results.blobs_with_word(name, locale, domain.blob_set - missing if missing else domain.blob_set)
@@ -10761,9 +10773,11 @@ class Ledger:
         self._refresh_site_rows()
         if tip.commit in self._built_rename_evidence:
             if self._maintaining_findings:
-                for object_id in self._built_rename_objects.get(tip.commit, ()):
-                    if not self._judgment_objects_available((object_id,)):
-                        _ = _git_bytes(self.repo, "cat-file", "-p", object_id)
+                objects = tuple(self._built_rename_objects.get(tip.commit, ()))
+                if not self._judgment_objects_available(objects):
+                    for object_id in objects:
+                        if not self._judgment_objects_available((object_id,)):
+                            _ = _git_bytes(self.repo, "cat-file", "-p", object_id)
             return self._built_rename_evidence[tip.commit]
         built_renames: list[BuiltRename] = []
         required_objects: set[str] = set()
