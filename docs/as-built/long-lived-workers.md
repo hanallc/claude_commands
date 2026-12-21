@@ -627,8 +627,11 @@ Producers, showrunners and unit directors can start a designer or reviewer job w
 Test callers use the same commands.
 Use `assign.sh --role designer` or `assign.sh --role reviewer` with a request ID, prompt and checkout.
 The caller supplies the allowed plan paths for a designer.
-A reviewer has read-only access.
-The staff authority reserves each plan path for one open designer job.
+A producer can list writable paths for a Codex reviewer with `--paths <file>`.
+A producer's `/astra_review` also permits writes to `review.md` in the run folder.
+Other reviewers have read-only access.
+A producer's Codex designers and reviewers can send staff messages through `plan_write`.
+The staff authority reserves each writable path for one open job.
 The launcher checks the native permissions before it sends the brief.
 
 The caller and request ID identify one job.

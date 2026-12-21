@@ -124,6 +124,50 @@ class AstraReviewTests(StaffTestCase):
                 fresh.assert_called_once()
                 self.assertEqual(fresh.call_args.args[3], caller)
 
+    def test_producer_review_reserves_only_the_report_and_explicit_paths(self) -> None:
+        caller = fixture_member("test_producer", name="i1716-review-producer")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        paths = self.root / "paths"
+        _ = paths.write_text(self.document.name + "\n")
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
+
+        def saved(folder: Path, _caller: staff.StaffRow) -> astra_work.DocumentJob:
+            return astra_work.read_document_job(folder)
+
+        for options in ((), ("--paths", str(paths))):
+            with (self.subTest(options=options),
+                  patch.object(document_job, "document_job_profile", return_value=profile),
+                  patch.object(document_job, "start_document_job", side_effect=saved),
+                  patch.object(staff, "reserve_document_job_host", wraps=staff.reserve_document_job_host) as reserve):
+                result = self.run_script(*options, str(self.document))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                folder = Path(result.stdout.removeprefix("Review run ").strip())
+                brief = astra_work.read_document_job(folder).brief
+                report = folder / "review.md"
+                expected = (str(report), str(self.document)) if options else (str(report),)
+                self.assertEqual(brief.plan_paths, expected)
+                self.assertEqual(reserve.call_args.kwargs["plan_paths"], expected)
+                self.assertIn(astra_work.DocumentRevision(str(report), "absent"), brief.documents)
+                self.assertIn("Do not build or run tests. Write only these files with the plan tools: ", brief.prompt)
+                self.assertIn(str(report), brief.prompt)
+                self.assertIn("Your final message is the review.", brief.prompt)
+                self.assertNotIn("Only read.", brief.prompt)
+
+    def test_unit_review_keeps_the_prompt_and_refuses_paths(self) -> None:
+        runner = fixture_member("showrunner", name="review-parent")
+        caller = fixture_member("unit", name="review-desk", parent=runner.id)
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        with patch.object(astra_review, "fresh_review", return_value=worker.DispatchSubmission.SUBMITTED) as fresh:
+            result = self.run_script(str(self.document))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prompt = cast(str, fresh.call_args.args[1])
+            self.assertEqual(prompt.partition("\n")[2], astra_review.review_prompt(self.document, ""))
+            self.assertIn("Only read. Do not build, run tests, or change, create or delete any file.", prompt)
+            refused = self.run_script("--paths", str(self.document), str(self.document))
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("producer", refused.stderr)
+            fresh.assert_called_once()
+
     def test_live_fresh_review_keeps_the_phase_header(self) -> None:
         caller = fixture_member("producer", name="phase-review-producer")
         self.environment["CODEX_THREAD_ID"] = caller.current_session

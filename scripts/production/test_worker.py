@@ -4586,7 +4586,7 @@ class WorkerCommandTests(unittest.TestCase):
         record.update(status="running", pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
                       exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
-        deliver = detached_runs._send_result
+        deliver = cast(Callable[[Path, detached_runs.RunRecord], None], getattr(detached_runs, "_send_result"))
 
         def park_before_delivery(saved_path: Path, saved: detached_runs.RunRecord) -> None:
             self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
@@ -8430,7 +8430,9 @@ class WorkerCommandTests(unittest.TestCase):
             code, output, errors = self.command("add", "review")
         self.assertEqual((code, output), (2, ""))
         self.assertIn("caller is not a unit or showrunner", errors)
-        self.assertIn(staff.ASTRA_REVIEW_HELP, errors)
+        self.assertIn("~/.claude/scripts/direct/assign.sh --role designer", errors)
+        self.assertIn("/astra_review", errors)
+        self.assertIn("~/.claude/docs/direct/ad_hoc_design_roles.md", errors)
         self.assertEqual(len(staff.snapshot().find(kind="worker", parent=self.fixture.parent.id)), 1)
 
     def test_add_and_assign_refuse_in_no_worker_mode(self) -> None:

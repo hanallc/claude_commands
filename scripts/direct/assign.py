@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast, final, overload
 
 # Each function imports the modules that it uses. Help and the refusals load only these two.
-from scripts.production.development_roles import base_kind
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.direct import recorder_state
 from scripts.usage.agents_log import PHASE_REVIEW_LENSES
 
@@ -142,7 +142,6 @@ def absolute_reply_file(value: str) -> str:
 def recovery_options_allowed() -> bool:
     """Check the local caller before adding the recovery options."""
     from scripts.production import staff
-    from scripts.production.development_roles import is_test_kind
 
     try:
         session = staff.runtime_id()
@@ -1520,7 +1519,8 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
         prompt = prompt_bytes.decode("utf-8")
         plans = tuple(path.strip() for path in paths_bytes.decode("utf-8").splitlines() if path.strip())
         allowed = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in plans))
-        if role == "reviewer" and allowed or role == "designer" and not allowed:
+        if (role == "reviewer" and allowed and base_kind(parent.kind) != "producer"
+                or role == "designer" and not allowed):
             raise ValueError("A designer requires named plan paths. A reviewer has read-only access.")
         named = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in args.document))
         inputs = {path: astra_work.job_revision(checkout, path) for path in named if path not in allowed}
@@ -1542,6 +1542,11 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
+            profile = None
+            if role == "reviewer" and allowed:
+                profile = document_job.document_job_profile(role, args.profile_name, test_account=is_test_kind(parent.kind))
+                if profile.family == "claude":
+                    raise ValueError("Claude reviewers cannot use --paths. Select a Codex reviewer.")
             revisions = dict(inputs)
             for path in allowed:
                 revisions[path] = astra_work.job_revision(checkout, path)
@@ -1553,7 +1558,7 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
             if not staff.same_worktree_host(host, remote.local_machine()):
                 print(f"Document job {identity} is recorded on {host} at {folder}.")
                 return 0
-            job = document_job.open_document_job(folder, brief, parent)
+            job = document_job.open_document_job(folder, brief, parent, selected_profile=profile)
         else:
             if local.brief.request_digest != request_digest:
                 raise ValueError("The saved document job has different inputs.")
