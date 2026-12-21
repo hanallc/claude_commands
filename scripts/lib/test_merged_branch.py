@@ -31,13 +31,20 @@ class MergedBranchTests(unittest.TestCase):
             _ = git("commit", "--allow-empty", "-m", "initial")
             commit = git("rev-parse", "HEAD")
             _ = git("symbolic-ref", "refs/heads/alias", "refs/heads/main")
-            _ = git("branch", "group/topic")
+            second = git("commit-tree", "HEAD^{tree}", "-p", commit, "-m", "second")
+            _ = git("branch", "group/topic", second)
             _ = git("branch", "refs/heads/x")
             _ = git("tag", "-a", "release", "-m", "release")
+            corrupt = git("commit-tree", "HEAD^{tree}", "-p", second, "-m", "third")
+            objects = repo / ".git/objects"
+            loose = objects / corrupt[:2] / corrupt[2:]
+            loose.chmod(0o600)
+            _ = loose.write_bytes((objects / second[:2] / second[2:]).read_bytes())
             heads = repo / ".git/refs/heads"
             for name, contents in (
                 ("blob", git("hash-object", "-w", "git-config")),
                 ("tag", git("rev-parse", "refs/tags/release")),
+                ("corrupt", corrupt),
                 ("missing", "1" * len(commit)),
                 ("damaged", "bad ref"),
                 ("denied", commit),
@@ -50,9 +57,10 @@ class MergedBranchTests(unittest.TestCase):
             for branch, expected, error in (
                 ("main", commit, ""),
                 ("alias", commit, ""),
-                ("group/topic", commit, ""),
+                ("group/topic", second, ""),
                 ("absent", "", ""),
                 ("dangling", "", "dangling symref"),
+                ("corrupt", "", "Needed a single revision"),
                 ("missing", "", "Needed a single revision"),
                 ("blob", "", "expected commit type, but the object dereferences to blob"),
                 ("tag", commit, ""),
@@ -61,8 +69,11 @@ class MergedBranchTests(unittest.TestCase):
                 ("denied", "", "Permission denied"),
                 ("group", "", ""),
                 ("x", "", ""),
+                ("x", second, ""),
             ):
-                with self.subTest(branch=branch):
+                with self.subTest(branch=branch, expected=expected):
+                    if branch == "x" and expected:
+                        _ = git("branch", "x", second)
                     commands.clear()
                     ref = f"refs/heads/{branch}"
                     if error:
@@ -70,7 +81,7 @@ class MergedBranchTests(unittest.TestCase):
                             _ = merged_branch.local_tip(run, ref)
                     else:
                         self.assertEqual(merged_branch.local_tip(run, ref), expected)
-                    if branch in ("main", "alias", "group/topic"):
-                        self.assertEqual(commands, ["for-each-ref"])
+                    if branch in ("main", "tag", "group/topic"):
+                        self.assertEqual(commands, ["rev-parse"])
                     else:
-                        self.assertEqual(commands[:2], ["for-each-ref", "show-ref"])
+                        self.assertEqual(commands[:2], ["rev-parse", "show-ref"])
