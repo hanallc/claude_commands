@@ -6258,12 +6258,7 @@ class Ledger:
             active = self._assignment_predecessors(ticket)
             assigned = tuple(peer for peer in active if peer["state"] == "assigned")
             waiting = sum(peer["state"] == "checkpointed" for peer in active)
-            # Zero assigned tickets fit every positive limit from the configuration contract.
-            if self._ticket_writer is not None:
-                limit = self._ticket_capacity(ticket["unit"]) if assigned and waiting < 2 else 1
-                _ = _decision(self._ticket_writer, "pipeline-capacity", ticket["id"], ticket["unit"],
-                              [peer["id"] for peer in active], limit)
-            elif waiting >= 2 or (assigned and len(assigned) >= self._ticket_capacity(ticket["unit"])):
+            if waiting >= 2 or (assigned and len(assigned) >= self._ticket_capacity(ticket["unit"])):
                 held = assigned[0] if assigned else active[0]
                 raise LedgerError(f"{ticket['id']}: unit {ticket['unit']} already has {held['id']} in state {held['state']}")
         if target == "merged":
@@ -6300,16 +6295,24 @@ class Ledger:
 
     def _assignment_predecessors(self, ticket: TicketRecord) -> tuple[Mapping[str, str], ...]:
         """Return open peers for ordinary tickets; bulk tickets share their showrunner."""
-        if self._ticket_writer is not None:
-            unit = self.unit_row(ticket["unit"])
-            return tuple(cast(list[dict[str, str]], _decision(self._ticket_writer, "pipeline-active", ticket["id"],
-                                                               str(unit.id), unit.kind == "showrunner")))
         if (isinstance(self.ticket_batch_owner(ticket["id"]), BatchOwner)
                 and self.unit_row(ticket["unit"]).kind == "showrunner"):
             return ()
         return tuple({"id": peer["id"], "state": peer["state"], "branch": peer["branch"],
                       "base": peer["base"], "checkpoint": peer["checkpoint"]}
                      for peer in self.ticket_open(ticket["unit"]))
+
+    def _assignment_read(self, action: str, *inputs: object) -> object:
+        assert self._ticket_writer is not None
+        result = _decision(self._ticket_writer, action, *inputs)
+        if isinstance(result, dict):
+            failure = cast(dict[str, object], result)
+            raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], failure["git"])),
+                                cast(int, failure["status"]), str(failure["stderr"]))
+        if isinstance(result, list) and len(cast(list[object], result)) == 1:
+            batch, = cast(list[str | None], result)
+            raise TicketBatchMismatch(str(inputs[0]), BatchOwner(batch) if batch else UNBATCHED_TICKET)
+        return cast(object, result)
 
     def _ticket_transition(self, id: str, target: TicketState, commit: str = "", branch: str = "",
                            reservation: tuple[str, str] = ("", ""), *,
@@ -6324,9 +6327,26 @@ class Ledger:
         """
         assignment_tip = ""
 
-        def arrived(ticket: TicketRecord) -> bool:
+        predecessors: dict[str, str | None] = {}
+
+        def arrived(ticket: TicketRecord, *, locked: bool = False) -> bool:
             """Whether the ticket is already at target; refuses a move its state does not allow."""
-            nonlocal assignment_tip
+            nonlocal assignment_tip, predecessors
+            if self._ticket_writer is not None and target == "assigned":
+                bulk = self.unit_row(ticket["unit"]).kind == "showrunner"
+                args = (str(self.repo), id, branch, bulk)
+                result = self._assignment_read("pipeline-assign", *args, None, locked)
+                if result is None:
+                    result = self._assignment_read("pipeline-assign", *args, self._ticket_capacity(ticket["unit"]), locked)
+                if result is True:
+                    _ = self.open_ticket_reservation(ticket)
+                    return True
+                assignment_tip, predecessors = cast(tuple[str, dict[str, str | None]], result)
+                return False
+            if self._ticket_writer is not None and target == "dropped":
+                return bool(self._assignment_read("pipeline-drop", id,
+                            required_state if isinstance(required_state, str) else None,
+                            required_owner.batch if isinstance(required_owner, BatchOwner) else None))
             if isinstance(required_state, str) and ticket["state"] != required_state:
                 raise LedgerError(f"{id}: expected a {required_state} ticket, found {ticket['state']}")
             if target in ("dropped", "merged"):
@@ -6376,7 +6396,10 @@ class Ledger:
             return False
 
         def attempt() -> TicketMergeResult:
+            snapshot = target == "assigned" and self._ticket_snapshot_available()
+            revision = self.revision() if snapshot else None
             ticket = self._ticket(id)
+            predecessors.clear()
             if arrived(ticket):
                 return ()
             if target == "merged":
@@ -6399,9 +6422,9 @@ class Ledger:
             holder_release_pending = ""
             prepared = None
             assignment_error = None
-            revision = None
-            if target in ("assigned", "checkpointed") and self._ticket_snapshot_available():
-                revision = self.revision()
+            if snapshot or (target == "checkpointed" and self._ticket_snapshot_available()):
+                if revision is None:
+                    revision = self.revision()
                 if target == "assigned":
                     try:
                         prepared = self.check_assignment_paths(ticket, branch)
@@ -6415,10 +6438,13 @@ class Ledger:
                                                         checkpoint=checkpoint, actual=sorted(actual))
             with self._write_transaction(immediate=True):
                 current = self._ticket(id)
-                if arrived(current):
+                # An unchanged revision preserves the empty peer set. Active peers need fresh branch tips.
+                changed = revision is not None and revision != self.revision()
+                reuse = snapshot and not assignment_tip and current == ticket and not changed
+                if not reuse and arrived(current, locked=True):
                     return ()
                 # A removal recorded since the read moves the boundary that decides which verdicts carry.
-                if (current != ticket or (revision is not None and revision != self.revision())
+                if (current != ticket or changed
                         or (building and self.filed_build_findings(id) != findings)
                         or (building and self.binding_carry_forward(ticket, checkpoint) != carry)
                         or (isinstance(restamps, CheckpointRestamps)
@@ -6485,7 +6511,7 @@ class Ledger:
                     self._remember_assigned_worktree(ticket, branch)
                     if assignment_error is not None:
                         raise assignment_error
-                    self._assign_ticket(ticket, branch, assignment_tip, prepared)
+                    self._assign_ticket(ticket, branch, assignment_tip, prepared, predecessors)
                 else:
                     # Check the pipeline before merge removes the successor from the open set.
                     if target == "merged":
@@ -6534,23 +6560,23 @@ class Ledger:
                 "session_dir": reservation[0], "phase": reservation[1], "revision": self.revision(),
                 "plan": self._reservation_json(plan)}
 
-    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str, plan: TicketReservation | None) -> None:
+    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str, plan: TicketReservation | None,
+                       predecessors: dict[str, str | None]) -> None:
         id = ticket["id"]
         if plan is None:
             plan = self.check_assignment_paths(ticket, branch)
-        predecessors: dict[str, str | None] = {}
-        for peer in self._assignment_predecessors(ticket):
-            base = None
-            if peer["state"] == "assigned" and not peer["base"]:
-                base = tip if peer["branch"] == branch else _git(
-                    self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}")
-            predecessors[peer["id"]] = base
         if self._ticket_source is style_config.ReaderSource.RUST:
             self._apply_rust_ticket("assign", {
                 "id": id, "branch": branch, "tip": tip, "predecessors": predecessors,
                 "plan": self._reservation_json(plan), "recorded_at": _now(),
             })
             return
+        for peer in self._assignment_predecessors(ticket):
+            base = None
+            if peer["state"] == "assigned" and not peer["base"]:
+                base = tip if peer["branch"] == branch else _git(
+                    self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}")
+            predecessors[peer["id"]] = base
         self._save_reservation(id, plan)
         self._acquire_blocked_needs(ticket)
         if predecessors:
@@ -6728,20 +6754,19 @@ class Ledger:
         """Remember the assigned branch's start before publishing its first phase."""
         ticket = self._ticket(id)
         if self._ticket_writer is not None:
-            stored = cast(str, _decision(self._ticket_writer, "pipeline-base", id, False))
+            stored, base = cast(tuple[bool, str], self._assignment_read("pipeline-base", id, False, str(self.repo)))
             if stored:
-                return stored
+                return base
         else:
             if ticket["base"]:
                 return ticket["base"]
             if ticket["state"] != "assigned":
                 raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
-        # Resolve the branch before the write lock; an assigned ticket keeps its branch.
-        base = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
+            base = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
         with self._write_transaction(immediate=True):
             ticket = self._ticket(id)
             if self._ticket_writer is not None:
-                stored = cast(str, _decision(self._ticket_writer, "pipeline-base", id, True))
+                _, stored = cast(tuple[bool, str], self._assignment_read("pipeline-base", id, True, str(self.repo)))
                 if stored:
                     return stored
             else:
@@ -7713,13 +7738,7 @@ class Ledger:
     def ticket_drop_batch(self, id: str, owner: BatchOwner) -> None:
         """Release only this intent's claim, rechecking ownership under the transition write lock."""
         if self._ticket_writer is not None:
-            record = cast(tuple[str, str | None] | None, _decision(self._ticket_writer, "pipeline-batch", id))
-            if record is None:
-                return
-            state, batch = record
-            if batch != owner.batch:
-                raise TicketBatchMismatch(id, BatchOwner(batch) if batch else UNBATCHED_TICKET)
-            if state == "merged":
+            if not self._assignment_read("pipeline-batch", id, owner.batch):
                 return
         else:
             exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())

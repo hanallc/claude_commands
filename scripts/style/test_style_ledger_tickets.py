@@ -2158,6 +2158,28 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("restore-checkpoint",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_assignment_cli(self) -> None:
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip)
+        seed.ticket_add("1", ticket_owner_id("read"), "read", "names", "crates/alpha",
+                        list(self.sources[:2]), [self.rule("assign")])
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "UPDATE OF state ON tickets", lambda: copy.ticket_assign("1", "main"))
+            replies.append([])
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for branch in ("main", "main", "other"):
+                    result = self.cli("ticket", "assign", "--id", "1", "--branch", branch, success=branch == "main")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            self.assertEqual(replies[-1][0], replies[-1][1])
+            self.assertIn("assigned to branch refs/heads/main", replies[-1][2][2])
+
+        self.compare_ticket_writers(seed, ("berth-worktrees-table", "berth-save-worktree", "assign") * 2, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_assignment_and_drop(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip)
