@@ -7008,4 +7008,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if GROUP_RELOAD_ENV in os.environ:
+        # The inherited code lock still holds the checkout, so the pin matches the modules imported above.
+        land_queue.pin_group_code()
     raise SystemExit(main())
