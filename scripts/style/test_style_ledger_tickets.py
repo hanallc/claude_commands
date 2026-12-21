@@ -2485,11 +2485,24 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         def exercise(copy: style_ledger.Ledger) -> None:
             replies.append([])
             with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
-                self._check_writer_rollback(copy, "UPDATE ON tickets", lambda: copy.ticket_checkpoint("1", end))
-                for _ in range(2):
-                    result = self.cli("ticket", "checkpoint", "--id", "1", "--commit", end)
-                    replies[-1].append((result.returncode, result.stdout, result.stderr))
-                self.assertEqual({row.commit for row in copy.latest_ticket_judgments("1")}, {end})
+                for omitted in ("moves", ""):
+                    with self.subTest(omitted=omitted):
+                        if omitted:
+                            with closing(sqlite3.connect(copy.database)) as db, db:
+                                plan, = db.execute("SELECT plan FROM ticket_reservations WHERE ticket='1'").fetchone()
+                                _ = db.execute("UPDATE ticket_reservations SET plan=json_remove(plan, '$.moves') WHERE ticket='1'")
+                            before = self.ledger_contents(copy)
+                            with self.assertRaisesRegex(KeyError, "moves"):
+                                copy.ticket_checkpoint("1", end)
+                            self.assertEqual(self.ledger_contents(copy), before)
+                            with closing(sqlite3.connect(copy.database)) as db, db:
+                                _ = db.execute("UPDATE ticket_reservations SET plan=? WHERE ticket='1'", (plan,))
+                            continue
+                        self._check_writer_rollback(copy, "UPDATE ON tickets", lambda: copy.ticket_checkpoint("1", end))
+                        for _ in range(2):
+                            result = self.cli("ticket", "checkpoint", "--id", "1", "--commit", end)
+                            replies[-1].append((result.returncode, result.stdout, result.stderr))
+                        self.assertEqual({row.commit for row in copy.latest_ticket_judgments("1")}, {end})
 
         self.compare_ticket_writers(seed, ("checkpoint",) * 2, exercise)
         self.assertEqual(replies[0], replies[1])
