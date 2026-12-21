@@ -733,11 +733,45 @@ The worker queue keeps the result. Each delivery attempt checks the same pass an
 The sender uses one director receipt for the result across retries.
 Worker restore uses the queued result to open the pane.
 It restores the pane and clears the park marker before it requests delivery at unlock.
-A repeated finish can restore a still parked pass for the same queued result. If this fails, the finisher requests delivery again for the same queue entry.
-A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
-The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
-At the deadline, the sender contacts the director only if the director has not accepted the result.
-The timer stops. The worker queue keeps the result while its pass remains open.
+The finisher saves the result before it marks the run finished.
+If admission fails, the record stays open and the finisher returns 75.
+The next finish reuses the same result ID and retry budget.
+After completion, the finisher only requests delivery of an existing result.
+A repeated finish checks the unread result under the worker lock before it restores a parked pass.
+The finisher combines duplicate wake requests only in the current process.
+A new process checks the queue again. A claimed result keeps its retry deadline.
+
+The sender records the worker, the result key and the director ID.
+If staff data lacks the parent, the sender checks the original run owner.
+The worker and the director have separate delivery states.
+The sender saves the need for a director copy before a read or a release can remove an expired result.
+An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
+The sender keeps the full result until the director confirms receipt.
+A queue entry, a worker read or a duty notice cannot confirm director delivery.
+After worker delivery, a matching director queue entry can hold the consumed source.
+A consumed result cannot open a pane or extend an interrupted reply.
+The sender retries uncertain delivery with a new attempt key. A crash can cause a duplicate.
+The release worker gives each result a turn before it repeats an attempt.
+The duty reader receives the full message if the director cannot receive it.
+A result after a stop goes only to the director.
+
+Use these steps on each host that shares a queue during an upgrade.
+
+1. Pause the old hooks, finishers, timers and release workers.
+2. Let all readers and writers finish, including readers that print outside the lock.
+3. Verify that all old processes and their children have exited.
+4. Install the new code at all queue entry points.
+5. Start a fresh release worker with the existing inbox owner lock.
+6. Let the startup scan convert each mailbox under the message lock and schedule pending work.
+7. Resume launches with the new code.
+
+The owner lock alone cannot exclude standalone readers.
+Defer the upgrade if old readers remain.
+After an interruption, repeat the scan with the new code.
+The scan preserves converted rows, claims and unknown records.
+Old readers preserve the bytes of the `run_result_v1` wrapper.
+A release successor inherits the lock and checks deadlines only.
+
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.

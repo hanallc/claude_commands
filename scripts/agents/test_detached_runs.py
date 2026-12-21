@@ -49,7 +49,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
-from scripts.herdr import pass_notices, turn_end, worker_panes
+from scripts.herdr import herdr, pass_notices, turn_end, worker_panes
 from scripts.herdr import test_worker_panes as pane_support
 from scripts.message import review_hold, send, send_later
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -4432,6 +4432,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     mailboxes: set[staff.StaffId] = set()
                     _ = send.restore_kept_notices(mailboxes)
                     self.assertIn(row.id, mailboxes)
+                    if case.startswith("duty-"):
+                        self.assertIn(director, mailboxes)
+                        self.assertEqual(send.deliver_kept(director), 0)
                     self.assertEqual(send.deliver_kept(row.id), 0)
                     (target, body), = self.notices
                     self.assertEqual(target, address)
@@ -4500,6 +4503,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertIn("staff unavailable", notice["text"])
                 self.assertIn(record["run_id"], notice["text"])
                 self.assertTrue(review_hold.kept_marker(director).is_file())
+                self.assertEqual(send.deliver_kept(director), 0)
+                (target, body), = self.notices
+                self.assertEqual(target, send.staff_queue_key(director))
+                self.assertIn("staff unavailable", body)
+                self.assertIn(record["log"], body)
                 return
             if case == "staff-expiry":
                 queued, = send.read_queue(queue)
@@ -5199,6 +5207,28 @@ class PaneRunDeliveryTests(unittest.TestCase):
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         return row, path
+
+    def test_interrupted_reply_ignores_a_consumed_result_with_a_pending_director(self) -> None:
+        row, path = self.linked_run()
+        with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
+        passed = dict(worker_panes.worker_pass(row, self.run_dir), status="interrupted")
+
+        def observe() -> worker_panes.OpenWorker:
+            return worker_panes.OpenWorker(row, "w1:p1", "", herdr.AgentStatus.IDLE)
+
+        self.assertIs(worker.reply_wait(row, self.run_dir, passed, observe), worker.CompletionRecovery.WAITING_ON_REPLY)
+        with patch.object(send, "_send", return_value=send.Result("retry", "busy")):
+            self.assertFalse(send.report_resume_failure(row.id, path.stem, "pane closed", ""))
+            _ = send.deliver_kept(row.id)
+        self.assertEqual(len(self.inputs), 1)
+        self.assertIs(worker.reply_wait(row, self.run_dir, passed, observe), worker.CompletionRecovery.NO_PENDING_NOTICE)
+        _ = detached_runs.main(["finish", str(path)])
+        _ = send.deliver_kept(row.id)
+        self.assertEqual(len(self.inputs), 1)
+        (target, body), = self.notices
+        self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
+        self.assertIn(str(path.with_suffix(".log")), body)
 
     def test_result_for_an_active_pass_reaches_only_the_worker(self) -> None:
         row, path = self.linked_run()

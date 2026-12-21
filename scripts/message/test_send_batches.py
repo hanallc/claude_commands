@@ -1901,6 +1901,106 @@ class SendTests(SendFixture):
     def test_uncertain_relay_before_record_copy_triggers_full_duty_delivery(self) -> None:
         self.check_uncertain_results(1, attempted=False)
 
+    def test_peer_retries_without_proof_and_recovers_a_lost_result_reply(self) -> None:
+        _ = self.result_mailboxes()
+        for prior in ("accepted", "limit"):
+            with self.subTest(prior=prior):
+                body = "Detached run: peer\n" + "context " * 100 + prior
+                key = "kept-handoff:kept-attempt:" + prior
+                receipt = send.result_peer_key("staff:director", key, body)
+                send.settle_peer_copy(receipt, "accepted" if prior == "accepted" else "limit")
+                options = local_options(["--to", "staff:director", "--from", "send.py", "--text", body,
+                                         "--key", key, "--once-per-key"])._replace(peer_receipt=receipt, forwarded_kept=True)
+                self.relayed.clear()
+                self.assertEqual(send.send(options).outcome, "sent")
+                self.assertEqual(send.send(options).outcome, "sent")
+                copy, = self.relayed
+                self.assertIn(body, copy.text)
+                self.assertEqual(copy.to, f"uds:{self.root / 'director.sock'}")
+                self.assertEqual(send.send(options._replace(text=body + " changed")).outcome, "sent")
+                self.assertIn(body + " changed", self.relayed[-1].text)
+
+    def test_director_recovery_after_interruption_before_queue_cleanup(self) -> None:
+        director = self.result_mailboxes()
+        address = send.staff_queue_key(director)
+        body = "Detached run: crash\n" + "context " * 80 + "\nLog: /private/crash.log"
+        message = send.Message(address, "detached-runs", "Result", body, "kept-handoff:kept-attempt:crash",
+                               once_per_key=True)
+        send.enqueue(message, "relay busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
+        path = send.queue_path(address)
+        rewrite = send._rewrite_queue
+
+        def interrupt(target: Path, rows: list[send.QueueRow]) -> None:
+            if target == path and not rows:
+                raise InterruptedError("lost cleanup")
+            rewrite(target, rows)
+
+        with mock.patch.object(send, "_rewrite_queue", interrupt), self.assertRaises(InterruptedError):
+            send.deliver_kept(director)
+        saved, = send.read_queue(path)
+        self.assertEqual(saved["text"], body)
+        self.assertEqual(send.deliver_kept(director), 0)
+        copy, = self.relayed
+        self.assertIn(body, copy.text)
+        self.assertFalse(send.read_queue(path))
+
+    def test_result_expires_during_worker_output(self) -> None:
+        director = self.result_mailboxes()
+        worker = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(director))
+        self.staff_rows["recipient"] = worker
+        body = "Detached run: printing\n" + "output " * 100 + "\nLog: /private/printing.log"
+        send.queue_run_result(worker.id, "printing", body)
+        path = send.queue_path(send.staff_queue_key(worker.id))
+        row, = send.read_queue(path)
+        current = send.now()
+
+        class Output(io.StringIO):
+            def write(self, text: str, /) -> int:
+                nonlocal current
+                current = datetime.fromtimestamp(row.get("kept_notice_at", 0), timezone.utc)
+                return super().write(text)
+
+        output = Output()
+        with mock.patch.object(send, "now", new=lambda: current), redirect_stdout(output):
+            _ = send.pending("staff:recipient", emit=True)
+        self.assertIn(body, output.getvalue())
+        self.assertNotIn(body, send.pending("staff:recipient"))
+        self.assertEqual(send.deliver_kept(worker.id), 0)
+        self.assertTrue(any(m.to == f"uds:{self.root / 'director.sock'}" and body in m.text for m in self.relayed))
+
+    def test_upgrade_keeps_legacy_results_until_the_fresh_owner_scans(self) -> None:
+        director = self.result_mailboxes()
+        worker = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(director))
+        self.staff_rows["recipient"] = worker
+        path = send.queue_path("staff:recipient")
+        body = "Detached run: upgrade\nResult: FAIL\nLog: /private/upgrade.log"
+        send.queue_run_result(worker.id, "upgrade", body)
+        legacy, = send.read_queue(path)
+        _ = legacy.pop("kept_after_busy")
+        _ = legacy.pop("kept_notice_at")
+        write_text_atomic(path, json.dumps(legacy) + "\n")
+        previous = path.read_bytes()
+        inbox = self.root / "upgrade-inbox"
+        inbox.mkdir()
+        with (mock.patch.object(review_hold, "release_inbox", return_value=inbox),
+              (inbox / "owner").open("a") as owner):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            self.assertTrue(review_hold._start_release(review_hold.kept_command(worker.id)))
+            self.assertEqual(path.read_bytes(), previous)
+        mailboxes: set[staff.StaffId] = set()
+        _ = send.restore_kept_notices(mailboxes)
+        self.assertIn(worker.id, mailboxes)
+        saved = path.read_bytes()
+        with mock.patch.object(send, "_queued_message", send.decode_message_fields):
+            send.enqueue(send.Message("staff:recipient", "fixture", "Other", "Sibling", None),
+                         "busy", send.now(), recipient=send.StableRecipient("staff:recipient"))
+            self.assertIn("Sibling", send.pending("staff:recipient"))
+            self.assertEqual(path.read_bytes(), saved)
+        _ = send.restore_kept_notices(mailboxes)
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(send.deliver_kept(worker.id), 0)
+        self.assertTrue(any(m.to == f"uds:{self.root / 'director.sock'}" and body in m.text for m in self.relayed))
+
     def test_mixed_versions_preserve_an_expired_result_across_worker_read(self) -> None:
         director = self.result_mailboxes()
         worker = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(director))
