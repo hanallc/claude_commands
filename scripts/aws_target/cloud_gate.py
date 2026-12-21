@@ -1130,7 +1130,8 @@ class GateWorker:
             write.result()
 
     def _upload_current_files(self, folder: Path, request: dict[str, object], deployment: dict[str, object],
-                              remaining: Callable[[], float]) -> None:
+                              remaining: Callable[[], float]) -> bool:
+        """Return False if the pack has no upload time left."""
         bucket = ledger.text(deployment, 'bucket')
         pack, *inputs = self._uploads(folder, request)
 
@@ -1138,30 +1139,32 @@ class GateWorker:
             with self._launch_access(request, deployment):
                 self.upload(bucket, key, path)
 
-        def upload_pack(key: str, path: Path) -> None:
+        def upload_pack(key: str, path: Path) -> bool:
             state = target_config.build_targets_state_root()
             state.mkdir(parents=True, exist_ok=True)
-            refusal = 'The gate request expired before the source pack upload'
             wait_s = remaining()
             if wait_s <= 0:
-                raise ValueError(refusal)
+                return False
             # Never hold the shared stack lock while another worker uploads its pack.
             with exclusive_within(state / GATE_SOURCE_UPLOAD_LOCK, wait_s) as access:
                 if access is LockResult.BUSY:
-                    raise ValueError(refusal)
+                    return False
                 with self._launch_access(request, deployment):
                     seconds = remaining()
                     if seconds <= 0:
-                        raise ValueError(refusal)
+                        return False
                     _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
                                       service='s3api', timeout_s=max(self.api.timeout_s, seconds))
+            return True
 
         with ThreadPoolExecutor(max_workers=1 + len(inputs)) as pool:
             writes = [pool.submit(upload_input, *item) for item in inputs]
             source = pool.submit(upload_pack, *pack)
-        source.result()
+        if not source.result():
+            return False
         for write in writes:
             write.result()
+        return True
 
     def download(self, bucket: str, key: str, path: Path) -> bool:
         try:
@@ -1838,7 +1841,6 @@ class GateWorker:
         paired = request.get('task') == 'paired'
         if self.cpu_trial_type:
             offer_policy = cpu_trial_policy(values, self.cpu_trial_type)
-            offer_policy = replace(offer_policy, cap=min(offer_policy.cap, booking.usd_per_hour))
         else:
             offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
         sizes = offer_policy.types
@@ -1966,12 +1968,18 @@ class GateWorker:
             def remaining() -> float:
                 return min(booking.expires, expires - reserve_seconds() - shortest) - self.clock()
 
-            if remaining() <= 0:
+            def upload_refusal() -> CloudDeclined:
                 record_lifetime_stop(request, 'launch refused')
                 if self.clock() <= last_valid_send:
                     return estimate_refusal(shortest, reserve_seconds())
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
-            self._upload_current_files(folder, request, deployment, remaining)
+
+            if remaining() <= 0:
+                return upload_refusal()
+            if not self._upload_current_files(folder, request, deployment, remaining):
+                if self.clock() > last_valid_send:
+                    return CloudDeclined('The gate request expired before the source pack upload')
+                return upload_refusal()
             start.uploads_pending = False
             _ = launch.pop('uploads_pending', None)
             if self.clock() > last_valid_send:
@@ -1997,11 +2005,11 @@ class GateWorker:
         prepared = start.inputs
         readings = (prepared.prices if isinstance(prepared, _LaunchInputs) and prepared.candidates == candidates
                     else self.live_spot_prices(candidates))
-        if private_source:
-            # A resumed worker also needs the reservation cap after the price read.
+        current = offer_policy
+        if private_source or resuming:
             values = settings()
             current = trial_spot_policy(values) if paired else gate_spot_policy(values)
-            offer_policy = replace(offer_policy, cap=min(current.cap, booking.usd_per_hour))
+        offer_policy = replace(offer_policy, cap=min(current.cap, booking.usd_per_hour))
         self.price_read_evidence = tuple({'region': row.region, 'seconds': row.seconds, 'used': row.used}
                                          for row in readings)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]

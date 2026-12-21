@@ -1002,7 +1002,7 @@ The scaler excludes variants that the placement history rules out.
 It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
 The scaler takes the host lock before the shared account stack lock.
 Then it reads the current result margin and calculates the time left again.
-If no time remains, the scaler refuses the upload.
+If the lock wait consumes the launch budget, the scaler refuses the upload and ends the run.
 Otherwise, the upload timeout is the greater of the remaining time and `api_timeout_s`.
 After the upload, the scaler reads live Spot offers and checks the launch deadline again.
 After the Spot price read, the scaler reads the result margin again.
