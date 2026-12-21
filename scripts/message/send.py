@@ -11369,8 +11369,9 @@ def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, det
                     or entry["to"] != owner or entry.get("after_stop") or entry.get("result_director_accepted")):
                 continue
             if "resume_failure" not in entry:
-                summary = f"Result: {details}"
-                entry["resume_failure"] = reason if summary in entry["text"] else f"{reason}\n{summary}"
+                status, _, log = details.partition("\n")
+                extra = [line for line in (status, log) if line not in entry["text"]]
+                entry["resume_failure"] = "\n".join([reason, *extra])
                 rows[index] = _new_queue_row(entry)
                 _rewrite_queue(path, rows)
             break
@@ -11471,7 +11472,30 @@ class CanceledRunResult(Result):
     """The owner explicitly canceled the matching pass."""
 
 
+class FailedResume(NamedTuple):
+    reason: str
+    details: str
+
+
 def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result:
+    from scripts.agents import detached_runs
+
+    start = time.monotonic()
+    while True:
+        result = _try_worker_result(member, entry, receipt)
+        if isinstance(result, Result):
+            return result
+        if not detached_runs.retry_pane_change(result.reason, start):
+            break
+    reason = " ".join(result.reason.splitlines())
+    run_id = (entry["key"] or "").removeprefix("detached-run:")
+    print(f"deliver-kept: {run_id}: {reason}", file=sys.stderr)
+    if not entry.get("result_director_accepted"):
+        report_resume_failure(member.id, run_id, reason, result.details)
+    return Result("retry", reason)
+
+
+def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result | FailedResume:
     from scripts.agents import detached_runs
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
@@ -11499,13 +11523,16 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
             return retry
         if passed.get("status") == "canceled":
             return CanceledRunResult("skipped", "The director canceled the worker pass.")
-        if entry.get("resume_failure") and progress_history.parked_worker_pass(passed):
+        if progress_history.parked_worker_pass(passed):
             stage = detached_runs.result_submission_pass(passed)
             if not isinstance(stage, detached_runs.ResultSubmissionPass):
                 return retry
-            if failure := detached_runs.resume_result_worker(member, hold, run, stage):
-                print(f"deliver-kept: {run_id}: {' '.join(failure.splitlines())}", file=sys.stderr)
-                return Result("retry", failure)
+            try:
+                failure = detached_runs.resume_result_worker(member, hold, run, stage)
+            except (Exception, SystemExit) as error:
+                failure = f"cannot restore the parked worker: {error}"
+            if failure:
+                return FailedResume(failure, detached_runs.resume_details(record))
         log = run / detached_runs.DETACHED_RUNS_DIR / (run_id + ".log")
         entry["text"] = entry["text"].replace(f"\nLog: {record['log']}\n", f"\nLog: {log}\n", 1)
         if entry["text"].endswith(f"\nLog: {record['log']}"):

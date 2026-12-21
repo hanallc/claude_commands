@@ -717,7 +717,10 @@ On timeout, the finisher and the orphan reaper request delivery after they relea
 The finisher removes the exit file, the signal marker and the Verify pin even on the first worker lock timeout.
 The launcher runs the next attempt from the original repository. It reads the finished record and uses the same queue entry.
 The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETRY` (75).
-If the first resume fails, the finisher or reaper records the reason and sends the result to the director immediately.
+If a pane starts or changes, the sender retries for up to two seconds.
+It releases the worker lock between attempts.
+If the worker cannot resume, the sender logs the last reason and sends the result to the director immediately.
+The delivery timer also tries to resume a matching parked pass if the finisher stops before the report.
 The notice includes the run ID, exit status, log path and reason.
 The worker queue keeps the result. Each delivery attempt checks the same pass and pane ownership before it tries to resume the worker.
 The sender uses one director receipt for the result across retries.

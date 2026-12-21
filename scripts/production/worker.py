@@ -3640,6 +3640,7 @@ def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEve
     return _parked_restore_request.get()
 
 
+@worker_panes.defer_worker_anomalies()
 def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold, *,
                           request: ParkedRestoreRequest | RestoreFromRunEvent = RestoreFromRunEvent.CURRENT) -> Literal[True] | str:
     """Return True for an open pane or the reason that prevents a safe resume."""
@@ -3947,10 +3948,12 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         if waiting_result:
                             restored = restore_parked_worker(current, parent, hold, request=request)
                             if isinstance(restored, str):
-                                failed(current, restored)
+                                reason = " ".join(restored.splitlines())
+                                failed(current, reason, notice=f"{current.name}: {reason}")
                                 continue
                             if not clear_result_park(current, park):
-                                failed(current, "The worker pass changed before park clearance")
+                                reason = "The worker pass changed before park clearance"
+                                failed(current, reason, notice=f"{current.name}: {reason}")
                                 continue
                             if isinstance(started_panes, dict) and current.id in reaped_panes:
                                 started_panes[current.id] = reaped_panes[current.id]

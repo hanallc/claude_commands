@@ -4310,7 +4310,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
-        for case in ("changing", "interrupted", "parent-absent"):
+        for case in ("changing", "interrupted", "parent-absent", "lost-report"):
             with self.subTest(case=case):
                 self.check_parked_retry(case)
 
@@ -4355,7 +4355,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
             return
         self.fixture.world.remove_pane("w1:p0")
         with contextlib.redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(finish(path, 23), 0)
+            if case == "lost-report":
+                with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                    self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+                _ = send.deliver_kept(row.id)
+            else:
+                self.assertEqual(finish(path, 23), 0)
         reason = "parent pane is unavailable or duplicated"
         with self.subTest("first failure"):
             self.assertIn(reason, errors.getvalue())
@@ -4369,15 +4374,15 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(self.inputs, [])
         with contextlib.redirect_stderr(io.StringIO()) as manual:
             self.assertEqual(worker.restore(self.fixture.parent.id, only=frozenset({row.id})), worker.ExitCode.UNCERTAIN)
-        self.assertIn(reason, manual.getvalue())
+        self.assertEqual(manual.getvalue().count(reason), 1)
         with contextlib.redirect_stderr(io.StringIO()):
             _ = send.deliver_kept(row.id)
         self.assertEqual(len(self.notices), 1)
         self.fixture.world.add(self.fixture.parent, "w1:p0")
         self.assertEqual(send.deliver_kept(row.id), 0)
         self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
-        (worker, result), = self.inputs
-        self.assertEqual(worker, row.id)
+        (recipient, result), = self.inputs
+        self.assertEqual(recipient, row.id)
         self.assertIn(record["run_id"], result)
         self.assertEqual(send.deliver_kept(row.id), 0)
         self.assertEqual(len(self.notices), 1)

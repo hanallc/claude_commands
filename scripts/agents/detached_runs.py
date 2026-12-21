@@ -2901,27 +2901,44 @@ def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
         print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
 
 
+def retry_pane_change(reason: str, start: float) -> bool:
+    """Give a changing pane two seconds to settle. The caller must release the worker lock first."""
+    remaining = start + 2.0 - time.monotonic()
+    if remaining <= 0 or not reason.endswith("absence is unproved"):
+        return False
+    time.sleep(min(0.2, remaining))
+    return True
+
+
+def resume_details(record: CommandRunRecord) -> str:
+    return f"{_exit_words(command_result(record))}\nLog: {record['log']}"
+
+
 def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
-    failure = ""
     timeout: WorkerLockTimeout | None = None
-    with contextlib.ExitStack() as locks:
-        if record.get("pane_dispatch_id") and not record.get("after_stop"):
-            try:
-                _ = locks.enter_context(run_file_lock(path, path.with_name(f".{path.stem}.transport.lock")))
-                membership = staff.snapshot()
-                member = membership.by_id(staff.StaffId(record["staff_id"]))
-                if member is not None and base_kind(member.kind) == "worker":
-                    reason = _restore_result_pane(path, record, member, membership, locks, retry=retry)
-                    if reason is ResultWake.AFTER_UNLOCK:
-                        wake_after_unlock = True
-                    else:
-                        failure = reason
-            except WorkerLockTimeout as error:
-                timeout = error
-                failure = str(error)
-            except (Exception, SystemExit) as error:
-                failure = f"cannot restore the parked worker: {error}"
+    start = time.monotonic()
+    while True:
+        failure = ""
+        with contextlib.ExitStack() as locks:
+            if record.get("pane_dispatch_id") and not record.get("after_stop"):
+                try:
+                    _ = locks.enter_context(run_file_lock(path, path.with_name(f".{path.stem}.transport.lock")))
+                    membership = staff.snapshot()
+                    member = membership.by_id(staff.StaffId(record["staff_id"]))
+                    if member is not None and base_kind(member.kind) == "worker":
+                        reason = _restore_result_pane(path, record, member, membership, locks, retry=retry)
+                        if reason is ResultWake.AFTER_UNLOCK:
+                            wake_after_unlock = True
+                        else:
+                            failure = reason
+                except WorkerLockTimeout as error:
+                    timeout = error
+                    failure = str(error)
+                except (Exception, SystemExit) as error:
+                    failure = f"cannot restore the parked worker: {error}"
+        if wake_after_unlock or not retry_pane_change(failure, start):
+            break
     if failure:
         from scripts.message import send
 
@@ -2930,7 +2947,7 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
             print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
         try:
             send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
-                                       f"{_exit_words(command_result(record))}\nLog: {record['log']}")
+                                       resume_details(record))
         except (Exception, SystemExit) as error:
             print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
     if timeout is not None:
