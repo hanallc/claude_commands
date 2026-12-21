@@ -1588,6 +1588,29 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("replace-held", "file-held"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_hold_origin(self) -> None:
+        rule = self.rule("hold")
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        path = self.sources[0]
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+        ledger.ticket_assign("1", "main")
+        _ = ledger.ticket_base("1")
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def hold() -> style_ledger.HeldFinding:
+                return copy.hold(rule, path, 1, "site", "rename", "old", "new", self.blob(rule), "1")
+
+            self._check_writer_rollback(copy, "INSERT ON held_findings", hold)
+            self.assertEqual(hold(), hold())
+            replies.append(self._held_output(copy))
+            self.assertEqual(replies[-1][0], 0)
+
+        self.compare_ticket_writers(ledger, ("hold",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_hold(self) -> None:
         rule = self.rule("hold")
         ledger = self.ledger()

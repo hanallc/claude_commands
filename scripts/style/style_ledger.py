@@ -7879,6 +7879,15 @@ class Ledger:
                     )
                 return held_site(identity)
 
+            if self._ticket_writer is not None:
+                while True:
+                    action, identity = cast(tuple[str, str], _decision(
+                        self._ticket_writer, "finding-hold", finding_ids, *site, change))
+                    if action != "replacement":
+                        return write_hold(identity, new=action == "new")
+                    finding_ids = (_finding_id((*site, *change, identity)),
+                                   _finding_id((*site, *change, identity, "replacement")))
+
             while True:
                 rows = cast(list[tuple[str, str, str, str, int]], self._connection.execute(
                     "SELECT h.finding_id,h.kind,h.before,h.after,EXISTS "
@@ -7943,7 +7952,10 @@ class Ledger:
         return tuple(cast(list[HeldFindingRow], self._connection.execute(query, parameters).fetchall()))
 
     def _held(self, finding_id: str) -> HeldFinding:
-        rows = self._held_rows("WHERE h.finding_id=?", (finding_id,))
+        if self._ticket_writer is not None:
+            rows = tuple(cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-row", finding_id)))
+        else:
+            rows = self._held_rows("WHERE h.finding_id=?", (finding_id,))
         if not rows:
             raise LedgerError(f"unknown held finding {finding_id}")
         return self._held_from(rows[0])
@@ -8061,6 +8073,9 @@ class Ledger:
         return self._judged_again_without(finding, definition, self._synced_tip())
 
     def _judging_ticket(self, ticket_id: str) -> JudgingTicket:
+        if self._ticket_writer is not None:
+            origin = cast(tuple[str, str] | None, _decision(self._ticket_writer, "finding-origin", ticket_id))
+            return ((origin[0], origin[1]),) if origin else ()
         return tuple(cast(list[tuple[str, str]], self._connection.execute(
             "SELECT checkpoint,base FROM tickets WHERE id=?", (ticket_id,),
         ).fetchall()))
