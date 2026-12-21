@@ -5999,6 +5999,24 @@ class SendTests(SendFixture):
         self.assertEqual([(message.sender, send.agent_text(message, via_relay=True)) for message in self.relayed],
                          [("Writer", body.split("\n", 1)[1].rsplit("\n", 1)[0]) for body in (first, second)])
 
+        def group(receipt: str) -> str:
+            return ('<cross-session-message from-name="relay/send.py" from-mode="auto">\n1. Writer\n'
+                    'Sender native id: unavailable\nShown sender: send.py\nSent: 09:12 +07\n'
+                    '   Sender native id: unavailable\n   First report.\n2. Reader\n   Second report.\n\n'
+                    f'Batch receipt: {receipt}\n</cross-session-message>')
+
+        batch, duplicate = group(uuid4().hex), group(uuid4().hex)
+        write_text_atomic(old, "".join(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                                   "content": body}) + "\n" for body in (batch, duplicate)))
+        write_text_atomic(current, json.dumps({"type": "user", "message": {"content": duplicate}}))
+        write_text_atomic(request, payload)
+        with (mock.patch.object(sessions, "transcript_locations", side_effect=locations),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            _ = send.drain_release_requests(folder)
+            _ = send.deliver_kept(member.id)
+        self.assertEqual([send.agent_text(message, via_relay=True) for message in self.relayed[2:]],
+                         [batch.split("\n", 1)[1].rsplit("\n", 1)[0]])
+
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
