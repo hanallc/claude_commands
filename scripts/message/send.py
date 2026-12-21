@@ -10021,6 +10021,10 @@ def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: s
     return queue_reader_notice(reader.id, membership, key, target, sender, reason, body)
 
 
+class ReaderNoticeRequested(Result):
+    """The release inbox has the request for this queued notice."""
+
+
 def queue_reader_notice(reader: staff.StaffId, membership: staff.StaffSnapshot, key: str, target: str,
                         sender: str, reason: str, body: str) -> Result:
     address = staff_queue_key(reader)
@@ -10028,8 +10032,10 @@ def queue_reader_notice(reader: staff.StaffId, membership: staff.StaffSnapshot, 
     notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
     enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
             membership=membership, kept_after_busy=True, notice_targets=target)
-    review_hold.request_kept_delivery(reader)
-    return Result("kept", f"Saved the message for {address}. {reason}")
+    detail = f"Saved the message for {address}. {reason}"
+    if review_hold.request_kept_delivery(reader):
+        return ReaderNoticeRequested("kept", detail)
+    return Result("kept", detail)
 
 
 class StaleContinuation(Result):
@@ -11788,8 +11794,9 @@ def report_result_staff_error(entry: QueuedMessage, error: staff.StaffUnreadable
     membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     key = "missing-recipient:director:" + notice_key
     reason = f"The staff record is unreadable. {error}. The worker result stays in the queue."
-    _ = queue_reader_notice(director, membership, key, entry["to"], entry["from"], reason, entry["text"])
-    record_once(notice_key)
+    notice = queue_reader_notice(director, membership, key, entry["to"], entry["from"], reason, entry["text"])
+    if isinstance(notice, ReaderNoticeRequested):
+        record_once(notice_key)
 
 
 def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
@@ -12000,8 +12007,19 @@ class DirectorHandoff(Enum):
     ACCEPTED = "the director accepted the message"
 
 
+def missing_result_worker(member: KeptMember, entry: QueuedMessage) -> bool:
+    return (entry["reason"] == RUN_RESULT and isinstance(member, RemovedStaffMailbox)
+            and member.completeness is staff.StaffCompleteness.INCOMPLETE)
+
+
 def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends: int) -> DirectorHandoff:
     membership = staff.authority_snapshot()
+    if missing_result_worker(member, entry):
+        director = entry.get("director_id")
+        if not director or staff_queue_key(director) == entry["to"] or membership.by_id(director) is None:
+            return DirectorHandoff.RETRY
+        heading = f"The staff record is incomplete. The worker {entry['to']} could not receive this result."
+        return send_director_handoff(staff_queue_key(director), heading, entry, receipt)
     row = member if isinstance(member, staff.StaffRow) else membership.by_current_session(member.conversation)
     if isinstance(member, PeerMailbox):
         target = entry["to"]
@@ -12027,6 +12045,10 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
         heading = f"The run result for {row.name} still awaits worker delivery."
     else:
         heading = f"The session for {row.name} is not live."
+    return send_director_handoff(address, heading, entry, receipt)
+
+
+def send_director_handoff(address: str, heading: str, entry: QueuedMessage, receipt: str) -> DirectorHandoff:
     text = f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
     options = parse(["--to", address, "--from", "send.py", "--text", text,
                      "--key", "kept-handoff:" + receipt, "--once-per-key"])
@@ -12279,6 +12301,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             try:
                 if not director_attempted and hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
                     event = "handoff"
+                elif missing_result_worker(member, entry):
+                    return EXIT["failed"]
                 else:
                     _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
                                         kept_attempt_key(entry), staff.authority_snapshot())
@@ -12398,7 +12422,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             return EXIT["failed"]
         if not keys[0].startswith("producer-batch:") and not handoff:
             parent = hand_off_kept(member, entry, receipt, copies if exhausted else 0)
-            if entry.get("after_stop") and parent is not DirectorHandoff.ACCEPTED:
+            if (entry.get("after_stop") or missing_result_worker(member, entry)) and parent is not DirectorHandoff.ACCEPTED:
                 return EXIT["failed"]
             if parent is DirectorHandoff.RETRY:
                 if now().timestamp() < min(item.get("kept_notice_at", 0) for item in entries):
@@ -12512,7 +12536,8 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
     due: list[float] = []
     states = read_key_states(require_readable=True)
     for entry in entries:
-        if entry.get("after_stop"):
+        if entry.get("after_stop") or missing_result_worker(member, entry):
+            # The result handoff owns retries. A duty notice cannot replace director acceptance.
             continue
         deadline = entry.get("kept_notice_at")
         if deadline is None or entry.get("result_escalated") or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):

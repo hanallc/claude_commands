@@ -745,7 +745,9 @@ At the deadline, the sender contacts the director only if the director has not a
 If the staff record is unreadable at the deadline, the sender queues one notice with the reason for the director.
 If the staff record is unreadable when the result enters the queue, the sender saves the run owner's ID.
 This also works for runs without a dispatch. The sender can also read the owner ID from a linked run.
-The director can receive the notice when the staff record becomes readable.
+If the request fails, the next retry requests delivery of the same notice.
+If the staff record omits the worker during an outage, the sender uses the saved director ID at the deadline.
+The result stays active until the director accepts it or the worker becomes available.
 The worker queue keeps the result and the timer retries delivery during the outage.
 After a successful handoff, the timer stops. The worker queue keeps the result while its pass remains open.
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
