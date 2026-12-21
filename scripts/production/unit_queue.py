@@ -8,18 +8,28 @@ except FileNotFoundError:
 
 import argparse
 import json
-import os
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple, TypedDict, cast
 
 from scripts.lib import atomic_file, file_lock
-from scripts.production import staff
+from scripts.list_stop import admission
+from scripts.production import staff, unit_queue_map
 
 
 def state_path(staff_id: staff.StaffId) -> Path:
-    root = Path(os.environ.get("UNIT_QUEUE_STATE_DIR", "~/.local/state/unit-queue")).expanduser()
-    return root / f"{staff_id}.json"
+    return unit_queue_map.state_root() / f"{staff_id}.json"
+
+
+@contextmanager
+def locked(staff_id: staff.StaffId) -> Generator[None]:
+    """Hold one unit queue, then the List admission. An owner move takes them in the same order."""
+    path = state_path(staff_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")), admission.operation():
+        yield
 
 
 class QueuedItem(NamedTuple):
@@ -69,11 +79,16 @@ def shown(item: QueuedItem) -> str:
 
 
 def rename_dependencies(identity: staff.StaffId, old: str, new: str) -> bool:
-    """Update phase references in every unit queue under its write lock."""
+    """Update phase references in every unit queue under its write lock. The List names items, which keep their number."""
     changed = False
     for path in sorted(state_path(identity).parent.glob("*.json")):
-        with file_lock.exclusive(path.with_suffix(".lock")):
-            items = read_items(staff.StaffId(path.stem))
+        if path.name.endswith(unit_queue_map.MAP_SUFFIX):
+            continue
+        owner = staff.StaffId(path.stem)
+        with locked(owner):
+            if unit_queue_map.read(owner) is not unit_queue_map.WorkSource.OLD:
+                continue
+            items = read_items(owner)
             updated: list[QueuedItem] = []
             for item in items:
                 unit, slash, phase = item.after.partition("/")
@@ -84,6 +99,33 @@ def rename_dependencies(identity: staff.StaffId, old: str, new: str) -> bool:
                 atomic_file.write_text_atomic(path, json.dumps([stored(item) for item in updated], ensure_ascii=False) + "\n")
                 changed = True
     return changed
+
+
+def _entry(text: str, after: str) -> tuple[str, str]:
+    """Check the words of an add."""
+    words, work = " ".join(text.split()), after.strip()
+    if not words:
+        raise ValueError("the queued item must contain text")
+    if len(work.split()) > 1:
+        raise ValueError("--after names one commit, branch, or <unit>/<phase>")
+    return words, work
+
+
+def _change_file(command: str, staff_id: staff.StaffId, added: QueuedItem) -> list[QueuedItem]:
+    """Do one command on the old queue file and give the entries that remain."""
+    items = [] if command == "clear" else read_items(staff_id)
+    if command == "show":
+        return items
+    if command == "add":
+        items.append(added)
+    elif command == "done":
+        items = items[1:]
+    try:
+        atomic_file.write_text_atomic(state_path(staff_id),
+                                      json.dumps([stored(item) for item in items], ensure_ascii=False) + "\n")
+    except atomic_file.AtomicDurabilityUnconfirmed as error:
+        print(f"unit_queue: warning: {error}", file=sys.stderr)
+    return items
 
 
 def main(arguments: list[str]) -> int:
@@ -101,30 +143,17 @@ def main(arguments: list[str]) -> int:
         row = staff.local_snapshot().by_current_session(staff.caller_identity())
         if row is None or row.kind != "unit":
             raise ValueError("this session has no unit director staff row")
-        path = state_path(row.id)
-        if command == "show":
-            items = read_items(row.id)
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with file_lock.exclusive(path.with_suffix(".lock")):
-                items = [] if command == "clear" else read_items(row.id)
-                if command == "add":
-                    text = " ".join(cast(str, args.text).split())
-                    after = cast(str, args.after).strip()
-                    if not text:
-                        raise ValueError("the queued item must contain text")
-                    if len(after.split()) > 1:
-                        raise ValueError("--after names one commit, branch, or <unit>/<phase>")
-                    items.append(QueuedItem(text, after))
-                elif command == "done":
-                    items = items[1:]
-                else:
-                    items = []
-                try:
-                    atomic_file.write_text_atomic(path, json.dumps([stored(item) for item in items], ensure_ascii=False) + "\n")
-                except atomic_file.AtomicDurabilityUnconfirmed as error:
-                    print(f"unit_queue: warning: {error}", file=sys.stderr)
-        print("\n".join(f"{index}. {shown(item)}" for index, item in enumerate(items, 1)) or "—")
+        words, after = _entry(cast(str, args.text), cast(str, args.after)) if command == "add" else ("", "")
+        with locked(row.id):
+            rows = unit_queue_map.read(row.id)
+            if isinstance(rows, unit_queue_map.WorkSource):
+                lines = [shown(item) for item in _change_file(command, row.id, QueuedItem(words, after))]
+            else:
+                # The List code is large, and an owner with the old source does not need it.
+                from scripts.production import unit_queue_list
+
+                lines = unit_queue_list.run(command, row, rows, words, after)
+        print("\n".join(f"{index}. {line}" for index, line in enumerate(lines, 1)) or "—")
         return 0
     except (OSError, ValueError) as error:
         print(f"unit_queue: {error}", file=sys.stderr)
