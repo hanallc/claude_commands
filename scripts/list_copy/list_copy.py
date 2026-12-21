@@ -1,5 +1,6 @@
 """Make a sealed copy of the List and prove its seal.
 
+`list_copy.py run -- <program>` runs one program in the box of a fresh copy and gives its output and its exit code.
 `list_copy.py prove --report <folder>` runs each operation of the List on a fresh copy, tries each way out of the box,
 and then searches the real stores for the marker of the run. Exit 0 only when each check passes.
 """
@@ -88,9 +89,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
     proof = commands.add_parser("prove", help="prove that nothing leaves a sealed copy")
     _ = proof.add_argument("--report", type=Path, required=True, help="the folder for the report and the pictures")
     _ = proof.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
+    program = commands.add_parser("run", help="run one program on a fresh copy")
+    _ = program.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
+    _ = program.add_argument("program", nargs="+", help="the program and its arguments, with their paths in the box")
     options = parser.parse_args(arguments)
     settings = manifest.read()
     with fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent)) as copy:
+        if cast(str, options.command) == "run":
+            return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,
+                                  check=False).returncode
         return 0 if prove(copy, settings, cast(Path, options.report)) else 1
 
 

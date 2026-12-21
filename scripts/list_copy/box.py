@@ -127,7 +127,7 @@ def copy_store(store: Store, target: Path) -> None:
         links = [name for name in folders if (Path(current) / name).is_symlink()]
         for name in (*files, *links):
             source = Path(current) / name
-            if store.leaves_out(place / name) or source.is_socket() or source.is_fifo():
+            if not store.holds(place / name) or source.is_socket() or source.is_fifo():
                 continue
             try:
                 _ = shutil.copy2(source, target / place / name, follow_symlinks=False)

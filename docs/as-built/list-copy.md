@@ -42,6 +42,8 @@ An import of `send.py` or `pushover.py` gets the real module. A send from that m
 `inside.box_browser` opens a headless browser that reaches only the box.
 The workflow page loads one library from the internet. The copy gets that file before the box starts, and the browser answers the address from it.
 
+`list_copy.py run -- <program>` runs one program on a fresh copy and gives its output and exit code. Use the paths in the box.
+
 ## The proof of the seal
 
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --report <folder>`.

@@ -197,6 +197,15 @@ Each `checkout.<name>` row makes an empty Git checkout, then its worktrees as `<
 `library_address` is the one address that the box browser answers, from a file.
 The `proof_` rows name the staff that the proof uses and the places that the box must not reach.
 
+## list_stop.conf
+
+`scripts/list_stop/list_stop.py` reads this file. `docs/as-built/list-stop.md` describes the List stop.
+Each `store.<name>` row names one file or folder that the backup of a stop holds and a restore gives back.
+`only.<name>` lists the patterns of the paths that the backup holds from that folder. Without it, the backup holds the whole folder.
+`leave_out.<name>` lists the patterns that the backup leaves out. A restore does not change these paths.
+`backup_folder` must be outside each store.
+A stop ends with no change when an operation in flight runs longer than `drain_limit_seconds`.
+
 ## machines.conf
 
 `aliases` lists the workstation SSH aliases.

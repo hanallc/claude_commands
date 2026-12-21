@@ -1,8 +1,10 @@
 """The stores that a sealed copy of the List holds."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
+from fnmatch import translate
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 from scripts.lib import conf
@@ -12,19 +14,35 @@ STORE_PREFIX = "store."
 CHECKOUT_PREFIX = "checkout."
 
 
+@cache
+def _pattern(patterns: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile("|".join(translate(pattern) for pattern in patterns) or "(?!)")
+
+
+def _matches(relative: PurePosixPath, patterns: tuple[str, ...]) -> bool:
+    """Report if a pattern matches the path or a folder above it."""
+    matches, shown = _pattern(patterns).match, ""
+    for part in relative.parts:
+        shown = f"{shown}/{part}" if shown else part
+        if matches(part) or matches(shown):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class Store:
-    """One file or folder of the real List. The box shows its copy at the same path."""
+    """One file or folder of the real List. With `only`, a folder store holds only the paths that match."""
     name: str
     path: Path
     leave_out: tuple[str, ...] = ()
+    only: tuple[str, ...] = ()
 
     def leaves_out(self, relative: PurePosixPath) -> bool:
-        """Report if a pattern matches the path or a folder above it."""
-        parts = relative.parts
-        shown = [PurePosixPath(*parts[:length]) for length in range(1, len(parts) + 1)]
-        return any(fnmatchcase(str(path), pattern) or fnmatchcase(path.name, pattern)
-                   for path in shown for pattern in self.leave_out)
+        """Report if the store leaves out this path and, for a folder, all in it."""
+        return _matches(relative, self.leave_out)
+
+    def holds(self, relative: PurePosixPath) -> bool:
+        return not self.leaves_out(relative) and (not self.only or _matches(relative, self.only))
 
 
 @dataclass(frozen=True)
@@ -71,8 +89,9 @@ def read_stores(settings: conf.ConfigRead) -> tuple[Store, ...]:
         path = Path(settings.text(key)).expanduser()
         if not path.is_absolute() or ".." in path.parts:
             raise ValueError(f"{key}: use an absolute path or a path with ~")
-        excluded = f"leave_out.{name}"
-        stores.append(Store(name, path, settings.words(excluded) if excluded in keys else ()))
+        excluded, only = f"leave_out.{name}", f"only.{name}"
+        stores.append(Store(name, path, settings.words(excluded) if excluded in keys else (),
+                            settings.words(only) if only in keys else ()))
     for store in stores:
         for other in stores:
             if store is not other and other.path.is_relative_to(store.path):
