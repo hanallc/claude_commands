@@ -408,6 +408,27 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_candidate_owner(self) -> None:
+        seed, _, _ = self.removed_ticket()
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "INSERT ON rule_candidates",
+                                        lambda: copy.record_candidate("1", self.sources[0], 1, "idea"))
+            for _ in range(2):
+                copy.record_candidate("1", self.sources[0], 1, "idea")
+            self.assertEqual(len(copy.rule_candidates()), 1)
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                result = self.cli("candidate", "--ticket", "missing", "--site", "a.rs:1", "--idea", "idea", success=False)
+                self.assertEqual(result.returncode, 2)
+                replies.append((result.returncode, result.stdout, result.stderr))
+            self.assertEqual(copy.drop_candidates("idea"), 1)
+
+        self.compare_ticket_writers(seed, ("candidate",) * 3 + ("drop-candidates",), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_candidates(self) -> None:
         ledger, _, _ = self.removed_ticket()
         idea = "Check the name."

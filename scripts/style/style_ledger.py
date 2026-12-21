@@ -8304,12 +8304,13 @@ class Ledger:
             raise LedgerError("candidate requires a positive line and one line of text")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            owner = self._ticket(ticket)
-            if self._ticket_source is style_config.ReaderSource.RUST:
+            if self._ticket_writer is not None:
+                unit = text(_decision(self._ticket_writer, "candidate-owner", ticket))
                 self._apply_rust_ticket("candidate", {
-                    "ticket": ticket, "unit": owner["unit"], "path": path, "line": line, "idea": idea, "now": _now(),
+                    "ticket": ticket, "unit": unit, "path": path, "line": line, "idea": idea, "now": _now(),
                 })
                 return
+            owner = self._ticket(ticket)
             _ = self._connection.execute(
                 "INSERT INTO rule_candidates VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (ticket, owner["unit"], path, line, idea, _now()),
@@ -12099,26 +12100,35 @@ class Ledger:
             if (rule.tier in ("B", "D") and rule.candidates is not None)
             or (rule.tier == "B" and rule.pre_filter is not None)
         ]
-        markers = cast(list[tuple[str, str]], self._connection.execute(
-            "SELECT rule,rule_blob FROM listed_rules WHERE tip=?", (tip.commit,),
-        ).fetchall())
-        if not definitions and not markers:
-            return
         checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
         catalog = json.dumps((str(checkout.resolve()), str(style_rules.NATE_STYLE_DIR.resolve())))
         pins = tuple(sorted((rule.rule_id, rule.blob) for rule in definitions))
         tool = regex_tool_identity() if any(rule.candidates is not None and rule.candidates.kind == "regex"
                                              for rule in definitions) else ""
         observation = ListedSiteObservation(tip.commit, catalog, pins, tool)
-        if self._listed_site_observation == observation and set(markers) == set(pins):
-            return
-        if set(markers) == set(pins) and isinstance(self._listed_site_observation, UnobservedListedSites):
-            indexed = cast(tuple[int] | None, self._connection.execute(
-                "SELECT 1 FROM refill_candidates WHERE catalog=? LIMIT 1", (catalog,)).fetchone())
-            if indexed is None:
-                # Keep a legacy successful listed view until its tip or rule inputs change.
-                self._listed_site_observation = observation
+        if self._ticket_writer is not None:
+            previous = self._listed_site_observation
+            retained = _decision(self._ticket_writer, "listing", asdict(observation),
+                                 asdict(previous) if isinstance(previous, ListedSiteObservation) else None)
+            if retained is not None:
+                if retained == "legacy":
+                    self._listed_site_observation = observation
                 return
+        else:
+            markers = cast(list[tuple[str, str]], self._connection.execute(
+                "SELECT rule,rule_blob FROM listed_rules WHERE tip=?", (tip.commit,),
+            ).fetchall())
+            if not definitions and not markers:
+                return
+            if self._listed_site_observation == observation and set(markers) == set(pins):
+                return
+            if set(markers) == set(pins) and isinstance(self._listed_site_observation, UnobservedListedSites):
+                indexed = cast(tuple[int] | None, self._connection.execute(
+                    "SELECT 1 FROM refill_candidates WHERE catalog=? LIMIT 1", (catalog,)).fetchone())
+                if indexed is None:
+                    # Keep a legacy successful listed view until its tip or rule inputs change.
+                    self._listed_site_observation = observation
+                    return
         if self._membership_source == style_config.ReaderSource.RUST:
             started = time.monotonic()
             revision = self.revision() if self._ticket_snapshot_available() else None
@@ -12295,6 +12305,10 @@ class Ledger:
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
         if self._ticket_snapshot_available():
             return tuple(self._rust_site_groups((rule,), tip)[rule])
+        if self._ticket_writer is not None:
+            sites = json_list(_decision(self._ticket_writer, "listed-sites", rule, tip.commit))
+            return tuple(ListedSite(rule, text(path), tip.crate(text(path)), number(line), text(source))
+                         for path, line, source in map(json_list, sites))
         rows = cast(list[tuple[str, int, str]], self._connection.execute(
             "SELECT path,line,text FROM listed_sites WHERE rule=? AND tip=? ORDER BY path,line,text",
             (rule, tip.commit),
