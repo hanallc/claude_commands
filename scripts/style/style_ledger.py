@@ -13237,6 +13237,11 @@ class Ledger:
                 fingerprint, sorted((name, entry.mode, entry.kind, entry.object) for name, entry in entries.items())))
         return self._cell_scope_identities[key]
 
+    @staticmethod
+    def _cell_inputs(cells: JudgmentCells, rule: Rule, path: str, tip: RepositoryTip, crate: str) -> tuple[object, ...]:
+        return (cells.facts.object_store, rule.rule_id, rule.blob, rule.judgment_identity,
+                rule.tier, rule.family, _cell_scope(rule, path, tip), path, crate, tip.blobs.get(path))
+
     def _maintained_judgment(self, cells: JudgmentCells, rule: Rule, path: str,
                              tip: RepositoryTip, crate: str, branch: str) -> tuple[CellState, str]:
         self._judgment_reads = set()
@@ -13244,9 +13249,7 @@ class Ledger:
             return self._synced_cell_ancestor(cells.facts, commit, tip.commit)
 
         reads = CellTipReads(ancestor)
-        scope = _cell_scope(rule, path, tip)
-        base = (cells.facts.object_store, rule.rule_id, rule.blob, rule.judgment_identity,
-                rule.tier, rule.family, scope, path, crate, tip.blobs.get(path))
+        base = self._cell_inputs(cells, rule, path, tip, crate)
 
         def identity(encoded: str) -> str | None:
             if not encoded:
@@ -13421,7 +13424,7 @@ class Ledger:
             self._flush_refill_writes()
 
     def _locked_judgments(self, writer: style_reader.TicketWriter, cells: JudgmentCells, component: Rule,
-                          paths: list[tuple[str, str]]) -> Iterator[tuple[Cell, str]]:
+                          tip: RepositoryTip, paths: list[tuple[str, str]]) -> Iterator[tuple[Cell, str]]:
         """Read each component on the connection that owns the selection."""
         if not paths:
             return
@@ -13434,7 +13437,9 @@ class Ledger:
         for (path, member), (state, verdict), row in zip(paths, states, rows, strict=True):
             cell = Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state)
             cells.used.add((cell.rule, path))
-            publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or ""})
+            base = self._cell_inputs(cells, _judgment_rule(component, path), path, tip, member)
+            publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or "",
+                                 "base": cell_identity(base)})
         if cells.facts.rust:
             _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
                                  cells.facts.catalog, publications)
@@ -13516,7 +13521,7 @@ class Ledger:
                 if self._ticket_writer is not None and self._connection.in_transaction and component.tier != "A":
                     members = [(path, path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path))
                                for path in component_paths]
-                    yield from self._locked_judgments(self._ticket_writer, maintained, component,
+                    yield from self._locked_judgments(self._ticket_writer, maintained, component, tip,
                                                       [(path, owner) for path, owner in members if crate is None or owner == crate])
                     continue
                 for path in component_paths:
