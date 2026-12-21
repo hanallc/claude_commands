@@ -1060,7 +1060,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session")
     _ = command.add_argument("--to")
     _ = command.add_argument("--duty-to", metavar="STAFF")
-    _ = commands.add_parser("prune-test-state", help="Remove model overrides and pins for absent test members.")
+    _ = commands.add_parser("prune-test-state", help="Finish test showrunner retirements and remove unused test overrides and pins.")
     command = commands.add_parser("duty")
     duty_commands = command.add_subparsers(dest="duty_action", required=True)
     _ = duty_commands.add_parser("list", help="Show the holder of each duty.")
@@ -1188,7 +1188,11 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
         models_registry.remove_retired_test_models(members, pins, pilot_reserved=add_unit.pilot_profile_reserved)
         moves.remove_retired_test_pins(pins)
     except (OSError, ValueError) as error:
-        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {error}. Run agents prune-test-state.") from error
+        recovery = "Run agents prune-test-state."
+        reason = str(error).rstrip()
+        if not reason.endswith(recovery):
+            reason = f"{reason.rstrip('.')}. {recovery}"
+        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {reason}") from error
 
 
 def _retire_member(options: CommandLine) -> int:
@@ -1446,6 +1450,11 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "retire":
             return _retire_member(options)
         if options.command == "prune-test-state":
+            record = staff.authority_snapshot()
+            for identity, receipt in record.retirement_cleanup.items():
+                if isinstance(receipt, staff.ShowrunnerRetirementReceipt) and receipt.test_names:
+                    if retirement_completion_for_reference(staff.native_id(identity), record) != 0:
+                        return 1
             cleanup_retired_test_state()
             print("Removed unused test model overrides and pins.")
             return 0
@@ -4324,6 +4333,10 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if authority.by_id(row.id) is not None or (
             not confirmed and not (isinstance(saved, CompletedShowrunnerCleanup) and receipt is None)):
         raise ValueError("the staff record does not confirm showrunner retirement")
+    if isinstance(receipt, staff.ShowrunnerRetirementReceipt) and (
+            (row.kind == "test_showrunner") != bool(receipt.test_names)
+            or (receipt.test_names and row.name not in receipt.test_names)):
+        raise ValueError("the showrunner kind or name does not match the retirement receipt")
     groups_delivered = receipt is None or release_retirement_groups(row)
     if isinstance(saved, PendingShowrunnerCleanup):
         with staff.supplied_snapshot(record), worker_panes.defer_worker_anomalies():
@@ -4345,6 +4358,26 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     removed = retirement_run([str(notifier), "remove", timer])
     if removed.returncode:
         raise ValueError(f"cannot remove update timer {timer}: {retirement_failure(removed)}")
+    if row.kind == "test_showrunner":
+        from scripts.lib import session_move, showrunner_state
+
+        identity = staff.native_id(row.id)
+        if authority.completeness is not staff.StaffCompleteness.COMPLETE or not unit_machine_is_local(
+                showrunner_retirement_machine(row)):
+            raise ValueError("cannot verify the test showrunner retirement on this machine")
+        # Open the root without links. Use only the full staff ID below this descriptor.
+        with ExitStack() as stack:
+            try:
+                root = stack.enter_context(session_move.open_directory(showrunner_state.state_root()))
+                _ = os.stat(identity, dir_fd=root, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not confirmed:
+                    raise ValueError("the test showrunner state has no retirement receipt")
+                mount = session_move.mount_identity(root)
+                with session_move.child_directory(root, identity, mount=mount) as folder:
+                    session_move.remove_tree(root, identity, folder, mount)
     staff.finish_unit_retirement(row.id, members.token, restart_members=restart_members)
     if row.id in staff.authority_snapshot().retirement_cleanup:
         raise ValueError("the showrunner cleanup receipt remains")

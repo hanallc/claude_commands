@@ -48,7 +48,7 @@ from pathlib import Path
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set
 from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never, NotRequired, TextIO, TypedDict, Protocol, cast, final, overload, override
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.herdr import pane_launch
+from scripts.herdr import pane_launch, pane_starts
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
@@ -6407,6 +6407,12 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     try:
         if isinstance(destination, SplitPane):
             client.label_pane(pane, destination.label)
+        with suppress(OSError):
+            # The pane sweep closes a pane that this launch opened when no launch record follows (List 3003).
+            if isinstance(destination, (NewTab, ForkTab, SplitPane)):
+                pane_starts.record(name, pane, agent_name if isinstance(agent_name, str) else agent, timeout_ms / 1000)
+            else:
+                pane_starts.forget(name, pane)
         script = agent_alias_script(kind, prepared.env)
         if isinstance(destination, (ExistingPane, ForkTab)) or isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
             # Set the environment in the selected shell before the agent starts.
@@ -6472,7 +6478,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 raise
             outcome = RetainedAgentStart(f"{kind} start timed out: {error.timeout:.3f} s", terminal=restart_terminal)
         finally:
-            script_file.unlink(missing_ok=True)
+            # The script removes itself when the shell reads it. A start can fail before the shell reads it (List 3003).
             forget_pane_evidence(name, pane)
     except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
         if isinstance(destination, ForkTab):

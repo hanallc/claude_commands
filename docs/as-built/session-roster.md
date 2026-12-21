@@ -340,7 +340,9 @@ The relay logs model input that differs from the prompt (target, summary or stan
 The log limits the target length, shows short excerpts at the first difference from the stand-in, and marks summary changes.
 The `SENT` line reports when the guard set the approved input for a changed call.
 If the model makes several calls, the `SENT` line gives the call count and reports one proxy forward.
-It saves the tool stream in `STATE/relay/<to>.jsonl`.
+The relay saves the tool stream in `STATE/relay/<to>.jsonl` unless it uses the Mac fallback token.
+If another process holds the session folder name, the relay writes a `session_folder` record before the tool stream.
+This record contains the lock warning. The send command omits this warning from its output.
 `--timeout` defaults to 40 s for every transport.
 If `~/.config/claude/oauth-token.gpg` exists, the relay decrypts it for authentication.
 A cold GPG agent causes queueing with `gpg-agent is cold on <machine>: run github-warmup there`.
@@ -556,7 +558,8 @@ A claim gives the postmaster ownership until a receipt proves delivery or nondel
 
 A delivered result's hash sets `verbatim`. A mismatched hash still reports delivery with `NOT VERBATIM`. Unreadable result files remain pending. The client retries an unparsable heartbeat up to three times, 20 milliseconds apart, because an overwrite can produce incomplete JSON. An invalid heartbeat or a heartbeat without a non-empty `run` counts as `stale`.
 
-The client saves and syncs `resolved` before it removes a definite receipt. A failed stage write keeps that receipt for a retry. Confirmed outcomes then attempt entry cleanup before removing temporary files, claims, and results. An unconfirmed outcome retains its claim and result evidence. A failed entry removal also retains that evidence, which prevents another mod send. Each published attempt first prunes old files through the existing retention rules. Outbox entries, claims, and results expire after 10 minutes; claims and results stay while their entry exists. Delivered reply routes expire after 30 minutes. `postmaster.py status` also removes errors older than seven days. It prints heartbeat status, worker identity, error and reply counts, and today's route counts in `user_zone()`. It exits 0 for a fresh live heartbeat and 1 otherwise.
+The client saves and syncs `resolved` before it removes a definite receipt. A failed stage write keeps that receipt for a retry. Confirmed outcomes then attempt entry cleanup before removing temporary files, claims, and results. An unconfirmed outcome retains its claim and result evidence. A failed entry removal also retains that evidence, which prevents another mod send. Each published attempt first prunes old files through the existing retention rules. Outbox entries, claims, and results expire after 10 minutes; claims and results stay while their entry exists. Delivered reply routes expire after 30 minutes. `postmaster.py status` also removes expired errors and archived batch events.
+The `error_retention_days` setting in `config/postmaster.conf` sets their retention period. The default is seven days. It prints heartbeat status, worker identity, error and reply counts, and today's route counts in `user_zone()`. It exits 0 for a fresh live heartbeat and 1 otherwise.
 
 `RELAY_ONLY_SENDERS = frozenset({"shutdown"})` bypasses all postmaster file access. Shutdown messages use the relay's explicit `Shown sender: shutdown` attribution; these messages keep the relay during the trial. The mod delivery share below excludes them. Removing `shutdown` from the set is the one change once recipients are shown to read the real sender from the first line.
 

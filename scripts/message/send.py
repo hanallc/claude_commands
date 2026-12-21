@@ -3418,8 +3418,8 @@ def scan_kept_receipt(receipt: RelayTranscriptReceipt, started: str) -> bool | N
 
 
 def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float, *,
-                       retry_kept: bool = False, batch_key: str | None = None) -> bool | None:
-    """Return None when an incomplete receipt check prevents a retry."""
+                       retry_kept: bool = False, batch_key: str | None = None) -> bool:
+    """Retry a kept copy on an unreadable transcript if the previous owner released its claim."""
     key = message.key
     if key is None:
         return False
@@ -3450,8 +3450,6 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
                 continue
             if retry_kept:
                 received = scan_kept_receipt(receipt, attempt["started"])
-                if received is None:
-                    return None
             else:
                 received = relay_transcript_received(receipt)
             if not received and not (retry_kept and (_owns_attempt(reservation) or _owner_released(reservation))):
@@ -7299,7 +7297,9 @@ def relay(message: Message, timeout: float) -> Result:
             command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC,
                        str(STATE / "relay_senders"), message.sender, sender_native_id(message.stamp),
                        claude, *launch.arguments]
-            folder = resources.enter_context(session_folder.prepare_launch(launch, relay_env, Path.home()))
+            folder_warnings: list[str] = []
+            folder = resources.enter_context(session_folder.prepare_launch(
+                launch, relay_env, Path.home(), on_publication_held=folder_warnings.append))
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             if isinstance(message.acceptance, OrdinarySendAcceptance):
                 raise
@@ -7340,7 +7340,8 @@ def relay(message: Message, timeout: float) -> Result:
         try:
             raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
             raw.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(raw, out + err)
+            trace = "".join(json.dumps({"session_folder": warning}) + "\n" for warning in folder_warnings)
+            write_atomic(raw, trace + out + err)
         except OSError as error:
             print(f"message relay log: {error}", file=sys.stderr)
     if isinstance(result, CheckedRelayAcceptance):
@@ -11499,10 +11500,8 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
         native = (conversation_recipient(recipient).address if isinstance(recipient, StaffClaudeRecipient)
                   else SESSION_PREFIX + str(director.current_session))
         addresses = tuple(dict.fromkeys((attempt.value, staff_queue_key(director.id), native)))
-        recovered = recover_relay_body(message, stable, addresses, options.timeout, retry_kept=kept is not None,
-                                       batch_key=kept["key"] if kept else None)
-        if recovered is None:
-            return Result("pending", POSTMASTER_UNCONFIRMED)
+        _ = recover_relay_body(message, stable, addresses, options.timeout, retry_kept=kept is not None,
+                               batch_key=kept["key"] if kept else None)
     with key_states() as states:
         state = states.get(key, {"last": {}})
         if kept is not None and isinstance(kept_key_status(kept, state, addresses), RepeatAccepted):
@@ -11928,7 +11927,6 @@ def check_kept_batch(key: str, receipt: str, entry: QueuedMessage, at_limit: boo
                 receipts.append(claim["transcript_receipt"])
                 started = attempt["started"]
     final_scan = at_limit and receipt_scan_expired(started)
-    incomplete = False
     deadline = shared_deadline(time.monotonic() + delivery_timeout(), 3)
     for index, saved in enumerate(receipts):
         if not at_limit and receipt_scan_expired(started if saved is initial else saved.get("sent_at", started)):
@@ -11939,11 +11937,10 @@ def check_kept_batch(key: str, receipt: str, entry: QueuedMessage, at_limit: boo
             record_once(receipt)
             review_hold.batch_event(STATE, key, "relay", saved["session"], entry_id=saved.get("delivery_id", ""))
             return True
-        incomplete |= found is None
     # A retry can cross the deadline between two scans. Always check the last interval.
     if final_scan:
         return False
-    return None if incomplete or (at_limit and receipts) else False
+    return None if at_limit and receipts else False
 
 
 def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str) -> int:
@@ -12387,8 +12384,6 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
         previous = Message(owner, entry["from"], entry["summary"], entry["text"], receipt)
         recovered = recover_relay_body(previous, StableRecipient(owner), (owner,), options.timeout,
                                        retry_kept=True, batch_key=entry["key"])
-        if recovered is None:
-            return Result("pending", POSTMASTER_UNCONFIRMED)
         if recovered:
             return Result("skipped", ONCE_ACCEPTED)
     if entry.get("urgent"):
@@ -14143,6 +14138,16 @@ def release_owner(key: review_hold.BatchRecipientKey) -> str:
     return key.value
 
 
+@dataclass(frozen=True)
+class ScannedRelease:
+    """A scan can find work that has no request file."""
+    key: tuple[str, str]
+    run: Callable[[], None]
+
+    def __call__(self) -> None:
+        self.run()
+
+
 ReleaseGroups = dict[str, list[Callable[[], None]]]
 
 
@@ -14170,7 +14175,7 @@ def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
 
     # Keep requests for busy recipients on disk. Read them again when their turn ends.
     active: dict[str, Future[None]] = {}
-    blocked: set[str] = set()
+    blocked: dict[str, dict[tuple[str, str], ScannedRelease]] = {}
     reader, writer = socket.socketpair()
     with reader, writer, ThreadPoolExecutor() as pool:
         writer.setblocking(False)
@@ -14182,30 +14187,36 @@ def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
         while groups or active:
             for owner, tasks in groups.items():
                 if owner in active:
-                    blocked.add(owner)
+                    saved = blocked.setdefault(owner, {})
+                    for task in tasks:
+                        if isinstance(task, ScannedRelease):
+                            saved[task.key] = task
                     continue
                 job = pool.submit(copy_context().run, release, tasks)
                 active[owner] = job
                 job.add_done_callback(notify)
             groups = {}
-            if time.monotonic() >= expires:
-                for job in active.values():
-                    job.result()
-                break
-            ready, _, _ = select.select([wake, reader.fileno()], [], [])
+            ready, _, _ = select.select([wake, reader.fileno()] if time.monotonic() < expires else [reader.fileno()], [], [])
             if reader.fileno() in ready:
                 _ = reader.recv(65536)
                 for owner, job in tuple(active.items()):
                     if job.done():
                         job.result()
                         del active[owner]
-            if time.monotonic() >= expires:
-                continue
-            if wake in ready:
-                _ = os.read(wake, 65536)
-            if wake in ready or blocked.difference(active):
-                blocked.clear()
+            free = blocked.keys() - active.keys()
+            if time.monotonic() < expires and (wake in ready or free):
+                if wake in ready:
+                    _ = os.read(wake, 65536)
                 groups = collect()
+            for owner in free:
+                saved = blocked.pop(owner)
+                tasks = groups.setdefault(owner, [])
+                for task in tasks:
+                    if isinstance(task, ScannedRelease):
+                        _ = saved.pop(task.key, None)
+                tasks.extend(saved.values())
+                if not tasks:
+                    del groups[owner]
 
 
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
@@ -14213,6 +14224,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
                             collect_into: ReleaseGroups | None = None) -> dict[staff.StaffId, float]:
     groups: ReleaseGroups = {} if collect_into is None else collect_into
     mailboxes: set[staff.StaffId] = set()
+
     def recover(identity: staff.StaffId) -> None:
         _ = take_kept_request(identity)
         release_kept(identity, retries)
@@ -14221,7 +14233,7 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
         identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
         if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
             continue
-        groups.setdefault(identity, []).append(partial(recover, identity))
+        groups.setdefault(identity, []).append(ScannedRelease(("recover", identity), partial(recover, identity)))
     # A direct scan has no wake pipe. Recover replies before scanning their destination queues.
     if collect_into is None and groups:
         run_release_groups(groups)
@@ -14260,9 +14272,9 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
     for identity in sorted(mailboxes):
         if pending and review_hold.release_request(review_hold.kept_command(identity))[0] in pending:
             continue
-        groups.setdefault(identity, []).append(partial(mailbox, identity))
+        groups.setdefault(identity, []).append(ScannedRelease(("mailbox", identity), partial(mailbox, identity)))
     for key in review_hold.batches_without_timers():
-        groups.setdefault(release_owner(key), []).append(partial(batch, key))
+        groups.setdefault(release_owner(key), []).append(ScannedRelease(("batch", key.value), partial(batch, key)))
     if collect_into is None:
         run_release_groups(groups)
     return notices

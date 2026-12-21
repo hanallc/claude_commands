@@ -29,6 +29,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_folders import run_environment
 
 
+from scripts.copies import copy_guard
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
 HOOKS = Path(__file__).resolve().parent
@@ -1041,7 +1042,32 @@ class CopyGuardDispatchTests(IsolatedHookTests):
         result = self.run_python(["-c", driver], {})
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inherited entry point\n", ""))
 
-    def dispatch_cases(self, commands: Sequence[str | list[str]], cwd: str) -> list[subprocess.CompletedProcess[str]]:
+    def direct_policy(self, payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        path = hook_dispatch.COPY_POLICY_PATH
+        result = call_main(copy_guard.main, [path], env=self.environment, cwd=self.root, input=json.dumps(payload))
+        hook = hook_dispatch.HookResult(path.name, result.returncode, result.stdout, result.stderr)
+        merged = hook_dispatch.combine_results("pre_tool_use", [hook])
+        # emit_result prints each nonempty stream with a final newline.
+        return subprocess.CompletedProcess([str(DISPATCH), "pre_tool_use"], merged.exit_code,
+                                           merged.stdout + "\n" if merged.stdout else "",
+                                           merged.stderr + "\n" if merged.stderr else "")
+
+    def policy_cases(self, commands: Sequence[str | list[str]], cwd: str,
+                     dispatch: Sequence[str | list[str]]) -> list[subprocess.CompletedProcess[str]]:
+        for command in dispatch:
+            self.assertIn(command, commands)
+        payloads: list[dict[str, object]] = [
+            {"session_id": "dispatcher-test", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
+            for command in commands
+        ]
+        real = [payload for command, payload in zip(commands, payloads, strict=True) if command in dispatch]
+        results = self.dispatch_cases(real)
+        self.assertEqual(len(results), len(real))
+        dispatched = iter(results)
+        return [next(dispatched) if command in dispatch else self.direct_policy(payload)
+                for command, payload in zip(commands, payloads, strict=True)]
+
+    def dispatch_cases(self, payloads: list[dict[str, object]]) -> list[subprocess.CompletedProcess[str]]:
         """Run each real dispatcher entry in one isolated main-thread driver."""
         driver = (
             "import json, os, sys\n"
@@ -1061,8 +1087,6 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + "    results.append((result.returncode, result.stdout, result.stderr))\n"
             + "print(json.dumps(results))\n"
         )
-        payloads = [{"session_id": "dispatcher-test", "tool_name": "Bash",
-                     "tool_input": {"command": command}, "cwd": cwd} for command in commands]
         result = self.run_python(["-c", driver], {"payloads": payloads})
         self.assertEqual(result.returncode, 0, result.stderr)
         outcomes = cast(list[tuple[int, str, str]], json.loads(result.stdout))
@@ -1121,7 +1145,7 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
     def test_registered_dispatch_distinguishes_literal_and_executable_substitutions(self) -> None:
         cases = shell_policy_cases()
-        results = self.dispatch_cases([case.command for case in cases], "/")
+        results = self.policy_cases([case.command for case in cases], "/", ["echo '$(git clone a b)'", 'echo "$(git clone a b)"'])
         for case, result in zip(cases, results, strict=True):
             with self.subTest(command=case.command):
                 self.assertEqual(result.returncode, 2 if case.operation else 0, result.stderr)
@@ -1142,23 +1166,30 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
     def test_interpreter_vectors_and_unresolved_programs_reach_the_dispatcher_policy(self) -> None:
         vectors = argv_policy_cases()
-        results = self.dispatch_cases([case[0] for case in vectors], str(self.root))
+        results = self.policy_cases([case[0] for case in vectors], str(self.root),
+                                    [["bash", "-c", "git clone a b"], ["bash", "--", "script.sh"]])
         for (command, operation), result in zip(vectors, results, strict=True):
             with self.subTest(command=command):
                 self.assertEqual(result.returncode, 2 if operation else 0, result.stderr)
                 self.assertEqual(result.stderr.split(":", 1)[0] if result.stderr else "", operation)
         unresolved = unresolved_policy_cases()
-        results = [self.run_python([str(DISPATCH), "pre_tool_use"], {
-            "tool_name": "Bash", "tool_input": {"command": unresolved[0][0]}, "cwd": str(self.root)})]
-        results.extend(self.dispatch_cases([case[0] for case in unresolved[1:]], str(self.root)))
-        for (command, reason), result in zip(unresolved, results, strict=True):
+        self.assertIn("bash -s", [command for command, _ in unresolved])
+        for command, reason in unresolved:
             with self.subTest(command=command):
+                payload: dict[str, object] = {"session_id": "dispatcher-test", "tool_name": "Bash",
+                                              "tool_input": {"command": command}, "cwd": str(self.root)}
+                result = (self.run_python([str(DISPATCH), "pre_tool_use"], payload) if command == "bash -s"
+                          else self.direct_policy(payload))
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertTrue(result.stderr.startswith("unresolved relevant operation: " + reason + ":"), result.stderr)
 
     def test_recorded_commands_and_interpreter_descriptor_context_matrix(self) -> None:
         cases = repair_policy_cases()
-        results = self.dispatch_cases([case.command for case in cases], str(self.root))
+        dispatch = {"python-version-long", "typecheck-vector", "python-warning-operand", "expanded-executable",
+                    "completed-harmless-prefix", "recovery-before-budget-limit"}
+        self.assertCountEqual([case.name for case in cases if case.name in dispatch], dispatch)
+        results = self.policy_cases([case.command for case in cases], str(self.root),
+                                    [case.command for case in cases if case.name in dispatch])
         for case, result in zip(cases, results, strict=True):
             with self.subTest(case=case.name, provenance=case.provenance):
                 self.assertEqual(result.returncode, 2 if case.expected else 0, result.stderr)

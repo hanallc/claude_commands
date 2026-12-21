@@ -143,7 +143,10 @@ The file name starts with `question-<asker-id>-refusal-`.
 
 The watch starts when the job or a command first reads a member state without a cutoff.
 The scan reads local Claude main and helper transcripts.
-It saves each refusal by staff ID, session ID, and tool-use ID.
+The scan matches refusals by staff ID and tool-use ID across sessions.
+The refusal ID keeps the staff ID, original session ID, and tool-use ID.
+If a new session copies a helper transcript, the scan skips resumed calls.
+It updates pending refusals without sending a second notice.
 The staff registry retains the outgoing session at each handoff until the scan saves it.
 The unit can use refusal IDs from its earlier sessions.
 The archive decoder keeps its output between passes while the scan rotates through transcripts.

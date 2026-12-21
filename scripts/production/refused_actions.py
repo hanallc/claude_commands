@@ -88,6 +88,8 @@ class UnitRefusals(TypedDict):
     positions: dict[str, TranscriptPosition]
     refusals: dict[str, PendingRefusal]
     resumed: dict[str, float]
+    identities_by_call: NotRequired[dict[str, str]]
+    denials_by_id: NotRequired[dict[str, Denial]]
 
 
 @dataclass(frozen=True)
@@ -176,6 +178,8 @@ def _locked_state(job: RefusalScan, member: staff.StaffId) -> Generator[UnitRefu
         try:
             yield state
         finally:
+            _ = state.pop("identities_by_call", None)
+            _ = state.pop("denials_by_id", None)
             if needs_save or json.dumps(state) != before:
                 _save_state(path, state)
             for marker in staff.refusal_handoff_paths(member):
@@ -244,6 +248,29 @@ def _response_target(call: ToolCommand) -> str:
     return ""
 
 
+def _identities_by_call(state: UnitRefusals, member: staff.StaffId) -> dict[str, str]:
+    """Index the member's calls on the first refusal after session pruning."""
+    if "identities_by_call" in state:
+        return state["identities_by_call"]
+    prefix = f"{member}/"
+    identities: dict[str, str] = {}
+    denials: dict[str, Denial] = {}
+    for identity, refusal in state["refusals"].items():
+        if identity.startswith(prefix):
+            identities[identity.rpartition("/")[2]] = identity
+            for denial, event in refusal.get("denials", {}).items():
+                if denial.startswith(prefix):
+                    identities[denial.rpartition("/")[2]] = denial
+                    denials[denial] = event
+    # A resumed call takes precedence if an earlier scan also saved a pending copy.
+    for identity in state["resumed"]:
+        if identity.startswith(prefix):
+            identities[identity.rpartition("/")[2]] = identity
+    state["identities_by_call"] = identities
+    state["denials_by_id"] = denials
+    return identities
+
+
 def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcripts.TranscriptEntry,
              member: staff.StaffId, session: str, limits: RefusalCommandLimits) -> None:
     for block in transcripts.blocks_of(entry):
@@ -256,7 +283,8 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
         reason = _classifier_reason(entry, block)
         if not call_id or not reason:
             continue
-        identity = f"{member}/{session}/{call_id}"
+        identities = _identities_by_call(state, member)
+        identity = identities.get(call_id, f"{member}/{session}/{call_id}")
         if identity in state["resumed"]:
             continue
         try:
@@ -268,14 +296,24 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
         at = stamp.timestamp()
         if at <= state["resumed_through"]:
             continue
+        identities[call_id] = identity
         if isinstance(call, str):
             call = limits.trim("", call)
         elif call is not None:
             call = limits.trim(call["tool"], call["text"], call.get("omitted", 0))
+        # A shorter command limit can hide the target of a known denial.
+        denials = state.setdefault("denials_by_id", {})
+        if (event := denials.get(identity)) is not None:
+            event.update(at=at, reason=reason)
+            if call is not None:
+                event.update(tool=call["tool"], text=call["text"], omitted=call["omitted"])
+            continue
         if call is not None:
             target = _response_target(call)
             if target.startswith(f"{member}/") and (original := state["refusals"].get(target)) is not None:
-                original.setdefault("denials", {})[identity] = Denial(**call, at=at, reason=reason)
+                event = Denial(**call, at=at, reason=reason)
+                original.setdefault("denials", {})[identity] = event
+                denials[identity] = event
                 continue
         if (pending := state["refusals"].get(identity)) is not None:
             pending["at"] = min(pending["at"], at)
