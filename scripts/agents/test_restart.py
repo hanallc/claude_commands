@@ -1250,6 +1250,16 @@ class MixedRestartTests(ShutdownTestCase):
         live: dict[str, int] = {}
         unconfirmed: dict[str, int] = {}
         loaded: dict[int, codex_daemon.DaemonSession] = {}
+        lock = RLock()
+        daemon_thread = pane_reader._daemon_thread  # pyright: ignore[reportPrivateUsage]
+
+        def prove_thread(home: Path, pid: int, reported: str) -> codex_daemon.DaemonThread:
+            # A sibling can exit between the process scan and the daemon read.
+            # Use the same lock as exit_process for both reads in this fixture.
+            with lock:
+                return daemon_thread(home, pid, reported)
+
+        _ = fixture.enter_context(patch.object(pane_reader, "_daemon_thread", prove_thread))
 
         def loaded_sessions(path: Path, **_options: object) -> list[codex_daemon.DaemonSession]:
             if path.parent.parent != root / ".codex1":
@@ -1263,7 +1273,6 @@ class MixedRestartTests(ShutdownTestCase):
         signals: list[int] = []
         launches: list[str] = []
         messages: list[tuple[staff.StaffId, str]] = []
-        lock = RLock()
         proc = root / "proc"
 
         def process(pid: int, parent: int, argv: list[str], marks: dict[str, str]) -> None:
