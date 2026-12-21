@@ -322,6 +322,44 @@ Studio shows readable List rows when a record fails to load.
 The page names the unavailable source and offers **Retry**.
 A refresh clears a failed action notice when the saved row changes or leaves the List.
 
+## List record format
+
+The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
+Menus, commands and title rules still offer the previous choices.
+Each record keeps the Unit field. The format release does not change the active model.
+
+The header omits empty fields.
+
+- `part_of` names another item by its positive number.
+- `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
+- `working_count` defaults to zero. `not_before` holds an ISO time.
+- `report` holds the first report. Each entry in `later_reports` uses the same format.
+- Each entry in `proofs` holds an ID, time, source, words and a link. The link can be empty.
+- `sections` lists the heading and character count of each extra section between Done when and Log.
+
+Added and Updated entries can record the parent, design, Working count and earliest start time.
+A removal uses JSON null except for `not_before`, which records the time.
+The log also accepts Step started, Not before passed, Queue done and Plan approved.
+Only a Working item has a current step. The first event with each event ID counts.
+The latest start time for the current Working count selects the step. The last entry wins a tie.
+The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
+The unit board supplies the display words. No List page uses this rule yet.
+
+A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
+The writer calculates section lengths, the scheduled check and question push fields again.
+Studio hides unknown log entries. A partial display record cannot replace the full record.
+
+The List folder can contain three settings files. Atomic writes keep unknown keys.
+No command changes these settings in this release.
+
+- `.model.json` selects old or new. The default is old.
+- `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
+- `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
+
+The queue map keeps rows in queue order.
+Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
+A moved row stays open until its item has a Queue done entry for that row ID.
+
 ## Work queue
 
 Each owner has one queue of List items (List 1103).
