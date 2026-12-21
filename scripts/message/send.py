@@ -2555,7 +2555,7 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
 
 
 @contextmanager
-def delivery_turn(message: Message, *, once: bool = False, codex_pane: bool = False, temporary: bool = False) -> Generator[bool]:
+def delivery_turn(message: Message, *, once: bool = False, codex_pane: bool = False) -> Generator[bool]:
     """Lock a key, a key and logical recipient, or a key and pane."""
     if message.key is None:
         yield True
@@ -2572,14 +2572,13 @@ def delivery_turn(message: Message, *, once: bool = False, codex_pane: bool = Fa
             yield False
             return
         # A nonblocking contender can open the old inode just before the owner removes it.
-        if temporary and not os.fstat(lock.fileno()).st_nlink:
+        if not os.fstat(lock.fileno()).st_nlink:
             yield False
             return
         try:
             yield True
         finally:
-            if temporary:
-                path.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
@@ -8780,7 +8779,7 @@ def submit_peer_copy(options: Options) -> Result:
     """Keep the count on the submitting host even when SSH loses the reply."""
     key = "peer-copy:" + options.peer_receipt
     target = options.to
-    with delivery_turn(Message(target, "", "", "", key), temporary=True) as acquired:
+    with delivery_turn(Message(target, "", "", "", key)) as acquired:
         if not acquired:
             return Result("retry", "another submission owns the peer receipt")
         records = read_key_states(require_readable=True)

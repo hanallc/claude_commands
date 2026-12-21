@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import select
 import signal
 import unittest
 from contextlib import ExitStack
 from multiprocessing.context import ForkProcess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from scripts.lib import fork_test_support
@@ -19,6 +22,49 @@ class StartupInterrupted(Exception):
 
 
 class ForkChildrenTests(unittest.TestCase):
+    def test_failed_session_start_reaps_the_child_and_closes_the_pipe(self) -> None:
+        fork, close = os.fork, os.close
+        pids: list[int] = []
+
+        def remember_child() -> int:
+            pid = fork()
+            if pid:
+                pids.append(pid)
+            return pid
+
+        def interrupt_parent(descriptor: int) -> None:
+            nonlocal interrupted
+            close(descriptor)
+            if pids and not interrupted:
+                interrupted = True
+                raise StartupInterrupted
+
+        with TemporaryDirectory() as folder, open(os.devnull, "r+") as stream:
+            group = fork_test_support.GroupStreams(stream, stream, stream, (), start_new_session=True)
+            root = Path(folder)
+            for case, directory, failure in (
+                ("setsid refused", root, PermissionError),
+                ("folder missing", root / "missing", FileNotFoundError),
+                ("parent interrupted", root, StartupInterrupted),
+            ):
+                with self.subTest(case=case), ExitStack() as patches:
+                    pids.clear()
+                    interrupted = False
+                    _ = patches.enter_context(patch.object(os, "fork", remember_child))
+                    if failure is PermissionError:
+                        _ = patches.enter_context(patch.object(os, "setsid", side_effect=PermissionError(errno.EPERM, "setsid")))
+                    elif failure is StartupInterrupted:
+                        _ = patches.enter_context(patch.object(os, "close", interrupt_parent))
+                    before = set(os.listdir("/proc/self/fd"))
+                    with self.assertRaises(failure) as raised:
+                        _ = fork_test_support.forked_main(lambda: 0, ["gate"], dict(os.environ), directory, group=group)
+                    if isinstance(raised.exception, OSError):
+                        self.assertEqual(raised.exception.errno, errno.EPERM if failure is PermissionError else errno.ENOENT)
+                    self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+                    pid, = pids
+                    with self.assertRaises(ChildProcessError):
+                        _ = os.waitpid(pid, os.WNOHANG)
+
     def test_cleanup_reaps_a_child_before_it_sets_its_process_group(self) -> None:
         pids: list[int] = []
         setpgid = os.setpgid

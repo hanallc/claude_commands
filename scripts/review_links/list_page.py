@@ -192,8 +192,7 @@ def studio_review_href(match: ItemUrlMatch) -> str:
     return studio_link(match).href
 
 
-def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True,
-                   review_labels: bool = False) -> str:
+def item_text_html(text: str, *, paragraphs: bool = False, review_labels: bool = False) -> str:
     """Escape the text and render web links and picture links."""
     render: Callable[[str], str] = html.escape
     if paragraphs:
@@ -207,7 +206,7 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
     marker = "\0"
     while marker in text:
         marker += "\0"
-    for match in item_url_matches(text) if link_urls else ():
+    for match in item_url_matches(text):
         token = f"{marker}url{len(links)}{marker}"
         target = studio_link(match)
         label = "Review item" if review_labels and target.review_key else match.text
@@ -2083,22 +2082,26 @@ NEXT_STEP_FENCE = re.compile(
 )
 
 
+def next_step_in_panel(item: list_records.ListItem) -> bool:
+    return item.state is list_records.ItemState.CLOSED or awaits_check(item)
+
+
 class ListProgress(NamedTuple):
     latest_status: str
     status_time: list_records.Timestamp
     next_step: str
     repair_producer_html: str
-    show_next_step: bool
 
-    def next_step_html(self, *, link_urls: bool = False) -> str:
+    def next_step_cell(self, item: list_records.ListItem) -> str:
+        return "—" if next_step_in_panel(item) else self.next_step_html()
+
+    def next_step_html(self) -> str:
         if self.repair_producer_html:
             return '<p>' + self.repair_producer_html + ' repairs it again</p>'
-        if not self.show_next_step:
-            return ""
         original = self.next_step or "Not recorded"
         label = NEXT_STEP_COMMAND_LABEL
         if label not in original:
-            return item_text_html(original, paragraphs=True, link_urls=link_urls)
+            return item_text_html(original, paragraphs=True)
         text = original.replace("\r\n", "\n").replace("\r", "\n")
         fences = list(NEXT_STEP_FENCE.finditer(text))
         paragraphs: list[str] = []
@@ -2118,17 +2121,16 @@ class ListProgress(NamedTuple):
             elif (block := page_frame.CODE_BLOCK.fullmatch(command)) and block[2] is not None:
                 command = block[2]
             if command.strip():
-                prose = item_text_html(text[:start], paragraphs=True, link_urls=link_urls)
+                prose = item_text_html(text[:start], paragraphs=True)
                 code = page_frame.copy_code_block(command)
                 return prose + '<div class="list-command">' + code + '</div>'
-        return item_text_html(original, paragraphs=True, link_urls=link_urls)
+        return item_text_html(original, paragraphs=True)
 
 
 def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, schedule: DisplayedSchedule) -> ListProgress:
     latest_status, status_time = item.latest_status, item.latest_status_time
     _, next_step = displayed_work(item, schedule)
     repair_producer_html = ""
-    show_next_step = bool(next_step) or not the_list.closed_import(item)
     if isinstance(item.report, list_records.ListReport):
         use_repair_status = True
         use_repair_step = item.state is list_records.ItemState.WORKING and not next_step
@@ -2148,10 +2150,7 @@ def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, sc
                 use_repair_step = use_repair_step and "state" not in event.fields and "next_step" not in event.fields
             if not (use_repair_status or use_repair_step):
                 break
-        if item.state is list_records.ItemState.DELIVERED and not awaits_check(item) and item.next_step != the_list.NOTHING_OPEN:
-            next_step = ""
-            show_next_step = False
-    return ListProgress(latest_status, status_time, next_step, repair_producer_html, show_next_step)
+    return ListProgress(latest_status, status_time, next_step, repair_producer_html)
 
 
 class ItemLinkSource(NamedTuple):
@@ -3104,10 +3103,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
         + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
-        + (progress.next_step_html(link_urls=True) if field == "next_step" else field_html(field, value, today, names))
+        + (progress.next_step_html() if field == "next_step" else field_html(field, value, today, names))
         + '</section>'
         for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
-        if (field != "next_step" or progress.show_next_step) and (value or not (question or the_list.closed_import(item))))
+        if (field != "next_step" or next_step_in_panel(item))
+        and (value or not (question or the_list.closed_import(item))))
     # Item 1029: the question card shows the question, so the description does not repeat it.
     if repeats_question(the_list.item_description(item), asked) and any(
             exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
@@ -3800,12 +3800,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     unread_at = list_records.time_value(facts["unread_at"])
     unread = isinstance(unread_at, datetime)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
-    progress = ListProgress("", list_records.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "", True)
+    progress = ListProgress("", list_records.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "")
     if facts["repair_step"]:
         producer_html = names.html(item.producer, producer)
         progress = progress._replace(next_step=producer + " repairs it again", repair_producer_html=producer_html)
-    if isinstance(item.report, list_records.ListReport) and item.state is list_records.ItemState.DELIVERED and not awaits_check(item):
-        progress = progress._replace(next_step="", show_next_step=False)
     scheduled = not isinstance(schedule, list_records.NoSchedule)
     eta, _ = displayed_work(item, schedule)
     due = the_list.eta_due(eta)
@@ -3918,7 +3916,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta_cell,
-             title + row_tags(tag.text for tag in item.tags), state, "—" if item.state == list_records.ItemState.CLOSED else progress.next_step_html())
+             title + row_tags(tag.text for tag in item.tags), state, progress.next_step_cell(item))
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in detail_keys if key in reviews))
     prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
@@ -4240,7 +4238,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     if report:
         saved["state_time_html"] = report_state_time(item, local_today)
     if report or include_detail:
-        saved["next_step_html"] = progress.next_step_html()
+        saved["next_step_html"] = progress.next_step_cell(item)
         saved["next_step_sort"] = progress.next_step.casefold()
     read_closed = read_closed_detail and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
@@ -5533,9 +5531,10 @@ def css_string(value: str) -> str:
 def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames) -> str:
     item = entry.item
     eta = item_eta_text(item, today)
+    progress = item_progress(item, names, schedule_display(item))
     return top_band(f"staff:{item.producer}", '<div class="list-top-what">'
                     + titled_item_link(entry)
-                    + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
+                    + '<div class="list-top-next">' + progress.next_step_cell(item)
                     + '</div></div>'
                     + '<div class="list-top-meta">'
                     + item_state_badges(item, question_late=the_list.question_late(item, entry.keeper))
@@ -6465,7 +6464,6 @@ background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 font-weight:700}
 .list-item-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
 .list-item-fields section{grid-column:span 2}
-.list-item-fields .list-field-eta{grid-column:auto}
 @media(min-width:961px) and (max-height:650px){
  .list-item-fields :is(.list-field-next_step,.list-field-done_when){grid-column:auto}
  .list-item-fields h3{margin-top:8px}

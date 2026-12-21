@@ -170,7 +170,8 @@ def managed_creation(path: Path, *, repository_copy: bool = False) -> Path | Non
     if path.is_relative_to(build):
         scratch = copy_record.root().resolve()
         if (scratch != build and path.is_relative_to(scratch)
-                or path.is_relative_to(build / "session")):
+                or path.is_relative_to(build / "session")
+                or not repository_copy and copy_record.in_build_clone(path)):
             return None
         return path if repository_copy or not path.exists() else None
     return None

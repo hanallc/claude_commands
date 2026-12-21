@@ -3028,6 +3028,7 @@ class SendTests(SendFixture):
         released = at + timedelta(seconds=60)
         self.run_producer_callback(released, rescheduled)
         delivered, = self.relayed
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
         batch = self.batch_text(delivered)
         self.assertEqual(batch.count("First update."), 1)
         self.assertEqual(batch.count("Second update."), 1)

@@ -1169,8 +1169,13 @@ class LaunchSettingsTests(unittest.TestCase):
                     message = f"models.conf: obsolete section [{section}]. Use [roles]"
                     with self.subTest(reader="Python"), self.assertRaisesRegex(ValueError, re.escape(message)):
                         _ = models_registry.preview_snapshot()
-                    # Both commands use the same parser. Keep each obsolete key and one section for the CLI.
-                    for command in (commands if section in ("direct", "roles") else commands[:1]):
+                    shell_case = section in ("direct", "roles")
+                    if not shell_case:
+                        with self.subTest(reader="parser"):
+                            with self.assertRaises(registry_rows.ObsoleteRoleSection) as error:
+                                _ = registry_rows.configuration_rows(approved + obsolete)
+                            self.assertEqual(str(error.exception), message)
+                    for command in (commands if shell_case else ()):
                         with self.subTest(reader=command[1]):
                             result = subprocess.run(command, capture_output=True, text=True,
                                                     timeout=TEST_HANG_GUARD_SECS)

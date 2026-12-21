@@ -28,11 +28,19 @@ class CellDependencies:
 class JudgmentCells:
     """Replace affected coverage rows within one catalog observation."""
 
-    def __init__(self, facts: RefillFacts, view: str) -> None:
+    def __init__(self, facts: RefillFacts, view: str, crate: str | None = None) -> None:
         self.facts: RefillFacts = facts
         self.connection: sqlite3.Connection = facts.connection
         self.view: str = view
         self.used: set[tuple[str, str]] = set()
+        self._revision: tuple[int, int] = (-1, -1)
+        self._rule: str = ""
+        self._crate: str | None = crate
+        self._rows: dict[str, tuple[str, CellState, str, str, str]] = {}
+
+    def _changes(self) -> tuple[int, int]:
+        version = cast(tuple[int], self.connection.execute("PRAGMA data_version").fetchone())
+        return self.connection.total_changes, version[0]
 
     def result(self, rule: str, path: str, identity: Callable[[str], str | None], available: Callable[[tuple[str, ...]], bool],
                calculate: Callable[[], tuple[CellState, str]],
@@ -40,13 +48,28 @@ class JudgmentCells:
                tier: str) -> tuple[CellState, str]:
         self.used.add((rule, path))
         key = json.dumps((self.facts.catalog, rule, path, self.view), separators=(",", ":"))
-        stored = cast(tuple[str, CellState, str, int, str, str] | None, self.connection.execute(
-            "SELECT input_identity,state,verdict,dirty_version,objects,tip_reads FROM refill_cells "
-            + "WHERE consumer_key=?", (key,)).fetchone())
-        if stored is not None and not stored[3] and stored[0] == identity(stored[5]):
-            objects = tuple(cast(list[str], json.loads(stored[4])))
-            if available(objects):
-                return stored[1], stored[2]
+        if self.facts.rust:
+            # SQLite counts writes but does not count a rollback to a caller's savepoint.
+            if self.connection.in_transaction:
+                saved = cast(tuple[str, CellState, str, str, str] | None, self.facts.rust("lookup-cell", key))
+            else:
+                revision = self._changes()
+                if self._rule != rule or self._revision != revision:
+                    self._rows = cast(dict[str, tuple[str, CellState, str, str, str]], self.facts.rust(
+                        "lookup-cells", self.facts.catalog, self.view, rule, self._crate))
+                    self._rule = rule
+                    self._revision = revision
+                saved = self._rows.get(key)
+            if saved is not None and saved[0] == identity(saved[4]) and available(tuple(cast(list[str], json.loads(saved[3])))):
+                return saved[1], saved[2]
+        else:
+            stored = cast(tuple[str, CellState, str, int, str, str] | None, self.connection.execute(
+                "SELECT input_identity,state,verdict,dirty_version,objects,tip_reads FROM refill_cells "
+                + "WHERE consumer_key=?", (key,)).fetchone())
+            if stored is not None and not stored[3] and stored[0] == identity(stored[5]):
+                objects = tuple(cast(list[str], json.loads(stored[4])))
+                if available(objects):
+                    return stored[1], stored[2]
         versions = self.facts.source_versions()
         result = calculate()
         reads = dependencies()
@@ -57,22 +80,42 @@ class JudgmentCells:
         objects = tuple(sorted({source for kind, source, _ in edges if kind == "git_object"}))
         # A newer source mutation retains its dirty work.
         verified = available(objects)
+        cache_save = not self.connection.in_transaction
+        published = False
         def publish() -> None:
-            if versions == self.facts.source_versions() and verified:
-                state, verdict = result
-                self.facts.replace_row("refill_cells", {
-                    "consumer_key": key, "catalog": self.facts.catalog, "rule": rule, "path": path, "view": self.view,
-                    "input_identity": current_identity, "state": state, "verdict": verdict, "dirty_version": 0,
-                    "objects": json.dumps(objects), "crate": crate, "family": family, "tier": tier,
-                    "tip_reads": reads.tip_reads})
+            nonlocal published
+            if not verified:
+                return
+            state, verdict = result
+            values: dict[str, object] = {
+                "consumer_key": key, "catalog": self.facts.catalog, "rule": rule, "path": path, "view": self.view,
+                "input_identity": current_identity, "state": state, "verdict": verdict, "dirty_version": 0,
+                "objects": json.dumps(objects), "crate": crate, "family": family, "tier": tier,
+                "tip_reads": reads.tip_reads}
+            if self.facts.rust:
+                before = self.connection.total_changes
+                _ = self.facts.rust("save-cell", {"versions": versions, "values": values, "edges": edges})
+                published = (cache_save and self._rule == rule and self._revision[0] == before
+                             and self.connection.total_changes != before)
+            elif versions == self.facts.source_versions():
+                self.facts.replace_row("refill_cells", values)
                 self.facts.dependencies("refill_cells", key, edges)
         self.facts.publish(publish)
+        if published:
+            # A queued write or a failed commit cannot reach this point with published set.
+            self._rows[key] = (current_identity, result[0], result[1], json.dumps(objects), reads.tip_reads)
+            self._revision = self.connection.total_changes, self._revision[1]
         return result
 
     def finish(self, rules: Iterable[str], crate: str | None, *, all_rules: bool = False) -> None:
         """Remove vanished membership only within the requested coverage domain."""
         observed = tuple(rules)
         def publish() -> None:
+            if self.facts.rust:
+                _ = self.facts.rust("save-domain", {
+                    "catalog": self.facts.catalog, "view": self.view, "rules": observed,
+                    "owner": crate, "used": sorted(self.used), "all_rules": all_rules})
+                return
             observed_rules = observed
             if all_rules:
                 observed_rules = tuple(rule for (rule,) in cast(list[tuple[str]], self.connection.execute(
