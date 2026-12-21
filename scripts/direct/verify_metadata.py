@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 
 CargoTarget = TypedDict("CargoTarget", {
@@ -18,7 +18,12 @@ CargoTarget = TypedDict("CargoTarget", {
 })
 
 
+class CargoDependency(TypedDict):
+    path: NotRequired[str]
+
+
 class CargoPackage(TypedDict):
+    dependencies: list[CargoDependency]
     name: str
     id: str
     manifest_path: str
