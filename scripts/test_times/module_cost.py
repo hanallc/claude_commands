@@ -7,11 +7,12 @@ except FileNotFoundError:
     pass
 
 import argparse
+import ast
 import codecs
 import json
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import io
 from inspect import currentframe
 import math
@@ -35,7 +36,7 @@ from scripts.build_queue.queue_place import QueuePlace
 from scripts.lib import build_folders, conf
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.terminal_cells import print_table, seconds
-from scripts.production.gate import CHECKOUT_TEST_RUNS, GateBoxParent, compile_bytecode, gate_suite_parent, test_module_environment
+from scripts.production.gate import CHECKOUT_TEST_RUNS, CompileTotals, GateBoxParent, compile_bytecode, gate_suite_parent, test_module_environment
 from scripts.test_times import task_cpu
 from scripts.test_times.measurement_gate import MeasurementBlocked, measurement_child, measurement_place
 
@@ -170,7 +171,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
                 tests = [row for row in data["tests"] if row["kind"] == "test"] + data["fixtures"]
         _ = environment.pop("TEST_TIMES_OUT")
         with ((root / "trace.log").open("w+") as output,
-              trace_details(install_clock(root, environment)) if box else nullcontext()):
+              trace_details(install_clock(root, environment, tree)) if box else nullcontext()):
             trace_start = time.monotonic()
             _ = os.write(stage_updates, STAGE_START.pack(trace_start))
             print(f"{module}: starting trace run", file=sys.stderr, flush=True)
@@ -540,20 +541,108 @@ def _l3165_install():
     active = set()
     pid = os.getpid()
     saved = 0
+    external = sys.modules["_frozen_importlib_external"]
+    compile_source = external.SourceLoader.source_to_code
+    read_code = external._compile_bytecode
+    library = getattr(sys, "_stdlib_dir", "") or os.path.dirname(os.__file__)
+    tag = sys.implementation.cache_tag
+    hits = {}
+    files = {}
+    compiling = {}
+    lock = _thread.allocate_lock()
+    clock = time.thread_time_ns
+
+    def fork():
+        nonlocal pid, saved, lock
+        pid = os.getpid()
+        saved = sys._l3165_imports = 0
+        active.clear()
+        compiling.clear()
+        files.clear()
+        hits.clear()
+        lock = _thread.allocate_lock()
+    os.register_at_fork(after_in_child=fork)
+
+    def classify(path):
+        path = os.path.abspath(path)
+        if path.startswith(FIXTURE_ROOT):
+            return "fixture", path[len(FIXTURE_ROOT):]
+        if path.startswith(CHECKOUT_ROOT):
+            return "checkout", path[len(CHECKOUT_ROOT):]
+        if path.startswith(library + "/") or "/site-packages/" in path or "/dist-packages/" in path:
+            return "library", path
+        return "other", path
+
+    def reason(path, data):
+        try:
+            expected = external.cache_from_source(path)
+            try:
+                with open(expected, "rb") as stream:
+                    header = stream.read(16)
+            except FileNotFoundError:
+                folder, filename = os.path.split(expected)
+                prefix = filename.split("." + tag)[0] + "."
+                for entry in os.listdir(folder):
+                    if entry.startswith(prefix) and entry.endswith(".pyc") and entry[len(prefix):-4].split(".")[0] != tag:
+                        return "other tag"
+                return "no file"
+            if header[:4] != external.MAGIC_NUMBER:
+                return "bad magic"
+            if len(header) == 16 and header[4] & 1:
+                import _imp
+                if header[8:] != _imp.source_hash(external._RAW_MAGIC_NUMBER, data):
+                    return "hash changed"
+            return "other invalidation"
+        except FileNotFoundError:
+            return "no file"
+        except (OSError, ValueError, TypeError, NotImplementedError):
+            return "unknown"
+
+    def source(self, data, path, *, _optimize=-1):
+        key = _thread.get_ident()
+        stack = compiling.setdefault(key, [])
+        stack.append(0)
+        start = clock()
+        try:
+            return compile_source(self, data, path, _optimize=_optimize)
+        finally:
+            elapsed = clock() - start
+            if stack:
+                exclusive = elapsed - stack.pop()
+                if stack:
+                    stack[-1] += elapsed
+                kind, name = classify(path)
+                why = reason(path, data) if kind == "checkout" else ""
+                with lock:
+                    row = files.setdefault((kind, name, why), [0, 0])
+                    row[0] += 1
+                    row[1] += exclusive
+
+    def bytecode(data, name=None, bytecode_path=None, source_path=None):
+        result = read_code(data, name, bytecode_path, source_path)
+        if source_path:
+            kind, _ = classify(source_path)
+            with lock:
+                hits[kind] = hits.get(kind, 0) + 1
+        return result
+
     def save():
         nonlocal saved
-        saved = sys._l3165_imports
-        try:
-            with open(LOG_PATH, "a") as output:
-                output.write(f"import {os.getpid()} {saved}\n")
-        except OSError:
-            pass
+        with lock:
+            saved = sys._l3165_imports
+            try:
+                # Append one delta. A later checkpoint never repeats a compile or hit.
+                line = "import %d %d %s %a\n" % (pid, saved, tag, (hits, files))
+                with open(LOG_PATH, "ab", buffering=0) as output:
+                    output.write(line.encode("ascii"))
+                hits.clear()
+                files.clear()
+            except OSError:
+                pass
+
+    external.SourceLoader.source_to_code = source
+    external._compile_bytecode = bytecode
     def load(name, import_):
-        nonlocal pid, saved
-        if os.getpid() != pid:
-            pid = os.getpid()
-            saved = sys._l3165_imports = 0
-            active.clear()
         key = _thread.get_ident()
         if key in active:
             return original(name, import_)
@@ -563,7 +652,7 @@ def _l3165_install():
             return original(name, import_)
         finally:
             sys._l3165_imports += time.thread_time_ns() - start
-            active.remove(key)
+            active.discard(key)
             if sys._l3165_imports - saved > 5000000:
                 save()
     bootstrap._find_and_load = load
@@ -619,12 +708,14 @@ def _l3165_fixture():
 _l3165_fixture()
 """
 
-def install_clock(root: Path, environment: dict[str, str]) -> Path:
+def install_clock(root: Path, environment: dict[str, str], tree: Path) -> Path:
     log = root / "imports.log"
     log.touch()
     hook = root / "clock"
     hook.mkdir()
-    timer = IMPORT_TIMER.replace("LOG_PATH", repr(str(log)))
+    timer = (IMPORT_TIMER.replace("LOG_PATH", repr(str(log)))
+             .replace("FIXTURE_ROOT", repr(str(root.resolve()) + "/"))
+             .replace("CHECKOUT_ROOT", repr(str(tree.resolve()) + "/")))
     code = RUNNER_TIMER.replace("ROOT_PATH", repr(str(root.resolve()))).replace(
         "TIMER_CODE", repr(timer))
     _ = (hook / "sitecustomize.py").write_text(timer + code)
@@ -646,6 +737,9 @@ def short_command(arguments: Sequence[str]) -> str:
     if program.startswith(("python", "pypy")):
         program = "python"
     return (program + " " + Path(script).name).strip() if script else program
+
+
+type ClockDelta = tuple[dict[str, int], dict[tuple[str, str, str], list[int]]]
 
 
 @contextmanager
@@ -680,10 +774,33 @@ def trace_details(log: Path) -> Generator[None]:
         task_cpu.schedstat_cpu_s = read_clock
         task_cpu.command_name = name
     imports: dict[int, float] = {}
-    for line in log.read_text().splitlines():
-        fields = line.split()
-        if len(fields) == 3 and fields[0] == "import":
-            imports[int(fields[1])] = int(fields[2]) / 1e9
+    totals = CompileTotals()
+    programs = {pid: program for pid, program, _, started, final in stages if started and final}
+    samples: dict[int, dict[str, int]] = {}
+    with log.open() as records:
+        for line in records:
+            fields = line.split(maxsplit=4)
+            if len(fields) != 5 or fields[0] != "import":
+                continue
+            pid, elapsed, tag = int(fields[1]), int(fields[2]), fields[3]
+            try:
+                hits, files = cast(ClockDelta, ast.literal_eval(fields[4]))
+            except (SyntaxError, ValueError):
+                continue
+            if pid not in imports:
+                totals.tags[tag] = totals.tags.get(tag, 0) + 1
+            imports[pid] = elapsed / 1e9
+            program = programs.get(pid, "[unmatched]")
+            sample = samples.setdefault(pid, {})
+            for kind, count in hits.items():
+                sample[kind + "Hits"] = sample.get(kind + "Hits", 0) + count
+                totals.hits[kind] = totals.hits.get(kind, 0) + count
+            for (kind, path, reason), (count, ns) in files.items():
+                totals.add(kind, path, program, reason, count, ns)
+                sample[kind] = sample.get(kind, 0) + count
+    if samples:
+        pid = max(samples, key=lambda key: (samples[key].get("fixture", 0), samples[key].get("checkoutHits", 0)))
+        print("L643COMPILE SAMPLE", pid, programs.get(pid, "[unmatched]"), json.dumps(samples[pid]))
     split = [0.0] * 6
     commands: dict[str, float] = {}
     starts: dict[str, int] = {}
@@ -705,6 +822,10 @@ def trace_details(log: Path) -> Generator[None]:
                 split[0] += elapsed
                 cpu -= elapsed
         split[column] += cpu
+    totals.missing = missed
+    totals.missing_cpu = missing_cpu
+    totals.trace_cpu = sum(split)
+    print("COMPILED", json.dumps(asdict(totals), separators=(",", ":")), flush=True)
     rows = [[key, starts[key], cpu, import_cost.get(key, 0.0)] for key, cpu in commands.items()]
     print("SPLIT", *(f"{value:.9f}" for value in split), missed, missing_cpu, "|",
           json.dumps(rows, separators=(",", ":")), flush=True)

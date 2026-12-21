@@ -76,7 +76,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast, override
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, TypedDict, cast, override
 
 from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
@@ -2895,6 +2895,12 @@ COST_MODULES: tuple[str, ...] = (
 )
 
 
+COMPILE_KEY = "hooks/test_session_start_pane_record.py"
+COMPILE_MODULES = (
+    "message/test_send.py", "copies/test_copies_gate.py", "direct/test_verify_step_routes.py",
+    "direct/test_assign_launcher.py", "production/test_checkpoint_gate.py", "agents/test_agent_exec.py",
+    "build_targets/test_mac_linux.py", "statusline/test_statusline.py", "herdr/test_herdr.py",
+)
 SIX_KEY = "hooks/test_session_start_ste.py"
 A_KEY = "hooks/test_session_start_temp_root.py"
 B_KEY = "hooks/test_staff_hold.py"
@@ -2909,6 +2915,8 @@ def measurement_modules(paths: tuple[str, ...]) -> tuple[str, ...]:
     if len(paths) != 1:
         return ()
     key = paths[0].removeprefix("scripts/")
+    if key == COMPILE_KEY:
+        return COMPILE_MODULES
     if key == SIX_KEY:
         return SIX_MODULES
     if key not in (A_KEY, B_KEY):
@@ -2919,12 +2927,101 @@ def measurement_modules(paths: tuple[str, ...]) -> tuple[str, ...]:
                  and module not in (SIX_KEY, A_KEY, B_KEY))
 
 
+COMPILE_CLASSES = ("checkout", "fixture", "library", "other")
+
+
+class CompileReport(TypedDict):
+    files: dict[str, dict[str, list[int]]]
+    programs: dict[str, list[int]]
+    hits: dict[str, int]
+    reasons: dict[str, int]
+    tags: dict[str, int]
+    missing: int
+    missing_cpu: float
+    trace_cpu: float
+
+
+@dataclass
+class CompileTotals:
+    # Each pair holds a count and thread CPU in nanoseconds.
+    files: dict[str, dict[str, list[int]]] = field(default_factory=lambda: {k: {} for k in COMPILE_CLASSES})
+    programs: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
+    hits: dict[str, int] = field(default_factory=dict[str, int])
+    reasons: dict[str, int] = field(default_factory=dict[str, int])
+    tags: dict[str, int] = field(default_factory=dict[str, int])
+    missing: int = 0
+    missing_cpu: float = 0
+    trace_cpu: float = 0
+
+    def add(self, kind: str, path: str, program: str, reason: str, count: int, ns: int) -> None:
+        for table, key in ((self.files[kind], path), (self.programs, program)):
+            row = table.setdefault(key, [0, 0])
+            row[0] += count
+            row[1] += ns
+        if reason:
+            self.reasons[reason] = self.reasons.get(reason, 0) + count
+
+    def merge(self, other: CompileTotals) -> None:
+        for table, source in ((self.hits, other.hits), (self.reasons, other.reasons), (self.tags, other.tags)):
+            for key, value in source.items():
+                table[key] = table.get(key, 0) + value
+        for kind in (*COMPILE_CLASSES, "programs"):
+            target = self.programs if kind == "programs" else self.files[kind]
+            rows = other.programs if kind == "programs" else other.files[kind]
+            for name, (count, ns) in rows.items():
+                row = target.setdefault(name, [0, 0])
+                row[0] += count
+                row[1] += ns
+        self.missing += other.missing
+        self.missing_cpu += other.missing_cpu
+        self.trace_cpu += other.trace_cpu
+
+    def report(self, module: str, *, rankings: bool = False) -> None:
+        total = 0
+        for kind, table in self.files.items():
+            count = sum(row[0] for row in table.values())
+            ns = sum(row[1] for row in table.values())
+            total += ns
+            print("L643COMPILE CLASS", module, kind, count, f"{ns / 1e9:.9f}", self.hits.get(kind, 0))
+        program_ns = sum(row[1] for row in self.programs.values())
+        print("L643COMPILE CPU", module, f"compile={total / 1e9:.9f}", f"trace={self.trace_cpu:.9f}",
+              f"missing={self.missing}", f"missingCPU={self.missing_cpu:.9f}", f"sumDeltaNs={total - program_ns}",
+              "tags", json.dumps(self.tags), "checkoutMiss", json.dumps(self.reasons), flush=True)
+        if rankings:
+            for label, table in [*self.files.items(), ("program", self.programs)]:
+                for name, (count, ns) in sorted(table.items(), key=lambda item: -item[1][1])[:40]:
+                    print("L643COMPILE TOP", label, count, f"{ns / 1e9:.9f}", json.dumps(name))
+
+
+def report_bytecode(repo: Path) -> None:
+    scripts = repo / "scripts"
+    sources = sum(not path.name.startswith("test_") for path in scripts.rglob("*.py") if path.is_file())
+    files = current = 0
+    for path in scripts.rglob("__pycache__/*.pyc"):
+        if not path.is_file():
+            continue
+        files += 1
+        try:
+            source = Path(importlib.util.source_from_cache(str(path)))
+            with path.open("rb") as stream:
+                header = stream.read(16)
+            if header[:8] == importlib.util.MAGIC_NUMBER + _CHECKED_HASH_FLAGS.to_bytes(4, "little"):
+                current += int(header[8:] == importlib.util.source_hash(source.read_bytes()))
+        except (OSError, ValueError):
+            continue
+    print("L643COMPILE COPY", sys.implementation.cache_tag, f"pyc={files}", f"nonTestPy={sources}",
+          f"currentCheckedHash={current}", flush=True)
+
+
 def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...], limit_s: float = 840) -> None:
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     deadline = time.monotonic() + limit_s
     detailed = modules == SIX_MODULES
     compile_bytecode(repo)
+    report_bytecode(repo)
+    compilation = CompileTotals()
+    print("L643COMPILE CLASS module class compiles CPU_s hits", flush=True)
     print("L643 module status CPU imports Python git bash other test missing missingCPU", flush=True)
 
     def single(module: str) -> subprocess.CompletedProcess[str]:
@@ -2957,12 +3054,20 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
                     print("L643ERROR", module, result.returncode, result.stderr[-400:], flush=True)
                 print("L643CUT", module, flush=True)
                 continue
+            payload = next((line.removeprefix("COMPILED ") for line in lines if line.startswith("COMPILED ")), "")
+            if payload:
+                stats = CompileTotals(**cast(CompileReport, json.loads(payload)))
+                stats.trace_cpu = float(total)
+                stats.report(module)
+                compilation.merge(stats)
+            else:
+                print("L643COMPILE INCOMPLETE", module, flush=True)
             values, commands = split.split(" | ", 1)
             print("L643ROW", module, result.returncode, total, values, flush=True)
             rows = cast(list[tuple[str, int, float, float]], json.loads(commands))
             if detailed:
                 for line in lines:
-                    if not line.startswith("SPLIT "):
+                    if not line.startswith(("SPLIT ", "COMPILED ")):
                         print(line)
                 for command in sorted(rows, key=lambda entry: -entry[2])[:40]:
                     print("L643CMD", module, json.dumps(command), flush=True)
@@ -2973,6 +3078,7 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
                 row[2] += imports
     for name, row in sorted(programs.items(), key=lambda item: -item[1][1]):
         print("L643PROGRAM", int(row[0]), round(row[1], 6), round(row[2], 6), json.dumps(name))
+    compilation.report("TOTAL", rankings=True)
     print("L643END", len(programs), flush=True)
 
 
