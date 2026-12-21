@@ -459,8 +459,7 @@ class NativePaneSessionTests(StaffTestCase):
         with self.daemon_clients({41: ["resume", first], 42: []}, [first, second]):
             self.assertEqual(pane_reader.native_process(42, "codex", "").current_identity, second)
             self.assertEqual(pane_reader.native_process(41, "codex", "").current_identity, first)
-            with self.assertRaisesRegex(ValueError, "Herdr reports another thread"):
-                _ = pane_reader.native_process(41, "codex", second)
+            self.assertEqual(pane_reader.native_process(41, "codex", second).current_identity, first)
 
     def test_daemon_refuses_ambiguous_clients_and_stale_claims(self) -> None:
         first, second, third = (fixture_runtime_id(name) for name in ("first", "second", "third"))

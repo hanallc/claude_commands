@@ -150,7 +150,7 @@ class DaemonThread:
 
 
 def prove_thread(home: Path, pid: int, clients: Mapping[int, str], sessions: list[DaemonSession] | DaemonUnreadable,
-                 cwd: Callable[[], str], reported: str) -> DaemonThread:
+                 cwd: Callable[[], str]) -> DaemonThread:
     """Match clients by loaded resume claims, then by the single remaining pair."""
     threads = {} if isinstance(sessions, DaemonUnreadable) else {
         session.thread_id: session.cwd for session in sessions if session.user_thread}
@@ -179,8 +179,6 @@ def prove_thread(home: Path, pid: int, clients: Mapping[int, str], sessions: lis
             raise refusal(str(error)) from error
         if not folder or threads[identity] != folder:
             raise refusal("The working folders differ")
-    if reported and reported != identity:
-        raise refusal(f"Herdr reports another thread {reported}")
     return DaemonThread(identity)
 
 

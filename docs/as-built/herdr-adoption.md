@@ -273,9 +273,9 @@ On the Mac, Herdr supplies both the PID and argv.
 Claude processes use their Claude session id.
 Codex processes use their Codex thread id.
 A fresh Codex process with `--no-daemon` uses its pane session report.
-For a daemon client, the Herdr report is a hint only.
+The reader ignores the Herdr session report for daemon clients.
 The daemon can send the report to the pane where the daemon started.
-The reader refuses a report that differs from the proved thread.
+Herdr can retain that report after the client exits.
 
 The reader checks each Codex home separately.
 

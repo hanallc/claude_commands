@@ -1253,11 +1253,11 @@ class MixedRestartTests(ShutdownTestCase):
         lock = RLock()
         daemon_thread = pane_reader._daemon_thread  # pyright: ignore[reportPrivateUsage]
 
-        def prove_thread(home: Path, pid: int, reported: str) -> codex_daemon.DaemonThread:
+        def prove_thread(home: Path, pid: int) -> codex_daemon.DaemonThread:
             # A sibling can exit between the process scan and the daemon read.
             # Use the same lock as exit_process for both reads in this fixture.
             with lock:
-                return daemon_thread(home, pid, reported)
+                return daemon_thread(home, pid)
 
         _ = fixture.enter_context(patch.object(pane_reader, "_daemon_thread", prove_thread))
 

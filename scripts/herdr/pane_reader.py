@@ -1368,7 +1368,7 @@ def _daemon_client(arguments: list[str]) -> bool:
     return True
 
 
-def _daemon_thread(home: Path, pid: int, reported: str) -> codex_daemon.DaemonThread:
+def _daemon_thread(home: Path, pid: int) -> codex_daemon.DaemonThread:
     from scripts.message import codex_daemon
 
     scan = _codex_scan.get() or codex_process_scan()
@@ -1380,7 +1380,7 @@ def _daemon_thread(home: Path, pid: int, reported: str) -> codex_daemon.DaemonTh
         if home not in scan.daemons:
             scan.daemons[home] = codex_daemon.loaded_sessions(home / "app-server-control/app-server-control.sock")
         sessions = scan.daemons[home]
-    return codex_daemon.prove_thread(home, pid, clients, sessions, lambda: _client_cwd(pid), reported)
+    return codex_daemon.prove_thread(home, pid, clients, sessions, lambda: _client_cwd(pid))
 
 
 def codex_launch_identity(pid: int, reported: str) -> LaunchArgument | PaneSessionReport | StartingCodexPane | CodexLaunchIdentityUnknown:
@@ -1460,12 +1460,11 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
             raise
         raise ClaudeEnvironmentUnavailable(pid, error) from error
     if kind == "codex":
-        report = reported if isinstance(reported, str) else ""
         home = _client_home(environment)
         if home and _daemon_client(_codex_arguments(pid)):
-            identity = _daemon_thread(Path(home), pid, report)
+            identity = _daemon_thread(Path(home), pid)
         else:
-            identity = codex_launch_identity(pid, report)
+            identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
     elif kind == "claude":
         try:
             current = _runtime_id(pid, started)
