@@ -7510,8 +7510,9 @@ class Ledger:
                     "UPDATE handoffs SET sent_to=?,updated_at=? WHERE checkpoint=?", (to, _now(), checkpoint),
                 )
 
-    def _first_merge(self, checkpoint: str, branch_point: str) -> str:
-        branch_tip = pushed_branch_point_tip(self.repo, branch_point)
+    def _first_merge(self, checkpoint: str, branch_point: str, branch_tip: str) -> str:
+        if self._ticket_writer is None:
+            branch_tip = pushed_branch_point_tip(self.repo, branch_point)
         merges = _git(self.repo, "rev-list", "--first-parent", "--reverse", "--merges", branch_tip).splitlines()
         if self._ticket_writer is not None:
             descendants = (_git(self.repo, "rev-list", "--merges", "--ancestry-path",
@@ -7546,7 +7547,7 @@ class Ledger:
             if not self._is_ancestor(checkpoint, actual_merge) or not self._is_ancestor(actual_merge, branch_tip):
                 raise LedgerError(f"{checkpoint}: {merge_commit} is not merge evidence on {branch_point}")
         else:
-            actual_merge = self._first_merge(checkpoint, branch_point)
+            actual_merge = self._first_merge(checkpoint, branch_point, branch_tip)
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             if self._ticket_writer is not None:
@@ -11659,7 +11660,7 @@ class Ledger:
             for checkpoint, previous in pending:
                 if self._is_ancestor(checkpoint, branch_tip):
                     with self._connection:
-                        self._merge_handoff(checkpoint, self._first_merge(checkpoint, branch_point))
+                        self._merge_handoff(checkpoint, self._first_merge(checkpoint, branch_point, branch_tip))
                     changes.append(f"hand-off {checkpoint}: {previous} -> merged")
         if self._ticket_writer is not None:
             tickets = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "handoff", {"tickets": {}}))
