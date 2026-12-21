@@ -4310,7 +4310,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
-        for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal"):
+        for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
+                     "staff-expiry", "copy-limit", "custom"):
             with self.subTest(case=case):
                 self.check_parked_retry(case)
 
@@ -4324,11 +4325,28 @@ class PaneRunDeliveryTests(unittest.TestCase):
         record = self.record(row, case)
         record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
+        if case == "custom":
+            done = path.with_suffix(".done")
+            write_text_atomic(done, "The custom check passed.")
+            record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
-        if case in ("lock", "refusal", "repeat"):
+        if case in ("lock", "refusal", "repeat", "staff-expiry", "copy-limit", "custom"):
             with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
-                self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+                self.assertEqual(finish(path, 0 if case == "custom" else 23), detached_runs.FINISH_RETRY)
             queue = send.queue_path(send.staff_queue_key(row.id))
+            if case == "staff-expiry":
+                queued, = send.read_queue(queue)
+                expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
+                with (patch.object(send, "now", return_value=expiry),
+                      patch.object(send, "hand_off_kept", side_effect=staff.StaffUnreadable("staff unavailable"))):
+                    self.assertEqual(send.deliver_kept(row.id), send.EXIT["failed"])
+                self.assertTrue(review_hold.kept_marker(row.id).is_file())
+                retained, = send.read_queue(queue)
+                self.assertEqual(retained["key"], queued["key"])
+                with patch.object(send, "now", return_value=expiry):
+                    self.assertEqual(send.deliver_kept(row.id), 0)
+                self.assertEqual(len(self.notices), 1)
+                return
             if case == "repeat":
                 review_hold.clear_kept_mark(row.id)
                 self.fixture.world.remove_pane("w1:p0")
@@ -4337,13 +4355,32 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.fixture.world.add(self.fixture.parent, "w1:p0")
             else:
                 with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)):
-                    if case == "refusal":
+                    if case in ("refusal", "copy-limit"):
                         with patch.object(send, "_send", return_value=send.Result("retry", "director unavailable")):
                             _ = send.deliver_kept(row.id)
                         refused, = send.read_queue(queue)
                         self.assertIn("lock", refused.get("resume_failure", ""))
                         self.assertFalse(refused.get("result_director_accepted"))
-                    _ = send.deliver_kept(row.id)
+                    if case != "copy-limit":
+                        paths, entries, receipt = send.claim_kept(row)
+                        _ = send.deliver_kept_group(row, paths, entries, receipt)
+                        self.assertTrue(entries[0].get("result_director_accepted"))
+                if case == "copy-limit":
+                    attempts: list[str] = []
+
+                    def refuse(options: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+                        attempts.append(options.key or "")
+                        return send.Result("retry", "director unavailable")
+
+                    uncertain = send.WorkerMessageUnconfirmed("retry", "no worker receipt")
+                    with (patch.object(send, "_send", refuse), patch.object(send, "delivery_copy_limit", return_value=1),
+                          patch.object(send, "send_kept", return_value=uncertain), patch.object(send, "keep_for_reader")):
+                        self.assertEqual(send.deliver_kept(row.id), 0)
+                    self.assertEqual(attempts, ["kept-handoff:" + send.kept_attempt_key(refused)])
+                    return
+                if case == "custom":
+                    for detail in ("exit 0", record["log"], "The custom check passed."):
+                        self.assertIn(detail, self.notices[0][1])
                 saved, = send.read_queue(queue)
                 self.assertTrue(saved.get("result_director_accepted"))
                 self.assertIn("lock", self.notices[0][1])
