@@ -1,7 +1,8 @@
-"""Sample the test process during the AWS timing pass."""
+"""Sample the test process and its pool workers during the AWS timing pass."""
 import atexit
 from collections import Counter
-from functools import cache
+from collections.abc import Callable
+from functools import cache, partial
 import json
 from os import environ, getpid, times
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import signal
 import sys
 from types import FrameType
+from typing import cast
 
 
 TEMP_ROOT = environ.get("TMPDIR", "/tmp").rstrip("/") + "/"
@@ -25,14 +27,13 @@ def source_name(path: str) -> str:
     return path
 
 
-def sample(module: str, report: Path, *, shared: bool = True) -> None:
+def sample(module: str, report: Path) -> Callable[[], None]:
     owner = getpid()
     start = times()
     total = 0
     leaf: Counter[str] = Counter()
     inclusive: Counter[str] = Counter()
     scripts: Counter[str] = Counter()
-    tests: Counter[str] = Counter()
 
     def tick(_number: int, frame: FrameType | None) -> None:
         nonlocal total
@@ -41,10 +42,11 @@ def sample(module: str, report: Path, *, shared: bool = True) -> None:
         total += 1
         seen: set[str] = set()
         need_script = True
-        need_test = not shared
         while frame is not None:
             code = frame.f_code
-            path = source_name(code.co_filename) if shared else code.co_filename
+            if code is run_worker.__code__:
+                break
+            path = source_name(code.co_filename)
             name = code.co_qualname
             line = f"{path}:{frame.f_lineno} {name}"
             if not seen:
@@ -53,9 +55,6 @@ def sample(module: str, report: Path, *, shared: bool = True) -> None:
             if need_script and (path.startswith("scripts/") or "/scripts/" in path):
                 scripts[line] += 1
                 need_script = False
-            if need_test and code.co_name.startswith(("test_", "setUp")):
-                tests[line] += 1
-                need_test = False
             frame = frame.f_back
         inclusive.update(seen)
 
@@ -67,27 +66,48 @@ def sample(module: str, report: Path, *, shared: bool = True) -> None:
         own = end.user + end.system - start.user - start.system
         children = end.children_user + end.children_system - start.children_user - start.children_system
         with report.open("w") as out:
-            if shared:
-                json.dump({"module": module, "self_s": round(own, 6), "children_s": round(children, 6),
-                           "samples": total, "counts": {"self": leaf, "inclusive": inclusive, "scripts": scripts}}, out)
-                return
-            print("L643SAMPLECPU", module, f"{own:.6f}", f"{children:.6f}", file=out)
-            print("L643SAMPLETOTAL", module, total, file=out)
-            for kind, counts, limit in (("self", leaf, 40), ("inclusive", inclusive, 80),
-                                        ("scripts", scripts, 60), ("test", tests, 40)):
-                for name, count in counts.most_common(limit):
-                    print("L643SAMPLE", module, kind, count, f"{100 * count / total:.2f}", name, file=out)
+            json.dump({"module": module, "self_s": round(own, 6), "children_s": round(children, 6),
+                       "samples": total, "counts": {"self": leaf, "inclusive": inclusive, "scripts": scripts}}, out)
 
-    _ = atexit.register(finish)
     _ = signal.signal(signal.SIGPROF, tick)
     _ = signal.setitimer(signal.ITIMER_PROF, 0.005, 0.005)
+    return finish
 
 
-def arm(module: str, report: Path, *, shared: bool = True) -> None:
+def run_worker(module: str, report: Path, target: Callable[..., object], /,
+               *args: object, **kwargs: object) -> object:
+    # Some pool workers use os._exit and skip the normal exit hooks.
+    finish = sample(module, report.with_suffix(f".worker-{getpid()}.json"))
+    try:
+        return target(*args, **kwargs)
+    finally:
+        finish()
+
+
+def profile_pools(module: str, report: Path) -> None:
+    """Wrap the pool target before multiprocessing transfers it to the worker."""
+    from multiprocessing.process import BaseProcess
+
+    start = BaseProcess.start
+
+    def launch(process: BaseProcess) -> None:
+        target = cast(Callable[..., object] | None, getattr(process, "_target", None))
+        if target is not None and (getattr(target, "__module__", ""), getattr(target, "__name__", "")) in {
+                ("concurrent.futures.process", "_process_worker"), ("multiprocessing.pool", "worker")}:
+            setattr(process, "_target", partial(run_worker, module, report, target))
+        start(process)
+
+    setattr(BaseProcess, "start", launch)
+
+
+def arm(module: str, report: Path) -> None:
     """Wait for module_run.py to fork the test process. Stop the call hook before discovery."""
     def enter(frame: FrameType, event: str, _arg: object) -> None:
         if event == "call" and frame.f_code.co_name == "run_module" and frame.f_code.co_filename == sys.argv[0]:
             sys.setprofile(None)
-            sample(module, report, shared=shared)
+            # Workers that start a new interpreter must import the target by its package name.
+            from scripts.test_times import cpu_samples
+            cpu_samples.profile_pools(module, report)
+            _ = atexit.register(sample(module, report))
 
     sys.setprofile(enter)

@@ -132,7 +132,7 @@ def sample_environment(root: Path, module: str, sample_only: str, environment: d
     _ = (hook / "sitecustomize.py").write_text(source + f"""
 import os
 os.environ["PYTHONPATH"] = {path!r}
-arm({module!r}, Path({sample_only or str(root / "samples.log")!r}), shared={bool(sample_only)!r})
+arm({module!r}, Path({sample_only!r}))
 """)
     return dict(environment, PYTHONPATH=path + os.pathsep + str(hook))
 
@@ -161,7 +161,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
             test_status, cpu_s, wall_s = 0, 0.0, 0.0
             tests: list[MeasuredTest] = []
         else:
-            timed = sample_environment(root, module, sample_only, environment) if sample_only or box else environment
+            timed = sample_environment(root, module, sample_only, environment) if sample_only else environment
             with (root / "time.log").open("w+", errors="replace") as output:
                 started = time.monotonic()
                 _ = os.write(stage_updates, STAGE_START.pack(started))
@@ -185,16 +185,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
                 if sample_only:
                     _ = output.seek(0)
                     return SampleStatus(test_status, output.read()[-400:] if test_status else "")
-                if box:
-                    samples = root / "samples.log"
-                    if samples.is_file():
-                        print(samples.read_text(), end="")
-                    else:
-                        print("L643SAMPLEMISSING", module)
-                    _ = output.seek(0)
-                    error = output.read()[-400:] if test_status else ""
-                    print("L643SAMPLESTATUS", module, test_status, json.dumps(error), flush=True)
-                elif test_status:
+                if test_status:
                     _ = output.seek(0)
                     _ = shutil.copyfileobj(output, sys.stderr)
             tests = []

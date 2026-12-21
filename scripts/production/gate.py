@@ -2590,49 +2590,10 @@ for path in paths:
 """
 
 
-PROFILE_KEY = "hooks/test_session_start_ste.py"
-PROFILE_MODULES = (
-    "build_queue/test_admission_service.py",
-    "review_links/test_list_page.py",
-    "message/test_send.py",
-    "aws_target/test_real_aws_cli.py",
-    "direct/test_verify_step_routes.py",
-    "direct/test_assign_launcher.py",
-    "direct/test_verify_wait_holder.py",
-    "review_links/test_list_page_changes.py",
-    "direct/test_verify_routing_rule.py",
-    "review_links/test_serve_new_items.py",
-    "hooks/test_codex_hooks.py",
-    "review_links/test_serve_studio.py",
-    "direct/test_verify_step_list.py",
-    "direct/test_verify_tree_cancel_lint.py",
-    "review_links/test_list_page_schedule.py",
-    "agents/test_stop_resume.py",
-    "direct/test_verify_doc_checkout.py",
-    "production/test_production_lifecycle.py",
-    "aws_target/test_cloud_gate.py",
-    "aws_target/test_gpu_size_trial.py",
-    "direct/test_verify_ssh_targets_retained.py",
-    "review_links/test_change_page.py",
-    "style/test_style_proposals.py",
-    "aws_target/test_gate_box.py",
-    "lib/test_source_scans.py",
-    "production/test_worker.py",
-    "review_links/test_review_page.py",
-    "production/test_change_review.py",
-    "direct/test_verify_mac_signal_boundaries.py",
-    "direct/test_assign_claude.py",
-    "direct/test_verify_wait_recovery.py",
-    "direct/test_verify_lint_repair_grant.py",
-    "direct/test_verify_token_memory_history.py",
-    "build_targets/test_mac_linux.py",
-    "review_links/test_list_page_rows.py",
-    "lint/test_sweep.py",
-    "production/test_merge_checkpoint_bump.py",
-    "copies/test_copy_order_allocation.py",
-    "build_queue/test_placement.py",
-    "accounts/test_accounts.py",
-)
+SCAN_MODULES = frozenset({
+    "lib/test_source_scans.py", "lib/test_live_state_tests.py",
+    "copies/test_copy_guard_sources.py", "lib/test_process_launch_policy.py",
+})
 
 
 class ModuleSamples(TypedDict):
@@ -2650,9 +2611,10 @@ def runner_frame(name: str) -> bool:
                 "run_module", "main", "<module>", "run_with_descendant_cleanup", "TimedRunner.run"}))
 
 
-def shared_samples(reports: list[ModuleSamples]) -> None:
+def shared_samples(reports: list[ModuleSamples], *, workers: bool = False) -> None:
+    prefix = "L643CHILD" if workers else "L643SHARED"
     for kind, limit in (("self", 150), ("inclusive", 400), ("scripts", 250)):
-        contributions: dict[str, list[float]] = {}
+        contributions: dict[str, dict[str, float]] = {}
         for report in reports:
             if not report["samples"]:
                 continue
@@ -2660,15 +2622,19 @@ def shared_samples(reports: list[ModuleSamples]) -> None:
             for name, count in report["counts"][kind].items():
                 if kind == "inclusive" and runner_frame(name):
                     continue
-                contributions.setdefault(name, []).append(weight * count)
-        for name, costs in sorted(contributions.items(), key=lambda item: -sum(item[1]))[:limit]:
-            cpu = sum(costs)
-            share = 100 * max(costs) / cpu if cpu else 0.0
-            print("L643SHARED", kind, f"{cpu:.6f}", sum(cost >= 0.1 for cost in costs), f"{share:.2f}", name)
+                costs = contributions.setdefault(name, {})
+                module = report["module"]
+                costs[module] = costs.get(module, 0.0) + weight * count
+        ranked = sorted(contributions.items(), key=lambda item: -sum(item[1].values()))
+        for name, by_module in ranked[:60 if workers else limit]:
+            amounts = by_module.values()
+            cpu = sum(amounts)
+            share = 100 * max(amounts) / cpu if cpu else 0.0
+            print(prefix, kind, f"{cpu:.6f}", sum(cost >= 0.1 for cost in amounts), f"{share:.2f}", name)
     own = sum(report["self_s"] for report in reports)
     children = sum(report["children_s"] for report in reports)
-    print("L643SHAREDTOTAL", f"{own:.6f}", f"{children:.6f}", len(reports))
-    print("L643SHAREDEND", flush=True)
+    print(prefix + "TOTAL", f"{own:.6f}", f"{children:.6f}", len({report["module"] for report in reports}))
+    print(prefix + "END", flush=True)
 
 
 def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...], limit_s: float = 840) -> None:
@@ -2689,6 +2655,7 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
             timeout=remaining + 5)
 
     reports: list[ModuleSamples] = []
+    workers: list[ModuleSamples] = []
     with tempfile.TemporaryDirectory(dir=location.path) as folder, ThreadPoolExecutor(max_workers=16) as pool:
         outputs = {module: Path(folder) / f"{index}.json" for index, module in enumerate(modules)}
         jobs = {pool.submit(single, module, output): module for module, output in outputs.items()}
@@ -2702,6 +2669,19 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
             except (OSError, subprocess.TimeoutExpired) as error:
                 print("L643CUT", module, json.dumps(str(error)[-400:]), flush=True)
                 continue
+            output = outputs[module]
+            count = len(workers)
+            for path in output.parent.glob(output.stem + ".worker-*.json"):
+                try:
+                    worker = cast(ModuleSamples, json.loads(path.read_text()))
+                    if worker["module"] != module:
+                        raise ValueError("wrong module")
+                    workers.append(worker)
+                except (OSError, ValueError, KeyError, TypeError):
+                    print("L643CHILDCUT", module, path.name, flush=True)
+            group = workers[count:]
+            print("L643CHILDMODULE", module, len(group), f"{sum(row['self_s'] for row in group):.6f}",
+                  sum(row["samples"] for row in group), flush=True)
             status = result.returncode
             error_tail = result.stderr[-400:]
             try:
@@ -2709,7 +2689,7 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
                 _, code, detail = line.split(" ", 2)
                 status = int(code) or result.returncode
                 error_tail = cast(str, json.loads(detail)) or error_tail
-                report = cast(ModuleSamples, json.loads(outputs[module].read_text()))
+                report = cast(ModuleSamples, json.loads(output.read_text()))
                 if report["module"] != module:
                     raise ValueError("wrong module")
                 print("L643MODULE", module, status, f"{report['self_s']:.6f}", f"{report['children_s']:.6f}",
@@ -2719,6 +2699,7 @@ def measure_cases(repo: Path, location: GateBoxParent, modules: tuple[str, ...],
                 print("L643CUT", module, "incomplete", flush=True)
             if status:
                 print("L643ERROR", module, status, json.dumps(error_tail), flush=True)
+    shared_samples(workers, workers=True)
     shared_samples(reports)
 
 
@@ -2735,9 +2716,10 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
                time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit = gate_record.READ_GATE_TIME_LIMIT,
                fail_fast: bool = False) -> GateRun:
     if (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
-            and isinstance(selected, SelectedModules)
-            and selected.paths in ((PROFILE_KEY,), ("scripts/" + PROFILE_KEY,))):
-        measure_cases(repo, suite_location, PROFILE_MODULES)
+            and isinstance(selected, SelectedModules) and selected.paths):
+        modules = tuple(path.removeprefix("scripts/") for path in selected.paths)
+        if SCAN_MODULES.issuperset(modules):
+            measure_cases(repo, suite_location, modules)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
                            mode=mode, machine=machine, suite_location=suite_location, local_grant=local_grant,
