@@ -8365,7 +8365,7 @@ class Ledger:
             transaction = self._connection.in_transaction
             before = self._connection.total_changes
             if facts.rust:
-                counts.update(cast(dict[str, int], facts.rust("save-counts", store, texts)))
+                _ = facts.rust("save-counts", store, [(blob, counts[blob]) for blob in unread])
             else:
                 _ = self._connection.executemany(
                     "INSERT OR IGNORE INTO refill_objects (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)",
