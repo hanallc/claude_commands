@@ -54,6 +54,239 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_turn_into_choices_and_plan_owner(self) -> None:
+        root = self.root / "reviews"
+        question = self.answered_list_question()
+        study = self.add("Check the layout", item_type=list_records.ItemType.INVESTIGATION)
+        self.assertIn("Make it a work item", self.render_sequence_detail(question))
+        self.assertNotIn("Turn into", self.render_sequence_detail(study))
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for item, expected in ((question, ["Bug", "Enhancement", "Investigation", "Proposal", "Task", "Plan"]),
+                               (study, ["Plan"])):
+            detail = self.render_sequence_detail(item)
+            self.assertIn("Turn into ▾", detail)
+            self.assertNotIn("Make it a work item", detail)
+            self.assertEqual(re.findall(r'value="turn-into" data-target="(.*?)"', detail), expected)
+            self.assertIn("Write the plan document first, then approve it.", detail)
+        fields = self.fields(study, "turn-into", target="Plan")
+        _, state = list_page.save_action(root, urlencode(fields), include_detail=True)
+        assert state is not None
+        self.assertEqual(state.get("item_type"), "plan")
+        assert "task_assignment" in state
+        self.assertEqual(state["task_assignment"]["owner"], study.producer)
+        _ = list_page.save_action(root, urlencode(fields))
+        plan = list_records.load(MORTY.id, study.id)
+        self.assertEqual((plan.owner, plan.item_type), (study.producer, list_records.ItemType.PLAN))
+
+    def test_turn_conversation_into_work(self) -> None:
+        root = self.root / "reviews"
+        store = list_records.item_store(MORTY.id)
+        list_settings.write_model(store.folder(), list_settings.Model.NEW)
+        first = list_exchange.Message("first", list_exchange.Nate.USER, "Which size?", NOW, recipient=OWNER.id)
+        reply = list_exchange.Message("second", OWNER.id, "Use 800 pixels.", NOW, reply_to=first.id,
+                                      action=list_exchange.ConversationAction.REPLY)
+        conversation = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, first.id,
+                                                  list_exchange.ConversationTurn.NATE, (first, reply))
+        for state in (list_records.ItemState.SCHEDULED, list_records.ItemState.QUEUED, list_records.ItemState.WORKING):
+            with self.subTest(state=state):
+                changes: the_list.ItemChanges = {"state": state, "item_type": list_records.ItemType.QUESTION}
+                if state is list_records.ItemState.SCHEDULED:
+                    changes["schedule"] = list_records.ScheduledRun(NOW + timedelta(days=1), "Check the size.")
+                item = the_list.add(MORTY.id, first.words, owner=OWNER.id, source="nate", changes=changes)
+                with store.locked():
+                    the_list.save_item(store, replace(item, conversation=conversation))
+                item = list_records.load(MORTY.id, item.id)
+                detail = self.render_sequence_detail(item)
+                if state is list_records.ItemState.SCHEDULED:
+                    self.assertNotIn("Turn into", detail)
+                    with self.assertRaisesRegex(list_records.ListError, "Scheduled"):
+                        _ = the_list.turn_into(MORTY.id, item.id, list_records.ItemType.BUG, "scheduled")
+                    continue
+                self.assertIn("Turn into", detail)
+                if state is list_records.ItemState.QUEUED:
+                    with queue_order.locked(OWNER.id):
+                        queue_order.write(OWNER.id, (item.id,))
+                    fields = self.fields(item, "turn-into", target="Task", assignee_id=DWIGHT.id)
+                    delivery = list_page.submit(root, urlencode(fields))
+                    self.assertNotIn(item.id, queue_order.read(OWNER.id))
+                    with queue_order.locked(OWNER.id):
+                        queue_order.write(OWNER.id, (item.id,))
+                    _ = list_page.submit(root, urlencode(fields))
+                    self.assertNotIn(item.id, queue_order.read(OWNER.id))
+                    with patch.object(change_page, "send_to_staff") as sent:
+                        _ = list_page.deliver_with_outcome(delivery)
+                    self.assertCountEqual([call.args[0] for call in sent.call_args_list], [DWIGHT.id, OWNER.id])
+                    continue
+                fields = self.fields(item, "turn-into", target="Bug")
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, "What height?", waits=False, request="height")
+                _, result = list_page.save_action(root, urlencode(fields), include_detail=True)
+                assert result is not None
+                self.assertEqual(result["unread"], "true")
+                self.assertEqual((result["item_state"], result.get("conversation_chip")), ("New", ""))
+                changed = list_records.load(MORTY.id, item.id)
+                assert changed.conversation is not None
+                self.assertEqual(changed.conversation.messages, conversation.messages)
+                ask = self.fields(changed, "question", words="How tall is the window?")
+                _ = list_page.submit(root, urlencode(ask))
+                follow = list_records.load(MORTY.id, item.id)
+                self.assertIs(list_page.conversation_membership(follow), list_exchange.ConversationMembership.WAITING)
+
+    def test_browser_turn_into_sends_the_target_and_task_assignee(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = self.answered_list_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check("""
+ const item=row(1),detail=await openRow(item);
+ const fetchOriginal=window.fetch;
+ const requests=[];
+ window.fetch=(path,options)=>{
+  if(options?.body?.get?.('action')!=='turn-into') return fetchOriginal(path,options);
+  requests.push(options.body);
+  const reason='Cannot convert to '+options.body.get('target');
+  return Promise.resolve(new Response(JSON.stringify({reason}),{status:400}));
+ };
+ for(const target of ['Bug','Enhancement','Investigation','Proposal','Task','Plan']){
+  detail.querySelector('[data-work-item-toggle]').click();
+  if(target==='Task') detail.querySelector('[data-task-choice]').click();
+  const button=detail.querySelector('[data-target="'+target+'"]');
+  if(!button) throw new Error('Missing choice '+target);
+  button.click();
+  const data=requests.at(-1);
+  check(data.get('target')===target,'target '+target);
+  check(data.get('assignee_id')===(target==='Task'?item.dataset.owner:null),'assignment '+target);
+  await paint();
+  check(detail.querySelector('[data-send-status]').textContent.includes('Cannot convert to '+target),'failure '+target);
+ }
+""")
+
+    def test_question_back_keeps_the_question_and_wait_until_the_answer(self) -> None:
+        root = self.root / "reviews"
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        item = self.add("Check the view")
+        question = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=True, request="view")
+        saved = list_records.load(MORTY.id, item.id)
+        detail = self.render_sequence_detail(saved)
+        self.assertIn("The work waits for your answer.", detail)
+        self.assertIn("Which view?", detail)
+        self.assertIn("Ask question back", detail)
+        form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+        fields.update(action="question", words="Which views are available?")
+        _ = list_page.save_action(root, urlencode(fields))
+        asked = list_records.load(MORTY.id, item.id)
+        self.assertEqual(asked.agent_questions, (question,))
+        self.assertIn(list_records.ItemMark.WAITING_ON_QUESTION, asked.marks)
+        self.assertEqual(asked.questions[-1].recipient_id(MORTY.id), OWNER.id)
+        answer = self.fields(asked, "answer-question", question_id=question.question_id, answer="words", words="Use the wide view.")
+        delivery, state = list_page.save_action(root, urlencode(answer), include_detail=True)
+        self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
+        retry = list_page.action_words_request(root, {key: [value] for key, value in answer.items()})
+        with patch.object(change_page, "send_to_staff") as sent:
+            self.assertIsInstance(list_page.deliver_with_outcome(retry, retry_words=True), change_page.DeliveryConfirmed)
+        sent.assert_called_once()
+        self.assertEqual(sent.call_args.args[0], OWNER.id)
+        self.assertIn("Use the wide view.", cast(str, sent.call_args.args[2]))
+        assert state is not None
+        self.assertNotIn('data-agent-reply=', state.get("detail_html", ""))
+        self.assertIn("You answered W1", state.get("detail_html", ""))
+        self.assertNotIn("Waiting on question", state.get("item_marks", ""))
+        list_settings.write_model(folder, list_settings.Model.OLD)
+        self.assertNotIn("Question to you", self.render_sequence_detail(saved))
+
+    def test_found_work_answers_use_the_signed_page_action(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the chart")
+        for choice in list_records.FoundWorkAnswer:
+            with self.subTest(choice=choice):
+                subject = list_records.FoundWork("Fix the chart", "The chart skips jobs.", "All jobs show.",
+                                                 list_records.ItemType.BUG, choice, "The chart must include each job.")
+                q = the_list.found_work(MORTY.id, item.id, OWNER, subject, request=choice.value)
+                current = list_records.load(MORTY.id, item.id)
+                detail = self.render_sequence_detail(current)
+                self.assertIn("The work continues.", detail)
+                self.assertIn("All jobs show.", detail)
+                self.assertIn(f'data-answer="{choice.value}" data-suggested>{choice.label}', detail)
+                self.assertEqual(re.findall(r'data-answer="(.*?)"', detail), ["add", "deny", "start", "queue"])
+                fields = self.fields(current, "answer-question", question_id=q.question_id, answer=choice.value)
+                delivery, state = list_page.save_action(root, urlencode(fields), include_detail=True)
+                if choice in (list_records.FoundWorkAnswer.START, list_records.FoundWorkAnswer.QUEUE):
+                    fields["request"] += "." + "a" * 32
+                    fields["words"] = "Different words after a reload."
+                    retry, _ = list_page.save_action(root, urlencode(fields))
+                    self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
+                    self.assertEqual(retry, delivery)
+                assert state is not None
+                self.assertIn(choice.label, state.get("detail_html", ""))
+                self.assertEqual(state.get("work_question"), "false")
+
+    def test_browser_found_work_save_keeps_the_other_question_draft(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the controls")
+        subject = list_records.FoundWork("Show the label", "A button has no label.", "Each button has a label.",
+                                         list_records.ItemType.BUG, list_records.FoundWorkAnswer.ADD, "The label helps readers.")
+        _ = the_list.found_work(MORTY.id, item.id, OWNER, subject, request="label")
+        other = the_list.ask_question(MORTY.id, item.id, OWNER, "Which font?", waits=False, request="font")
+        with patch.object(change_page, "send_once", return_value=[]), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check("""
+ const detail=await openRow(row(1));
+ const draft=()=>detail.querySelector('[data-agent-reply="W2"] textarea');
+ draft().value='Use the body font.';
+ draft().dispatchEvent(new Event('input',{bubbles:true}));
+ const reply=detail.querySelector('[data-agent-reply="W1"]');
+ check(reply.querySelector('[value="question"]').disabled,'Ask question back needs words');
+ const fill=button=>getComputedStyle(button).backgroundColor;
+ const accent=fill(reply.querySelector('[data-suggested]'));
+ const plain=fill(reply.querySelector('[value="question"]'));
+ check(plain!==accent,'The recommendation has a distinct color.');
+ for(const button of detail.querySelectorAll('[data-agent-reply] button')){
+  check(fill(button)===(button.matches('[data-suggested],[data-answer="words"]')?accent:plain),button.textContent);
+ }
+ reply.querySelector('[data-answer="add"]').click();
+ check(reply.hidden,'immediate response');
+ await until(()=>detail.textContent.includes('You answered W1') || reply.querySelector('[role=alert]').textContent);
+ check(!detail.querySelector('[data-agent-reply="W1"]'),'completed answer');
+ check(draft().value==='Use the body font.','other draft');
+""")
+        withdrawn = the_list.withdraw_question(MORTY.id, item.id, OWNER, other.question_id, "The design specifies the font.")
+        detail = self.render_sequence_detail(withdrawn)
+        self.assertIn("Withdrew W2", detail)
+        self.assertIn("The design specifies the font.", detail)
+        self.assertNotIn("Question to you", detail)
+
+    def test_browser_question_chip_and_failed_replies_keep_the_words(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence("""
+ const chip=document.querySelector('[data-filter-row="show"] [data-filter-value="question"]');
+ check(chip.textContent.includes('Questions to me') && chip.dataset.filterCount==='1','question count');
+ check(document.querySelector('[data-filter-value="needs-me"]').dataset.filterCount==='0','no to-do');
+ show('question');
+ check(!row.hidden,'item under Questions to me');
+ const reply=recordDetails(row).querySelector('[data-agent-reply]');
+ const field=reply.elements.words;
+ check([...reply.querySelectorAll('button')].every(button=>button.disabled),'words required');
+ field.value='Use blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ for(const action of ['answer-question','question']){
+  submit(action,reply);
+  check(!reply.getClientRects().length,'immediate response');
+  check(requests.at(-1).get('question_id')==='W1','question identity');
+  finishPost({reason:'Cannot save '+action});
+  await flush();await flush();
+  check(reply.getClientRects().length && reply.querySelector('[role=alert]').textContent==='Cannot save '+action,'failure');
+  check(field.value==='Use blue.','keep the words');
+ }
+""", add_item=False, open_number=item.number)
+
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:
         item = self.add("Check the controls", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
         for model in list_settings.Model:

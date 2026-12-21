@@ -69,6 +69,7 @@ def _prepared_question_receiver(path: Path, request: list_records.PageRequest, r
 
 def ask_question(
     keeper: staff.StaffId, identity: str, request: list_records.PageRequest, status: change_page.DeliveryStatus, *,
+    route: the_list.OrdinaryQuestion | the_list.QuestionBack = the_list.OrdinaryQuestion.ASK,
     shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
     seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate | the_list.ReadCurrentUpdate = the_list.ReadCurrentUpdate.CURRENT,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
@@ -119,7 +120,8 @@ def ask_question(
         signed_followup = (shown is not the_list.ListQuestionRoute.CURRENT
                            and isinstance(item.question_kind, list_records.QuestionItemKind)
                            and shown == routing.item_followup_receiver(keeper, item).signature)
-        current = routing.ask_receiver(keeper, item, list_records.unread_answer_ids(item), shown_linked_answer=signed_followup)
+        current = routing.ask_receiver(keeper, item, list_records.unread_answer_ids(item),
+                                       shown_linked_answer=signed_followup, route=route)
         followup = current.followup
         if followup:
             if seen is not the_list.ReadCurrentUpdate.CURRENT and the_list.unread_update(item) != seen:

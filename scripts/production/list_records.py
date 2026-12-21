@@ -418,7 +418,7 @@ class PageRequest:
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
-                    "choose-mockup", "work-on-now", "add-to-queue", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -972,6 +972,91 @@ class NativeQuestionItem:
     source_key: str
 
 
+class FoundWorkAnswer(StrEnum):
+    ADD = "add"
+    DENY = "deny"
+    START = "start"
+    QUEUE = "queue"
+
+    @property
+    def label(self) -> str:
+        return {self.ADD: "Add it to this item", self.DENY: "Deny it",
+                self.START: "New item, work on now", self.QUEUE: "New item, add to queue"}[self]
+
+
+class WordsOnly(Enum):
+    ANSWER = "words"
+
+
+class NoNewItem(Enum):
+    ABSENT = "no new item"
+
+
+@dataclass(frozen=True)
+class WaitingWork:
+    pass
+
+
+@dataclass(frozen=True)
+class ContinuingWork:
+    pass
+
+
+@dataclass(frozen=True)
+class FoundWork:
+    title: str
+    words: str
+    done_when: str
+    item_type: ItemType
+    recommended: FoundWorkAnswer
+    reason: str
+
+
+@dataclass(frozen=True)
+class AgentQuestionOpen:
+    pass
+
+
+@dataclass(frozen=True)
+class AgentQuestionAnswer:
+    time: datetime
+    words: str
+    answer: FoundWorkAnswer | WordsOnly
+    number: int | NoNewItem = NoNewItem.ABSENT
+
+
+@dataclass(frozen=True)
+class AgentQuestionWithdrawal:
+    time: datetime
+    reason: str
+
+
+@dataclass(frozen=True)
+class AgentQuestion:
+    question_id: str
+    request: str
+    asker: staff.StaffId
+    words: str
+    opened: datetime
+    subject: WaitingWork | ContinuingWork | FoundWork
+    status: AgentQuestionOpen | AgentQuestionAnswer | AgentQuestionWithdrawal = AgentQuestionOpen()
+
+
+@dataclass(frozen=True)
+class AgentQuestionAsked:
+    question: AgentQuestion
+
+
+@dataclass(frozen=True)
+class AgentQuestionAnswered:
+    question: AgentQuestion
+
+
+@dataclass(frozen=True)
+class AgentQuestionWithdrawn:
+    question: AgentQuestion
+
+
 @dataclass(frozen=True)
 class ListItem:
     number: int
@@ -1031,6 +1116,7 @@ class ListItem:
     not_before: Timestamp = NoTimestamp.UNSET
     later_reports: tuple[ListReport, ...] = ()
     proofs: tuple[ListProof, ...] = ()
+    agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
@@ -1333,7 +1419,7 @@ PageReceipt = PageRequest | QuestionRequestReceipt | UnparkNoChangeReceipt
 PageActivity = PageFeedback | PageReceipt
 
 
-ListEvent = (FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
+ListEvent = (AgentQuestionAsked | AgentQuestionAnswered | AgentQuestionWithdrawn | FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
              | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
              | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
 
@@ -1946,6 +2032,99 @@ def _read_asks(text: str) -> tuple[Ask, ...]:
     return asks
 
 
+FOUND_WORK_TYPES = (ItemType.BUG, ItemType.ENHANCEMENT, ItemType.FEATURE, ItemType.INVESTIGATION, ItemType.TASK)
+
+
+def validate_agent_question(q: AgentQuestion) -> None:
+    if not re.fullmatch(r"W[1-9][0-9]*", q.question_id) or not q.words.strip():
+        raise ListError("A question needs an ID and words.")
+    _ = request_id(q.request)
+    _ = staff_id(q.asker, "asker")
+    _validate_required_time(q.opened)
+    subject = q.subject
+    if isinstance(subject, FoundWork):
+        validate_one_line(subject.title, "found work title")
+        if (subject.item_type not in FOUND_WORK_TYPES or not subject.reason.strip()
+                or not subject.done_when.strip() or subject.words != q.words):
+            raise ListError("Found work needs a valid type, words, a result and a reason.")
+    status = q.status
+    if isinstance(status, AgentQuestionOpen):
+        return
+    _validate_required_time(status.time)
+    if isinstance(status, AgentQuestionWithdrawal):
+        if not status.reason.strip():
+            raise ListError("Give a reason to withdraw the question.")
+        return
+    if isinstance(subject, FoundWork) != isinstance(status.answer, FoundWorkAnswer):
+        raise ListError("Choose a valid answer for this question.")
+    if status.answer is WordsOnly.ANSWER and not status.words.strip():
+        raise ListError("Enter an answer.")
+    creates = status.answer in (FoundWorkAnswer.START, FoundWorkAnswer.QUEUE)
+    if creates != isinstance(status.number, int) or isinstance(status.number, int) and status.number < 1:
+        raise ListError("Invalid new item number for the answer.")
+
+
+def agent_question_fields(q: AgentQuestion) -> dict[str, object]:
+    fields: dict[str, object] = {"id": q.question_id, "request": q.request, "asker": q.asker,
+                                 "words": q.words, "opened": time_text(q.opened)}
+    subject = q.subject
+    if isinstance(subject, FoundWork):
+        fields.update(subject="found", title=subject.title, done_when=subject.done_when,
+                      item_type=subject.item_type, recommended=subject.recommended, reason=subject.reason)
+    else:
+        fields["subject"] = "waits" if isinstance(subject, WaitingWork) else "continues"
+    status = q.status
+    if isinstance(status, AgentQuestionOpen):
+        fields["status"] = "open"
+    elif isinstance(status, AgentQuestionWithdrawal):
+        fields.update(status="withdrawn", time=time_text(status.time), withdrawal=status.reason)
+    else:
+        fields.update(status="answered", time=time_text(status.time), reply=status.words, answer=status.answer.value)
+        if isinstance(status.number, int):
+            fields["number"] = status.number
+    return fields
+
+
+def _read_agent_question(value: object) -> AgentQuestion:
+    fields = json_fields(value)
+
+    def text(key: str) -> str:
+        return field_text(fields[key], key)
+
+    words = text("words")
+    subject: WaitingWork | ContinuingWork | FoundWork
+    match text("subject"):
+        case "waits":
+            subject = WaitingWork()
+        case "continues":
+            subject = ContinuingWork()
+        case "found":
+            subject = FoundWork(text("title"), words, text("done_when"), ItemType(text("item_type")),
+                                FoundWorkAnswer(text("recommended")), text("reason"))
+        case _:
+            raise ListError("Invalid question subject.")
+    status: AgentQuestionOpen | AgentQuestionAnswer | AgentQuestionWithdrawal
+    match text("status"):
+        case "open":
+            status = AgentQuestionOpen()
+        case "withdrawn":
+            status = AgentQuestionWithdrawal(required_time(text("time")), text("withdrawal"))
+        case "answered":
+            answer = WordsOnly.ANSWER if text("answer") == "words" else FoundWorkAnswer(text("answer"))
+            number = fields.get("number", NoNewItem.ABSENT)
+            if type(number) is not int and number is not NoNewItem.ABSENT:
+                raise ListError("Invalid found work number.")
+            status = AgentQuestionAnswer(required_time(text("time")), text("reply"), answer, number)
+        case _:
+            raise ListError("Invalid question status.")
+    question = AgentQuestion(text("id"), text("request"), staff_id(text("asker"), "asker"), words,
+                             required_time(text("opened")), subject, status)
+    validate_agent_question(question)
+    if fields.keys() != agent_question_fields(question).keys():
+        raise ListError("Invalid fields for this question.")
+    return question
+
+
 def validate_item_text(item: ListItem) -> None:
     validate_one_line(item.title, "title")
     if item.needs_me_sentence:
@@ -2011,6 +2190,12 @@ def validate_item(item: ListItem) -> None:
     _validate_tags(item.tags)
     validate_review_keys(item.reviews)
     _validate_asks(item.asks)
+    seen_questions: set[str] = set()
+    for index, q in enumerate(item.agent_questions, 1):
+        validate_agent_question(q)
+        if q.question_id != f"W{index}" or q.request in seen_questions:
+            raise ListError("Invalid question number or duplicate request.")
+        seen_questions.add(q.request)
     if item.later_reports and item.report is NoListReport.ABSENT:
         raise ListError("later reports require a first report")
     for report in item_reports(item):
@@ -2585,6 +2770,7 @@ def _read_tag_note(note: str) -> TagsChanged | str:
 # A known action must pass its existing checks after we separate extra keys.
 # Keep an unrecognized action or shape intact when its time and source are valid.
 _ACTION_KEYS = {
+    "Agent asked": {"question"}, "Agent answered": {"question"}, "Agent withdrew": {"question"},
     "Added": {"fields"}, "Updated": {"fields", "owner_update"}, "Parked": {"fields", "request"},
     "Closed": {"fields"}, "Answered": {"question_id"}, "Does not work": {"evidence_key", "words"},
     "Returned answer": {"source_key", "exchange_id", "words"}, "Question closed with item": {"question"},
@@ -2686,6 +2872,16 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 content = ReviewLinksChanged(action, keys)
             case {"action": "Removed Evidence copy", "copy": copy} if len(fields) == 2 and copy in ("checkins.json", "the List row"):
                 content = EvidenceCopyRemoved(copy)
+            case {"action": "Agent asked" | "Agent answered" | "Agent withdrew", "question": value}:
+                agent = _read_agent_question(value)
+                if fields["action"] == "Agent asked" and isinstance(agent.status, AgentQuestionOpen):
+                    content = AgentQuestionAsked(agent)
+                elif fields["action"] == "Agent answered" and isinstance(agent.status, AgentQuestionAnswer):
+                    content = AgentQuestionAnswered(agent)
+                elif fields["action"] == "Agent withdrew" and isinstance(agent.status, AgentQuestionWithdrawal):
+                    content = AgentQuestionWithdrawn(agent)
+                else:
+                    raise ListError("Invalid question event.")
             case {"action": "Ask opened", "ask": value} if len(fields) == 2:
                 ask = _read_ask(value)
                 if not ask.is_open:
@@ -2931,7 +3127,7 @@ KNOWN_HEADERS = frozenset("""
     related_to reviews tags marks requested_by opened updated closed closing_words closed_by eta_move_request
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
     question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
-    asks item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
+    asks agent_questions item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
     latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
 """.split())
@@ -3072,6 +3268,8 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     not_before=required_time(fields["not_before"]) if "not_before" in fields else NoTimestamp.UNSET,
                     later_reports=read_later_reports(fields),
                     proofs=tuple(_proof(row) for row in _array(fields["proofs"], "proofs")) if "proofs" in fields else (),
+                    agent_questions=tuple(_read_agent_question(row) for row in _array(fields["agent_questions"], "agent_questions"))
+                    if "agent_questions" in fields else (),
                     unknown_fields=tuple((key, value) for key, value in fields.items() if key not in KNOWN_HEADERS
                                          and not ("question_registration" in fields and key in record_store.QUESTION_PUSH_HEADERS)),
                     unknown_sections=sections)
@@ -3453,7 +3651,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                           "start-delay", "edit-title", "edit-description", "unpause",
-                          "choose-mockup", "work-on-now", "add-to-queue"):
+                          "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")

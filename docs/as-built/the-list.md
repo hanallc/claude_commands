@@ -325,7 +325,7 @@ A refresh clears a failed action notice when the saved row changes or leaves the
 ## List record format
 
 The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
-Menus, commands and title rules still offer the previous choices.
+The old model keeps the previous menu and commands.
 Each record keeps the Unit field. The format release does not change the active model.
 
 The header omits empty fields.
@@ -409,6 +409,64 @@ A retry keeps the first message and recipient and completes any missing queue up
 The page saves each action in the background and shows errors on the item.
 Neither action changes the design.
 
+## Questions on a List item
+
+The new model lets the owner or producer ask nate a question on an item with an owner. Closed items take no questions.
+The List keeps these questions in `agent_questions`, separate from Go and approval requests.
+The writer omits the field when the item has no questions.
+Each item numbers its questions from W1.
+The log records each question, answer and withdrawal.
+
+- `the_list.py question L42 --words "Which page?" --work waits --request r1` asks a question.
+- Use `--work continues` if the work can continue.
+- The asker, owner or producer can use `the_list.py question-withdraw L42 --question W1 --reason "I found the page."`.
+- Closing the item withdraws all open questions.
+
+**Questions to me** includes work items with open questions.
+Each box says whether the work waits.
+Only an open waiting question adds **Waiting on question** to a New, Queued or Working item.
+The mark stays until the last such question ends or the item leaves those states.
+A filed question to nate marks a work item **Needs me**.
+A question in `agent_questions` does not set **Needs me** or change the design.
+**Ask question back** sends a question to the owner and keeps the original question open.
+**Answer** saves the answer and the message to the current owner together.
+The List accepts an answer to an existing question even after a switch to the old model.
+
+### Found work
+
+The owner, producer or a worker of the owner can report work with this command.
+
+```
+the_list.py found-work L42 --title "Repair the link" --words "The link opens Help." --done-when "The link opens Studio." --item-type Bug --recommend "add: The page needs the link." --request r2
+```
+
+The command accepts Bug, Enhancement, Feature, Investigation and Task.
+A repeat with the same request and inputs returns the same question.
+Found work adds no mark. The box highlights the recommended answer.
+
+- **Add it to this item** (`add`) tells the owner to do the work here. A Delivered item returns to Working.
+- **Deny it** (`deny`) answers the question without a work change.
+- **New item, work on now** (`start`) starts a related item with No ETA yet.
+- **New item, add to queue** (`queue`) puts a related item last in the owner's queue.
+
+The related item keeps the owner and producer. It names nate as requester and skips New.
+Its description holds the original words. Its status names the item and question that led to it.
+A Bug, Enhancement or Feature starts with design needed. An Investigation or Task has no design field.
+The List saves the answer in `.found-work-L42-W2` with the new number, choice, words and request ID.
+After a stop, the next item change or server start finishes the saved answer with the same number.
+The List removes the reservation after it saves the answer on L42.
+
+### Turn into
+
+**Turn into** keeps the item number, tags and open questions.
+Start a Scheduled Question before you change its type.
+An answered Question can become a Bug, Enhancement, Investigation, Proposal, Task or Plan.
+An open Investigation, Proposal or Enhancement can become a Plan.
+A Task starts in Working with the selected assignee. Other targets start in New.
+A Plan belongs to the producer and needs a plan document first.
+A Bug or Enhancement needs a mockup first.
+An owner change sends a message to the former owner. A Queued item leaves its queue.
+
 ## Work queue
 
 Each owner has one queue of List items (List 1103).
@@ -427,7 +485,8 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.
   The read leaves out Question items. A question has no work.
-  A marked item keeps its state and place. The read shows the first mark in this order: Needs me, New answer, Blocked, Paused.
+  A marked item keeps its state and place.
+  The read shows the first mark in this order. Needs me comes first, then Waiting on question, New answer, Blocked and Paused.
   Queued items not in the order file come after the ordered ones, by number.
   The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
@@ -439,7 +498,7 @@ Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
 Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
 Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
 Blocked requires `--blocked-by`.
-A question to nate marks a work item Needs me. An unread reply to nate marks it New answer until Mark read.
+An unread reply to nate marks the item New answer until Mark read.
 The record and its log save the `marks` field. Answered is a state of Question items.
 
 `the_list.py mark-move` prints the changes. Add `--write` to save them under the List lock.

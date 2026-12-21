@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
-from scripts.production import list_design, list_records
+from scripts.production import list_design, list_questions, list_records, list_settings
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -411,6 +411,8 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
             chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
     if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
+    if ListChip.QUESTION not in chips and has_work_question(entry):
+        chips += (ListChip.QUESTION,)
     if late:
         chips += (ListChip.LATE,)
     effective = next((choice for choice in chips if choice == selected["show"]), chips[0])
@@ -428,14 +430,23 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
     return matches
 
 
-def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool) -> list[record_table.Chip]:
+def new_model(keeper: staff.StaffId) -> bool:
+    return list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.NEW
+
+
+def has_work_question(entry: ListRecord) -> bool:
+    return bool(list_questions.open_questions(entry.item)) and new_model(entry.keeper)
+
+
+def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool, questions_to_me: bool) -> list[record_table.Chip]:
     """Show each chip, with the question chips only where a question item can be (item 1037).
 
     The selected chip always shows. Closed is left out when the Studio setting hides closed items.
     """
     question_type = item_type == type_value(list_records.ItemType.QUESTION)
     question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED, ListChip.LATE) if counts[chip]))
-    return [record_table.Chip(chip.value, chip.label, counts[chip],
+    return [record_table.Chip(chip.value, "Questions to me" if questions_to_me and chip is ListChip.QUESTION else chip.label,
+                              counts[chip],
                               hidden=chip != show and ((chip not in question_chips) if question_type
                                                        else chip in QUESTION_CHIPS and not counts[chip]))
             for chip in ListChip if show_closed or chip is not ListChip.CLOSED]
@@ -911,6 +922,25 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = content.action + ": " + html.escape(target) + by
     elif isinstance(content, list_records.EvidenceCopyRemoved):
         body = f"Removed the migration copy of {content.copy} from {FIELD_LABELS['evidence']}" + by
+    elif isinstance(content, list_records.AgentQuestionAsked):
+        asked_by = content.question.asker
+        body = (names.html(asked_by, owner_name(names.members, asked_by))
+                + f" asked {content.question.question_id} · " + html.escape(content.question.words))
+    elif isinstance(content, list_records.AgentQuestionAnswered):
+        response = content.question.status
+        assert isinstance(response, list_records.AgentQuestionAnswer)
+        parts = [f"You answered {content.question.question_id}"]
+        if isinstance(response.answer, list_records.FoundWorkAnswer):
+            parts.append(response.answer.label)
+        if isinstance(response.number, int):
+            parts.append(f"Item {response.number}")
+        if response.words:
+            parts.append(html.escape(response.words))
+        body = " · ".join(parts)
+    elif isinstance(content, list_records.AgentQuestionWithdrawn):
+        withdrawal = content.question.status
+        assert isinstance(withdrawal, list_records.AgentQuestionWithdrawal)
+        body = f"Withdrew {content.question.question_id} · " + html.escape(withdrawal.reason)
     elif isinstance(content, list_records.AskWithdrawn):
         body = f"Ask {html.escape(content.ask.ask_id)} withdrawn" + by + " " + html.escape(content.reason)
     elif isinstance(content, (list_records.AskOpened, list_records.GoGiven)):
@@ -1303,10 +1333,10 @@ def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, l
             continue
         if notice.state == "sent" and not notice.action_words_unconfirmed:
             continue
-        if notice.action == "action-words":
-            yield notice.request.removesuffix("-words"), notice
-        elif notice.carries_action_words:
+        if notice.carries_action_words:
             yield notice.request, notice
+        elif notice.action == "action-words":
+            yield notice.request.removesuffix("-words"), notice
 
 
 def unconfirmed_works_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
@@ -1448,29 +1478,47 @@ def work_item_kind(action: str) -> the_list.WorkItemKind | None:
     return next((kind for kind in the_list.WorkItemKind if work_item_action(kind) == action), None)
 
 
-def work_item_menu(item: list_records.ListItem, members: staff.StaffSnapshot) -> str:
-    """Offer conversion when the question has an answer."""
-    if the_list.question_item(item) is list_records.NoQuestionItem.ORDINARY or not (
-        any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
-        or any(isinstance(question.answer, question_record.Answer) for question in item.questions)
-    ):
-        return ''
-    choices = ''.join(f'<button role="menuitem" name="action" value="{work_item_action(kind)}">'
-                      + f'<b>{kind.value}</b><span>{html.escape(line)}</span></button>'
-                      for kind, line in WORK_ITEM_LINES.items())
-    routing = the_list.task_choices(members)
-    data = json.dumps({"recipients": routing["recipients"], "assignees": routing["assignees"],
-                       "owner": item.owner, "ownerName": owner_name(members, item.owner),
-                       "producer": {"id": item.producer, "name": owner_name(members, item.producer)}})
-    task = work_item_action(the_list.WorkItemKind.TASK)
+def work_item_menu(entry: ListRecord, members: staff.StaffSnapshot) -> str:
+    """Offer the permitted changes of type on this item."""
+    item = entry.item
+    targets = the_list.turn_targets(item)
+    if not targets and not is_question(item):
+        return ""
+    turn = new_model(entry.keeper)
+    if turn:
+        if not targets:
+            return ""
+        answered = list_records.ItemType.TASK in targets
+    else:
+        answered = the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY and (
+            any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
+            or any(isinstance(question.answer, question_record.Answer) for question in item.questions))
+        if not answered:
+            return ""
+    choices = ""
+    if answered:
+        for kind, line in WORK_ITEM_LINES.items():
+            if turn and kind.value not in targets:
+                continue
+            action = f'value="turn-into" data-target="{kind.value}"' if turn else f'value="{work_item_action(kind)}"'
+            choices += f'<button role="menuitem" name="action" {action}><b>{kind.value}</b><span>{html.escape(line)}</span></button>'
+        routing = the_list.task_choices(members)
+        data = json.dumps({"recipients": routing["recipients"], "assignees": routing["assignees"],
+                           "owner": item.owner, "ownerName": owner_name(members, item.owner),
+                           "producer": {"id": item.producer, "name": owner_name(members, item.producer)}})
+        task = 'value="turn-into" data-target="Task"' if turn else f'value="{work_item_action(the_list.WorkItemKind.TASK)}"'
+        choices += ('<button type="button" role="menuitem" data-task-choice aria-expanded="false">'
+                    + '<b>Task</b><span>Assign work to someone.</span></button>'
+                    + f'<div data-task-assignment data-new-item-draft data-routing="{html.escape(data)}" hidden>'
+                    + f'<button type="submit" name="action" {task}>Make it a Task</button></div>')
+    if turn:
+        choices += ('<button role="menuitem" name="action" value="turn-into" data-target="Plan">'
+                    + '<b>Plan</b><span>Write the plan document first, then approve it.</span></button>')
+    label = "Turn into" if turn else "Make it a work item"
     return ('<div class="work-item-menu" data-work-item-menu>'
             + '<button type="button" aria-haspopup="menu" aria-expanded="false" data-work-item-toggle>'
-            + 'Make it a work item ▾</button><div role="menu" popover="manual" hidden>'
-            + f'<p>Item {item.number} keeps its number and your words.</p>{choices}'
-            + '<button type="button" role="menuitem" data-task-choice aria-expanded="false">'
-            + '<b>Task</b><span>Assign work to someone.</span></button>'
-            + f'<div data-task-assignment data-new-item-draft data-routing="{html.escape(data)}" hidden>'
-            + f'<button type="submit" name="action" value="{task}">Make it a Task</button></div></div></div>')
+            + f'{label} ▾</button><div role="menu" popover="manual" hidden>'
+            + f'<p>Item {item.number} keeps its number and your words.</p>{choices}</div></div>')
 
 
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
@@ -1505,7 +1553,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   unread_answers: frozenset[list_records.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
     question = the_list.question_item(entry.item) is not list_records.NoQuestionItem.ORDINARY
-    menu = work_item_menu(entry.item, members)
+    menu = work_item_menu(entry, members)
     unread = (bool(change_read or unread_answers) or list_records.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
     route = routing.ask_receiver(entry.keeper, entry.item, unread_answers, shown_linked_answer=bool(change_read))
@@ -2038,6 +2086,40 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
             + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
 
 
+def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, secret: str,
+                       names: staff_names.StaffNames) -> str:
+    subject = question.subject
+    heading = html.escape(f"question-{entry.key.replace('/', '-')}-{question.question_id}")
+    asker = names.html(question.asker, owner_name(names.members, question.asker))
+    details = f'<dt>From</dt><dd>{asker}</dd>'
+    if isinstance(subject, list_records.FoundWork):
+        details += (f'<dt>Found work</dt><dd>{html.escape(subject.title)}</dd>'
+                    + f'<dt>Why</dt><dd>{item_text_html(subject.words)}</dd>'
+                    + f'<dt>Done when</dt><dd>{item_text_html(subject.done_when)}</dd>'
+                    + f'<dt>Recommended</dt><dd>{subject.recommended.label} · {item_text_html(subject.reason)}</dd>')
+        buttons = "".join(
+            f'<button name="action" value="answer-question" data-answer="{choice.value}"'
+            + (' data-suggested' if choice is subject.recommended else '')
+            + f'>{choice.label}</button>' for choice in list_records.FoundWorkAnswer)
+    else:
+        details += f'<dt>Question</dt><dd>{item_text_html(question.words)}</dd>'
+        buttons = '<button name="action" value="answer-question" data-answer="words" data-needs-words disabled>Answer</button>'
+    note = "The work waits for your answer." if isinstance(subject, list_records.WaitingWork) else "The work continues."
+    signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
+    if not isinstance(entry.item.owner, list_records.UnassignedOwner):
+        signature = the_list.ListQuestionRouting(names.members).question_back_receiver(entry.keeper, entry.item).signature
+    buttons += '<button name="action" value="question" data-needs-words disabled>Ask question back</button>'
+    return (f'<section class="list-ask" aria-labelledby="{heading}"><h3 id="{heading}">Question to you</h3>'
+            + f'<dl>{details}</dl><p>{note}</p>'
+            + f'<form method="post" data-agent-reply="{question.question_id}" aria-labelledby="{heading}">'
+            + signed_form_fields(entry, secret, ask_signature=signature)
+            + f'<input type="hidden" name="question_id" value="{question.question_id}">'
+            + '<input type="hidden" name="until" value="">'
+            + f'<textarea class="list-composer" name="words" rows="3" maxlength="10000" placeholder="Your words" '
+            + f'aria-label="Your words for {question.question_id}"></textarea>'
+            + buttons + '<span role="alert" hidden></span></form></section>')
+
+
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
     """Show one box with an Approved button for each open approval ask, and where each given Go went.
 
@@ -2064,6 +2146,8 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
             + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
             + '</form></section>')
+    if entry.item.agent_questions and new_model(entry.keeper):
+        boxes.extend(agent_question_box(entry, question, secret, names) for question in list_questions.open_questions(entry.item))
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
@@ -3563,7 +3647,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
             item, replies.list_ids, shown_linked_answer=bool(replies.linked)):
         can_read = the_list.question_can_mark_read(item, replies.list_ids, shown_linked_answer=bool(replies.linked))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
-                                     mark=TopPriorityMark.HIDDEN, menu=work_item_menu(item, names.members), change_read=change_read)
+                                     mark=TopPriorityMark.HIDDEN, menu=work_item_menu(entry, names.members), change_read=change_read)
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
                              today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read)
@@ -3693,7 +3777,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
             if (review := reviews.get(key)) and isinstance(review.source, review_items.InvestigationSource):
                 reports.append(review.source.record)
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
-    menu = work_item_menu(item, names.members)
+    menu = work_item_menu(entry, names.members)
     if replies:
         sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
                                     answer_links=AnswerLinks(entry.keeper, links), show_unread=False)
@@ -3870,6 +3954,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     for name, active in (
         ("keeper-produces", item.producer == entry.keeper), ("open-followup", open_followup),
         ("asked-after-park", asked_after_park), ("open-ask", open_ask), ("agent-question", agent_question),
+        ("work-question", has_work_question(entry)),
     ):
         if active:
             attributes[name] = "true"
@@ -4117,6 +4202,7 @@ class SavedActionState(TypedDict):
     asked_after_park: NotRequired[str]
     open_ask: str
     agent_question: NotRequired[str]
+    work_question: NotRequired[str]
     unread_delivery: NotRequired[str]
     unread_answer: str
     waiting_details_html: NotRequired[str]
@@ -4222,6 +4308,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "asked_after_park": str(asked_after_park).lower(),
                                "open_ask": str(open_ask).lower(),
                                "agent_question": str(agent_question).lower(),
+                               "work_question": str(has_work_question(entry)).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
@@ -4355,7 +4442,8 @@ def _replay_ask(keeper: staff.StaffId, item: list_records.ListItem, receipt: lis
 
 def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.PageRequest,
                 status: change_page.DeliveryStatus, shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute,
-                seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate
+                seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate,
+                route: the_list.OrdinaryQuestion | the_list.QuestionBack
                 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Serialize the receipt check and submission of List Ask requests."""
     with exclusive(list_records.folder(keeper) / f".{identity}.ask.lock"):
@@ -4364,7 +4452,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
                         if list_records.is_page_source(entry.source) and isinstance(entry.what, list_records.QuestionRequestReceipt)
                         and entry.what.request.request == request.request), None)
         if receipt is None:
-            return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
+            return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen, route=route)
         if not receipt.request.matches(request):
             raise list_records.ListError("this request already has a different action or words")
         message = list_question_delivery.saved_question(item, request.request)
@@ -4620,7 +4708,15 @@ _SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_r
 def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
-    if fields.get("action") == [work_item_action(the_list.WorkItemKind.TASK)]:
+    if fields.get("action") == ["question"] and "question_id" in fields:
+        required.add("question_id")
+    if fields.get("action") == ["answer-question"]:
+        required.update(("question_id", "answer"))
+    if fields.get("action") == ["turn-into"]:
+        required.add("target")
+        if fields.get("target") == ["Task"]:
+            required.add("assignee_id")
+    elif fields.get("action") == [work_item_action(the_list.WorkItemKind.TASK)]:
         required.add("assignee_id")
     joined_sources: set[str] = (
         {PICTURE_DELETE_SOURCE} if accepted_hold and fields.get("action") == ["delete-picture"] else set())
@@ -4790,7 +4886,37 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         changed_item = the_list.unpause_item(keeper, identity, request, words)
         notice = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
         delivery = _with_action_words(keeper, changed_item, request, notice, words)
+    elif action == "question":
+        route = (the_list.QuestionBack(fields["question_id"][0]) if "question_id" in fields
+                 else the_list.OrdinaryQuestion.ASK)
+        if route is the_list.OrdinaryQuestion.ASK and list_records.load(keeper, identity).state is list_records.ItemState.SCHEDULED:
+            raise question_record.AnswerRefused("Ask the question after the item starts.")
+        status = change_page.DeliveryStatus(root) if status is None else status
+        question = _submit_ask(keeper, identity, list_records.PageRequest(request, "question", words), status,
+                               prefix.ask_signature, prefix.seen_update, route)
+        delivery = ListQuestionDelivery(question, status) if isinstance(question, change_page.MessageDelivery) else question
+    elif action == "answer-question":
+        value = fields["answer"][0]
+        answer = list_records.WordsOnly.ANSWER if value == "words" else list_records.FoundWorkAnswer(value)
+        question_id = fields["question_id"][0]
+        changed_item = the_list.answer_question(keeper, identity, question_id, answer,
+                                                new_item_dialog.optional_feedback(words), request)
+        saved_request = the_list.answer_request(changed_item, question_id)
+        delivery = _notice_delivery(keeper, changed_item, saved_request, status or change_page.DeliveryStatus(root))
+    elif action == "turn-into":
+        kind = list_records.ItemType(fields["target"][0])
+        assignment = (the_list.TaskAssignment(staff.StaffId(fields["assignee_id"][0]), request)
+                      if kind is list_records.ItemType.TASK else the_list.WorkItemAssignment.KEEP)
+        changed_item = the_list.turn_into(keeper, identity, kind, request, assignment=assignment)
+        status = status or change_page.DeliveryStatus(root)
+        delivery = _notice_delivery(keeper, changed_item, request, status)
+        if kind is list_records.ItemType.TASK:
+            former = _notice_delivery(keeper, changed_item, request + "-former", status)
+            if isinstance(former, ListFeedbackDelivery):
+                delivery = ListActionWithWords(delivery, former)
     elif (kind := work_item_kind(action)) is not None:
+        if new_model(keeper):
+            raise list_records.ListError("Use Turn into on this item.")
         assignment = (the_list.TaskAssignment(staff.StaffId(fields["assignee_id"][0]), request)
                       if kind is the_list.WorkItemKind.TASK else the_list.WorkItemAssignment.KEEP)
         changed_item = the_list.make_work_item(keeper, identity, kind, source=list_records.PAGE_SOURCE, assignment=assignment)
@@ -4829,7 +4955,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["item_type"] = type_value(current_type)
             state["type_icon_html"] = type_icon(current_type)
             state["tags"] = [tag.text for tag in item.tags]
-        if kind is the_list.WorkItemKind.TASK:
+        if kind is the_list.WorkItemKind.TASK or kind in (list_records.ItemType.TASK, list_records.ItemType.PLAN):
             names = staff_names.StaffNames(staff.snapshot())
             cell, sort, search = owner_displays(names, {})(ListRecord(keeper, item))
             producer = owner_name(names.members, item.producer)
@@ -4881,15 +5007,6 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         if verdict is list_records.ReportVerdict.NOT_FIXED:
             return RepairFeedbackDelivery(keeper, identity, request)
         return _with_action_words(keeper, changed, request, change_page.NoMessageDelivery(), words)
-    if action == "question":
-        if item.state is list_records.ItemState.SCHEDULED:
-            raise question_record.AnswerRefused("Ask the question after the item starts.")
-        status = change_page.DeliveryStatus(root) if status is None else status
-        question = _submit_ask(keeper, identity, list_records.PageRequest(request, "question", words), status,
-                               prefix.ask_signature, prefix.seen_update)
-        if isinstance(question, change_page.MessageDelivery):
-            return ListQuestionDelivery(question, status)
-        return question
     if action == "remove":
         one_run = submitted.scope is the_list.ScheduleScope.THIS
         target = f"run {submitted.run_number} of item {item.number}" if one_run else f"item {item.number}"
@@ -5394,6 +5511,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                     stopping: Callable[[], bool] = lambda: False) -> None:
     """Retry pending notices and unconfirmed words at server start."""
     status = change_page.DeliveryStatus(ledger)
+    the_list.recover_found_answers()
     for entry in _records_for_feedback_recovery():
         if stopping():
             return
@@ -6200,8 +6318,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     owner_labels = json.dumps(sorted(owner_name(members, owner) for owner in row_owners))
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
+    keeper_row = record_store.list_keeper(conf.read_or_repository("console"), members)
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
-                       show_closed=show_closed)
+                       show_closed=show_closed, questions_to_me=keeper_row is not None and new_model(keeper_row.id))
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
     producer_chips = staff_chips(members, producers, chip_totals["producer"])
     owner_selected = f'staff:{selection.selected["owner"]}' if selection.selected["owner"] else "all"
@@ -6716,7 +6835,7 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask h3{color:var(--warning);margin:0 0 8px}
 .list-ask dl{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:4px 12px;margin:0 0 10px}
 .list-ask dt{color:var(--ink-3)}.list-ask dd{margin:0;overflow-wrap:anywhere}
-.list-ask form{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.list-ask form:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
 .list-ask button{min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
@@ -6873,6 +6992,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .start-delay-custom input{box-sizing:border-box;width:64px;min-height:28px;padding:0 8px;border:1px solid var(--line);
  border-radius:7px;background:var(--card);color:var(--ink);font:inherit;font-size:13px}
 .list-composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:visible}
+[data-agent-reply] textarea{width:100%;box-sizing:border-box;padding:12px 14px}
 [data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
 .list-composer .paste-image-previews{margin:0 14px 8px}
@@ -6885,13 +7005,15 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer-bar .list-tell{margin-left:auto;gap:8px}
 [data-feedback-form] .list-composer-bar :is(button,[data-later-toggle]){min-height:32px;padding:0 12px;border-radius:8px;
  font-size:14px;font-weight:500}
+[data-agent-reply] button:not([data-suggested],[data-answer="words"]),
 [data-feedback-form] .list-composer-bar :is(.list-actions,.list-parking-actions)>button,
 [data-feedback-form]:where(:not([data-closed-actions])) .list-repair-actions>button,
 [data-waiting-actions]:where(:not([data-closed-actions])) :is(.list-actions,.list-parking-actions)>button,
 [data-feedback-form] .list-park [data-later-toggle],
 [data-feedback-form] .list-tell>button[value="read"]{
  border-color:var(--ink-3);background:color-mix(in srgb,var(--ink) 14%,transparent);color:var(--ink);font-weight:600}
-.list-tell [value="tell"],[data-feedback-form] :is(.list-actions,.list-tell)>button[data-suggested]{
+[data-agent-reply] button{border-width:1px;border-style:solid}
+[data-agent-reply] button:is([data-suggested],[data-answer="words"]),.list-tell [value="tell"],[data-feedback-form] :is(.list-actions,.list-tell)>button[data-suggested]{
  border-color:var(--filled-accent);background:var(--filled-accent);color:var(--filled-accent-ink)}
 .list-composer-bar .list-tell [value="question"]{border:1px solid #55534d;background:var(--hover);color:var(--ink)}
 .list-composer-bar .list-tell [value="tell"]{font-weight:600}
@@ -7504,7 +7626,11 @@ function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
  const chips=data.lateReason && data.state==='Working' ? [chip,'late'] : [chip];
- if(data.conversationChip || data.state==='Closed') return chips;
+ if(data.state==='Closed') return chips;
+ if(data.conversationChip){
+  if(data.workQuestion==='true' && chip!=='question') chips.push('question');
+  return chips;
+ }
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(data.agentQuestion==='true'){
   if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
@@ -7514,6 +7640,7 @@ function listFilterChips(data){
   }
  }
  if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
+ if(data.workQuestion==='true' && !chips.includes('question')) chips.push('question');
  return chips;
 }
 const questionType=''' + json.dumps(type_value(list_records.ItemType.QUESTION)) + r''';
@@ -8433,6 +8560,7 @@ function installListDetail(item,view=tableView){
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
   }
+  for(const reply of detail.querySelectorAll('[data-agent-reply]')) bindAgentReply(reply,item,view);
   hidePendingPictureRows(detail);
   if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
@@ -8618,7 +8746,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','agentQuestion','openFollowup','replyChip','replyPill','conversationChip','questionUpdate',
+        'waitingForAnswer','openAsk','agentQuestion','workQuestion','openFollowup','replyChip','replyPill','conversationChip','questionUpdate',
         'questionReadUpdates','unparkReplyChip','unparkReplyPill']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
@@ -9669,6 +9797,89 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
   showError:message=>{status.textContent=message;},
  };
 }
+const agentDrafts=new Map();
+const boundAgentReplies=new WeakSet();
+function bindAgentReply(form,item,view){
+ if(boundAgentReplies.has(form)) return;
+ boundAgentReplies.add(form);
+ const key=item.dataset.key+'/'+form.dataset.agentReply;
+ const field=form.elements.words,notice=form.querySelector('[role=alert]');
+ const sync=()=>{
+  for(const button of form.querySelectorAll('[data-needs-words]')) button.disabled=!field.value.trim();
+ };
+ const draft=agentDrafts.get(key);
+ if(draft){
+  field.value=draft.words;
+  notice.textContent=draft.error ?? '';
+  notice.hidden=!draft.error;
+  form.hidden=Boolean(draft.sending);
+ }
+ sync();
+ field.addEventListener('input',()=>{
+  sync();
+  if(field.value) agentDrafts.set(key,{words:field.value});
+  else agentDrafts.delete(key);
+ });
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const button=event.submitter;
+  if(!button || button.disabled || hiddenListControl(form) || agentDrafts.get(key)?.sending) return;
+  if(button.hasAttribute('data-needs-words') && !field.value.trim()) return;
+  const data=new URLSearchParams(new FormData(form));
+  data.set('action',button.value);
+  if(button.dataset.answer) data.set('answer',button.dataset.answer);
+  const prior=agentDrafts.get(key);
+  const answer=button.dataset.answer ?? button.value;
+  const repeat=prior?.answer===answer && prior.words===field.value && prior.request;
+  const request=repeat ? prior.request : freshListRequest(data.get('request'));
+  if(repeat) data.set('token',prior.token);
+  data.set('request',request);
+  const pending={words:field.value,answer,request,token:data.get('token'),sending:true};
+  agentDrafts.set(key,pending);
+  form.hidden=true;
+  const requestState=view.startItemRequest(item.dataset.key);
+  startListSave();
+  let saved=false;
+  try{
+   const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
+   const result=await response.json();
+   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+   saved=true;
+   agentDrafts.delete(key);
+   const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');
+   if(!visible) return;
+   if(button.value==='question'){
+    visible.elements.words.value='';
+    visible.elements.words.dispatchEvent(new Event('input'));
+    visible.querySelector('[role=alert]').hidden=true;
+    visible.hidden=false;
+   }else visible.closest('section').remove();
+   if(!view.currentItemRequest(requestState)) return;
+   const composer=recordDetails(item).querySelector('[data-feedback-form]');
+   composer?.retainDraft?.();
+   composer?.applySavedState?.(result,{hasDetail:Boolean(result.detail_html)});
+   if(result.detail_html) installSavedListDetail(requestState,result.detail_revision,result.detail_html,{retainLinks:true},view);
+   view.applyAction();
+  }catch(error){
+   if(saved){
+    view.showActionResult(item,undefined,'Item '+item.dataset.number,
+     {kind:'failure',message:'The answer was saved. Refresh the item to see the result.'});
+    return;
+   }
+   pending.sending=false;
+   pending.error=error.message;
+   const current=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]') ?? form;
+   current.hidden=false;
+   const failure=current.querySelector('[role=alert]');
+   failure.textContent=error.message;
+   failure.hidden=false;
+   if(document.activeElement===document.body) current.elements.words.focus({preventScroll:true});
+  }finally{
+   saving--;
+   refreshAfterListSave(saved);
+  }
+ });
+}
 function bindFeedbackForm(form,view=tableView){
   let item=recordFromDetail(form);
   const key=item.dataset.key;
@@ -9737,6 +9948,7 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.unpark_reply_chip==='string') item.dataset.unparkReplyChip=result.unpark_reply_chip;
    if(typeof result.unpark_reply_pill==='string') item.dataset.unparkReplyPill=result.unpark_reply_pill;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
+   if(['true','false'].includes(result.work_question)) item.dataset.workQuestion=result.work_question;
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
    if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
    syncConfirmed(metadataOnly);
@@ -9998,7 +10210,7 @@ function bindFeedbackForm(form,view=tableView){
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
    const buttonAction=submitter?.value || 'tell';
-   const makesWorkItem=buttonAction.startsWith(''' + json.dumps(WORK_ITEM_ACTION_PREFIX) + r''');
+   const makesWorkItem=buttonAction==='turn-into' || buttonAction.startsWith(''' + json.dumps(WORK_ITEM_ACTION_PREFIX) + r''');
    const closedRead=buttonAction==='read' && current?.dataset.replyChip==='answered';
    if((closedKeys.has(key) && !closedRead && !makesWorkItem) || clearsAwaitingSnapshot.has(key) ||
     !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
@@ -10053,7 +10265,7 @@ function bindFeedbackForm(form,view=tableView){
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
    const workAction=['work-on-now','add-to-queue','choose-mockup'].includes(action);
-   const choice=submitter?.dataset.choice ?? '';
+   const choice=submitter?.dataset.target ?? submitter?.dataset.choice ?? '';
    const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : choice;
    const clearsPriority=action==='clear-top';
    const changesPriority=clearsPriority || action==='top';
@@ -10075,7 +10287,8 @@ function bindFeedbackForm(form,view=tableView){
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
    if(workAction) data.set('words',choice);
-   const makesTask=action==='work-item-task';
+   if(action==='turn-into'){data.set('target',choice);data.set('words','');}
+   const makesTask=action==='work-item-task' || action==='turn-into' && choice==='Task';
    if(makesTask) data.set('assignee_id',submitter.closest('[data-task-assignment]').dataset.assignee);
    else data.delete('assignee_id');
    if(action==='read' && attempt.changeRead) data.set('change_read',attempt.changeRead);
@@ -12063,8 +12276,9 @@ function setWorkItemMenu(menu,open){
   panel.picker?.showAssigneeChoices(false);
   panel.hidePopover();
   panel.hidden=true;
-  panel.querySelector('[data-task-choice]').setAttribute('aria-expanded','false');
-  panel.querySelector('[data-task-assignment]').hidden=true;
+  panel.querySelector('[data-task-choice]')?.setAttribute('aria-expanded','false');
+  const assignment=panel.querySelector('[data-task-assignment]');
+  if(assignment) assignment.hidden=true;
  }
 }
 function moveOpenWorkItemMenu(event){
