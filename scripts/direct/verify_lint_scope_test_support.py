@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import (
-    VERIFY_HELPERS, clear_verify_bytecode, copy_helpers, verify_class_environment, verify_test_environment,
-)
+from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
 
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.checkout_test_support import write_python_tool, write_stdlib_tool
@@ -14,6 +12,7 @@ from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_pressure_reading
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -107,6 +106,7 @@ def exec_fixture_cargo_mend(flag: str) -> None:
 
 
 CARGO_STUB = r'''
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -177,6 +177,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
 
 
 TAPLO_STUB = r'''
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -224,6 +225,21 @@ esac
 # An empty status still succeeds.
 exit 0
 '''
+
+
+def verify_class_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
+    """Keep bytecode beside the case folder until the class removes its temporary directory."""
+    child = {**environment, "PYTHONPYCACHEPREFIX": str(root.parent / "bytecode")}
+    _ = child.pop("PYTHONDONTWRITEBYTECODE", None)
+    return child
+
+
+def clear_verify_bytecode(path: Path, environment: dict[str, str]) -> None:
+    """A child mirrors the absolute source path under its private bytecode prefix."""
+    if prefix := environment.get("PYTHONPYCACHEPREFIX"):
+        source = path.absolute()
+        name = Path(importlib.util.cache_from_source(str(source))).name
+        (Path(prefix) / source.parent.relative_to(source.anchor) / name).unlink(missing_ok=True)
 
 
 class VerifyLintScopeFixture(unittest.TestCase):
@@ -394,6 +410,7 @@ if __name__ == "__main__":
                 results = self.root / TAPLO_RESULTS_FILE
                 _ = results.write_bytes(b"")
                 source = f"executable = {executable!r}\nresults = {str(results)!r}\n" + r'''
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
