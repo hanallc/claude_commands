@@ -4996,7 +4996,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertNotIn(case.pane, self.fixture.world.locations)
                 self.assertEqual(attempts, [])
                 if end_worker:
-                    self.assertIsNone(staff.by_id(identity))
+                    self.assertIsNotNone(staff.by_id(identity))
             self.assertIn("private diagnostic send failed", errors.getvalue())
             self.assertEqual(self.saved_diagnostics(case.dispatch, case.diagnostics), {message: False})
             saved = progress_history.hook_completion(progress_history.pass_for_finalization(self.run_dir, case.dispatch))
@@ -5004,6 +5004,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertTrue(saved.finished)
             self.assertEqual(attempts, [message])
             if end_worker:
+                self.assertIsNotNone(staff.by_id(identity))
+                # Retire the worker separately to test recovery after retirement.
+                _ = staff.retire(identity)
                 self.assertIsNone(staff.by_id(identity))
                 replacement = self.fixture.worker("replacement", family="claude")
                 prompt = self.fixture.root / "assignment.txt"

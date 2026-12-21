@@ -5156,7 +5156,7 @@ with patch.object(fcntl, "flock", admission):
                 run_id="detached-1", reason="The supervisor ended before the command.")
         self.assertIsInstance(notice, progress_history.StoppedPassNotice)
         self.assertEqual(self.pass_slots(session)["impl"]["status"], "canceled")
-        self.assertEqual(status.read_text(), "error\n")
+        self.assertEqual(status.read_text(), "canceled\n")
 
     def test_invalid_launcher_arguments_leave_the_active_pass_unchanged(self) -> None:
         session = self.start_run("invalid-launcher", 41_000)
