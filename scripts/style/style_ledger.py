@@ -4397,14 +4397,18 @@ class Ledger:
         crate = self._path(crate)
         decisions = tuple(sorted(set((Path(proposal), *proposals)))) if proposal else ()
 
+        fields: dict[str, object] = {
+            "id": id, "unit": unit, "kind": kind, "family": family, "member": crate,
+            "files": json.dumps(files), "rules": json.dumps(rules), "rule": rule,
+            "sites": json.dumps(sites or []), "cells": json.dumps(cells),
+            "proposal": proposal, "decisions": [str(path) for path in decisions],
+            "batch": batch_owner.batch if isinstance(batch_owner, BatchOwner) else None,
+            "finding_ids": json.dumps(finding_ids),
+        } if self._ticket_writer is not None else {}
+
         def draft(texts: list[PinnedRuleText], stamp: str) -> dict[str, object]:
             return {
-                "id": id, "unit": unit, "kind": kind, "family": family, "member": crate,
-                "files": json.dumps(files), "rules": json.dumps(rules), "rule": rule,
-                "sites": json.dumps(sites or []), "cells": json.dumps(cells),
-                "proposal": proposal, "decisions": [str(path) for path in decisions],
-                "batch": batch_owner.batch if isinstance(batch_owner, BatchOwner) else None,
-                "finding_ids": json.dumps(finding_ids), "recorded_at": stamp,
+                **fields, "recorded_at": stamp,
                 "pins": [{"rule": pin.rule_id, "blob": pin.blob, "text": list(pin.text)} for pin in texts],
                 "rule_blobs": json.dumps({pin.rule_id: pin.blob for pin in texts}, sort_keys=True),
             }
@@ -5012,12 +5016,15 @@ class Ledger:
             findings = tuple(self._held(finding_id) for finding_id in ticket["finding_ids"])
             revision = self.revision() if self._ticket_writer is not None else None
             needs = tuple(self.finding_needs(item.finding_id) for item in findings) if revision is not None else ()
+            reservation: dict[str, object] | None = None
             if self._ticket_writer is None:
                 read = self._yielded_findings(ticket, findings, path)
             else:
-                plan = self._ticket_read("yield_path", id=id, path=path)
+                words = self._reader_word_class.value if self._maintaining_findings else "ascii"
+                plan = self._ticket_read("yield_path", id=id, path=path, reservation=words)
                 if plan.get("revision") != revision:
                     raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                reservation = json_object(plan["reservation"])
                 read = (FindingYield(tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"]))),
                                      style_reader.json_text(plan["commit"])) if "commit" in plan else FileYield())
             freed = read.freed if isinstance(read, FindingYield) else ()
@@ -5035,9 +5042,11 @@ class Ledger:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
                 now = _now()
                 updated = None
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), release=True,
-                                                       locked=True, freed=freed, yielded=[path])
+                if reservation is not None:
+                    result = self._reservation_reply(ticket, revision, reservation)
+                    if isinstance(result, RefusedReservation):
+                        raise LedgerError(result.reason)
+                    updated = result
                     self._rust_ticket_edit(ticket, "yield-path", now, {"path": path}, self.open_ticket_reservation(ticket))
                 else:
                     _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
@@ -5690,6 +5699,10 @@ class Ledger:
             reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
                                       word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",
                                       **inputs)
+        return self._reservation_reply(ticket, revision, reply)
+
+    def _reservation_reply(self, ticket: TicketRecord, revision: int | None,
+                           reply: dict[str, object]) -> TicketReservation | RefusedReservation:
         expected = "absent" if revision is None else {"revision": revision}
         if (reply["revision"] != expected or self.selection_revision() != revision
                 or self._ticket(ticket["id"]) != ticket):
@@ -8173,7 +8186,13 @@ class Ledger:
     ) -> HeldFinding:
         self._catalog = self._load_rules()
         definition = self._component_rule(rule)
-        rule_blob = self._check_pin(ticket, rule, rule_blob)
+
+        def check_pin(blob: str) -> str:
+            if self._ticket_writer is not None:
+                return self._record_pin(self._ticket_writer, ticket, definition, blob)
+            return self._check_pin(ticket, rule, blob)
+
+        rule_blob = check_pin(rule_blob)
         path = self._path(path)
         if isinstance(definition.reach, MemberReach) and not _under(path, definition.reach.crate_dir.as_posix()):
             raise LedgerError(f"{rule}: {path} is outside rule reach")
@@ -8199,7 +8218,7 @@ class Ledger:
 
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            _ = self._check_pin(ticket, rule, rule_blob)
+            _ = check_pin(rule_blob)
             judging = self._judging_ticket(ticket)
             # A new judgment reads its ticket's base, including when it takes over an existing finding.
             anchor = judging[0][1] if judging else ""
@@ -9419,7 +9438,10 @@ class Ledger:
                             (item.finding.finding_id, item.verdict.rule_blob))
             return plan
 
-        plan = retry_on_change(attempt)
+        # Read the catalog again under the lock through the same process.
+        share = self._ticket_snapshot_available() and not self._rule_checkouts
+        with _rule_request.session() if share else nullcontext():
+            plan = retry_on_change(attempt)
         if self._has_berth_table("pending_ticket_drops"):
             pending = cast(list[tuple[str]], self._connection.execute(
                 "SELECT ticket FROM pending_ticket_drops ORDER BY ticket").fetchall())
