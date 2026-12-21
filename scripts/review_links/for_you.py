@@ -563,7 +563,9 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
         _ = _refusal_question_paths(questions, [])
     except OSError:
         pass
-    paths = (actions, actions / "cleared-rebuilds", needs, completed, config, *questions)
+    cleared = actions / "cleared-rebuilds"
+    occurrences = (cleared / f"{machine}-occurrence" for machine in rebuild_row.MACHINES)
+    paths = (actions, cleared, *occurrences, needs, completed, config, *questions)
     try:
         cache = rebuild_row.cache_path(config)
         return (*paths, cache, rebuild_row.changes_path(cache))
@@ -724,30 +726,52 @@ def rebuild_occurrence(machine: str, records: tuple[need.NeedRecord, ...]) -> st
     return f"rebuild/{machine}/{hashlib.sha256(facts.encode()).hexdigest()}"
 
 
-def comparison_occurrence(machine: str, expected_path: str, *, closed: bool,
-                          watch: need.SourceWatch | None = None) -> str:
-    """Keep the comparison card ID until a probe confirms closure."""
-    initial = rebuild_occurrence(machine, ())
+@dataclass(frozen=True)
+class RebuildOccurrence:
+    card_id: str
+    found_at: str = ""
+
+
+def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool,
+                          watch: need.SourceWatch | None = None) -> RebuildOccurrence:
+    """Keep the first detection time with the comparison card until the need ends."""
     folder = ActionStore().folder / "cleared-rebuilds"
     generation = folder / f"{machine}-occurrence"
-
-    def current() -> str:
-        try:
-            return generation.read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            return initial
-
     if watch is not None:
         watch.watch(generation)
-    stamp = current()
-    digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
-    card_id = f"rebuild/{machine}/{digest}"
-    receipt = rebuild_clear_path(card_id)
-    if closed and receipt is not None and receipt.is_file():
-        with file_lock.exclusive(generation.with_suffix(".lock")):
-            if current() == stamp:
-                atomic_file.write_text_atomic(generation, card_id + "\n", new_file_mode=0o600)
-    return card_id
+
+    def current() -> tuple[str, RebuildOccurrence]:
+        try:
+            saved = generation.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            saved = rebuild_occurrence(machine, ())
+        # The first line alone gives the generation in older records and after closure.
+        stamp, _, detection = saved.partition("\n")
+        digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
+        card_id = f"rebuild/{machine}/{digest}"
+        previous, _, found_at = detection.partition("\n")
+        if closed and previous:
+            return stamp, RebuildOccurrence(previous, found_at)
+        return stamp, RebuildOccurrence(card_id, found_at if previous == card_id else "")
+
+    stamp, card = current()
+    if read_only or (card.found_at and not closed):
+        return card
+    if closed and not card.found_at:
+        receipt = rebuild_clear_path(card.card_id)
+        if receipt is None or not receipt.is_file():
+            return card
+    folder.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(generation.with_suffix(".lock")):
+        latest_stamp, latest = current()
+        if latest_stamp != stamp or latest != card:
+            return latest
+        if closed:
+            atomic_file.write_text_atomic(generation, card.card_id + "\n", new_file_mode=0o600)
+            return RebuildOccurrence(card.card_id)
+        found_at = datetime.now(timezone.utc).isoformat()
+        atomic_file.write_text_atomic(generation, f"{stamp}\n{card.card_id}\n{found_at}\n", new_file_mode=0o600)
+        return RebuildOccurrence(card.card_id, found_at)
 
 
 def read(config: Path | None = None, *,
@@ -842,11 +866,11 @@ def read(config: Path | None = None, *,
 
     machines = {request.machine for request in pending} | compared
     records_by_machine = {summary.newest["machine"]: summary.records for summary in needs}
-    occurrences: dict[str, str] = {}
+    occurrences: dict[str, RebuildOccurrence] = {}
     cleared: set[str] = set()
     for machine in rebuild_row.MACHINES:
         if machine in records_by_machine:
-            occurrences[machine] = rebuild_occurrence(machine, records_by_machine[machine])
+            occurrences[machine] = RebuildOccurrence(rebuild_occurrence(machine, records_by_machine[machine]))
         else:
             comparison = rebuild_row.machine_rebuild_need(answer, machine)
             closed = (not read_only and isinstance(requests_count, CurrentCountPart)
@@ -857,12 +881,13 @@ def read(config: Path | None = None, *,
             if not expected_path and (saved := answer.evaluated_system_paths.get(machine)) is not None:
                 expected_path = saved.path
             try:
-                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed, watch=watch)
+                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed,
+                                                             read_only=read_only, watch=watch)
             except (OSError, ValueError) as error:
                 unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
                 continue
         try:
-            receipt = rebuild_clear_path(occurrences[machine])
+            receipt = rebuild_clear_path(occurrences[machine].card_id)
         except (OSError, ValueError) as error:
             unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
             continue
@@ -886,6 +911,7 @@ def read(config: Path | None = None, *,
     visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
     rebuild_reasons = status_rebuild_reasons(visible_answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
+        occurrence = occurrences.get(machine, RebuildOccurrence(""))
         active = tuple(sorted((request for request in pending if request.machine == machine),
                               key=lambda request: need.request_time(request.created_at)))
         requesters = {request.requester_reference for request in active if request.requester_reference}
@@ -899,10 +925,10 @@ def read(config: Path | None = None, *,
             f"rebuild/{machine}", "rebuild", f"Rebuild {machine}", "rebuild", machine, working_directories.get(machine, ""),
             ", ".join(dict.fromkeys(request.requested_by for request in active if request.requested_by)),
             reason, "; ".join(dict.fromkeys(request.waits for request in active)) or "Not recorded",
-            active[0].created_at if active else "", "open", "automatic", "", active,
+            active[0].created_at if active else occurrence.found_at, "open", "automatic", "", active,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
             requesters=senders, running_revision=running_revision, card_kind=REBUILD_CARD,
-            occurrence=occurrences.get(machine, "")))
+            occurrence=occurrence.card_id))
     uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):
