@@ -674,6 +674,34 @@ config.write_text("expired")
             module_run.install_live_config_guard(str(root / "protected"), str(root / "violations"), str(RUNNER))
         return hooks[0]
 
+    def test_guard_checks_each_route_to_the_protected_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        protected = root / "protected"
+        protected.mkdir()
+        target = protected / "file"
+        target.touch()
+        parent = root / "parent"
+        parent.symlink_to(protected)
+        link = root / "link"
+        link.symlink_to(target)
+        dangling = root / "dangling"
+        dangling.symlink_to(protected / "missing")
+        fd = os.open(protected, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        guard = self.capture_guard(root)
+        for path in (target, parent / "new", link, dangling):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "write live configuration"):
+                guard("open", (str(path), "w", os.O_WRONLY | os.O_CREAT))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.rename", (str(root / "source"), str(target), -1, -1))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.mkdir", ("relative", 0o700, fd))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.truncate", (fd, 0))
+        self.assertNotEqual(protected.stat().st_dev, os.stat(os.devnull).st_dev)
+        guard("open", (os.devnull, "w", os.O_WRONLY))
+        self.assertEqual((root / "violations").read_text(), f"{target}\n")
+
     @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
     def test_kernel_and_realpath_guards_agree(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

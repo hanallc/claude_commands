@@ -272,6 +272,7 @@ class RepositoryReadAudit:
 
     def __init__(self, root: Path, folders: set[str], contents: set[str]) -> None:
         self.roots = tuple(dict.fromkeys((os.path.realpath(root), os.path.abspath(root))))
+        self.prefixes = tuple(root + "/" for root in self.roots)
         self.folders = folders
         self.contents = contents
         self.process_id = os.getpid()
@@ -372,16 +373,26 @@ class RepositoryReadAudit:
     def __call__(self, event: str, arguments: tuple[object, ...]) -> None:
         if event not in {"os.scandir", "os.listdir", "subprocess.Popen", "open"}:
             return
-        if self.current_process() != self.process_id:
-            return
         try:
+            if event == "open":
+                flags = arguments[2]
+                if not isinstance(flags, int) or flags & self.non_read_flags:
+                    return
+                mode = arguments[1]
+                if isinstance(mode, str) and (not mode.startswith("r") or "+" in mode):
+                    return
+                path = arguments[0]
+                # A dot component or a repeated slash can change the prefix during normalization.
+                if (isinstance(path, str) and path.startswith("/") and not path.startswith(self.prefixes)
+                        and "/." not in path and "//" not in path):
+                    return
+            if self.current_process() != self.process_id:
+                return
             target = self.folders
             if event == "open":
-                mode, flags = arguments[1:3]
-                if (not isinstance(flags, int) or flags & self.non_read_flags
-                        or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
-                    return
                 paths = self.listed_folder(arguments[0], self.current_directory())
+                if not paths:
+                    return
                 paths = {path for path in paths if path not in {".", "/"}
                          and not path.startswith("config/") and "__pycache__" not in path.split("/")}
                 if not paths:
@@ -774,26 +785,42 @@ def start_watch(module_folder: Path, log: Path) -> ChildReadWatch | NoChildReadW
 def install_live_config_guard(folder: str, violation_log: str, startup_hook: str) -> None:
     """Reject Python writes to the live config and record the first attempt."""
     realpath = os.path.realpath
-    open_path, read_link, close = os.open, os.readlink, os.close
+    open_path, read_link, close, lstat = os.open, os.readlink, os.close, os.lstat
     path_flag = getattr(os, "O_PATH", 0) if sys.platform == "linux" else 0
 
     def canonical(path: str) -> str:
         if path_flag:
             try:
-                descriptor = open_path(path, path_flag | os.O_CLOEXEC)
+                name = ""
+                try:
+                    descriptor = open_path(path, path_flag | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    parent, name = os.path.split(path)
+                    if not path.startswith("/") or name in {"", ".", ".."}:
+                        raise
+                    try:
+                        _ = lstat(path)
+                    except FileNotFoundError:
+                        descriptor = open_path(parent, path_flag | os.O_CLOEXEC)
+                    else:
+                        # A dangling link can point into the protected folder.
+                        raise
                 try:
                     resolved = read_link(f"/proc/self/fd/{descriptor}")
                 finally:
                     close(descriptor)
                 if resolved.startswith("/") and not resolved.endswith(" (deleted)"):
-                    return resolved
+                    return os.path.join(resolved, name) if name else resolved
             except (OSError, ValueError):
                 pass
         return realpath(path)
 
     def entry_path(path: str) -> str:
-        parent, name = os.path.split(path.rstrip(os.sep) or os.sep)
-        return os.path.normpath(os.path.join(canonical(parent), name))
+        parent, _, name = path.rstrip("/").rpartition("/")
+        resolved = canonical(parent or "/")
+        if name in {"", ".", ".."}:
+            return os.path.normpath(os.path.join(resolved, name))
+        return resolved.rstrip("/") + "/" + name
 
     roots = (entry_path(folder), canonical(folder))
     prefixes = tuple(root.rstrip(os.sep) + os.sep for root in roots)
@@ -813,12 +840,15 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             if isinstance(value, int):
                 path = descriptor_path(value)
             elif isinstance(value, (str, bytes)):
-                path = os.fsdecode(value)
-                if not os.path.isabs(path) and isinstance(directory_fd, int) and directory_fd >= 0:
-                    path = os.path.join(descriptor_path(directory_fd), path)
+                path = value if isinstance(value, str) else os.fsdecode(value)
             else:
                 return
-            absolute = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+            absolute = path
+            if not path.startswith("/"):
+                if not isinstance(value, int) and isinstance(directory_fd, int) and directory_fd >= 0:
+                    absolute = os.path.join(descriptor_path(directory_fd), path)
+                if not absolute.startswith("/"):
+                    absolute = os.path.join(os.getcwd(), absolute)
             resolved = canonical(absolute) if follow_entry else entry_path(absolute)
         except (OSError, ValueError):
             return
@@ -841,22 +871,29 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
 
     def audit(event: str, arguments: tuple[object, ...]) -> None:
         if event == "open":
-            path, _, flags = arguments
+            flags = arguments[2]
+            if not isinstance(flags, int) or not flags & write_flags:
+                return
+            path = arguments[0]
             # The event omits dir_fd. The working directory may be wrong.
-            if isinstance(flags, int) and flags & write_flags and isinstance(path, (str, bytes)) and os.path.isabs(path):
+            if isinstance(path, (str, bytes)) and os.path.isabs(path):
                 exclusive = flags & os.O_CREAT and flags & os.O_EXCL
                 check(path, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
+        elif event not in {"os.rename", "os.link", "os.symlink", "os.mkdir", "os.remove", "os.rmdir",
+                            "shutil.rmtree", "os.chmod", "os.chown", "os.utime", "os.setxattr",
+                            "os.removexattr", "os.truncate"}:
+            return
         elif event in {"os.rename", "os.link"}:
             check_entry(arguments[0], arguments[2])
             check_entry(arguments[1], arguments[3])
         elif event == "os.symlink":
             check_entry(arguments[1], arguments[2])
-        elif event in {"os.mkdir", "os.remove", "os.rmdir", "shutil.rmtree", "os.chmod", "os.chown", "os.utime"}:
-            check_entry(arguments[0], arguments[-1])
         elif event in {"os.setxattr", "os.removexattr"}:
             check_entry(arguments[0])
         elif event == "os.truncate":
             check(arguments[0], follow_entry=True)
+        else:
+            check_entry(arguments[0], arguments[-1])
 
     sys.addaudithook(audit)
 
