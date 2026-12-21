@@ -1823,6 +1823,7 @@ def decode_message_fields(value: object, *, protected: bool = False) -> QueuedMe
         except ValueError:
             return None
     if key is None:
+        values["key"] = None
         return cast(UnkeyedMessage, cast(object, values))
     if isinstance(key, str):
         return cast(KeyedMessage, cast(object, values))
@@ -5552,7 +5553,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 and any("claude_recipient" in entry or entry["to"].startswith("uds:") for entry in entries)
                 and not current_session):
             return ""
-        entries.sort(key=lambda entry: (entry["time"], entry.get("kept_id", "")) if result_message(entry) else (entry["time"], ""))
+        entries.sort(key=lambda entry: entry["time"])
         outcomes: dict[str, tuple[str, str]] = {}
         newest: dict[tuple[str, str | PushIdentity], QueuedMessage] = {}
         unkeyed_or_legacy: list[QueuedMessage] = []
@@ -12164,7 +12165,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 if path not in paths:
                     paths.append(path)
                 entries.append(entry)
-        entries.sort(key=lambda entry: (entry["time"], entry.get("kept_id", "")) if result_message(entry) else (entry["time"], ""))
+        entries.sort(key=lambda entry: entry["time"])
         last_turn = max((states.get(kept_attempt_key(item), {"last": {}}).get("last_staff_check", 0)
                          for item in entries), default=0)
         if len(entries) > 1:
@@ -12180,7 +12181,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
 
             if (isinstance(member, RemovedStaffMailbox) or owner == staff_queue_key(PENDING_READER)
                     or any(result_message(item) for item in entries)):
-                # Give each message a turn even when the oldest session still runs.
+                # Keep the queue order for results that arrived in the same second.
                 entries.sort(key=lambda item: states.get(kept_attempt_key(item), {"last": {}}).get("last_staff_check", 0))
             first = group(entries[0])
             selected = [entry for entry in entries if group(entry) == first]
