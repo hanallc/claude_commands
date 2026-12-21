@@ -47,11 +47,12 @@ def upkeep() -> None:
 
 
 def _copy_panes(host: str) -> tuple[dict[str, pane_record.PaneLaunch], dict[str, str | None]]:
-    """Share the pane records and reports across the unit and producer checks."""
+    """Share the pane records and reports across the copy checks."""
     from scripts.agents import pane_record
     from scripts.herdr import herdr, herdr_types
     from scripts.hooks import staff_session_identity
     from scripts.production import staff
+    from scripts.production.development_roles import base_kind
 
     try:
         entries = pane_record.read_strict(host)
@@ -72,7 +73,7 @@ def _copy_panes(host: str) -> tuple[dict[str, pane_record.PaneLaunch], dict[str,
             latest[member] = entry
     for row in record.rows:
         entry = latest.get(row.id)
-        if row.kind != "unit" or entry is None or entry.get("ended"):
+        if base_kind(row.kind) not in ("unit", "showrunner") or entry is None or entry.get("ended"):
             continue
         reported = reports.get(entry["pane_id"])
         if reported and reported != row.current_session:

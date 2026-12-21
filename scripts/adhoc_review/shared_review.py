@@ -183,7 +183,7 @@ class ReviewStore:
         if member is None:
             return session
         if member.current_session != session:
-            raise ReviewError("This session no longer owns that staff identity.")
+            raise ReviewError(f"This conversation is no longer {member.name}. Run `resume` in the current conversation of {member.name}.")
         return member.id
 
     def owner_key(self, actor: str, identity: str) -> str:

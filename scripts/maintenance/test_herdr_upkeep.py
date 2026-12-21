@@ -101,12 +101,16 @@ class UpkeepTests(unittest.TestCase):
         with patch.object(job, "__file__", str(script)):
             self.assertEqual(job.run_job(), 0)
 
-    def test_copy_check_reads_the_panes_once_and_checks_only_stale_units(self) -> None:
+    def test_copy_check_reads_the_panes_once_and_checks_only_stale_units_and_showrunners(self) -> None:
         parent = staff.ReportsTo(staff.StaffId("parent"))
-        rows = tuple(staff.StaffRow(staff.StaffId(name), "unit", name, parent, current_session=staff.StaffId(name))
-                     for name in ("alpha", "beta", "gamma"))
+        members: tuple[tuple[str, staff.Kind], ...] = (
+            ("alpha", "unit"), ("beta", "unit"), ("gamma", "unit"),
+            ("director", "showrunner"), ("producer", "producer"), ("worker", "worker"))
+        rows = tuple(staff.StaffRow(staff.StaffId(name), kind, name, parent, current_session=staff.StaffId(name))
+                     for name, kind in members)
         launches = {row.name: {"staff_id": row.id, "pane_id": row.name, "written_at": "2026-12-20"} for row in rows}
-        reports = {"alpha": "old-alpha", "beta": "beta", "gamma": "old-gamma"}
+        reports = {row.name: f"old-{row.name}" for row in rows}
+        reports["beta"] = "beta"
         panes = [{"pane_id": pane, "session_id": value} for pane, value in reports.items()]
         read_panes = Mock(return_value=panes)
         with (patch.object(pane_record, "read_strict", return_value=launches) as read,
@@ -117,7 +121,7 @@ class UpkeepTests(unittest.TestCase):
         read.assert_called_once_with("agents")
         read_panes.assert_called_once_with()
         self.assertEqual(repair.call_args_list, [
-            call(row, entries={row.name: launches[row.name]}, reports=reports) for row in (rows[0], rows[2])])
+            call(row, entries={row.name: launches[row.name]}, reports=reports) for row in (rows[0], rows[2], rows[3])])
 
     def test_layout_and_rule_refresh_share_the_current_running_sessions(self) -> None:
         current = herdr.SessionEntry(name="shared", running=True, default=False,

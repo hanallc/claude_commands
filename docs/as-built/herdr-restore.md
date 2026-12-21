@@ -178,8 +178,8 @@ Resume uses its current conversation, the current producer profile, and family a
 Upkeep first checks whether Claude copied the conversation in the same staffed pane.
 The foreground process must match the saved process ID and start time.
 The Claude registry must list the previous ID in `formerNames[].sessionId` and supply a new `sessionId`.
-Upkeep reads the launch records and the Herdr pane list once for the producer and unit copy checks.
-It checks unit processes only when the pane reports a different ID from the staff row.
+Upkeep reads the launch records and the Herdr pane list once for the producer, showrunner and unit copy checks.
+It checks showrunner and unit processes only when the pane reports a different ID from the staff row.
 Upkeep records the new ID in staff if the row still names the former conversation.
 If staff already has the new ID, upkeep repairs only a pane that reports a former ID of the same process.
 A current pane ID needs no write.

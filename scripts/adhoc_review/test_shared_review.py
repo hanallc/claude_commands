@@ -135,6 +135,15 @@ class SharedReviewTests(unittest.TestCase):
             self.assertCountEqual([cast(staff.StaffRow, call.args[0]).id for call in reader.call_args_list],
                                   [identity, caller.id])
 
+    def test_only_the_current_conversation_can_resume_when_the_first_id_is_the_staff_id(self) -> None:
+        review = self.start("first")
+        member = staff.StaffRow(staff.StaffId(OWNER), "showrunner", "bob", staff.StaffRoot(),
+                                current_session=staff.native_id(OTHER))
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))):
+            self.assertEqual(self.cli(OWNER, "resume", expected=2).strip(),
+                             "adhoc review: This conversation is no longer bob. Run `resume` in the current conversation of bob.")
+            self.assertEqual(json.loads(self.cli(OTHER, "resume")), review)
+
     def test_owner_resumes_and_closes_the_review_after_a_copy(self) -> None:
         review = self.start("first")
         handle = (OWNER, review["review"])
