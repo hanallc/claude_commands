@@ -9,6 +9,7 @@ import pickle
 import subprocess
 import tempfile
 import time
+import tracemalloc
 import unittest
 from weakref import WeakSet
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -155,7 +156,7 @@ def _codex_part(seconds: int, part: dict[str, object]) -> dict[str, object]:
             "type": "response_item", "payload": part}
 
 
-def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
+def alternating_events(root: Path, count: int) -> tuple[ToolCall, transcripts.EpisodeEvents]:
     step = timedelta(microseconds=1_000)
     cache = PersistentScanCache(root / "stress.pickle")
     with _writer(cache) as writer:
@@ -170,6 +171,11 @@ def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
         events = transcripts.EpisodeEvents(writer.path, "test.jsonl", "Claude", "local")
     shot = ToolCall(START, START + (count + 1) * step, "session", "test.jsonl", "Claude",
                     "studio", "shot", "mcp_brp", tool_use_id="shot")
+    return shot, events
+
+
+def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
+    shot, events = alternating_events(root, count)
     write_episodes(output, split_episodes([shot], 300, tool_events=events))
 
 
@@ -848,6 +854,21 @@ class TranscriptTest(unittest.TestCase):
                 # The category follows the opening brace of each gap.
                 self.assertEqual(sum(chunk.count(b"{") for chunk in iter(lambda: source.read(65536), b"")),
                                  count + 2)
+
+            for event_count in (10_000, 40_000):
+                with self.subTest(event_count=event_count):
+                    shot, events = alternating_events(root, event_count)
+                    groups = {shot.transcript_path: [shot]}
+                    stores = {shot.transcript_path: events}
+                    expected = episode_module.write_scan_episodes(output, groups, {"mcp_brp"}, stores)
+                    tracemalloc.start()
+                    try:
+                        reused = episode_module.write_scan_episodes(output, groups, {"mcp_brp"}, stores)
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                    self.assertEqual(reused, expected)
+                    self.assertLess(peak, 2 * 1024 * 1024, f"Reused {output.stat().st_size} report bytes")
 
     def test_append_does_not_read_previous_event_stream(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

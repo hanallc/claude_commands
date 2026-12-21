@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from dataclasses import replace
@@ -340,6 +341,22 @@ class ShotReportTest(unittest.TestCase):
                     self.assertEqual(after, (fresh / "episodes.jsonl").read_bytes())
                     self.assertEqual(after == before, change == "unchanged")
                     before = after
+
+            try:
+                with mock.patch.dict(os.environ, {"TZ": "UTC"}):
+                    time.tzset()
+                    _ = report_module.scan(state, claude, codex, source)
+                    for zone, expected in (("UTC", []), ("America/New_York", [str(first), str(second), str(third)])):
+                        with self.subTest(zone=zone):
+                            os.environ["TZ"] = zone
+                            time.tzset()
+                            reads.clear()
+                            with mock.patch.object(transcripts.EpisodeEvents, "windows", track):
+                                _ = report_module.scan(state, claude, codex, source)
+                            self.assertCountEqual(reads, expected)
+                            self.assertEqual(output.read_bytes(), before)
+            finally:
+                time.tzset()
 
     def test_episode_sources_round_trip_as_sorted_json_lists(self) -> None:
         stored = read_episodes(self.state_dir / "episodes.jsonl")
