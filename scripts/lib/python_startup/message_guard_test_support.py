@@ -370,7 +370,7 @@ def _run_target(mode: str, target: str, options: list[str]) -> None:
     exec(code, namespace)
 
 
-def _native_script(environment: Mapping[str, str]) -> bool:
+def _native_startup(environment: Mapping[str, str]) -> bool:
     # Gate ownership checks read the script name from the operating system.
     # Keep that name only when startup installs the same guard and report.
     if not environment.get("DEVTOOLS_TEST_MESSAGE_GUARD") or environment.get(_REPORT) != _report:
@@ -433,7 +433,7 @@ def _python_command(command: object, executable: object, environment: Mapping[st
                 index += 1
             else:
                 return command
-            if mode == "command" and target.startswith(_BOOTSTRAP):
+            if mode == "command" and target.removeprefix("# devtools guarded script\n").startswith(_BOOTSTRAP):
                 return command
             break
         if word in ("-W", "-X", "--check-hash-based-pycs"):
@@ -448,13 +448,15 @@ def _python_command(command: object, executable: object, environment: Mapping[st
         index += 1
     if _identity == (0, 0):
         share_report()
-    if mode == "file" and all(flag in ("-P", "-B", "-u") for flag in flags) and _native_script(environment):
+    if all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
         return command
     context = (_guard_path, _live, _report, _identity)
     original = words[1:index]
     if mode == "command" and original[-1] == target:
         original[-1] = ""
-    code = (_BOOTSTRAP + f"_start_guard{context!r}\n"
+    # The CPU report reads the script name from the next argument.
+    label = "# devtools guarded script\n" if mode == "file" else ""
+    code = (label + _BOOTSTRAP + f"_start_guard{context!r}\n"
             + f"__import__('sys')._devtools_guard_target({mode!r}, {target!r}, {original!r})")
     tail = words[index:]
     if mode in ("file", "stdin") and target:

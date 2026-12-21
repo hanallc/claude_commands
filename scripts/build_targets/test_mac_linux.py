@@ -89,6 +89,8 @@ if real := os.environ.get('FIXTURE_REAL_BWRAP'):
     for name in ('FIXTURE_ROUTE_ROOT', 'FIXTURE_SOURCE_TREE'):
         path = Path(os.environ[name])
         setup.extend(['--bind', str(path), str(path)])
+    if report := os.environ.get('DEVTOOLS_TEST_MESSAGE_REPORT'):
+        setup.extend(['--bind', report, report])
     os.execv(real, [real, *flags, *setup, *binding, *sys.argv[offset:]])
 command = sys.argv[offset:]
 os.execvp(command[0], command)

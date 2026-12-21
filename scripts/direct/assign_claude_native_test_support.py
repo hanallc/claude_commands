@@ -68,6 +68,11 @@ class ClaudeLauncherFixture(support.AssignClaudeLauncherFixture):
     @override
     def prepare_fixture(self) -> None:
         super().prepare_fixture()
+        # Children can start after cleanup removes the disposable checkout.
+        guard = Path("scripts/lib/python_startup/message_guard_test_support.py")
+        for checkout in (self.root, self.root / ".claude"):
+            (checkout / guard).unlink()
+            (checkout / guard).symlink_to(Path(__file__).resolve().parents[2] / guard)
         # The Python fake records the worker ID and account environment for --bg.
         # It also prepares the listing replies.
         original = support.STUB_CLAUDE.replace(

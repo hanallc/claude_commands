@@ -5,7 +5,7 @@ It sets `DEVTOOLS_TEST_MESSAGE_GUARD` and keeps the startup hook in `PYTHONPATH`
 The test process also marks subprocesses that receive a replacement environment with `DEVTOOLS_TEST_RUN_FOLDER`.
 The test launcher passes the guard path, protected folders and report identity to direct Python commands.
 The gate checks the script name in the system process list.
-For ordinary scripts, the launcher keeps that name if the startup hook provides the same guard, folders and report.
+The launcher keeps the original command if the startup hook provides the same guard, folders and report.
 The interpreter loads the guard before it runs the target, including with `-I` and `-S`.
 The launcher covers `Popen`, `exec` and `posix_spawn`. A fork retains the active guard.
 A startup error stops a marked process before its command runs.
