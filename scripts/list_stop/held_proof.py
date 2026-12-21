@@ -4,10 +4,12 @@
 
 In a stop, the proof does a send, an item action and a queue drag on the page, and starts a List tool command.
 Then it restarts the page server, and ends the stop with a release. A second round ends it with a restore.
-Each action must apply one time after the end of the stop. Exit 0 only when each check passes.
+Each action must apply one time after the end of the stop. Then a page read must make the handoff caches again
+after a restore. Exit 0 only when each check passes.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -18,13 +20,14 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from scripts.list_copy import manifest
 from scripts.list_copy.box import INSTALLED, SEALED
 from scripts.list_copy.inside import LIST_TOOL, PY, PageServer, ScriptedRole, box_browser
 from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, Page, need, wait_for
 from scripts.list_stop import admission, list_stop
-from scripts.production import list_records
+from scripts.production import list_records, the_list
 from scripts.review_links import send_hold
 
 STOP_TOOL = INSTALLED / "scripts/list_stop/list_stop.py"
@@ -163,6 +166,30 @@ class HeldProof:
             need(items.changed.record.latest_status == wanted,
                  f"the changed item does not show the data of the {finish}")
 
+    def caches(self) -> None:
+        """A restore leaves the handoff caches as they are. The next page read makes them again for the old data."""
+        item = self.operations.add("caches")
+        stamps = the_list.handoff_index_path().with_suffix(".stamps")
+        with self.checks.step("caches: the handoff caches exist before the stop"):
+            need(the_list.handoff_index_path().is_file() and stamps.is_file(), "the List has no handoff caches")
+        with self.checks.step("caches: a page read makes them again after a restore"):
+            with list_stop.list_stop("held proof caches") as stop:
+                stop.back_up()
+                stop.start_change()
+                _ = self.operations.member.tool("update", "--id", item.identity,
+                                                "--latest-status", f"Changed caches {self.marker}")
+                stop.start_check()
+                stop.switch()
+            # No page is open now. The restore changes each List folder that it writes, so these stamps get old.
+            changed = stamps.read_text(encoding="utf-8")
+            ended = subprocess.run([str(PY), str(STOP_TOOL), "recover"], capture_output=True, text=True, check=False)
+            need(ended.returncode == 0, f"list_stop.py recover failed: {ended.stderr.strip()}")
+            with self.page.open(""):
+                wait_for("no page read wrote the stamps again after the restore",
+                         lambda: stamps.read_text(encoding="utf-8") not in ("", changed))
+            index = cast(dict[str, object], json.loads(the_list.handoff_index_path().read_text(encoding="utf-8")))
+            need(index.get("version") == the_list.HANDOFF_INDEX_VERSION, "the handoff index is not complete")
+
     def applied(self, name: str, items: Round, waiting: Waiting, told: str, expected: list[str]) -> None:
         """Each waiting action applies one time."""
         with self.checks.step(f"{name}: the List tool command applies one time"):
@@ -210,6 +237,7 @@ def main() -> int:
         for name, finish in (("release", "release"), ("restore", "recover")):
             with checks.step(f"{name}: finish"):
                 proof.run(name, finish)
+        proof.caches()
     for row in checks.rows:
         detail = f": {row['detail']}" if row["detail"] else ""
         print(("PASS" if row["passed"] else "FAIL") + f" {row['name']}{detail}")
