@@ -3595,6 +3595,16 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         self.assertEqual(detached_runs.prune_finished(path.parent), ["expired"])
         self.assertFalse(path.exists())
 
+    def test_unfinished_admission_retries_before_the_queue_write(self) -> None:
+        path = self.record(["true"])
+        with patch.object(send, "_write_queue", side_effect=OSError("disk full")), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
+        self.assertFalse(self.sent)
+        self.assertEqual(finish(path, 0), 0)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
+        self.assertEqual(len(self.sent), 1)
+
     def test_queue_write_precedes_finish_and_a_write_failure_leaves_the_run_pending(self) -> None:
         path = self.record(["true"])
         queue = send.queue_run_result
@@ -4100,6 +4110,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
         _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
+        self.real_request = review_hold.request_kept_delivery
+        self.real_start = review_hold.start_kept_delivery
         _ = self.enterContext(patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept))
         _ = self.enterContext(patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(patch.object(send, "_send", self.holder_notice))
@@ -4313,7 +4325,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
         for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
-                     "staff-expiry", "copy-limit", "custom"):
+                     "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
+                     "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write",
+                     "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
             with self.subTest(case=case):
                 self.check_parked_retry(case)
 
@@ -4321,21 +4335,155 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.inputs.clear()
         self.notices.clear()
         row = self.fixture.worker(case, family="codex")
-        dispatch, _ = self.begin_pane_pass(row)
-        launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
-        self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
         record = self.record(row, case)
-        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+        record["pid"] = DEAD_PID
+        if case not in ("unlinked", "early-outage", "partial-staff", "notice-write",
+                     "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
+            dispatch, _ = self.begin_pane_pass(row)
+            record["pane_dispatch_id"] = dispatch
+            if case != "active":
+                launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+                self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
         path = Path(record["log"]).with_suffix(".json")
         if case == "custom":
             done = path.with_suffix(".done")
             write_text_atomic(done, "The custom check passed.")
             record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
-        if case in ("lock", "refusal", "repeat", "staff-expiry", "copy-limit", "custom"):
-            with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+        if case in ("lock", "refusal", "repeat", "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
+                     "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write",
+                     "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
+            with contextlib.ExitStack() as faults:
+                if case == "early-outage":
+                    _ = faults.enter_context(patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("staff unavailable")))
+                _ = faults.enter_context(patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")))
                 self.assertEqual(finish(path, 0 if case == "custom" else 23), detached_runs.FINISH_RETRY)
             queue = send.queue_path(send.staff_queue_key(row.id))
+            if case in ("write-error", "parked-queue"):
+                original = queue.read_bytes()
+                with (patch.object(review_hold, "request_kept_delivery", self.real_request),
+                      patch.object(review_hold, "start_kept_delivery", self.real_start),
+                      patch.object(review_hold, "release_inbox", return_value=self.fixture.root / "failed-inbox"),
+                      patch.object(review_hold, "write_text_atomic", side_effect=OSError("request write failed"))):
+                    self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                if case == "parked-queue":
+                    self.assertEqual(queue.read_bytes(), original)
+                    return
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                self.assertEqual(len(self.inputs), 1)
+                return
+            if case in ("active", "unlinked"):
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                (recipient, body), = self.inputs
+                self.assertEqual(recipient, row.id)
+                self.assertIn(f"Detached run: {case}\n", body)
+                return
+            if case in ("worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
+                queued, = send.read_queue(queue)
+                expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
+                director = self.fixture.parent.id
+                address = send.staff_queue_key(director)
+                send.queue_path(address).unlink(missing_ok=True)
+                with (patch.object(send, "now", return_value=expiry),
+                      patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept)):
+                    if case == "old-park":
+                        _ = queued.pop("kept_after_busy")
+                        _ = queued.pop("kept_notice_at")
+                        write_text_atomic(queue, json.dumps(queued) + "\n")
+                        review_hold.clear_kept_mark(row.id)
+                    elif case.startswith("duty-"):
+                        duty = self.fixture.worker(case + "-reader", family="codex")
+                        with (patch.object(send, "queued_reader", return_value=""),
+                              patch.object(send, "notice_reader", return_value=(duty, "owner")),
+                              patch.object(review_hold, "request_kept_delivery", return_value=case == "duty-saved")):
+                            _ = send.report_late_kept(row, [queued])
+                        with (patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("outage")),
+                              self.assertRaises(staff.StaffUnreadable)):
+                            _ = send.deliver_kept(row.id)
+                        notice, = send.read_queue(send.queue_path(address))
+                        self.assertIn(record["run_id"], notice["text"])
+                    else:
+                        present = row if case == "director-back" else self.fixture.parent
+                        partial = staff.StaffSnapshot((present,), completeness=staff.StaffCompleteness.INCOMPLETE)
+                        with patch.object(send, "_send", return_value=send.Result("retry", "busy")):
+                            with patch.object(staff, "authority_snapshot", return_value=partial):
+                                _ = send.deliver_kept(row.id)
+                            if case == "worker-back":
+                                _ = send.deliver_kept(row.id)
+                    retained, = send.read_queue(queue)
+                    self.assertFalse(retained.get("result_director_accepted"))
+                    mailboxes: set[staff.StaffId] = set()
+                    _ = send.restore_kept_notices(mailboxes)
+                    self.assertIn(row.id, mailboxes)
+                    self.assertEqual(send.deliver_kept(row.id), 0)
+                    (target, body), = self.notices
+                    self.assertEqual(target, address)
+                    self.assertIn(record["run_id"], body)
+                    self.assertFalse(self.inputs)
+                return
+            if case in ("partial-staff", "notice-write"):
+                queued, = send.read_queue(queue)
+                expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
+                director = self.fixture.parent.id
+                address = send.staff_queue_key(director)
+                send.queue_path(address).unlink(missing_ok=True)
+                if case == "partial-staff":
+                    partial = staff.StaffSnapshot((self.fixture.parent,), completeness=staff.StaffCompleteness.INCOMPLETE)
+                    with patch.object(staff, "authority_snapshot", return_value=partial), patch.object(send, "now", return_value=expiry):
+                        with patch.object(send, "_send", return_value=send.Result("retry", "director busy")):
+                            self.assertEqual(send.deliver_kept(row.id), send.EXIT["failed"])
+                        retained, = send.read_queue(queue)
+                        self.assertTrue(send.active_kept(retained))
+                        self.assertEqual(send.deliver_kept(row.id), 0)
+                    (target, body), = self.notices
+                    self.assertEqual(target, address)
+                    self.assertIn(record["run_id"], body)
+                    self.assertFalse(send.read_queue(queue))
+                    return
+                inbox = self.fixture.root / "notice-inbox"
+                inbox.mkdir()
+                with (patch.object(send, "now", return_value=expiry),
+                      patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("staff unavailable")),
+                      patch.object(review_hold, "request_kept_delivery", self.real_request),
+                      patch.object(review_hold, "start_kept_delivery", self.real_start),
+                      patch.object(review_hold, "release_inbox", return_value=inbox),
+                      process_stop.run_file_lock(path, inbox / "owner") as held):
+                    self.assertTrue(held)
+                    request, _ = review_hold.release_request(review_hold.kept_command(director))
+                    request.mkdir()
+                    with self.assertRaises(staff.StaffUnreadable):
+                        send.deliver_kept(row.id)
+                    request.rmdir()
+                    self.assertFalse(send.take_kept_request(director))
+                    with self.assertRaises(staff.StaffUnreadable):
+                        send.deliver_kept(row.id)
+                    self.assertTrue(send.take_kept_request(director))
+                    with self.assertRaises(staff.StaffUnreadable):
+                        send.deliver_kept(row.id)
+                    self.assertFalse(send.take_kept_request(director))
+                notice, = send.read_queue(send.queue_path(address))
+                self.assertIn(record["run_id"], notice["text"])
+                return
+            if case in ("staff-outage", "early-outage"):
+                queued, = send.read_queue(queue)
+                expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
+                retries: dict[staff.StaffId, float] = {}
+                director = self.fixture.parent.id
+                send.queue_path(send.staff_queue_key(director)).unlink(missing_ok=True)
+                with (patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("staff unavailable")),
+                      patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept)):
+                    for _ in range(2):
+                        with patch.object(send, "now", return_value=expiry):
+                            send.release_kept_mailbox(row.id, retries, ready=False)
+                        self.assertGreater(retries[row.id], expiry.timestamp())
+                        expiry = datetime.fromtimestamp(retries[row.id], timezone.utc)
+                retained, = send.read_queue(queue)
+                self.assertEqual(retained["key"], queued["key"])
+                notice, = send.read_queue(send.queue_path(send.staff_queue_key(director)))
+                self.assertIn("staff unavailable", notice["text"])
+                self.assertIn(record["run_id"], notice["text"])
+                self.assertTrue(review_hold.kept_marker(director).is_file())
+                return
             if case == "staff-expiry":
                 queued, = send.read_queue(queue)
                 expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
