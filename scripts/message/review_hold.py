@@ -1078,6 +1078,10 @@ def kept_command(identity: StaffId) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
 
 
+def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "") -> None:
+    _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
+
+
 def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> None:
     command = kept_command(identity)
     if timer:
@@ -1983,6 +1987,8 @@ def _start_release(command: list[str]) -> None:
                         raise
                     report_release_error("release worker", f"Retrying the worker launch. {error}")
     except OSError as error:
+        if command[4:5] == ["--unread"]:
+            raise
         report_release_error("release worker", f"producer batch release: {error}")
 
 

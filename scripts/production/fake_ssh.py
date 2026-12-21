@@ -49,9 +49,13 @@ def publication_reply(arguments: list[str], machine: str, root: Path) -> SshRepl
     from scripts.agents import remote
     from scripts.production import staff
 
-    if len(arguments) != 4 or arguments[:2] != ["publication-unmanaged", machine] or arguments[-1] != "--json":
+    if len(arguments) == 4 and arguments[0] == "publication-proof" and arguments[-1] == "--json":
+        request = staff.PeerStaffPublication.decode(arguments[1])
+        paths: object = [str(path) for path in (*request.locations, request.root, request.destination)]
+    elif len(arguments) == 4 and arguments[:2] == ["publication-unmanaged", machine] and arguments[-1] == "--json":
+        paths = json.loads(arguments[2])
+    else:
         return SshReply(2, stderr="StaffRefused: invalid fixture publication request\n")
-    paths = cast(object, json.loads(arguments[2]))
     if not isinstance(paths, list) or not all(
         isinstance(path, str) and Path(path).is_relative_to(root) and Path(path).resolve().is_relative_to(root.resolve())
         for path in cast(list[object], paths)
@@ -72,7 +76,7 @@ def answer(arguments: list[str], environment: Mapping[str, str], directory: str,
         command = shlex.split(command[0])
     # Peer checks have a separate route from the owner calls in the log.
     if (len(arguments) >= 4 and arguments[:2] == ["-o", "BatchMode=yes"]
-            and command[:2] == STAFF_COMMAND and command[2:3] == ["publication-unmanaged"]
+            and command[:2] == STAFF_COMMAND and command[2:3] in (["publication-unmanaged"], ["publication-proof"])
             and not environment.get("STAFF_TEST_SSH_FAIL")):
         return publication_reply(command[2:], arguments[2], log.parent)
     previous = log.read_text() if log.exists() else ""
