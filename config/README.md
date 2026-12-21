@@ -187,6 +187,14 @@ The page checks the report every `page.poll_seconds` seconds.
 `cache_seconds` sets the maximum age for capacity and triggers a new walk for an old report.
 `measure.timeout_seconds` limits the time the page waits for a walk.
 
+## list_stop.conf
+
+`scripts/list_stop/list_stop.py` reads this file. `docs/as-built/list-stop.md` describes the List stop.
+Each `store.<name>` row names one file or folder that the backup of a stop holds and a restore gives back.
+`leave_out.<name>` lists the patterns that the backup leaves out. A restore does not change these paths.
+`backup_folder` must be outside each store.
+A stop ends with no change when an operation in flight runs longer than `drain_limit_seconds`.
+
 ## machines.conf
 
 `aliases` lists the workstation SSH aliases.
