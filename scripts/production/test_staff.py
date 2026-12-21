@@ -66,6 +66,73 @@ class UnreadRequestIsolationTests(unittest.TestCase):
     def outside(self) -> Path:
         return Path(self.enterContext(tempfile.TemporaryDirectory())) / "outside"
 
+    def test_inherited_home_cannot_receive_a_kept_marker(self) -> None:
+        environment = {"HOME": str(self.outside)}
+        with (mock.patch.dict(os.environ, environment),
+              isolated_staff_file(self.private / "staff.json", environment)):
+            identity = staff.StaffId("fixture")
+            review_hold.mark_kept(identity)
+            self.assertTrue(review_hold.kept_marker(identity).is_relative_to(self.private))
+            self.assertEqual(Path(environment["HOME"]), Path.home())
+        self.assertFalse(self.outside.exists())
+
+    def test_relative_state_stays_private_after_a_child_changes_directory(self) -> None:
+        link = self.private / "alias"
+        link.symlink_to(self.private, target_is_directory=True)
+        environment = dict(os.environ, HOME="alias", XDG_STATE_HOME="alias/state")
+        with (chdir(self.private), isolated_staff_file(self.private / "staff.json", environment)):
+            for child in (environment, dict(os.environ)):
+                values = subprocess.check_output([sys.executable, "-c",
+                    "import os; print(os.environ['HOME']); print(os.environ['XDG_STATE_HOME'])"],
+                    env=child, cwd=self.outside.parent, text=True)
+                self.assertEqual(values.splitlines(), [str(self.private.resolve()), str(self.private.resolve() / "state")])
+
+    def check_child_write(self, program: str, path: Path) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment()
+        environment.update(HOME=str(self.private), XDG_STATE_HOME=str(self.private / "state"),
+                           DEVTOOLS_TEST_MESSAGE_ROOT=str(self.outside))
+        result = subprocess.run([sys.executable, "-c", program, str(path)], env=environment,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unsafe", result.stderr)
+        self.assertIn(str(self.outside), result.stderr)
+        self.assertIn("caller", result.stderr)
+
+    def test_failed_direct_release_cannot_append_to_the_live_log(self) -> None:
+        self.check_child_write("""import sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.message import review_hold
+from scripts.production import staff
+with patch.object(review_hold, "release_log_directory", return_value=Path(sys.argv[1])), \
+     patch.object(review_hold, "release_request", side_effect=OSError("fixture")):
+    review_hold.start_kept_delivery(staff.StaffId("fixture"))
+""", self.outside)
+        self.assertFalse(self.outside.exists())
+
+    def test_message_locks_and_wake_refuse_links_to_live_state(self) -> None:
+        self.outside.mkdir()
+        for name in (".lock", "releases/wake", "releases/owner"):
+            with self.subTest(name=name):
+                path = self.private / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(self.outside / path.name)
+                self.check_child_write("import sys; open(sys.argv[1], 'ab').close()", path)
+                self.assertFalse(path.exists())
+
+    def test_child_cannot_publish_or_link_into_live_state(self) -> None:
+        self.outside.mkdir()
+        for operation in ("rename", "link", "symlink"):
+            with self.subTest(operation=operation):
+                source = self.private / operation
+                source.touch()
+                self.check_child_write(f"import os, sys; os.{operation}({str(source)!r}, sys.argv[1])",
+                                       self.outside / operation)
+                self.assertTrue(source.exists())
+                self.assertFalse((self.outside / operation).exists())
+
     def test_direct_release_refuses_a_redirect(self) -> None:
         with (self.assertRaisesRegex(AssertionError, "Unsafe release path"),
               isolated_staff_file(self.private / "staff.json", {}),
