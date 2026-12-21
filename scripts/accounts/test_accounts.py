@@ -3764,10 +3764,8 @@ class AccountsTests(unittest.TestCase):
                 "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
             }), patch.object(sys.stdin, "isatty", return_value=True), patch.object(os, "execvpe") as launch:
                 self.assertEqual(self.run_cli("exec", label, *arguments), (0, "", ""))
-                expected = {**os.environ, "CODEX_HOME": str(directory)}
-                del expected["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]
                 launch.assert_called_once_with(str(self.home / ".local/bin/codex"), [str(self.home / ".local/bin/codex"), *arguments],
-                                               expected)
+                                               {**os.environ, "CODEX_HOME": str(directory)})
 
     def test_exec_workers_follows_the_stored_selection_instead_of_the_callers_home(self) -> None:
         home, numbered = self.workers_fixture()
