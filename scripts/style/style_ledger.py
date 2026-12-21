@@ -4393,14 +4393,18 @@ class Ledger:
         crate = self._path(crate)
         decisions = tuple(sorted(set((Path(proposal), *proposals)))) if proposal else ()
 
+        fields: dict[str, object] = {
+            "id": id, "unit": unit, "kind": kind, "family": family, "member": crate,
+            "files": json.dumps(files), "rules": json.dumps(rules), "rule": rule,
+            "sites": json.dumps(sites or []), "cells": json.dumps(cells),
+            "proposal": proposal, "decisions": [str(path) for path in decisions],
+            "batch": batch_owner.batch if isinstance(batch_owner, BatchOwner) else None,
+            "finding_ids": json.dumps(finding_ids),
+        } if self._ticket_writer is not None else {}
+
         def draft(texts: list[PinnedRuleText], stamp: str) -> dict[str, object]:
             return {
-                "id": id, "unit": unit, "kind": kind, "family": family, "member": crate,
-                "files": json.dumps(files), "rules": json.dumps(rules), "rule": rule,
-                "sites": json.dumps(sites or []), "cells": json.dumps(cells),
-                "proposal": proposal, "decisions": [str(path) for path in decisions],
-                "batch": batch_owner.batch if isinstance(batch_owner, BatchOwner) else None,
-                "finding_ids": json.dumps(finding_ids), "recorded_at": stamp,
+                **fields, "recorded_at": stamp,
                 "pins": [{"rule": pin.rule_id, "blob": pin.blob, "text": list(pin.text)} for pin in texts],
                 "rule_blobs": json.dumps({pin.rule_id: pin.blob for pin in texts}, sort_keys=True),
             }
@@ -8161,7 +8165,13 @@ class Ledger:
     ) -> HeldFinding:
         self._catalog = self._load_rules()
         definition = self._component_rule(rule)
-        rule_blob = self._check_pin(ticket, rule, rule_blob)
+
+        def check_pin(blob: str) -> str:
+            if self._ticket_writer is not None:
+                return self._record_pin(self._ticket_writer, ticket, definition, blob)
+            return self._check_pin(ticket, rule, blob)
+
+        rule_blob = check_pin(rule_blob)
         path = self._path(path)
         if isinstance(definition.reach, MemberReach) and not _under(path, definition.reach.crate_dir.as_posix()):
             raise LedgerError(f"{rule}: {path} is outside rule reach")
@@ -8187,7 +8197,7 @@ class Ledger:
 
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            _ = self._check_pin(ticket, rule, rule_blob)
+            _ = check_pin(rule_blob)
             judging = self._judging_ticket(ticket)
             # A new judgment reads its ticket's base, including when it takes over an existing finding.
             anchor = judging[0][1] if judging else ""
