@@ -395,7 +395,9 @@ class PythonRootTests(unittest.TestCase):
             hook = base / "hook"
             hook.mkdir()
             _ = (hook / "sitecustomize.py").write_text("raise RuntimeError('failed startup hook')\n")
-            environment = {**os.environ, "PYTHONPATH": str(hook), "XDG_CACHE_HOME": str(base / "cache")}
+            # An unmarked command continues after a secondary startup hook fails.
+            environment = {"PATH": os.environ["PATH"], "HOME": str(base), "CLAUDE_PYTHON": sys.executable,
+                           "PYTHONPATH": str(hook), "XDG_CACHE_HOME": str(base / "cache")}
             result = subprocess.run(
                 [str(shim), "-c", "import sys; print(len(sys.modules['_devtools_checkout'].__dict__.get('startup_hooks', [])))"],
                 cwd=base, env=environment, capture_output=True, text=True,
