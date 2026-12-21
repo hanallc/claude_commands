@@ -537,7 +537,11 @@ def _unittest_boundary(module: ModuleType) -> None:
             guard.share_report()
             if owner is TestCase and isinstance(test, TestCase):
                 test.addCleanup(guard.check_failures)
-            return method(test, *args, **kwargs)
+            result = method(test, *args, **kwargs)
+            if isinstance(test, BaseTestSuite):
+                # The last class and module cleanups run after the last case cleanup.
+                guard.check_failures()
+            return result
 
         setattr(owner, method.__name__, run)
 
@@ -963,9 +967,15 @@ if __name__ == "sitecustomize":
     following = _startup_search()
     if following is None:
         following = sys.path[:]
-    _ = start_process(sys.argv)
-    next_sitecustomize(__file__, following)
-    finish_startup(__file__, sys.argv)
+    try:
+        _ = start_process(sys.argv)
+        next_sitecustomize(__file__, following)
+        finish_startup(__file__, sys.argv)
+    except Exception as error:
+        # Python normally prints the error and continues without the hook.
+        if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+            raise SystemExit(f"Test startup failed: {error}") from error
+        raise
 
 
 if __name__ == "__main__":

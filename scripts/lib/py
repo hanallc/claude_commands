@@ -98,6 +98,8 @@ def launch():
     try:
         hook.start_process(sys.argv)
     except Exception as error:
+        if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+            raise
         print(f"Error in sitecustomize: {type(error).__name__}: {error}", file=sys.stderr)
     namespace = sys.modules["__main__"].__dict__
     builtins = namespace["__builtins__"]

@@ -1859,6 +1859,8 @@ raise SystemExit(99)
     # Keep an explicit queue owner. Otherwise, name the module as the owner of its requests.
     owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
+    # Preserve the production state path before the module receives its private XDG_STATE_HOME.
+    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_STATE", environment.get("XDG_STATE_HOME", ""))
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,

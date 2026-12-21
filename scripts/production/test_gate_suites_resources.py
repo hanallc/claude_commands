@@ -312,9 +312,12 @@ class MergeGateResourcesTests(GateSuitesFixture):
             # Load adds only wall time to this bound.
             self.assertLessEqual(results[key].cpu_seconds, results[key].seconds - work["sleep"], key)
         self.assertGreater(results["types/basedpyright"].cpu_seconds, 0.0)
-        ranked = sorted(results, key=lambda key: (-results[key].cpu_seconds, key))
+        # The gate ranks each type folder separately. The verdict combines the folders.
+        self.assertAlmostEqual(results["types/basedpyright"].cpu_seconds,
+                               sum(seconds for key, seconds in attempts.items() if key.startswith("types/")))
+        ranked = sorted(attempts, key=lambda key: (-attempts[key], key))
         self.assertEqual(ranked[0], "lib/test_first.py")
-        expected = ", ".join(f"{results[key].cpu_seconds:.2f} s {key}" for key in ranked[:3])
+        expected = ", ".join(f"{attempts[key]:.2f} s {key}" for key in ranked[:3])
         lines = output.getvalue().splitlines()
         peak_line = next(index for index, line in enumerate(lines) if line.startswith("Largest module peak:"))
         self.assertEqual(lines[peak_line + 1],

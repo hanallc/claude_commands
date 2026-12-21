@@ -56,15 +56,16 @@ class PythonShimTests(unittest.TestCase):
 
     def test_startup_error_does_not_stop_the_command(self) -> None:
         library = self.folder / "scripts/lib"
-        library.mkdir(parents=True)
-        (library / "py").touch()
-        _ = (library.parent / "__init__.py").write_text("raise RuntimeError('fixture startup failure')")
-        environment = dict(self.environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
-        _ = environment.pop("VERIFY_SCRIPT_PIN", None)
-        _ = environment.pop("VERIFY_PY_ENTRY", None)
+        startup = library / "python_startup"
+        startup.mkdir(parents=True)
+        shim = library / "py"
+        shim.symlink_to(SHIM)
+        _ = (startup / "sitecustomize.py").write_text(
+            "def start_process(arguments):\n    raise RuntimeError('fixture startup failure')\n")
+        environment = {"PATH": os.environ["PATH"], "HOME": str(self.folder), "CLAUDE_PYTHON": sys.executable}
         for option in ("-I", "-E", "-S"):
             with self.subTest(option=option):
-                result = subprocess.run([str(SHIM), option, "-c", "print('ran command')"], cwd=self.folder,
+                result = subprocess.run([str(shim), option, "-c", "print('ran command')"], cwd=self.folder,
                                         env=environment, capture_output=True, text=True)
                 self.assertIn("fixture startup failure", result.stderr)
                 self.assertEqual(result.returncode, 0, result.stderr)

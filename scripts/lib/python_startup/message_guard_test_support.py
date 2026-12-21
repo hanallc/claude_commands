@@ -18,6 +18,8 @@ _DIRECTORY_ARGUMENT = {"os.mkdir": 2, "os.remove": 1, "os.rmdir": 1, "os.chmod":
 _live: tuple[str, ...] = ()
 _failures: list[str] = []
 _REPORT = "DEVTOOLS_TEST_MESSAGE_REPORT"
+_LIVE_STATE = "DEVTOOLS_TEST_LIVE_STATE"
+_configured_state = ""
 _report = os.environ.get(_REPORT, "")
 _owner = 0
 _read_offset = 0
@@ -134,6 +136,8 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
         index = _DIRECTORY_ARGUMENT[event]
         _check(args[0], args[index] if index >= 0 else -1, entry=event in ("os.remove", "os.rmdir", "os.mkdir")
                or (event == "os.utime" and _entry_only.get()))
+    elif event in ("os.setxattr", "os.removexattr"):
+        _check(args[0], entry=_entry_only.get())
     elif event in ("os.rename", "os.link"):
         _check(args[0], args[2], entry=event == "os.rename" or _entry_only.get())
         _check(args[1], args[3], entry=True)
@@ -227,6 +231,9 @@ def _guard_link_options() -> None:
 
     wrap(os.link)
     wrap(os.utime)
+    if hasattr(os, "setxattr"):
+        wrap(os.setxattr)
+        wrap(os.removexattr)
 
 
 class _SubprocessBoundary:
@@ -269,12 +276,16 @@ def _guard_test_children() -> None:
         positional = len(args) > position
         supplied = args[position] if positional else options.get("env")
         environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
-        if environment.get("DEVTOOLS_TEST_RUN_FOLDER") and not environment.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        marked = environment.get("DEVTOOLS_TEST_MESSAGE_GUARD")
+        inherited = environment.get("PYTHONPATH", "")
+        if (marked or environment.get("DEVTOOLS_TEST_RUN_FOLDER")) and (
+                not marked or not inherited or _LIVE_STATE not in environment):
             child = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
-            if _report:
+            _ = child.setdefault(_LIVE_STATE, _configured_state)
+            if _report and (not marked or not inherited):
                 child[_REPORT] = _report
-            inherited = child.get("PYTHONPATH", "")
-            child["PYTHONPATH"] = hook + (os.pathsep + inherited if inherited else "")
+            if not marked or not inherited:
+                child["PYTHONPATH"] = hook + (os.pathsep + inherited if inherited else "")
             if positional:
                 args = (*args[:position], child, *args[position + 1:])
             else:
@@ -285,11 +296,17 @@ def _guard_test_children() -> None:
 
 
 def install() -> None:
-    global _live
+    global _live, _configured_state
     if _live:
         return
     state = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local/state")
     roots = [os.path.join(state, "message"), os.path.join(state, "adhoc_review/.pause-holds")]
+    configured = os.environ.get(_LIVE_STATE, os.environ.get("XDG_STATE_HOME", ""))
+    if configured:
+        configured = os.path.realpath(configured)
+        roots.append(os.path.join(configured, "message"))
+    _configured_state = configured
+    os.environ[_LIVE_STATE] = configured
     if extra := os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"):
         roots.append(extra)
     _live = tuple(os.path.realpath(root) + "/" for root in roots)
