@@ -7450,6 +7450,11 @@ class Ledger:
         except sqlite3.Error as error:
             return (HeldReservationRelease(f"berth claims stay pending: {error}", True),)
 
+    def _holder_claim_ids(self, worktree: str) -> list[str]:
+        rows = cast(list[tuple[str]], self._connection.execute(
+            "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
+        return [row[0] for row in rows]
+
     def _release_saved_berth_claims(self, id: str) -> tuple[HeldReservationRelease, ...]:
         from scripts.direct import phase_reservation
 
@@ -7547,9 +7552,7 @@ class Ledger:
                         if phase_reservation.holder_path(holder) != holder:
                             raise LedgerError(f"{worktree}: the saved holder path changed")
                         if self._ticket_writer is None:
-                            claim_rows = cast(list[tuple[str]], self._connection.execute(
-                                "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (current[0],)).fetchall())
-                            values = [row[0] for row in claim_rows]
+                            values = self._holder_claim_ids(worktree)
                         candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for value in values}
                         live = self._holder_has_live_ticket(ticket, unit, holder)
                         needed = live or reservation in self._holder_release_exclusions(unit, holder, candidates)
