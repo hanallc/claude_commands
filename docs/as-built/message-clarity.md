@@ -136,6 +136,7 @@ Codex keeps the Sent time and group text but omits the Delivery ID from the mess
 The pending reader shows the original Sent line and the ID beside the queue time.
 A stop after the staff commit or a lost remote reply can prevent the request.
 A Mac owner restore through state_backup_peer.py does not request recovery.
+A worker that changes agent families can leave a failed release request if the previous session has no Claude transcript.
 The mailbox follows the member through later session changes.
 The worker retries a transcript read error up to the release request limit.
 At the limit, it records the failure and retains the request for inspection.

@@ -1887,6 +1887,8 @@ def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
             "sender_native_id": sender_native_id(message.stamp),
             "from": message.sender,
         }
+    if message.has_batch_text:
+        entry["review_batch"] = True
     if message.socket_reply:
         entry["socket_reply"] = True
     return entry
@@ -1980,8 +1982,6 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["claude_recipient"] = saved
     if isinstance(order, QueueOrder):
         entry["send_order"] = order.value
-    if message.has_batch_text:
-        entry["review_batch"] = True
     if message.key and message.review_queue_recipient:
         entry["review_recipient"] = message.review_queue_recipient
     if message.urgent:
@@ -3387,8 +3387,10 @@ def relay_body_received(receipt: RelayTranscriptReceipt, sources: Iterable[Path]
                 envelope = transcript_relay_envelope(entry.removeprefix("user:\n"))
                 if envelope is None:
                     continue
-                if "delivery_id" in receipt and " · Delivery ID: " + receipt["delivery_id"] not in envelope[1]:
-                    continue
+                if "delivery_id" in receipt:
+                    tag = receipt["delivery_id"]
+                    if f" · Delivery ID: {tag}" not in envelope[1] and not envelope[1].endswith(f"\nBatch receipt: {tag}"):
+                        continue
                 if hashlib.sha256(envelope[1].encode()).hexdigest() == body_sha256:
                     return bool(receipt.get("delivery_id")) or unique_old_receipt(receipt, timestamp, body_sha256)
     return False
