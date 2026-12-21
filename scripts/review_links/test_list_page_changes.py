@@ -4062,9 +4062,9 @@ class ListPageTests(ListPageFixture):
             (status_url, "Latest status"),
         ])
 
-    def test_collapsed_list_row_keeps_item_urls_plain(self) -> None:
+    def test_collapsed_list_row_links_only_the_next_step_url(self) -> None:
         url = "https://console.test/check"
-        _ = the_list.add(MORTY.id, f"See {url}", owner=OWNER.id, source="nate", changes={
+        item = the_list.add(MORTY.id, f"See {url}", owner=OWNER.id, source="nate", changes={
             "next_step": f"Read **this** {url}.",
             "next_check": list_records.CheckCondition(url),
             "eta": list_records.EtaDescription(url),
@@ -4072,8 +4072,14 @@ class ListPageTests(ListPageFixture):
         body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = body.split('<tr class="list-row">', 1)[1].split("</tr>", 1)[0]
         self.assertIn(f"<strong>See {url}</strong>", row)
-        self.assertIn(f"<p>Read <strong>this</strong> {url}.</p>", row)
-        self.assertNotIn("<a ", row)
+        step = f'<p>Read <strong>this</strong> <a class="item-url" href="{url}" target="_blank" rel="noopener">{url}</a>.</p>'
+        self.assertIn(f'<td data-label="Next step">{step}</td>', row)
+        self.assertEqual(row.count("<a "), 1)
+        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read())
+        self.assertIn(f'<div class="list-top-next">{step}</div>', band)
+        saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertEqual(saved.get("next_step_html"), step)
+        self.assertNotIn("list-field-next_step", saved.get("detail_html", ""))
         detail = body.split('<div class="list-panel list-panel-column">', 1)[1].split('<script', 1)[0]
         self.assertIn(f'href="{url}" target="_blank" rel="noopener"', detail)
 

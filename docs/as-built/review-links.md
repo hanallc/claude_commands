@@ -2328,7 +2328,9 @@ A Blocked row shows **Waits for item N** below the mark in the Blocked color.
 Two dependencies show as **items N and M**.
 With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
-A Closed row shows — as its next step.
+The title line shows the next step once. Its links open in a new tab and keep the row open or closed.
+Two cases show — in the title line and put the next step below Description.
+A Closed item uses **Next step**. A report that waits for nate to check it uses **How to try**.
 The ETA cell shows the date on one line and the time under it (List 1088).
 On desktop, each ETA line shows an ellipsis if the text is too long.
 Hover or focus on the ETA to see the full text.
@@ -2493,7 +2495,7 @@ A selected Show chip that the question rule does not hide falls back to All when
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
 
-The expanded row shows the saved state, status, next step, ETA, and done condition.
+The expanded row keeps the title line visible. The panel shows the status and the done condition.
 It also shows the questions, answers, actions, and log.
 Open Details in a log row to see its evidence.
 The address identifies the open item or the target of its link.
@@ -2677,12 +2679,12 @@ One match function ignores case for every field.
 Parked items also match the word `Parked`.
 The address retains the owner, producer, status chip, search, column, and direction.
 
-A row opens to show one column (List 1084, 1087 and 1088):
-1. the latest status card or the newest question card;
-2. the description, Next step and Done when;
-3. the Sequence, the Links, and the other sections
-4. the words box and the buttons;
-5. the folded log.
+The open panel has one column (List 1084, 1087 and 1088).
+1. The latest status card or the newest question card.
+2. Description, the next step when the title line shows —, and Done when.
+3. Sequence, Links and the other sections.
+4. The words box and the buttons.
+5. The folded log.
 The Log row spans the open item and uses the same chevron as the rows.
 The latest status card is the only accent card. The description has no box border.
 The open item shows its creation time beside **Latest status** (List 2238).
@@ -2701,7 +2703,7 @@ The parking note stands next to **Unpark** and **Park**.
 In the Studio, write `Run this command:` in its own Next step paragraph.
 Leave a blank line and put one command in the final paragraph.
 Use one code fence to include blank lines in the command.
-The row and the open item show the command in a code block with a copy button.
+The command appears once with its Copy button, in the same place as the next step.
 The button copies the command text with LF line endings.
 A long command scrolls inside its block.
 HTTP and HTTPS links in the open row's item text and log open in a new tab.

@@ -713,7 +713,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIn(f'<strong>{native.title}</strong>', page)
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
+                saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+                self.assertEqual(saved.get("next_step_html"), "—")
+                self.assertEqual(saved.get("next_step_sort"), instructions.casefold())
+                self.assertIn(f"<h3>How to try</h3><p>{instructions}</p>", saved.get("detail_html", ""))
                 rendered_row = page.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
+                self.assertIn('<td data-label="Next step">—</td>', rendered_row)
                 form = rendered_row.split('data-feedback-form', 1)[1].split('</form>', 1)[0]
                 suggested = [button.group() for button in re.finditer(
                     r'<button\b[^>]*\bdata-suggested\b[^>]*>[^<]*</button>', form)]
@@ -751,6 +756,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertIn("<p>The producer found the cause.</p>", panel.get("detail_html", ""))
                 self.assertEqual(panel.get("next_step_html"), "<p>Check the menu code.</p>")
+                self.assertNotIn("list-field-next_step", panel.get("detail_html", ""))
 
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=3)):
                     repaired_again = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.DELIVERED,
@@ -772,7 +778,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     "closing_words": the_list.WORKS_CLOSING_WORDS, "latest_status": delivered.latest_status,
                     "next_step": the_list.NOTHING_OPEN}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
-                self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
+                self.assertEqual(panel.get("next_step_html"), "—")
+                self.assertIn("<h3>Next step</h3><p>Nothing is open.</p>", panel.get("detail_html", ""))
                 detail = panel.get("detail_html", "")
                 self.assertIn('<section class="list-done" data-list-done>'
                               + '<p class="list-done-mark"><span>✓ Done</span></p>'
