@@ -4100,6 +4100,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
         _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
+        self.real_request = review_hold.request_kept_delivery
+        self.real_start = review_hold.start_kept_delivery
         _ = self.enterContext(patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept))
         _ = self.enterContext(patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(patch.object(send, "_send", self.holder_notice))
@@ -4313,7 +4315,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
         for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
-                     "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked"):
+                     "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
+                     "write-error", "parked-queue", "early-outage"):
             with self.subTest(case=case):
                 self.check_parked_retry(case)
 
@@ -4323,7 +4326,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker(case, family="codex")
         record = self.record(row, case)
         record["pid"] = DEAD_PID
-        if case != "unlinked":
+        if case not in ("unlinked", "early-outage"):
             dispatch, _ = self.begin_pane_pass(row)
             record["pane_dispatch_id"] = dispatch
             if case != "active":
@@ -4335,21 +4338,39 @@ class PaneRunDeliveryTests(unittest.TestCase):
             write_text_atomic(done, "The custom check passed.")
             record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
-        if case in ("lock", "refusal", "repeat", "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked"):
-            with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+        if case in ("lock", "refusal", "repeat", "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
+                     "write-error", "parked-queue", "early-outage"):
+            with contextlib.ExitStack() as faults:
+                if case == "early-outage":
+                    _ = faults.enter_context(patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("staff unavailable")))
+                _ = faults.enter_context(patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")))
                 self.assertEqual(finish(path, 0 if case == "custom" else 23), detached_runs.FINISH_RETRY)
             queue = send.queue_path(send.staff_queue_key(row.id))
+            if case in ("write-error", "parked-queue"):
+                original = queue.read_bytes()
+                with (patch.object(review_hold, "request_kept_delivery", self.real_request),
+                      patch.object(review_hold, "start_kept_delivery", self.real_start),
+                      patch.object(review_hold, "release_inbox", return_value=self.fixture.root / "failed-inbox"),
+                      patch.object(review_hold, "write_text_atomic", side_effect=OSError("request write failed"))):
+                    self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                if case == "parked-queue":
+                    self.assertEqual(queue.read_bytes(), original)
+                    return
+                self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
+                self.assertEqual(len(self.inputs), 1)
+                return
             if case in ("active", "unlinked"):
                 self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
                 (recipient, body), = self.inputs
                 self.assertEqual(recipient, row.id)
                 self.assertIn(f"Detached run: {case}\n", body)
                 return
-            if case == "staff-outage":
+            if case in ("staff-outage", "early-outage"):
                 queued, = send.read_queue(queue)
                 expiry = datetime.fromtimestamp(queued.get("kept_notice_at", 0), timezone.utc)
                 retries: dict[staff.StaffId, float] = {}
                 director = self.fixture.parent.id
+                send.queue_path(send.staff_queue_key(director)).unlink(missing_ok=True)
                 with (patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("staff unavailable")),
                       patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept)):
                     for _ in range(2):
