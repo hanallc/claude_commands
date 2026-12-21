@@ -286,11 +286,21 @@ class ShotReportTest(unittest.TestCase):
 
             def track(events: transcripts.EpisodeEvents):
                 reads.append(events.transcript)
+                if change == "transcript":
+                    output.unlink()
                 return read(events)
+
+            publish = os.replace
+
+            def edit_after_publish(src: str, dst: Path) -> None:
+                publish(src, dst)
+                if dst == output:
+                    with output.open("r+b") as file:
+                        _ = file.write(b"!")
 
             third = claude / "third.jsonl"
             for change, expected in (("unchanged", []), ("transcript", [str(first)]), ("timing", [str(second)]),
-                                     ("counted", [str(first), str(third)])):
+                                     ("repair", [str(first), str(second)]), ("counted", [str(first), str(third)])):
                 with self.subTest(change=change):
                     if change == "transcript":
                         replacement = root / first.name
@@ -306,6 +316,14 @@ class ShotReportTest(unittest.TestCase):
                             "status": "success", "exit_code": 0, "invocation_kind": "shot", "total_ms": 5000,
                             "attempts": [{"status": "success", "image_paths": ["/tmp/first.png"]}],
                         }) + "\n")
+                    if change == "repair":
+                        output.unlink()
+                        reads.clear()
+                        with (mock.patch.object(os, "replace", edit_after_publish),
+                              mock.patch.object(transcripts.EpisodeEvents, "all_events", track)):
+                            _ = report_module.scan(state, claude, codex, source)
+                        self.assertCountEqual(reads, expected)
+                        before = output.read_bytes()
                     reads.clear()
                     with (mock.patch.object(transcripts.EpisodeEvents, "all_events", track),
                           mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect):

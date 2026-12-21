@@ -852,7 +852,8 @@ class TranscriptTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "claude" / "session.jsonl"
-            _claude_case(path, [("Bash", "grim /tmp/front.png", "done"), ("Bash", "grim /tmp/back.png", "done")])
+            _claude_case(path, [("Bash", "grim /tmp/front.png", "done"), ("Read", "", "text"),
+                                ("Bash", "grim /tmp/back.png", "done")])
             rows = path.read_text().splitlines(keepends=True)
             _ = path.write_text("".join(rows[:2]))
             cache = PersistentScanCache(root / "scan.pickle")
@@ -868,12 +869,32 @@ class TranscriptTest(unittest.TestCase):
             write_episodes(output, split_episodes(result, 300, tool_events=result.event_records[str(path)]))
             self.assertEqual(read_episodes(output), split_episodes(full, 300, tool_events=full.tool_events))
 
-            events = result.event_records[str(path)]
+            with transcripts.scan_lock(root):
+                reused = scan_calls(path.parent, root / "codex", cache=cache, source_host="mac", defer_events=True)
+            events = reused.event_records[str(path)]
+            self.assertEqual([(event.agent, event.source_host) for event in events.all_events()],
+                             [(event.agent, event.source_host) for event in full.tool_events])
             with events.windows() as windows:
                 for split in (300, 900):
                     with self.subTest(split=split):
                         write_episodes(output, split_episodes(result, split, tool_events=windows))
                         self.assertEqual(read_episodes(output), split_episodes(full, split, tool_events=full.tool_events))
+
+            for zone in (timezone.utc, None):
+                with self.subTest(zone=zone):
+                    earlier = START - timedelta(days=2)
+                    _claude_case(path, [("Read", "", "earlier")])
+                    prefix = path.read_text()
+                    for seconds in (0, 5):
+                        stamp = START + timedelta(seconds=seconds)
+                        prefix = prefix.replace(stamp.isoformat(), (earlier + timedelta(seconds=seconds)).replace(tzinfo=zone).isoformat())
+                    _ = path.write_text(prefix + "".join(rows))
+                    with transcripts.scan_lock(root):
+                        mixed = scan_calls(path.parent, root / "codex", cache=cache, defer_events=True)
+                    stored = mixed.event_records[str(path)]
+                    with stored.windows() as windows:
+                        self.assertEqual(list(windows.between(path.stem, START, START + timedelta(minutes=2))),
+                                         list(stored.between(path.stem, START, START + timedelta(minutes=2))))
 
     def test_cache_version_and_damage_trigger_cold_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

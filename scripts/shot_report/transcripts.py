@@ -523,6 +523,30 @@ CACHE_FORMAT_VERSION = 9
 
 
 @dataclass(frozen=True)
+class LegacyReport:
+    has_calls: bool
+
+
+@dataclass(frozen=True)
+class NoCalls:
+    agent: Agent
+    source_host: str
+
+
+@dataclass(frozen=True)
+class SavedReport:
+    agent: Agent
+    source_host: str
+    evidence: TranscriptEvidence
+
+
+def _checkpoint_report(entry: CachedTranscriptEvidence) -> NoCalls | SavedReport:
+    if not entry.evidence.calls:
+        return NoCalls(entry.agent, entry.source_host)
+    return SavedReport(entry.agent, entry.source_host, replace(entry.evidence, tool_events=[]))
+
+
+@dataclass(frozen=True)
 class TranscriptCheckpoint:
     device: int
     inode: int
@@ -531,10 +555,14 @@ class TranscriptCheckpoint:
     cursor: int
     candidate: bool
     record: str
-    has_calls: bool
     signature: tuple[int, int, int, int]
-    # Older checkpoints keep the calls only in the parser record.
-    report: TranscriptEvidence | None = None
+    report: LegacyReport | NoCalls | SavedReport
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        # Older indexes lack the agent and host, even if they include calls.
+        if "has_calls" in state:
+            state["report"] = LegacyReport(bool(state.pop("has_calls")))
+        self.__dict__.update(state)
 
 
 @dataclass
@@ -619,8 +647,8 @@ class _RecordWriter:
             _release_large_write(target)
         self.flush()
         return TranscriptCheckpoint(entry.device, entry.inode, entry.observed_size, entry.modified_ns,
-                                    entry.cursor, entry.candidate, self.path.name, bool(entry.evidence.calls),
-                                    _signature(self.path), replace(entry.evidence, tool_events=[]) if entry.evidence.calls else None)
+                                    entry.cursor, entry.candidate, self.path.name,
+                                    _signature(self.path), _checkpoint_report(entry))
 
 
 @contextmanager
@@ -688,8 +716,8 @@ class EpisodeEvents:
 
 @dataclass(frozen=True)
 class _EventBlock:
-    first: datetime
-    latest_end: datetime
+    first: int
+    latest_end: int
     offset: int
 
 
@@ -702,24 +730,23 @@ class RecordWindows:
         for session, group in groupby(events, key=lambda event: event.session_id):
             blocks = self.sessions[session] = []
             for batch in batched(group, 512):
-                latest = max(event.end for event in batch)
-                if any(event.unfinished for event in batch):
-                    latest = datetime.max.replace(tzinfo=latest.tzinfo)
-                blocks.append(_EventBlock(batch[0].start, latest, spool.tell()))
+                latest = max(sys.maxsize if event.unfinished else _time_key(event.end) for event in batch)
+                blocks.append(_EventBlock(_time_key(batch[0].start), latest, spool.tell()))
                 pickle.dump(batch, spool, protocol=5)
 
     def between(self, session: str, start: datetime, end: datetime) -> Iterator[TranscriptToolEvent]:
+        lower, upper = _time_key(start), _time_key(end)
         for block in self.sessions.get(session, ()):
-            if block.first >= end:
+            if block.first >= upper:
                 break
-            if block.latest_end <= start:
+            if block.latest_end <= lower:
                 continue
             _ = self.spool.seek(block.offset)
             batch = cast(tuple[TranscriptToolEvent, ...], pickle.load(self.spool))
             for event in batch:
-                if event.start >= end:
+                if _time_key(event.start) >= upper:
                     return
-                if event.unfinished or event.end > start:
+                if event.unfinished or _time_key(event.end) > lower:
                     yield event
 
 
@@ -2750,17 +2777,18 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
     evidence: list[TranscriptEvidence] = []
     event_records: dict[str, EpisodeEvents] = {}
     for name, item in saved.files.items():
-        if not (item.has_calls or (item.candidate and not defer_events)):
-            continue
+        saved_report = item.report
+        if defer_events or not item.candidate:
+            if isinstance(saved_report, NoCalls) or (isinstance(saved_report, LegacyReport) and not saved_report.has_calls):
+                continue
         record = directory / item.record
-        report = item.report
-        if report is None:
-            report = _restore(record).evidence
-            if item.has_calls:
-                saved.files[name] = replace(item, report=report)
-                changed = True
+        if isinstance(saved_report, LegacyReport):
+            saved_report = _checkpoint_report(_restore(record))
+            saved.files[name] = replace(item, report=saved_report)
+            changed = True
+        report = saved_report.evidence if isinstance(saved_report, SavedReport) else TranscriptEvidence([], [])
         logical = str(uncompressed_path(Path(name)))
-        events = EpisodeEvents(record, logical, inventory[name][0], source_host)
+        events = EpisodeEvents(record, logical, saved_report.agent, saved_report.source_host)
         if defer_events:
             event_records[logical] = events
         else:

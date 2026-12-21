@@ -15,6 +15,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from heapq import merge
+from io import BufferedReader
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO, cast
 
@@ -536,7 +537,7 @@ def _write_episode(target: TextIO, episode: Episode) -> None:
 
 _SPLITS = (300, 900)
 _SEED_SOURCES = frozenset(("mcp_brp", "hana_shot"))
-_EPISODE_VERSION = 1
+_EPISODE_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -556,20 +557,22 @@ class _TranscriptEpisodes:
 @dataclass(frozen=True)
 class _EpisodeIndex:
     output: tuple[int, int, int, int]
+    digest: bytes
     records: dict[str, _TranscriptEpisodes]
 
 
-def _output_identity(path: Path) -> tuple[int, int, int, int]:
-    state = path.stat()
+def _output_identity(fd: int) -> tuple[int, int, int, int]:
+    state = os.fstat(fd)
     return state.st_dev, state.st_ino, state.st_size, state.st_ctime_ns
 
 
-def _previous_index(path: Path, index: Path) -> dict[str, _TranscriptEpisodes]:
+def _previous_index(previous: BufferedReader, index: Path) -> dict[str, _TranscriptEpisodes]:
     try:
         data = index.read_bytes()
         if hashlib.sha256(data[32:]).digest() == data[:32]:
             saved = cast(object, pickle.loads(data[32:]))
-            if isinstance(saved, _EpisodeIndex) and saved.output == _output_identity(path):
+            if (isinstance(saved, _EpisodeIndex) and saved.output == _output_identity(previous.fileno())
+                    and saved.digest == hashlib.file_digest(previous, "sha256").digest()):
                 return saved.records
     except (OSError, ValueError, EOFError, ImportError, AttributeError, pickle.UnpicklingError):
         pass
@@ -604,20 +607,24 @@ def _write_record(target: TextIO, key: bytes, events: EpisodeEvents, group: list
     return _TranscriptEpisodes(key, rows, baseline)
 
 
-def _publish_rows(path: Path, rows: list[_WrittenEpisode], changed: set[str], fresh: BinaryIO) -> None:
+def _publish_rows(path: Path, rows: list[_WrittenEpisode], changed: set[str], fresh: BinaryIO,
+                  previous: BinaryIO | None, records: dict[str, _TranscriptEpisodes]) -> _EpisodeIndex:
+    digest = hashlib.sha256()
     descriptor, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "wb") as target, ExitStack() as stack:
-            previous = stack.enter_context(path.open("rb")) if path.exists() else fresh
+        with os.fdopen(descriptor, "wb") as target:
             flushed = 0
             for row in rows:
                 source = fresh if row.summary.transcript_path in changed else previous
+                if source is None:
+                    raise OSError("missing previous episode report")
                 _ = source.seek(row.offset)
                 remaining = row.length
                 while remaining:
                     chunk = source.read(min(remaining, 256 * 1024))
                     if not chunk:
                         raise OSError("incomplete episode record")
+                    digest.update(chunk)
                     _ = target.write(chunk)
                     remaining -= len(chunk)
                     if sys.platform == "linux" and target.tell() - flushed >= 8 * 1024 * 1024:
@@ -626,7 +633,9 @@ def _publish_rows(path: Path, rows: list[_WrittenEpisode], changed: set[str], fr
                         release_cache_pages(target.fileno())
                         release_cache_pages(source.fileno(), source.tell())
                         flushed = target.tell()
-        os.replace(temp_name, path)
+            target.flush()
+            os.replace(temp_name, path)
+            return _EpisodeIndex(_output_identity(target.fileno()), digest.digest(), records)
     finally:
         Path(temp_name).unlink(missing_ok=True)
 
@@ -635,10 +644,14 @@ def write_scan_episodes(path: Path, groups: dict[str, list[ToolCall]], counted: 
                         events: dict[str, EpisodeEvents]) -> tuple[list[Episode], list[Episode]]:
     """Reuse ranges of the last complete report. Stage only the records that changed."""
     index = path.with_suffix(".index")
-    previous = _previous_index(path, index)
     current: dict[str, _TranscriptEpisodes] = {}
     changed: set[str] = set()
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=path.parent) as fresh:
+    with ExitStack() as stack, tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=path.parent) as fresh:
+        try:
+            source = stack.enter_context(path.open("rb"))
+        except FileNotFoundError:
+            source = None
+        previous = _previous_index(source, index) if source is not None else {}
         for name, group in groups.items():
             if not any(call.kind == "shot" and call.source in counted for call in group):
                 continue
@@ -652,14 +665,14 @@ def write_scan_episodes(path: Path, groups: dict[str, list[ToolCall]], counted: 
         rows.sort(key=lambda row: (row.summary.split, row.summary.start, row.summary.transcript_path))
         if changed or previous.keys() != current.keys() or not previous:
             fresh.flush()
-            _publish_rows(path, rows, changed, cast(BinaryIO, fresh.buffer))
+            published = _publish_rows(path, rows, changed, cast(BinaryIO, fresh.buffer), source, current)
             for record in current.values():
                 record.rows.clear()
             offset = 0
             for row in rows:
                 current[row.summary.transcript_path].rows.append(replace(row, offset=offset))
                 offset += row.length
-            data = pickle.dumps(_EpisodeIndex(_output_identity(path), current), protocol=5)
+            data = pickle.dumps(published, protocol=5)
             write_bytes_atomic(index, hashlib.sha256(data).digest() + data)
     return [row.summary for row in rows], [episode for record in current.values() for episode in record.seed]
 
