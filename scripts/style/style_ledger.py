@@ -4288,15 +4288,19 @@ class Ledger:
 
     def _check_pin(self, ticket: str, rule: str, rule_blob: str) -> str:
         if self._ticket_writer is not None:
-            blob, pin, compare = cast(tuple[str, str, bool], _decision(
-                self._ticket_writer, "pin", ticket, rule, rule_blob))
             definition = self._component_rule(rule)
-            if compare and not rule_catalog.judged_text_unchanged(blob, definition, compared_blob=pin):
-                raise LedgerError(f"{ticket}: rule blob for {rule} differs from ticket pin {pin}")
-            if ((pin and not rule_catalog.judged_text_unchanged(pin, definition))
-                    or not rule_catalog.judged_text_unchanged(blob, definition)):
-                raise LedgerError(f"{ticket}: rule body changed for {rule}; ordinary refill must judge it again")
-            return blob
+            request: dict[str, object] = {
+                "ticket": ticket, "rule": rule, "supplied": rule_blob, "current": definition.blob,
+                "identity": definition.judgment_identity, "history": {},
+            }
+            reply = json_object(_decision(self._ticket_writer, "pin", request))
+            if "missing" in reply:
+                pins = set(map(text, json_list(reply["missing"])))
+                request["history"] = rule_catalog.historical_identities(pins, definition)
+                reply = json_object(_decision(self._ticket_writer, "pin", request))
+                if "missing" in reply:
+                    raise ChangedBeforeLock("the ticket pin changed during validation")
+            return text(reply["blob"])
         rows = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT rule_blobs,state FROM tickets WHERE id=?", (ticket,)).fetchall())
         if rows:
@@ -4479,11 +4483,11 @@ class Ledger:
         return BatchOwner(rows[0][0]) if rows else UNBATCHED_TICKET
 
     def pinned_rule_texts(self, ticket_id: str) -> tuple[PinnedRuleText, ...]:
-        ticket = self._ticket(ticket_id)
         if self._ticket_writer is not None:
-            rows = cast(list[tuple[str, str, list[int]]], _decision(
-                self._ticket_writer, "texts", ticket_id, ticket["rules"], ticket["rule_blobs"]))
-            return tuple(PinnedRuleText(name, blob, bytes(content)) for name, blob, content in rows)
+            rows = cast(list[tuple[str, str, str | list[int]]], _decision(self._ticket_writer, "texts", ticket_id))
+            return tuple(PinnedRuleText(name, blob, content.encode() if isinstance(content, str) else bytes(content))
+                         for name, blob, content in rows)
+        ticket = self._ticket(ticket_id)
         texts: list[PinnedRuleText] = []
         for rule_id in ticket["rules"]:
             blob = ticket["rule_blobs"][rule_id]
@@ -11941,6 +11945,14 @@ class Ledger:
         return tuple(rule.rule_id for rule in self._catalog if rule.tier == "unclassified")
 
     def _rule(self, rule_id: str) -> Rule:
+        catalog = self._catalog
+        if isinstance(catalog, rule_catalog._Catalog):
+            if rule_id not in catalog.classified:
+                raise LedgerError(f"unknown rule {rule_id}")
+            selected = catalog.classified[rule_id]
+            if selected is None:
+                raise LedgerError(f"unclassified rule {rule_id}")
+            return selected
         rule = next((rule for rule in self._catalog if rule.rule_id == rule_id), None)
         if rule is None:
             raise LedgerError(f"unknown rule {rule_id}")
@@ -11951,6 +11963,11 @@ class Ledger:
     def _component_rule(self, rule_id: str) -> Rule:
         definition = self._rule(base_rule(rule_id))
         if rule_id.endswith("#uncovered"):
+            catalog = self._catalog
+            if isinstance(catalog, rule_catalog._Catalog):
+                if rule_id not in catalog.uncovered:
+                    raise LedgerError(f"unknown rule {rule_id}")
+                return replace(catalog.uncovered[rule_id], rule_id=rule_id, tier="C")
             if definition.tier != "B" or definition.candidates is None or definition.candidates.surface != "partial":
                 raise LedgerError(f"unknown rule {rule_id}")
             return replace(definition, rule_id=rule_id, tier="C")
