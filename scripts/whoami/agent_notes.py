@@ -411,7 +411,7 @@ def notes_reuse_limit() -> timedelta:
 def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome,
                       reports: list[Report], now: datetime) -> bool:
     """Check the notes and the saved reports before reuse."""
-    low = conf.read_or_repository("agent_notes", missing_keys_from_repository=True).number("usage_reuse.low_percent")
+    low = conf.read_or_repository("agent_notes", missing_keys_from_repository=True).number("usage.fast_read_percent")
     workers = workers_home if isinstance(workers_home, NoWorkersHome) else codex_account(workers_home)
     return (active_account_is_low(notes, selection, workers, reports, low)
             or next_move_needs_usage(notes, workers, reports, low, now))
