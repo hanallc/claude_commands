@@ -412,6 +412,7 @@ KeyedMessage = TypedDict(
         "delivered_unconfirmed": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
+        "unread_header": NotRequired[str],
         "peer_host": NotRequired[str],
         "broadcast_notice": NotRequired[str],
         "notice_targets": NotRequired[str],
@@ -456,6 +457,7 @@ UnkeyedMessage = TypedDict(
         "delivered_unconfirmed": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
+        "unread_header": NotRequired[str],
         "peer_host": NotRequired[str],
         "broadcast_notice": NotRequired[str],
         "notice_targets": NotRequired[str],
@@ -1742,7 +1744,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
             _ = read_sender_stamp(values["sender_native_id"])
         except ValueError:
             return None
-    if any(field in values and not as_str(values[field]) for field in ("sender_staff_id", "director_id", "recipient_session", "kept_id", "kept_receipt", "peer_host", "broadcast_notice", "notice_targets")):
+    if any(field in values and not as_str(values[field]) for field in ("sender_staff_id", "director_id", "recipient_session", "kept_id", "unread_header", "kept_receipt", "peer_host", "broadcast_notice", "notice_targets")):
         return None
     if "initial_receipt" in values:
         receipt = as_dict(values["initial_receipt"])
@@ -1885,6 +1887,8 @@ def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
             "sender_native_id": sender_native_id(message.stamp),
             "from": message.sender,
         }
+    if message.has_batch_text:
+        entry["review_batch"] = True
     if message.socket_reply:
         entry["socket_reply"] = True
     return entry
@@ -1978,8 +1982,6 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["claude_recipient"] = saved
     if isinstance(order, QueueOrder):
         entry["send_order"] = order.value
-    if message.has_batch_text:
-        entry["review_batch"] = True
     if message.key and message.review_queue_recipient:
         entry["review_recipient"] = message.review_queue_recipient
     if message.urgent:
@@ -3384,8 +3386,10 @@ def relay_body_received(receipt: RelayTranscriptReceipt, sources: Iterable[Path]
                 envelope = transcript_relay_envelope(entry.removeprefix("user:\n"))
                 if envelope is None:
                     continue
-                if "delivery_id" in receipt and " · Delivery ID: " + receipt["delivery_id"] not in envelope[1]:
-                    continue
+                if "delivery_id" in receipt:
+                    tag = receipt["delivery_id"]
+                    if f" · Delivery ID: {tag}" not in envelope[1] and not envelope[1].endswith(f"\nBatch receipt: {tag}"):
+                        continue
                 if hashlib.sha256(envelope[1].encode()).hexdigest() == body_sha256:
                     return bool(receipt.get("delivery_id")) or unique_old_receipt(receipt, timestamp, body_sha256)
     return False
@@ -5246,7 +5250,7 @@ def queued_text(entries: list[QueuedMessage]) -> str:
             delivery_preview(f"Queued message {index} of {len(entries)}, from {entry['from']} at {entry['time']}:",
                              urgent=entry.get("urgent", False))
             + shown_sender_line(entry["from"], entry.get("shown_sender", entry["from"]))
-            + queued_sent_line(entry["time"]),
+            + (entry["unread_header"] if "unread_header" in entry else queued_sent_line(entry["time"])),
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
             batch_text=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
@@ -8728,7 +8732,8 @@ def agent_text(message: Message, *, via_relay: bool = False) -> str:
     first, separator, rest = text.partition("\n")
     sender = relay_session_name(message.sender) if via_relay else message.sender
     preview = delivery_preview(first, urgent=message.urgent)
-    tag = f" · Delivery ID: {message.delivery_id}" if via_relay and message.delivery_id else ""
+    recovered_group = message.kept_batch_text and text.endswith(f"Batch receipt: {message.delivery_id}")
+    tag = f" · Delivery ID: {message.delivery_id}" if via_relay and message.delivery_id and not recovered_group else ""
     body = stamped_text(preview + shown_sender_line(sender, message.shown_sender) + message.sent_header + tag,
                         separator + rest, message.stamp, batch_text=batch_text)
     claim = message.direct_relay_claim
@@ -11769,7 +11774,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
-                if ("initial_receipt" in entry or entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) or entry.get("socket_reply")
+                if ("unread_header" in entry or "initial_receipt" in entry or entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) or entry.get("socket_reply")
                         or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith(("missing-recipient:", "group-delay:"))
                         or states.get(key, {"last": {}}).get("absence_checks")
                         or states.get(key, {"last": {}}).get("socket_failures")):
@@ -13117,6 +13122,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                       acceptance=options.acceptance, review_ask=options.review_ask,
                       relay_sender_stamp=resolved.relay_stamp,
                       kept_batch_text=options.kept_batch_text, socket_reply=raw_socket or options.socket_reply)
+    if options.kept_entry and "unread_header" in options.kept_entry:
+        header, _, original_id = options.kept_entry["unread_header"].partition(" · Delivery ID: ")
+        message = replace(message, sent_header=header, delivery_id=original_id,
+                          kept_batch_text=message.text.endswith(f"Batch receipt: {original_id}"))
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, resolved.registry, resolved.running)
@@ -13755,7 +13764,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 # The claim clock rounds to seconds. Two relay attempts can start in the same second.
                 if not attempt.review_batch and (ordinary_delivery or options.kept_entry is not None
                                                  or (attempt.key or "").startswith("worker-completion:")):
-                    attempt = replace(attempt, delivery_id=entry_id)
+                    attempt = replace(attempt, delivery_id=attempt.delivery_id or entry_id)
                 relay_started = datetime.now(timezone.utc).isoformat()
                 delivered_message, relayed = relay_and_queue(attempt, timeout, relay_started)
                 batch_key = options.kept_entry["key"] if options.kept_entry else attempt.key
@@ -14438,6 +14447,97 @@ def unreadable_release_request(request: Path, version: tuple[int, int] | None, e
         print(f"release request: {request}: {failure}", file=sys.stderr)
 
 
+PEER_HEADER = re.compile(
+    r"([^\n]*)\nSender native id: ([^\n]+)(?:\nShown sender: ([^\n]+))?"
+    r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32})(?=\n|$)"
+    r"|(?=\n[\s\S]*\nBatch receipt: ([0-9a-f]{32})\s*\Z))")
+
+
+def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
+    """Replay each Claude queue separately. A user record confirms delivery across account copies."""
+    pending: dict[str, Message] = {}
+    received: set[str] = set()
+    for session in (previous, current):
+        sources = sessions.transcript_locations(session)
+        if session == previous and not sources:
+            raise FileNotFoundError(f"No transcript for {previous}")
+        for source in sources:
+            queue: list[str] = []
+            for line in transcripts.transcript_lines(source):
+                if b'"queue-operation"' not in line and b'Delivery ID:' not in line and b"Batch receipt:" not in line:
+                    continue
+                row = transcripts.transcript_fields(line)
+                if row is None:
+                    raise ValueError(f"Cannot read a queue or delivery record in {source}")
+                if row.get("type") == "user":
+                    content = as_dict(row.get("message")).get("content")
+                    texts = ([content] if isinstance(content, str) else
+                             [as_str(as_dict(block).get("text")) for block in as_list(content)])
+                elif row.get("type") == "queue-operation" and session == current:
+                    texts = [as_str(row.get("content"))]
+                elif row.get("type") == "queue-operation":
+                    item = as_str(row.get("content"))
+                    operation = row.get("operation")
+                    if operation == "enqueue":
+                        # A bare dequeue consumes one slot, including timers and empty prompts.
+                        queue.append(item)
+                    elif operation == "dequeue" and not item and queue:
+                        _ = queue.pop(0)
+                    elif operation in ("dequeue", "remove", "popAll") and item in queue:
+                        queue.remove(item)
+                    continue
+                else:
+                    continue
+                for text in texts:
+                    envelope = transcript_relay_envelope(text)
+                    if envelope and (header := PEER_HEADER.match(envelope[1])):
+                        received.add(header[5] or header[6])
+            for item in queue:
+                envelope = transcript_relay_envelope(item)
+                if not envelope or not (header := PEER_HEADER.match(envelope[1])):
+                    continue
+                name = re.search(r' from-name="([^"]+)"', item.partition("\n")[0])
+                sender = name[1].removeprefix("relay/") if name else header[3]
+                receipt = header[5] or header[6]
+                pending[receipt] = Message(
+                    owner, sender, header[1], header[1] + envelope[1][header.end():], None,
+                    header[3] or sender, stamp=read_sender_stamp(header[2]), sent_header=header[4] or "",
+                    delivery_id=receipt, kept_batch_text=bool(header[6]))
+        if not pending.keys() - received:
+            return []
+    return [message for tag, message in pending.items() if tag not in received]
+
+
+def keep_unread(identity: staff.StaffId, previous: str) -> None:
+    member = staff.authority_snapshot().by_id(identity)
+    if member is None:
+        raise OSError(f"Cannot find the current session for {identity}")
+    owner = staff_queue_key(identity)
+    messages = unread_peers(staff.native_id(previous), member.current_session, owner)
+    if not messages:
+        return
+    path = queue_path(owner)
+    delay = conf.read("send").number("session_batch_minutes") * 60
+    with locked():
+        rows = _read_queue_rows(path)
+        saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
+        for message in messages:
+            header = f"{message.sent_header} · Delivery ID: {message.delivery_id}"
+            if header in saved:
+                continue
+            at = now()
+            entry = _queue_entry(message, "Unread in the previous session.", at)
+            entry["stable_recipient"] = owner
+            entry["kept_after_busy"] = True
+            entry["kept_id"] = uuid.uuid4().hex
+            entry["unread_header"] = header
+            entry["kept_notice_at"] = at.timestamp() + delay
+            rows.append(_new_queue_row(entry))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_queue(path, rows)
+    review_hold.request_kept_delivery(identity)
+
+
 def drain_release_requests(folder: Path, owner_unit: str = "",
                            retries: dict[staff.StaffId, float] | None = None, *,
                            failed: dict[Path, tuple[int, int]] | None = None,
@@ -14468,6 +14568,13 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             except FileNotFoundError:
                 return
             if (current.st_mtime_ns, current.st_ino) != info:
+                return
+            if args[0] == "deliver-kept" and len(args) == 4 and args[2] == "--unread":
+                try:
+                    keep_unread(staff.StaffId(key.value), args[3])
+                    request.unlink()
+                except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+                    unreadable_release_request(request, info, OSError(str(error)), deferred, interval)
                 return
             request.unlink()
             log_release_wait(key.value, None, f"{args[0]}: {request.name}", None, inbox_ns=info[0])
