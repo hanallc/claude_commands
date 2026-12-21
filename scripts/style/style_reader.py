@@ -684,14 +684,21 @@ def _inspect_reader_installation(location: Path | ReaderSearch) -> CompatibleRea
     except (OSError, UnicodeError) as error:
         return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, str(error))
     line = result.stdout.strip()
-    match = re.fullmatch(r"cargo-style (\S+) protocol ([0-9]+)", line)
-    if result.returncode or match is None:
+    if result.returncode:
         detail = f"{binary} --version exited {result.returncode}: {line!r}; {result.stderr.strip()}"
+        return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, detail)
+    return _compatible(binary, line, result.stderr.strip())
+
+
+def _compatible(binary: Path, line: str, error: str) -> CompatibleReader | UnavailableReader:
+    match = re.fullmatch(r"cargo-style (\S+) protocol ([0-9]+)", line)
+    if match is None:
+        detail = f"{binary} --version exited 0: {line!r}; {error}"
         return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, detail)
     try:
         version = _crate_version(match[1])
-    except ValueError as error:
-        return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, str(error))
+    except ValueError as failure:
+        return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, str(failure))
     protocol = style_config.reader_protocol()
     if int(match[2]) != protocol:
         return UnavailableReader(ReaderInstallFailure.DIFFERENT_PROTOCOL,
@@ -736,13 +743,39 @@ def _check_ticket_program(binary: Path) -> None:
         return
     check = subprocess.run([str(binary), "ticket", "--protocol", "--version"], stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-    match = re.fullmatch(rb"([0-9]+) ([0-9a-f]{64})", check.stdout.strip())
-    if check.returncode or match is None or int(match[1]) != TICKET_PROTOCOL:
+    build = _ticket_build(binary, check.stdout if not check.returncode else b"")
+    _ticket_programs[binary] = (state, build)
+
+
+def _ticket_build(binary: Path, answer: bytes) -> str:
+    match = re.fullmatch(rb"([0-9]+) ([0-9a-f]{64})", answer.strip())
+    if match is None or int(match[1]) != TICKET_PROTOCOL:
         raise ReaderError(f"{binary} does not support ticket protocol {TICKET_PROTOCOL}")
     build = match[2].decode()
     if _ticket_extensions.get(binary, build) != build:
         raise ReaderError(f"{binary} and the ticket extension come from different builds")
-    _ticket_programs[binary] = (state, build)
+    return build
+
+
+def _ticket_snapshot(action: str, repo: Path, database: Path, request: str) -> str:
+    binary = reader_binary(use="extension")
+    command = [str(binary), "ticket", "--protocol", "--version", action, "--repo", str(repo), "--ledger", str(database)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            if child.stdout is None:
+                raise ReaderError("missing ticket output")
+            line = child.stdout.readline().decode().strip()
+            _ = _require_reader(_compatible(binary, line, ""))
+            answer = child.stdout.readline()
+            with _installation_lock:
+                _ = _ticket_build(binary, answer)
+        except BaseException:
+            child.kill()
+            raise
+        output, error = child.communicate(request.encode())
+        if child.returncode:
+            raise ReaderError(error.decode().strip() or f"ticket {action} exited {child.returncode}")
+        return output.decode()
 
 
 def reader_binary(*, use: Literal["reader", "ticket", "extension"] = "reader") -> Path:
