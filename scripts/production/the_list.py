@@ -163,7 +163,7 @@ class OrdinaryStateChip(StrEnum):
 type ReplyChip = ListChip | OrdinaryStateChip
 
 
-WAIT_MARKS = frozenset({ItemMark.NEEDS_ME, ItemMark.BLOCKED, ItemMark.PAUSED})
+WAIT_MARKS = frozenset({ItemMark.NEEDS_ME, ItemMark.WAITING_ON_QUESTION, ItemMark.BLOCKED, ItemMark.PAUSED})
 class ListDecision(StrEnum):
     """Name what a List write tells the source record of an efficiency or proposal item."""
 
@@ -1024,6 +1024,17 @@ def request_fields(request: PageRequest) -> dict[str, str]:
 
 
 def _log_content(content: LogContent) -> dict[str, object]:
+    if isinstance(content, list_records.UnknownLogEntry):
+        return content.raw
+    if isinstance(content, list_records.StepStarted):
+        return {"action": "Step started", "event_id": content.event_id, "working_count": content.working_count,
+                "tool": content.tool, "worker": content.worker, "step": content.step, "started": content.started.isoformat()}
+    if isinstance(content, list_records.NotBeforePassed):
+        return {"action": "Not before passed", "not_before": content.not_before.isoformat()}
+    if isinstance(content, list_records.QueueDone):
+        return {"action": "Queue done", "row": content.row}
+    if isinstance(content, list_records.PlanApproved):
+        return {"action": "Plan approved", "revision": content.revision, "button": content.button}
     if isinstance(content, ChangeVerdict):
         if "\n" in content.words or "\r" in content.words:
             words = json.dumps(content.words, ensure_ascii=False)
@@ -1130,16 +1141,21 @@ def _require_active_producers(producers: Iterable[staff.StaffId], record: staff.
 
 
 def _stored_log_line(entry: ItemChange) -> str:
-    if isinstance(entry.what, str) and entry.what.startswith(TAG_CHANGE_NOTE):
+    if not entry.extra_keys and isinstance(entry.what, str) and entry.what.startswith(TAG_CHANGE_NOTE):
         return f"- {entry.time.isoformat(' ')} {entry.what} — {entry.source}"
-    fields = _log_content(entry.what)
+    fields: dict[str, object] = _log_content(entry.what)
+    if entry.verdict_action and isinstance(entry.what, ChangeVerdict):
+        fields = {"action": "Does not work", "words": entry.what.words, "evidence_key": entry.what.evidence_key}
+    elif entry.activity_prefix and isinstance(entry.what, PageActivity):
+        activity = fields["feedback" if isinstance(entry.what, PageFeedback) else "receipt"]
+        fields = {"note": entry.activity_prefix + json.dumps(activity, ensure_ascii=False)}
     if isinstance(entry, ImageAnswerChange):
         fields["image_answer"] = {"key": entry.key, "producer": entry.producer}
     if isinstance(entry, QuestionAskOrParkChange):
         seen = entry.seen_update
         fields["seen_update"] = seen.fingerprint if isinstance(seen, UnreadUpdate) else seen.value
-    return "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **fields},
-                              ensure_ascii=False)
+    row = {"time": entry.time.isoformat(), "source": entry.source, **fields}
+    return "- " + json.dumps(list_records.with_extra_keys(row, entry.extra_keys), ensure_ascii=False)
 
 
 def _goal_status(item: ListItem) -> goal.ItemStatus:
@@ -1159,6 +1175,8 @@ def _item_record(item: ListItem) -> record_store.RecordText:
 
 
 def _item_text(item: ListItem) -> record_store.RecordText:
+    if item.display_only:
+        raise ListError("Cannot save a partial List item.")
     fields = {"id": item.id, "number": str(item.number), "title": item.title,
               "owner": item.owner, "producer": item.producer, "unit": item.unit, "state": item.state.value,
               "next_check": next_check_text(item.next_check), "eta": eta_text(item.eta),
@@ -1226,14 +1244,38 @@ def _item_text(item: ListItem) -> record_store.RecordText:
         fields["report"] = _stored_report(item.report)
         if item.report.original_evidence_key:
             fields["report_review_key"] = item.report.evidence_key
+    if isinstance(item.part_of, int):
+        fields["part_of"] = str(item.part_of)
+    if isinstance(item.design, list_records.Design):
+        fields["design"] = json.dumps(list_records.design_fields(item.design), ensure_ascii=False)
+    if item.working_count:
+        fields["working_count"] = str(item.working_count)
+    if isinstance(item.not_before, datetime):
+        fields["not_before"] = item.not_before.isoformat()
+    if item.later_reports:
+        fields["later_reports"] = "[" + ", ".join(map(_stored_report, item.later_reports)) + "]"
+    if item.proofs:
+        fields["proofs"] = json.dumps([list_records.with_extra_keys(
+            {"id": proof.id, "time": proof.time.isoformat(), "source": proof.source, "words": proof.words,
+             "link": proof.link}, proof.extra_keys) for proof in item.proofs], ensure_ascii=False)
+    for key, value in item.unknown_fields:
+        if key in list_records.KNOWN_HEADERS or key in fields or ": " in key or record_store.has_line_break(key):
+            raise ListError(f"invalid extra List header: {key}")
+        fields[key] = value
     body = "## Next step\n\n" + item.next_step
     log = "\n".join(_stored_log_line(entry) for entry in item.log)
     for key, text, heading, following in (("next_step", item.next_step, "Latest status", item.latest_status),
                                           ("latest_status", item.latest_status, "Evidence", item.evidence),
-                                          ("evidence", item.evidence, "Done when", item.done_when),
-                                          ("done_when", item.done_when, "Log", log)):
+                                          ("evidence", item.evidence, "Done when", item.done_when)):
         fields[key + "_length"] = str(len(text))
         body += record_store.section(heading) + following
+    fields["done_when_length"] = str(len(item.done_when))
+    if item.unknown_sections:
+        fields["sections"] = json.dumps([(name, len(text)) for name, text in item.unknown_sections], ensure_ascii=False)
+        for heading, text in item.unknown_sections:
+            validate_one_line(heading, "section heading")
+            body += record_store.section(heading) + text
+    body += record_store.section("Log") + log
     return record_store.RecordText(fields, body)
 
 
@@ -1738,7 +1780,7 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
     conversation = (list_exchange.Conversation(list_exchange.ConversationOrigin(direction), "",
                     list_exchange.ConversationTurn(turn) if turn in list_exchange.ConversationTurn else staff.StaffId(turn), ())
                     if direction and turn else None)
-    return replace(item, state=ItemState(fields["state"]), conversation=conversation,
+    return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
                    marks=read_marks(cast(object, json.loads(fields["marks"]))))
 
 
@@ -2185,7 +2227,7 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
     if isinstance(report, ListReport):
         report = replace(report, words="-")
     exchanges = tuple(exchange for exchange in item.filed_exchanges if exchange.source_key in exchange_keys)
-    return ReviewHandoffRow(keeper, replace(item, report=report, filed_exchanges=exchanges), revision)
+    return ReviewHandoffRow(keeper, replace(item, report=report, filed_exchanges=exchanges, display_only=True), revision)
 
 
 def _read_current_exchanges(path: Path, revision: record_store.FileStamp, keys: Collection[str]
@@ -5298,6 +5340,8 @@ def _rewrite_item_picture_links(item: ListItem, rewrite: Callable[[str], picture
 
     def clean_log(entry: ItemChange) -> ItemChange:
         event = entry.what
+        if isinstance(event, list_records.FormatEvent):
+            return entry
         if isinstance(event, LegacyFieldChange):
             note = _map_legacy_log_text(event, clean)
             if note == event.note:
@@ -5317,14 +5361,20 @@ def _rewrite_item_picture_links(item: ListItem, rewrite: Callable[[str], picture
         else:
             fields = _log_content(event)
             transform = clean_request_words if isinstance(event, PageActivity) else clean
-            saved = cast(dict[str, object], _map_log_text(fields, transform))
+            if isinstance(event, FieldChange):
+                values = cast(dict[str, object], fields["fields"])
+                saved = {**fields, "fields": {
+                    key: _map_log_text(value, transform) if key in list_records.DISPLAY_LOG_FIELDS
+                    and key not in _LOG_LINK_REFERENCES else value for key, value in values.items()}}
+            else:
+                saved = cast(dict[str, object], _map_log_text(fields, transform))
             if saved == fields:
                 return entry
         line = "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **saved}, ensure_ascii=False)
         changed = list_records.read_log_line(line, item.number, read_schedule)
         if type(changed.what) is not type(event):
             raise ListError("picture link cleanup changed the Log entry type")
-        return changed
+        return replace(entry, what=changed.what)
 
     report = item.report
     changed = replace(item, title=clean(item.title), next_step=clean(item.next_step),
@@ -7276,7 +7326,7 @@ def log_field_changes(item: ListItem, *, include_tags: bool = False) -> Generato
         event = entry.what
         shown: dict[str, object] = {}
         if isinstance(event, FieldChange):
-            fields: dict[str, object] = dict(event.fields)
+            fields = {key: value for key, value in event.fields.items() if key in list_records.DISPLAY_LOG_FIELDS}
             if event.action == "Added":
                 previous = dict(_CREATION_DEFAULTS)
                 _ = previous.pop("requested_by")
@@ -9073,7 +9123,7 @@ _NO_LINKED_CHANGES: frozenset[str] = frozenset()
 def _indexed_update_log(item: ListItem, linked_changes: frozenset[str], *,
                         include_question_field_updates: bool = False) -> Iterator[tuple[int, int, ItemChange]]:
     ignore_field_updates = not include_question_field_updates and is_question_type(item)
-    positions = tuple(index for index, entry in enumerate(item.log) if not isinstance(entry.what, TagsChanged)
+    positions = tuple(index for index, entry in enumerate(item.log) if not isinstance(entry.what, (TagsChanged, list_records.FormatEvent))
                       and not (ignore_field_updates and staff_field_update(entry.what, entry.source))
                       and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
     log = tuple(item.log[position] for position in positions)
@@ -10463,7 +10513,7 @@ def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: boo
         _ = _change(keeper, item.id, pick, FieldChange("Updated", {"item_type": kind}), TYPE_MOVE_SOURCE, unread=False)
     heading = "items changed." if write else "items change. Dry run: no record changes."
     lines = [f"Item type move: {len(moves)} {heading}"]
-    for kind in ItemType:
+    for kind in list_records.OFFERED_TYPES:
         entries = [_move_line(item, members) for item, chosen in moves if chosen is kind]
         if entries:
             lines.append(f"{kind.value}: {len(entries)}")
@@ -11330,11 +11380,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
             for key in ("unit", "next-check", "eta", "next-step", "latest-status", "evidence", "add-evidence", "done-when"):
                 _ = command.add_argument("--" + key)
             _ = command.add_argument("--needs-me-sentence", help="one sentence: what nate does for a Needs me item")
-            _ = command.add_argument("--item-type", required=name == "add", choices=[kind.value for kind in ItemType])
+            _ = command.add_argument("--item-type", required=name == "add", choices=[kind.value for kind in list_records.OFFERED_TYPES])
             _ = command.add_argument("--state", type=_cli_state,
                                      choices=[state.value for state in ItemState if state is not ItemState.CLOSED])
-            _ = command.add_argument("--mark", choices=list(ItemMark), type=ItemMark, action="append")
-            _ = command.add_argument("--clear-mark", choices=list(ItemMark), type=ItemMark, action="append")
+            _ = command.add_argument("--mark", choices=list_records.OFFERED_MARKS, type=ItemMark, action="append")
+            _ = command.add_argument("--clear-mark", choices=list_records.OFFERED_MARKS, type=ItemMark, action="append")
             _ = command.add_argument("--start", help="ISO time with an offset or [IANA zone]")
             _ = command.add_argument("--do", help="At that time, do this")
             _ = command.add_argument("--repeat", help="RFC 5545 rule, or empty to remove the repeat")
