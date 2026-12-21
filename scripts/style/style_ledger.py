@@ -5678,9 +5678,14 @@ class Ledger:
     def _read_reservation(self, ticket: TicketRecord, change: object, *, locked: bool = False,
                           **inputs: object) -> TicketReservation | RefusedReservation:
         revision = self.selection_revision()
-        reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
-                                  word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",
-                                  **inputs)
+        if (self._ticket_writer is not None and revision is not None and ticket["kind"] != "proposal"
+                and (change == "assign" or "checkpoint" in inputs) and (locked or not self._connection.in_transaction)):
+            request = {"id": ticket["id"], "change": change, "report": True, **inputs}
+            reply = json_object(_decision(self._ticket_writer, "reservation-plan", request))
+        else:
+            reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
+                                      word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",
+                                      **inputs)
         expected = "absent" if revision is None else {"revision": revision}
         if (reply["revision"] != expected or self.selection_revision() != revision
                 or self._ticket(ticket["id"]) != ticket):
