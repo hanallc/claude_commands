@@ -75,7 +75,7 @@ class ImplicitClaudeHome:
         return self.home / ".claude.json"
 
     def environment(self, base: Mapping[str, str]) -> dict[str, str]:
-        environment = {**base, "HOME": str(self.home)}
+        environment = {**base, "HOME": str(self.home), "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
         _ = environment.pop("CLAUDE_CONFIG_DIR", None)
         return environment
 

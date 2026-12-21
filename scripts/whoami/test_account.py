@@ -165,12 +165,14 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(environment, {
             "CLAUDE_CONFIG_DIR": str(config_dir),
             "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(home / ".claude"),
+            "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
         })
         self.assertEqual(tuple(environment), account.NAMED_ACCOUNT_VARIABLES)
         self.assertEqual(
             prefix,
             f"CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} "
-            + f"CLAUDE_CODE_REMOTE_MEMORY_DIR={shlex.quote(str(home / '.claude'))} ",
+            + f"CLAUDE_CODE_REMOTE_MEMORY_DIR={shlex.quote(str(home / '.claude'))} "
+            + "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 ",
         )
 
     def test_process_codex_home_distinguishes_explicit_home_missing_variable_and_unreadable_environment(self) -> None:

@@ -4036,7 +4036,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertNotIn("CLAUDE_CODE_REMOTE_MEMORY_DIR", supplied)
         self.assertEqual(prepare.call_args.args[3], frozenset({"CLAUDE_CONFIG_DIR"}))
         prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
-        self.assertEqual(prepared.env, {"HOME": str(home)})
+        self.assertEqual(prepared.env, {"HOME": str(home), "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"})
         self.assertEqual(prepared.unset_environment, frozenset({"CLAUDE_CONFIG_DIR"}))
         self.assertEqual(prepared.claude_home, pane_launch.ImplicitClaudeHome(home))
 

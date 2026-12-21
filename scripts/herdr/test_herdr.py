@@ -4250,6 +4250,22 @@ class LaunchDestinationTests(StaffTestCase):
         with herdr.reboot_lock(exclusive=True):
             pass
 
+    def test_main_home_resume_skips_the_account_question_after_a_numbered_account(self) -> None:
+        identity = fixture_runtime_id("standalone-on-numbered-account")
+        _ = staff.create_session("solo", identity, staff.SessionLaunchFolder("natedev", self.root),
+                                 staff.SessionHome(self.root / "home/.claude2"))
+        dialog = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+        prepared = herdr.PreparedAgentEnvironment(self.root, {}, frozenset({"CLAUDE_CONFIG_DIR", dialog}))
+        with (patch.object(herdr, "Herdr", return_value=Mock(spec=herdr.Herdr)),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(herdr, "open_tab", return_value="solo-pane") as opened,
+              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+            _ = herdr.launch_prepared_agent("agents", herdr.NewTab("solo", "solo"), prepared,
+                "claude", ["--resume", identity, "-n", "solo"], herdr.NoOpeningPrompt(), 1000, agent="solo")
+        environment = cast(dict[str, str], opened.call_args.args[4])
+        self.assertNotIn("CLAUDE_CONFIG_DIR", environment)
+        self.assertEqual(environment[dialog], "1")
+
     def test_declined_resume_explains_manual_prompt_recovery(self) -> None:
         prepared = herdr.PreparedAgentEnvironment(self.root, {})
         client = cast(herdr.Herdr, Mock())

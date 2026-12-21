@@ -3717,6 +3717,7 @@ class StopResumeTests(unittest.TestCase):
         _ = self.enterContext(patch.object(pane_record, "seed", self.seed))
         _ = self.enterContext(patch.object(stop_resume, "_detach", self.detach))
         _ = self.enterContext(patch.object(stop_resume, "_confirm_move_start", self.confirm))
+        _ = self.enterContext(patch.object(stop_resume.MoveTurn, "observe", return_value=""))
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
         _ = self.enterContext(patch.object(showrunners, "tell", return_value="fixture report"))
 
@@ -3771,6 +3772,8 @@ class StopResumeTests(unittest.TestCase):
         return reply
 
     def pane_run(self, *arguments: str) -> str:
+        if arguments[:2] == ("pane", "read") and arguments[3:] == ("--source", "visible"):
+            return "────────\n❯ \n────────"
         if arguments[:2] == ("pane", "send-keys"):
             self.assertEqual(arguments[3:], ("ctrl+g",))
             return ""
@@ -4496,9 +4499,13 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(len(remaining), 1)
         failed, = remaining
         self.assertEqual(failed.request.target, "claude4")
+        self.detach.assert_not_called()
         self.start.side_effect = None
         self.assertEqual(stop_resume.main(["retry"]), 0)
         self.assertEqual(moves.pending_move_requests(), ())
+        self.detach.assert_called_once()
+        self.assertEqual(self.detach.call_args.args[1], "stay")
+        self.detach.reset_mock()
         self.start.reset_mock()
         self.seed.reset_mock()
         before = pane_record.record_path("agents").read_bytes()
@@ -8436,7 +8443,8 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.confirm.assert_called_once_with(stop_resume.ClaudeUp(self.entry["session_id"], "w1:p2", "claude4"),
                                              "requester", "limit")
-        self.detach.assert_not_called()
+        self.detach.assert_called_once()
+        self.assertEqual(self.detach.call_args.args[0][-2:], ["--requester", "requester"])
 
     def test_saved_entry_finds_an_unlabelled_pane_with_empty_or_stale_herdr_id(self) -> None:
         self.client.rows[0]["label"] = None
@@ -8502,6 +8510,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertNotIn(f"STAFF_ID={identity}", command)
         self.assertIn(identity, command)
         environment = dict(value.split("=", 1) for value in command[command.index("env") + 1:command.index("exec")] if "=" in value)
+        self.assertEqual(environment["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"], "1")
         refresh = pane_record.launch("w1:p2", "019b3a40-4250-7000-8000-000000000102", str(self.root),
                                      environment, ["claude", "--resume", "019b3a40-4250-7000-8000-000000000102"])
         pane_record.write("agents", refresh)
@@ -9610,7 +9619,7 @@ class StopResumeTests(unittest.TestCase):
                         f"{identity}: prompt anomaly: resume message relay failed: {transport.detail}"
                     ] if transport.outcome == "failed" else [])
                 if deadline_expires:
-                    self.assertIn("move confirmation anomaly: deadline passed", errors.getvalue())
+                    self.assertIn("resume message queued: deadline passed", errors.getvalue())
                 elif readable_confirmation:
                     self.assertNotIn("move confirmation anomaly", errors.getvalue())
                 else:
@@ -11455,6 +11464,80 @@ class MoveNowTests(unittest.TestCase):
     def test_move_records_sent_when_the_relay_confirms_an_unknown_submission(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT)
 
+    def test_answer_to_another_message_counts_while_resume_waits(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.QUEUED, proof="other message")
+
+    def test_two_second_answer_starts_the_stay_check_immediately(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="quick answer")
+
+    def test_copy_counts_only_a_new_answer_on_the_new_session(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="copy")
+
+    def test_synthetic_and_api_error_records_do_not_count(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="errors", detached=True)
+
+    def test_answer_after_thirty_seconds_counts_as_moved(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="slow answer")
+
+    def test_process_exit_before_the_answer_fails_the_move(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="exit", detached=True)
+
+    def test_move_deadline_limits_the_first_turn(self) -> None:
+        turn = stop_resume.MoveTurn(herdr.TranscriptCursor(herdr.SessionTranscript(self.root, str(uuid4())),
+            datetime.now(timezone.utc)), sessions.LiveSessionProcess(900, "generation"), 0.0)
+        clock = ResumeClock()
+        _ = write_config_fixture(self.root / "config" / "shutdown.conf", "stay_seconds=10\nopening_prompt_seconds=90\n")
+        with (patch.object(stop_resume, "monotonic", lambda: clock.elapsed),
+              patch.object(time, "monotonic", lambda: clock.elapsed),
+              patch.object(time, "sleep", lambda delay: setattr(clock, "elapsed", clock.elapsed + delay)),
+              patch.object(stop_resume, "_same_process", return_value=True)):
+            failure = turn.observe(self.up(str(uuid4())), 15.5, "", "")
+        self.assertEqual(failure, "Claude did not answer the resume message.")
+        self.assertEqual(clock.elapsed, 15.5)
+
+    def test_move_restores_deferred_workers_before_a_director_answer_times_out(self) -> None:
+        identity = staff.StaffId(str(uuid4()))
+        director = staff.StaffRow(identity, "test_showrunner", "i1716-fixture-move", staff.STAFF_ROOT,
+                                  current_session=identity)
+        child = staff.StaffRow(staff.StaffId(str(uuid4())), "test_worker", "impl", staff.ReportsTo(identity),
+                               current_session=staff.StaffId(str(uuid4())))
+        record = staff.StaffSnapshot((director, child))
+        events: list[str] = []
+
+        def resume(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            move = stop_resume._move_resume.get()  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(move, stop_resume.MoveResume) and move.attempt is not None
+            move.attempt.turn = stop_resume.MoveTurn(herdr.TranscriptCursor(
+                herdr.SessionTranscript(self.root, session), datetime.now(timezone.utc)),
+                sessions.LiveSessionProcess(900, "generation"), 0.0)
+            return self.up(session, target)
+
+        def timeout(*_args: object) -> str:
+            events.append("wait")
+            return "Claude did not answer the resume message."
+
+        with (staff.supplied_snapshot(record),
+              patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
+              patch.object(stop_resume, "_group_admission_preflight", return_value=({}, {}, set())),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(stop_resume, "_resume_move", side_effect=resume),
+              patch.object(restart, "restore_profile_move_workers", side_effect=events.append) as restore,
+              patch.object(stop_resume.MoveTurn, "observe", side_effect=timeout),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3")))):
+            result, = stop_resume.move_sessions([identity], "claude3", why="fixture", cause="auto",
+                staff_members=(identity,), source_accounts={identity: "claude2"})
+        self.assertIsInstance(result, stop_resume.MoveTurnPending)
+        restore.assert_called_once_with(director.id)
+        self.assertEqual(events, [director.id, "wait"])
+        self.assertEqual(saved_move_progress().moved_count, 0)
+
+    def test_missing_answer_keeps_the_request_and_alerts(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="no turn", detached=True)
+
     def test_move_records_unconfirmed_after_two_sends_without_a_receipt(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.UNCONFIRMED)
 
@@ -11489,6 +11572,9 @@ class MoveNowTests(unittest.TestCase):
         folder = self.root / ".claude3"
         entry = pane_record.launch(tab.pane_id, identity, str(self.root), {"CLAUDE_CONFIG_DIR": str(folder)}, ["claude"])
         message = "Resume the last step."
+        destination = str(uuid4()) if proof == "copy" else identity
+        delay = {"copy": 2, "quick answer": 2, "slow answer": 30}.get(proof)
+        path = folder / "projects" / "fixture" / f"{destination}.jsonl"
         live = sessions.LiveSessionProcess(900, "generation")
         _ = write_config_fixture(self.root / "config" / "shutdown.conf",
             "start_seconds=20\nstay_seconds=10\n"
@@ -11514,6 +11600,21 @@ class MoveNowTests(unittest.TestCase):
             self.assertEqual(pane, tab.pane_id)
             self.assertGreater(timeout_ms, 0)
             attempts.append(opening)
+            path.parent.mkdir(parents=True)
+            def record(kind: str, seconds: int, **fields: object) -> str:
+                return json.dumps({"type": kind, "timestamp": (_since + timedelta(seconds=seconds)).isoformat(),
+                                   **fields}) + "\n"
+
+            rows = record("assistant", -1, message={"model": "opus"})
+            rows += record("user", 1, message={"content": "Another task" if proof == "other message" else message})
+            if proof == "errors":
+                rows += record("assistant", 2, message={"model": "<synthetic>"})
+                rows += record("assistant", 3, message={"model": "opus"}, isApiErrorMessage=True)
+                rows += record("assistant", 4, message={"model": ""})
+                rows += record("assistant", 5)
+            elif delay is None and proof not in ("no turn", "exit"):
+                rows += record("assistant", 2, message={"model": "opus"})
+            _ = path.write_text(rows)
             return herdr.PromptNotSubmitted("no receipt", state="unknown")
 
         with ExitStack() as stack:
@@ -11534,7 +11635,35 @@ class MoveNowTests(unittest.TestCase):
                 return_value=account.ConfiguredClaudeFolder(folder)))
             _ = stack.enter_context(patch.object(accounts, "claude_config_label",
                                                  return_value="claude4" if proof == "wrong" else "claude3"))
+            if proof == "copy":
+                _ = stack.enter_context(patch.object(stop_resume, "_continue_account_copy", return_value=self.up(destination)))
             watch = stack.enter_context(patch.object(stop_resume, "_watch_resume"))
+            push = stack.enter_context(patch.object(stop_resume, "_send_move_push", return_value=True))
+            clock = ResumeClock()
+            checks: list[float] = []
+            ticks: list[float] = []
+            answered = stop_resume.MoveTurn.answered
+
+            def check_answer(turn: stop_resume.MoveTurn) -> bool:
+                checks.append(clock.elapsed)
+                if delay is not None and clock.elapsed >= delay:
+                    with path.open("a") as stream:
+                        _ = stream.write(json.dumps({"type": "assistant", "message": {"model": "opus"},
+                            "timestamp": (turn.cursor.since + timedelta(seconds=delay)).isoformat()}) + "\n")
+                return answered(turn)
+
+            def advance(delay: float) -> None:
+                clock.elapsed += delay
+                ticks.append(clock.elapsed)
+
+            if proof == "exit":
+                same = stop_resume._same_process  # pyright: ignore[reportPrivateUsage]
+                _ = stack.enter_context(patch.object(stop_resume, "_same_process",
+                    side_effect=lambda pid, generation: clock.elapsed < 12.5 if pid == 900 else same(pid, generation)))
+                _ = stack.enter_context(patch.object(stop_resume, "_early_exit", return_value="Claude exited."))
+            _ = stack.enter_context(patch.object(stop_resume.MoveTurn, "answered", new=check_answer))
+            _ = stack.enter_context(patch.object(stop_resume, "monotonic", lambda: clock.elapsed))
+            _ = stack.enter_context(patch.object(time, "sleep", advance))
             _ = stack.enter_context(patch.object(stop_resume, "wait_for_native_session", return_value=identity,
                                                  side_effect=OSError("gone") if proof == "gone" else None))
             relay = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt", return_value=expected))
@@ -11591,12 +11720,37 @@ class MoveNowTests(unittest.TestCase):
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture", cause="auto", request=request)
             else:
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
-        watch.assert_called_once()
+        if proof in ("no turn", "errors", "exit"):
+            watch.assert_not_called()
+        else:
+            watch.assert_called_once()
+            self.assertEqual(watch.call_args.args[0], destination)
+        if proof not in ("wrong", "gone", "unreadable"):
+            self.assertEqual(checks[0], 0)
+            self.assertTrue(all(b - a >= 1 for a, b in zip(checks, checks[1:])))
+            if proof in ("no turn", "errors"):
+                self.assertAlmostEqual(ticks[-1], conf.read("shutdown").number("opening_prompt_seconds"))
+            elif proof == "exit":
+                self.assertGreaterEqual(ticks[-1], 12.5)
+                self.assertLess(ticks[-1], 12.61)
+            elif delay is not None:
+                self.assertAlmostEqual(ticks[-1], delay)
+            else:
+                self.assertEqual(len(checks), 1)
         progress = saved_move_progress()
         member, = progress.members
         self.assertIs(member.resume_message, expected)
-        if proof == "target":
-            self.assertEqual(result, self.up(identity))
+        if proof in ("no turn", "errors", "exit"):
+            assert isinstance(result, stop_resume.ResumePending), result
+            self.assertEqual(result.reason, "Claude exited." if proof == "exit" else "Claude did not answer the resume message.")
+            self.assertEqual(progress.moved_count, 0)
+            assert isinstance(member.state, moves.MemberMoveFailed)
+            self.assertTrue(member.state.turn_pending)
+            self.assertIsInstance(moves.read_latest_request(identity), moves.LatestMoveRequest)
+            push.assert_called_once()
+            self.assertEqual(push.call_args.args[0].values["title"], "Some sessions still need to move")
+        elif proof in ("target", "other message") or delay is not None:
+            self.assertEqual(result, self.up(destination))
             self.assertEqual(progress.moved_count, 1)
             assert isinstance(member.state, moves.MemberMoved)
             self.assertEqual(member.state, moves.MemberMoved(member.state.ended, member.state.elapsed, target="claude3"))
@@ -11642,15 +11796,15 @@ class MoveNowTests(unittest.TestCase):
         held, prompting = identities[:2]
         signals: list[int] = []
         release_source, release_message = Event(), Event()
-        moved_46, moved_47, message_pending = Event(), Event(), Event()
+        moved_45, moved_46, message_pending = Event(), Event(), Event()
         progress_write = moves.write_move_progress
 
         def publish(record: moves.TrackedMove) -> None:
             progress_write(record)
+            if record.progress.moved_count == 45:
+                moved_45.set()
             if record.progress.moved_count == 46:
                 moved_46.set()
-            if record.progress.moved_count == 47:
-                moved_47.set()
 
         def prompt() -> moves.MoveResumeMessage:
             message_pending.set()
@@ -11695,17 +11849,17 @@ class MoveNowTests(unittest.TestCase):
                                cause=cause, intent=intent, operation=operation)
             try:
                 self.assertTrue(message_pending.wait(TEST_HANG_GUARD_SECS))
-                self.assertTrue(moved_46.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(moved_45.wait(TEST_HANG_GUARD_SECS))
                 progress, = moves.read_move_progress()
-                self.assertEqual(progress.moved_count, 46)
+                self.assertEqual(progress.moved_count, 45)
                 states = {row.member.reference: row for row in progress.members}
                 self.assertIsInstance(states[held].state, moves.MemberMoving)
                 self.assertIs(states[prompting].resume_message, moves.MoveResumeMessage.PENDING)
                 self.assertIn("send.py", states[prompting].resume_command)
                 release_source.set()
-                self.assertTrue(moved_47.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(moved_46.wait(TEST_HANG_GUARD_SECS))
                 progress, = moves.read_move_progress()
-                self.assertEqual(progress.moved_count, 47)
+                self.assertEqual(progress.moved_count, 46)
                 row = next(row for row in progress.members if row.member.reference == prompting)
                 self.assertIs(row.resume_message, moves.MoveResumeMessage.PENDING)
             finally:
@@ -11715,6 +11869,7 @@ class MoveNowTests(unittest.TestCase):
         self.assertCountEqual(signals, range(123, 170))
         progress, = moves.read_move_progress()
         row = next(row for row in progress.members if row.member.reference == prompting)
+        self.assertEqual(progress.moved_count, 47)
         self.assertIs(row.resume_message, moves.MoveResumeMessage.SENT)
 
     def test_two_hand_moves_signal_the_shared_unit_once_and_the_second_reports_the_target(self) -> None:

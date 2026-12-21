@@ -1276,6 +1276,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                           if key.startswith(("SHOWRUNNER_", "CLAUDE_", "HERDR_")) or key == "ENABLE_TOOL_SEARCH"},
                          {"ENABLE_TOOL_SEARCH": "true", "HERDR_AGENT_PANE": "1",
             "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
+            "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
             "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         arguments = self.agent_arguments()
         self.assertEqual(UUID(arguments[1]).version, 4)

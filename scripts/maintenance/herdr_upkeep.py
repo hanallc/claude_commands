@@ -49,10 +49,14 @@ def _already_running(row: staff.StaffRow) -> bool:
     """Skip resume only when the current process needs no repair."""
     from scripts.agents import code_mode, producer_creation, shutdown_record, stop_resume
     from scripts.herdr import herdr
+    from scripts.hooks import staff_session_identity
     from scripts.lib import models_registry
     from scripts.production import staff
     from scripts.whoami import account
 
+    kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind).kind
+    if kind == "claude" and staff_session_identity.rebind_copy(row).current_session != row.current_session:
+        return True
     if (not isinstance(row.home, staff.SessionHome) or isinstance(row.resume_pending, staff.ResumePending)
             or row.id in shutdown_record.read() or stop_resume.producer_admission_record(row.name).exists()
             or isinstance(stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)):
@@ -60,7 +64,6 @@ def _already_running(row: staff.StaffRow) -> bool:
     saved = producer_creation.read_record(producer_creation.record_path(row.name))
     if saved and not isinstance(saved.get("opening_confirmed"), str):
         return False
-    kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind).kind
     live = herdr.read_conversation(row.current_session, kind)
     if not isinstance(live, herdr.LiveConversation) or live.kind != kind or len(live.pids) != 1:
         return False
