@@ -85,30 +85,48 @@ class StrandedCheckpointTests(StaffTestCase):
         runner = replace(self.unit(self.root / "show"), kind="showrunner")
         unit = replace(self.unit(self.root / "unit"), parent=staff.ReportsTo(runner.id))
         members = staff.StaffSnapshot((runner, unit))
+        publisher = replace(self.unit(self.root / "publisher"), kind="showrunner")
         production = Mock(checkout=checkout, merge_branch="staging")
+        parent_production = Mock(checkout=checkout, merge_branch="main")
+
+        def destination(owner: staff.StaffRow, **_options: object) -> Mock:
+            return production if owner.id == publisher.id else parent_production
+
         self.git(checkout, "update-ref", "refs/remotes/origin/staging", main)
         with (patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}),
               patch.object(stall_watch, "STATE_DIR", state),
               patch.object(staff, "snapshot", return_value=members) as snapshot,
-              patch.object(stall_watch, "read_production", return_value=production),
+              patch.object(stall_watch, "read_production", return_value=production) as read,
               patch.object(detached_runs, "unit_gate_activity", return_value=detached_runs.GateActivity())):
             for commit in (checkpoint, other):
                 record = checkpoint_store.Checkpoint("unit", "phase", commit, 1, checkout, commit)
                 self.assertTrue(checkpoint_store.save(state, record))
             for now, expected, remaining in ((600, [], [checkpoint, other]), (660, [other], [checkpoint, other]),
-                                             (720, [checkpoint, other], [checkpoint, other]), (780, [other], [other]),
-                                             (840, [], [other])):
+                                             (720, [other], [checkpoint, other]), (780, [], [checkpoint, other]),
+                                             (840, [checkpoint, other], [checkpoint, other]), (900, [other], [other]),
+                                             (960, [], [other])):
                 with self.subTest(now=now):
                     if now == 720:
+                        snapshot.return_value = staff.StaffSnapshot((runner, unit, publisher))
+                        read.side_effect = destination
+                    if now == 780:
+                        self.git(checkout, "remote", "set-url", "origin", "../unavailable")
+                    if now == 840:
+                        self.git(checkout, "remote", "set-url", "origin", "../origin")
                         self.git(self.root / "origin", "update-ref", "-d", "refs/heads/staging")
                         self.git(checkout, "update-ref", "refs/remotes/origin/staging", tip)
-                    if now == 780:
+                    if now == 900:
                         self.git(self.root / "origin", "update-ref", "refs/heads/staging", tip)
                         self.git(checkout, "push", "origin", f"{tip}:main")
                         self.git(checkout, "update-ref", stranded_checkpoints.MAIN_REF, main)
-                    if now == 840:
+                    if now == 960:
                         snapshot.side_effect = OSError("staff unavailable")
-                    deliveries = stall_watch.checkpoint_deliveries(now, 1, deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
+                    with redirect_stderr(io.StringIO()) as errors:
+                        deliveries = stall_watch.checkpoint_deliveries(
+                            now, 1, deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
+                    if now == 780:
+                        self.assertEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
+                        self.assertIn("unavailable", errors.getvalue())
                     self.assertCountEqual([item.commit for item in deliveries], expected)
                     records, problems = checkpoint_store.read_all(state)
                     self.assertEqual(problems, [])

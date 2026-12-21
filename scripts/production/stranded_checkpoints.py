@@ -318,8 +318,6 @@ class MergeEvidence:
             self.fetched_main[repo] = False
             refresh_main(repo, deadline)
             self.fetched_main[repo] = True
-        if not self.fetched_main[repo]:
-            raise ValueError(f"{repo}: main fetch failed")
         for branch in merge_branches():
             ref = f"refs/remotes/origin/{branch}"
             if ref == MAIN_REF:

@@ -2521,10 +2521,7 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
     branches: dict[staff.StaffId, str] = {}
 
     def merge_branches(checkpoint: checkpoint_store.Checkpoint, until: float) -> tuple[str, ...]:
-        unit = members.by_id(staff.StaffId(checkpoint.unit_id))
-        parent = stranded_checkpoints.checkpoint_showrunner(unit, members)
-        owners = ((parent,) if parent is not None else
-                  checkpoint_production_owners(checkpoint, members, repositories, until))
+        owners = checkpoint_production_owners(checkpoint, members, repositories, until, all_matches=True)
         names: list[str] = []
         for owner in owners:
             if owner.id not in branches:
@@ -2552,7 +2549,7 @@ def checkpoint_deliveries(now: float, stall_minutes: float, *, deadline: float) 
         try:
             write_text_atomic(cursor, checkpoint_cursor(record) + "\n")
             repo = resolve_saved_path(record.repository)
-            if evidence.deferred(repo, record_deadline):
+            if evidence.fetched_main.get(repo) is False or evidence.deferred(repo, record_deadline):
                 continue
             carried = record.reported is None and evidence.carried(
                 repo, commit, record_deadline, merge_branches=lambda: merge_branches(record, record_deadline))
@@ -2614,7 +2611,7 @@ def checkpoint_send_confirmed(result: subprocess.CompletedProcess[str]) -> bool:
 
 def checkpoint_production_owners(checkpoint: checkpoint_store.Checkpoint, members: staff.StaffSnapshot,
                                  repositories: dict[Path, tuple[staff.StaffRow, ...]],
-                                 deadline: float) -> tuple[staff.StaffRow, ...]:
+                                 deadline: float, *, all_matches: bool = False) -> tuple[staff.StaffRow, ...]:
     repository = resolve_saved_path(checkpoint.repository)
     if repository in repositories:
         return repositories[repository]
@@ -2631,7 +2628,8 @@ def checkpoint_production_owners(checkpoint: checkpoint_store.Checkpoint, member
             same_checkout.append(runner)
         elif stranded_checkpoints.same_repository(source, target):
             same_origin.append(runner)
-    owners = tuple(same_checkout or same_origin)
+    # Check all merge destinations. Prefer the local checkout for notice delivery.
+    owners = tuple(same_checkout + same_origin if all_matches else same_checkout or same_origin)
     repositories[repository] = owners
     return owners
 
