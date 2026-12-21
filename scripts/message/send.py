@@ -14448,7 +14448,7 @@ def unreadable_release_request(request: Path, version: tuple[int, int] | None, e
 
 
 PEER_HEADER = re.compile(
-    r"([^\n]*)\nSender native id: ([^\n]+)(?:\nShown sender: ([^\n]+))?"
+    r"([^\n]*)\nSender native id: ([^\n]+?)(?:\nShown sender: ([^\n]+?))?"
     r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32}))?(?=\n|$)")
 PEER_RECEIPT = re.compile(r"\nBatch receipt: ([0-9a-f]{32})\s*\Z")
 
@@ -14475,14 +14475,32 @@ def transcript_peer(text: str, owner: str) -> Message | None:
                    delivery_id=tag, kept_batch_text=bool(receipt and not delivery))
 
 
+class MissingPreviousTranscript(FileNotFoundError):
+    """The search covered every Claude account."""
+
+
+def unread_sources(session: str) -> list[Path]:
+    """Require a complete search before the worker can remove a request."""
+    accounts, error = transcripts.discover_claude_config_dirs()
+    if error:
+        raise OSError(str(error)) from error
+    sources: set[Path] = set()
+    for account in accounts:
+        with suppress(FileNotFoundError):
+            for candidate in transcripts.claude_transcript_candidates(account, session):
+                with suppress(FileNotFoundError, NotADirectoryError):
+                    sources.add(Path(os.path.realpath(transcripts.transcript_source(candidate), strict=True)))
+    return sorted(sources)
+
+
 def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
     """Only evidence for the same message can confirm receipt."""
     pending: dict[str, Message] = {}
     received: set[str] = set()
     for session in (previous, current):
-        sources = sessions.transcript_locations(session)
+        sources = unread_sources(session)
         if session == previous and not sources:
-            raise FileNotFoundError(f"No transcript for {previous}")
+            raise MissingPreviousTranscript(f"No transcript for {previous}")
         for source in sources:
             for number, line in enumerate(transcripts.transcript_lines(source), 1):
                 if b"cross-session-message" not in line and b'"queue-operation"' not in line:
@@ -14551,8 +14569,8 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId) -> None:
     review_hold.request_kept_delivery(identity)
 
 
-def recover_unread(identity: staff.StaffId, args: list[str], request: Path) -> bool:
-    """Save the process evidence with the request so the next worker also skips the large read."""
+def recover_unread(identity: staff.StaffId, args: list[str]) -> bool:
+    """Read once now and once after all processes for the previous session exit."""
     if len(args) < 4:
         raise InvalidUnreadRequest("Missing previous session.")
     try:
@@ -14566,21 +14584,20 @@ def recover_unread(identity: staff.StaffId, args: list[str], request: Path) -> b
                 raise InvalidUnreadRequest(machine.reason)
             staff.forward_unread(identity, previous, machine.alias)
             return True
-        case ["--after-exit", pid, start] if pid.isdecimal() and start:
-            process = sessions.process_liveness(int(pid), start)
         case [] | ["--after-exit"]:
-            process = sessions.session_liveness(previous)
+            ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
         case _:
             raise InvalidUnreadRequest("Invalid unread message request.")
-    ended = isinstance(process, sessions.SessionNotLive)
     if ended or len(args) == 4:
-        keep_unread(identity, previous)
-        if ended:
-            return True
-        evidence = ([str(process.pid), process.started] if isinstance(process, sessions.LiveSessionProcess)
-                    and isinstance(process.started, str) else [])
-        write_atomic(request, json.dumps([*args, "--after-exit", *evidence]))
-    return False
+        try:
+            keep_unread(identity, previous)
+        except MissingPreviousTranscript as error:
+            if ended:
+                if any(next(transcripts.codex_rollouts(home / folder, previous), None)
+                       for home in transcripts.codex_transcript_homes() for folder in ("sessions", "archived_sessions")):
+                    return True
+                raise InvalidUnreadRequest(str(error)) from error
+    return ended
 
 
 def drain_release_requests(folder: Path, owner_unit: str = "",
@@ -14615,15 +14632,31 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             if (current.st_mtime_ns, current.st_ino) != info:
                 return
             if args[0] == "deliver-kept" and args[2:3] == ["--unread"]:
+                warning = request.with_suffix(".warning")
                 try:
-                    if recover_unread(staff.StaffId(key.value), args, request):
+                    finished = recover_unread(staff.StaffId(key.value), args)
+                    warning.unlink(missing_ok=True)
+                    current = request.stat()
+                    if (current.st_mtime_ns, current.st_ino) != info:
+                        return
+                    if finished:
                         request.unlink()
                         return
+                    if len(args) == 4:
+                        write_atomic(request, json.dumps([*args, "--after-exit"]))
                 except InvalidUnreadRequest as error:
+                    warning.unlink(missing_ok=True)
                     unreadable_release_request(request, info, OSError(str(error)), deferred, interval)
                     return
                 except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
-                    print(f"release request: {request}: {error}", file=sys.stderr)
+                    detail = " ".join(str(error).split()) or type(error).__name__
+                    previous_warning = ""
+                    with suppress(OSError, UnicodeError):
+                        previous_warning = warning.read_text()
+                    if detail != previous_warning:
+                        print(f"release request: {request}: {detail}", file=sys.stderr)
+                        with suppress(OSError):
+                            write_atomic(warning, detail)
                 saved = request.stat()
                 deferred[request] = DeferredRelease((saved.st_mtime_ns, saved.st_ino), time.monotonic() + interval)
                 return

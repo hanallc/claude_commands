@@ -6015,6 +6015,7 @@ class SendTests(SendFixture):
                              [(title, f"session:{current}") for title in ("Question", "Group", "Announcement")])
 
     def test_release_retries_an_incomplete_search_and_reports_a_missing_transcript(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
         self.session("recipient", "Reader")
         member = self.staff_rows["recipient"]
         folder = review_hold.release_inbox()
@@ -6045,11 +6046,11 @@ class SendTests(SendFixture):
                 self.assertEqual(errors.getvalue().count(str(projects)), 1)
             missing = staff.native_id(str(uuid4()))
             review_hold.request_unread_delivery(member.id, missing)
-            with redirect_stderr(io.StringIO()):
+            with redirect_stderr(io.StringIO()) as report:
                 for _ in range(3):
                     _ = send.drain_release_requests(folder)
             pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
-            self.assertEqual([missing in item["text"] for item in pending], [True])
+            self.assertEqual([missing in item["text"] for item in pending], [True], report.getvalue())
 
     def test_release_reads_late_messages_after_the_previous_process_exits(self) -> None:
         previous = str(uuid4())
@@ -6095,7 +6096,9 @@ class SendTests(SendFixture):
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
         previous = str(uuid4())
-        old, current = self.root / "old.jsonl", self.root / "current.jsonl"
+        project = self.root / ".claude/projects/private"
+        project.mkdir(parents=True)
+        old, current = project / f"{previous}.jsonl", project / f"{member.current_session}.jsonl"
 
         def peer(text: str) -> str:
             return (f'<cross-session-message from-name="relay/Writer" from-mode="auto">\n{text}\n'
@@ -6124,9 +6127,6 @@ class SendTests(SendFixture):
         request, payload = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
         write_text_atomic(request, payload)
 
-        def locations(session: str) -> list[Path]:
-            return {previous: [old], member.current_session: [current]}[session]
-
         unlink = Path.unlink
 
         def interrupt(path: Path, missing_ok: bool = False) -> None:
@@ -6134,8 +6134,7 @@ class SendTests(SendFixture):
                 raise InterruptedError("The worker stopped before removal.")
             unlink(path, missing_ok=missing_ok)
 
-        with (mock.patch.object(sessions, "transcript_locations", side_effect=locations),
-              mock.patch.object(review_hold, "start_kept_delivery")):
+        with mock.patch.object(review_hold, "start_kept_delivery"):
             with mock.patch.object(Path, "unlink", interrupt):
                 _ = send.drain_release_requests(folder)
             mailbox = send.queue_path(send.staff_queue_key(member.id))
@@ -6160,8 +6159,7 @@ class SendTests(SendFixture):
                                                    "content": body}) + "\n" for body in (batch, duplicate)))
         write_text_atomic(current, json.dumps({"type": "user", "message": {"content": duplicate}}))
         write_text_atomic(request, payload)
-        with (mock.patch.object(sessions, "transcript_locations", side_effect=locations),
-              mock.patch.object(review_hold, "start_kept_delivery")):
+        with mock.patch.object(review_hold, "start_kept_delivery"):
             _ = send.drain_release_requests(folder)
             pending = send.queued_text(send.read_queue(mailbox))
             group_text = "1. Writer\n" + batch.split("Sent: 09:12 +07\n", 1)[1].rsplit("\n", 1)[0]

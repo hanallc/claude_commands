@@ -3295,6 +3295,8 @@ def _recover_previous_session(row: StaffRow, membership: StaffSnapshot) -> None:
         owner = next((item for item in reversed(row.owner_receipts)
                       if item.native_session == row.current_session), owner)
     if isinstance(owner, LegacyOwnership):
+        if isinstance(row.home, SessionHome) and re.fullmatch(r"\.codex[0-9]*", row.home.path.name):
+            return
         host = member_machine(row)
         if not host and base_kind(row.kind) == "worker":
             parent = membership.parent_of(row)
