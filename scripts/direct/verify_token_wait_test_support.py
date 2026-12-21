@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import (
+    VERIFY_HELPERS, copy_helpers, verify_class_environment, verify_test_environment,
+)
 
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls, private_caller_provider
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
@@ -74,7 +76,7 @@ class VerifyTokenWaitFixture(unittest.TestCase):
         builder = cls()
         builder.root = cls.fixture_root
         builder.build_fixture()
-        cls.fixture_environment = builder.environment.copy()
+        cls.fixture_environment = verify_class_environment(cls.fixture_root, builder.environment)
         _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot, symlinks=True)
         shutil.rmtree(cls.fixture_root)
 
@@ -206,10 +208,25 @@ esac
             + '    read -r label available unit < "$BUILDLOG_MEMINFO"\n'
             + '    if [ "$available" = 0 ]; then exec python3 "$TEST_MEMORY_EVENT"; fi\n'
             + 'fi\nexit 0\n')
+        tools = stub_build_tool_path(stubs)
+        # The guard calls the next rm on PATH. Keep the guard first and expose only its delegate.
+        if "rm-guard" in (stubs / "rm").resolve().parts:
+            for index, directory in enumerate(os.get_exec_path()):
+                program = Path(directory) / "rm"
+                if not program.is_file() or not os.access(program, os.X_OK):
+                    continue
+                if program.samefile(stubs / "rm"):
+                    continue
+                delegate = self.root / f"rm-delegate-{index}"
+                delegate.mkdir()
+                (delegate / "rm").symlink_to(program.absolute())
+                tools += os.pathsep + str(delegate)
+                if "rm-guard" not in program.parts:
+                    break
         self.environment = {
             **verify_test_environment(),
             "UNIT_DETACHED_RUN": "1",
-            "PATH": stub_build_tool_path(stubs),
+            "PATH": tools,
             "HOME": str(home),
             # These tests supply the complete build toolchain; nix discovery is
             # covered separately and need not spawn its two interpreters here.

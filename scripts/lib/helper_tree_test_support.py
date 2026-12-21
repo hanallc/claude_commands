@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import cache
 from itertools import takewhile
 from pathlib import Path
+import importlib.util
 import os
 import shutil
 from time import perf_counter
@@ -37,6 +38,21 @@ def verify_test_environment() -> dict[str, str]:
     environment["LANG"] = environment["LC_ALL"] = "C"
     environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
     return environment
+
+
+def verify_class_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
+    """Keep bytecode beside the case folder until the class removes its temporary directory."""
+    child = {**environment, "PYTHONPYCACHEPREFIX": str(root.parent / "bytecode")}
+    _ = child.pop("PYTHONDONTWRITEBYTECODE", None)
+    return child
+
+
+def clear_verify_bytecode(path: Path, environment: dict[str, str]) -> None:
+    """A child mirrors the absolute source path under its private bytecode prefix."""
+    if prefix := environment.get("PYTHONPYCACHEPREFIX"):
+        source = path.absolute()
+        name = Path(importlib.util.cache_from_source(str(source))).name
+        (Path(prefix) / source.parent.relative_to(source.anchor) / name).unlink(missing_ok=True)
 
 
 class CopyTime(NamedTuple):

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+from scripts.lib.helper_tree_test_support import (
+    VERIFY_HELPERS, clear_verify_bytecode, copy_helpers, verify_class_environment, verify_test_environment,
+)
 
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.checkout_test_support import write_python_tool, write_stdlib_tool
@@ -239,7 +241,7 @@ class VerifyLintScopeFixture(unittest.TestCase):
         builder.build_fixture()
         cls.fixture_root = builder.root
         cls.fixture_seed = directory / "seed"
-        cls.fixture_environment = builder.environment.copy()
+        cls.fixture_environment = verify_class_environment(cls.fixture_root, builder.environment)
         _ = shutil.copytree(builder.root, cls.fixture_seed, symlinks=True)
         shutil.rmtree(builder.root)
 
@@ -375,6 +377,7 @@ if __name__ == "__main__":
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
+        clear_verify_bytecode(path, self.environment)
 
     def write_shell(self, path: Path, source: str) -> None:
         _ = path.write_text("#!/bin/sh\n" + source, encoding="utf-8")
