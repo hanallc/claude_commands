@@ -754,8 +754,8 @@ class TicketWriter:
         suffix = ".dylib" if sys.platform == "darwin" else ".so"
         extension = binary.with_name("libcargo_style_ticket" + suffix)
         check = subprocess.run([str(binary), "ticket", "--protocol"], stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, check=False)
-        if check.returncode or check.stdout.strip() != str(TICKET_PROTOCOL):
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        if check.returncode or check.stdout.strip() != str(TICKET_PROTOCOL).encode():
             raise ReaderError(f"{binary} does not support ticket protocol {TICKET_PROTOCOL}")
         connection.enable_load_extension(True)
         try:
