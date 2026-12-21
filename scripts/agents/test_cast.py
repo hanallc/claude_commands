@@ -20,10 +20,10 @@ from scripts.agents import cast, pane_record, producer_creation, producer_lifecy
 from scripts.agents.test_stop_resume import (
     STOP_BUDGET_SECONDS, STOP_GRACE_SECONDS, ProducerAdmissionWorld, producer_first_fixture, set_producer_profile,
 )
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import fake_herdr, herdr, pane_launch, pane_reader
 from scripts.lib import models_registry, session_footer
 from scripts.lib.test_models_registry import write_registry
-from scripts.message import roster
+from scripts.message import codex_daemon, roster
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_list_producer, fixture_runtime_id
 from scripts.worktree import worktrees
@@ -268,6 +268,21 @@ class CastTests(unittest.TestCase):
             (world.folder / "README.md").unlink()
             self.live_pane(world, "original")
             yield world
+
+    def test_cast_preview_reads_a_plain_daemon_client_without_a_pane_report(self) -> None:
+        native = pane_reader.native_process
+        with self.journal_fixture() as world:
+            world.case.client.rows[-1]["session_id"] = ""
+            proc = Path(os.environ["HERDR_PROC"])
+            fake_herdr.write_argv(proc, 456, ["codex"])
+            (proc / "456/cwd").symlink_to(world.folder)
+            session = codex_daemon.DaemonSession(world.identity, str(world.folder), "idle", user_thread=True)
+            with (patch.object(pane_reader, "native_process", native),
+                  patch.object(pane_reader, "process_environment", return_value=world.environment),
+                  patch.object(codex_daemon, "loaded_sessions", return_value=[session])):
+                status, text = self.invoke(world.identity, "producer", "dwight", "--dry-run")
+            self.assertEqual(status, 0, text)
+            self.assertIn(world.identity, text)
 
     def test_cast_test_producer_keeps_home_without_blocking_a_unit_branch(self) -> None:
         with self.journal_fixture() as world, patch.object(remote, "local_machine", return_value="natedev"):
