@@ -159,6 +159,18 @@ class RefusalWatchStartTests(RefusedActionFixture):
     def saved_state(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads((self.folder / f"{UNIT.id}.json").read_text()))
 
+    def test_session_history_keeps_handoffs_when_the_state_is_missing_or_unreadable(self) -> None:
+        latest = staff.native_id(fixture_runtime_id("latest-session"))
+        member = staff.update_current_session(UNIT.current_session, latest)
+        expected = {UNIT.current_session, latest}
+        self.assertCountEqual(refused_actions.member_sessions(member), expected)
+        self.assertFalse(self.folder.exists())
+        self.folder.mkdir(parents=True)
+        path = self.folder / f"{member.id}.json"
+        _ = path.write_text("{")
+        self.assertCountEqual(refused_actions.member_sessions(member), expected)
+        self.assertEqual(path.read_text(), "{")
+
     def test_first_scan_ignores_refusals_through_the_watch_start(self) -> None:
         self.call("old", "mv old new", NOW - 60 * MINUTE)
         self.call("boundary", "mv next archive", NOW)
@@ -1707,6 +1719,7 @@ class RefusedActionTests(RefusedActionFixture):
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
             self.assertIn(self.identity("middle", session=middle), self.pending())
         self.assertEqual(staff.refusal_handoff_paths(UNIT.id), [])
+        self.assertIn(middle, refused_actions.member_sessions(replace(UNIT, current_session=latest)))
 
     def test_partial_archive_advances_across_scans(self) -> None:
         self.call("first", "mv old new", NOW - 59 * MINUTE)

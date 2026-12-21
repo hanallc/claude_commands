@@ -14,9 +14,10 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast, final
 from uuid import UUID, uuid4
 
+from scripts.agents import staff_record
 from scripts.lib import atomic_file, file_lock, process_start
 from scripts.message import sessions
-from scripts.production import staff
+from scripts.production import refused_actions, staff
 
 
 class ReviewError(ValueError):
@@ -35,6 +36,7 @@ class Decision(TypedDict):
 class ReviewProcess(TypedDict):
     pid: int
     started: str
+    session: NotRequired[str]
 
 
 def process_is_running(process: ReviewProcess) -> bool:
@@ -43,6 +45,7 @@ def process_is_running(process: ReviewProcess) -> bool:
 
 
 class ActiveReview(TypedDict):
+    owner: NotRequired[str]
     id: str
     started: str
     source: str
@@ -163,14 +166,73 @@ class ReviewStore:
     def __init__(self, root: Path, liveness: Callable[[str], SessionLiveness]) -> None:
         self.root = root
         self.liveness = liveness
+        self.members = staff.initial_snapshot()
+        self.history: dict[str, frozenset[str]] = {}
+
+    def sessions_for(self, key: str) -> frozenset[str]:
+        if key not in self.history:
+            member = self.members.by_id(staff.StaffId(key))
+            identities = refused_actions.member_sessions(member) if member else ()
+            self.history[key] = frozenset(identity for identity in identities
+                                          if (other := self.members.by_member_reference(identity)) is None
+                                          or other.id == key)
+        return self.history[key]
+
+    def caller(self, session: str) -> str:
+        member = self.members.by_member_reference(session)
+        if member is None:
+            return session
+        if member.current_session != session:
+            raise ReviewError("This session no longer owns that staff identity.")
+        return member.id
+
+    def owner_key(self, actor: str, identity: str) -> str:
+        member = self.members.by_member_reference(identity)
+        if member is not None:
+            return member.id
+        return actor if identity in self.sessions_for(actor) else identity
+
+    def native_session(self, key: str) -> str:
+        member = self.members.by_id(staff.StaffId(key))
+        return member.current_session if member else key
 
     @contextmanager
     def locked_path(self, owner: str) -> Generator[Path]:
-        path = self.root / f"{session_id(owner)}.md"
+        if not staff_record.valid_staff_id(owner):
+            raise ReviewError("Invalid review owner.")
+        path = self.root / f"{owner}.md"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keep the same lock inode when an owner ends a review and starts another.
         with file_lock.exclusive(self.root / ".lock"):
             yield path
+
+    def read(self, path: Path, actor: str) -> ActiveReview:
+        owner = path.stem
+        source = path
+        if not path.exists():
+            candidates = (self.root / f"{identity}.md" for identity in self.sessions_for(owner))
+            source = max((candidate for candidate in candidates if candidate.is_file()),
+                         key=lambda candidate: (candidate.stat().st_mtime_ns, candidate.name), default=path)
+        review = _read(source)
+        if review.get("owner", owner) != owner:
+            raise ReviewError("More than one staff member has this review identity.")
+        if source != path:
+            _ = source.rename(path)
+        previous = self.sessions_for(actor) - {actor}
+        changed = False
+        for index, holder in review["claims"].items():
+            if holder in previous:
+                review["claims"][index] = actor
+                changed = True
+        participants = review["participants"]
+        for identity in previous.intersection(participants):
+            process = participants.pop(identity)
+            process["session"] = identity
+            _ = participants.setdefault(actor, process)
+            changed = True
+        if changed:
+            _save(path, review)
+        return review
 
     def start(self, owner: str, source: str, items: list[str]) -> ReviewHandle:
         with self.locked_path(owner) as path:
@@ -179,6 +241,8 @@ class ReviewStore:
             review = ActiveReview(id=uuid4().hex, started=date.today().isoformat(), source=source,
                                   items=items, order=[str(index) for index in range(1, len(items) + 1)],
                                   claims={}, decisions={}, participants={})
+            if self.members.by_id(staff.StaffId(owner)) is not None:
+                review["owner"] = owner
             _save(path, review)
             return self.handle(owner, path, review)
 
@@ -189,12 +253,15 @@ class ReviewStore:
         return handle
 
     def remember_process(self, review: ActiveReview, identity: str) -> bool:
-        observed = self.liveness(identity)
+        native = self.native_session(identity)
+        observed = self.liveness(native)
         saved = review["participants"].get(identity)
         process = saved
         if isinstance(observed, sessions.LiveSessionProcess):
             if isinstance(observed.started, str):
                 process = ReviewProcess(pid=observed.pid, started=observed.started)
+                if native != identity:
+                    process["session"] = native
             elif saved is not None and observed.pid != saved["pid"]:
                 process = None
         if process is None or not process_is_running(process):
@@ -208,17 +275,25 @@ class ReviewStore:
         claims = review["claims"]
         count = len(claims)
         for index, holder in tuple(claims.items()):
-            if holder == owner:
+            if holder == owner or holder in self.sessions_for(owner):
                 continue
             saved = review["participants"].get(holder)
-            if saved is None or not process_is_running(saved):
+            if saved is not None and saved.get("session", holder) != self.native_session(holder):
+                try:
+                    changed = self.remember_process(review, holder)
+                except ReviewError:
+                    del claims[index]
+                else:
+                    if changed:
+                        _save(path, review)
+            elif saved is None or not process_is_running(saved):
                 del claims[index]
         if len(claims) != count:
             _save(path, review)
 
     def join(self, actor: str, owner: str) -> ReviewHandle:
         with self.locked_path(owner) as path:
-            review = _read(path)
+            review = self.read(path, actor)
             if review.get("closing"):
                 if actor != owner:
                     raise ReviewError("This review has ended.")
@@ -233,7 +308,7 @@ class ReviewStore:
                wrap_up: bool = False) -> Generator[tuple[Path, ActiveReview]]:
         with self.locked_path(owner) as path:
             try:
-                review = _read(path)
+                review = self.read(path, actor)
             except NoLocalReview as error:
                 raise ReviewError("This review has ended.") from error
             if review["id"] != review_id:
@@ -331,13 +406,13 @@ def run(store: ReviewStore, actor: str, args: argparse.Namespace) -> None:
         return
     if verb == "join":
         name = cast(str, args.staff_name)
-        owner = sessions.staff_recipient(name, staff.snapshot())
+        owner = sessions.staff_recipient(name, store.members)
         if isinstance(owner, sessions.StaffNameMissing):
             raise ReviewError(f"No staff member named {name!r}.")
-        print(json.dumps(store.join(actor, owner.current_session)))
+        print(json.dumps(store.join(actor, owner.id)))
         return
 
-    owner_id = cast(str, args.owner)
+    owner_id = store.owner_key(actor, cast(str, args.owner))
     review_id = cast(str, args.review)
     if verb in ("claim", "decide") and actor != owner_id:
         raise ReviewError("Use next and record after you join a review.")
@@ -398,7 +473,7 @@ def main(argv: list[str]) -> int:
     try:
         caller = session_id(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
         store = ReviewStore(Path.home() / ".local/state/adhoc_review/.shared", observe)
-        run(store, caller, args)
+        run(store, store.caller(caller), args)
     except (OSError, ValueError, KeyError, TypeError, staff.StaffRefused) as error:
         print(f"adhoc review: {error}", file=sys.stderr)
         return 2
