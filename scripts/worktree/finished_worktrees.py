@@ -248,7 +248,7 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
         return found
     if reason := (worktrees.origin_retention(f"refs/heads/{record.branch}")
-                  or worktrees.branch_keep_reason(repo, record.branch, snapshot, removing=path)):
+                  or worktrees.branch_keep_reason(repo, record.branch, snapshot, removing=path, finishing=record)):
         return worktrees.Kept(path, reason)
     directories = checkout_safety.process_directories()
     if isinstance(directories, checkout_safety.ProcessDirectoriesUnreadable):
@@ -351,8 +351,8 @@ def finish(path: Path, *, discard: bool = False,
             record = adopted
     if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
-    return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
-                                          merged_branch.AdvertisedHeads(), keep_without_own_work=False,
+    pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, explicit_finish=True)
+    return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(), keep_without_own_work=False,
                                           discard=discard)
 
 

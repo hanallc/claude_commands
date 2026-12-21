@@ -31,7 +31,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -116,11 +116,31 @@ class NotOnMain:
 
 
 @dataclass(frozen=True)
+class RequireAllBranches:
+    """Only an explicit finish can skip another agent's unreadable branch."""
+
+
+REQUIRE_ALL_BRANCHES = RequireAllBranches()
+
+
+@dataclass(frozen=True)
+class SkippedOwnerBranch:
+    member: staff.StaffId
+    name: str
+
+    @cache
+    def report(self) -> None:
+        """Report each row once per process. Always repeat the branch checks."""
+        print(f"skipped {self.name}: owner branch is unreadable", file=sys.stderr)
+
+
+@dataclass(frozen=True)
 class PendingWorktreeEnd:
     record: WorktreeRecord
     record_path: Path
     revision: tuple[int, int, int]
     discard_line: str = ""
+    explicit_finish: bool = False
 
     def record_change(self) -> str:
         try:
@@ -1016,9 +1036,26 @@ def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
     return cast(list[str], branches)
 
 
+def unreadable_owner_branch(row: staff.StaffRow, snapshot: staff.StaffSnapshot, machine: str,
+                            finishing: WorktreeRecord | RequireAllBranches) -> SkippedOwnerBranch | str:
+    """Check the current folder holder and the owner saved at creation."""
+    refusal = f"{row.name}: owner branch is unreadable"
+    if isinstance(finishing, RequireAllBranches):
+        return refusal
+    owner = snapshot.owner_of(finishing.owner)
+    if row.name == finishing.owner or (owner is not None and owner.id == row.id):
+        return refusal
+    if isinstance(finishing.layout, RecordedWorktreeOutput) and finishing.layout.unit == row.name:
+        return refusal
+    if snapshot.by_worktree(machine, Path(finishing.path)) == row:
+        return refusal
+    return SkippedOwnerBranch(row.id, row.name)
+
+
 def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapshot, *,
                        retiring: staff.StaffId | None = None, removing: Path | None = None,
-                       local_only: bool = False) -> str:
+                       local_only: bool = False,
+                       finishing: WorktreeRecord | RequireAllBranches = REQUIRE_ALL_BRANCHES) -> str:
     """Check staff and Git for worktrees that use the branch."""
     from scripts.agents import remote
     from scripts.production import session_staff, staff
@@ -1039,8 +1076,11 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                     continue
             owner_branch = resolver.unit_branch(row)
             if not isinstance(owner_branch, session_staff.Branch):
-                return f"{row.name}: owner branch is unreadable"
-            if owner_branch.name == branch:
+                result = unreadable_owner_branch(row, snapshot, local_machine, finishing)
+                if isinstance(result, str):
+                    return result
+                result.report()
+            elif owner_branch.name == branch:
                 return f"{row.name} has a present worktree on this branch"
             if row.kind == "unit":
                 if row.worktree.machine == local_machine:
@@ -1225,7 +1265,8 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
             return "the worktree returned during cleanup"
         if not local_only and (reason := origin_retention(ref)):
             return reason
-        return branch_keep_reason(repo, branch, snapshot, local_only=local_only)
+        finishing = record if pending.explicit_finish else REQUIRE_ALL_BRANCHES
+        return branch_keep_reason(repo, branch, snapshot, local_only=local_only, finishing=finishing)
 
     snapshot = staff_record()
     if reason := protection(snapshot):

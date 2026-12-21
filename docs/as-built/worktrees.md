@@ -92,6 +92,10 @@ Before it removes the checkout, it checks these conditions.
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
 
+If the owner's branch is unreadable, `finish` keeps the checkout.
+For another agent, `finish` reports the unreadable branch once per process and continues the checks.
+Git and the saved local and remote unit records still protect branches in use.
+
 Before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
 This includes reservations that only the Berth board lists.
 A release error keeps the checkout and its branches. The refusal names the reservation and gives the Berth message.

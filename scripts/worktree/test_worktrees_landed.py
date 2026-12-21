@@ -11,16 +11,17 @@ import socket
 import subprocess
 from typing import cast, override
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, chdir, redirect_stderr, redirect_stdout
+from io import StringIO
 from dataclasses import replace
 from scripts.direct import phase_reservation, plan_history
 from unittest.mock import patch
 from uuid import uuid4
 from scripts.agents import remote
-from scripts.lib import build_folder_lock, build_folders, finished_output, removal_guard, scratch
+from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, removal_guard, scratch
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff
+from scripts.production import session_staff, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
 
@@ -350,6 +351,72 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
                                                 + f"branch {name} here and on origin\n")
                 self.assert_ended(tree, name)
+
+    def test_finish_reports_another_agents_unreadable_branch_once_for_three_folders(self) -> None:
+        self.layout_fixture()
+        folders = ("code-off/l1103", "code-off/liststop", "cargo-liner/tonnage/p8")
+        for folder in folders:
+            tree = self.trees / folder
+            tree.parent.mkdir(parents=True, exist_ok=True)
+            self.make(tree, folder.replace("/", "-"))
+            with patch.dict(os.environ, self.environment, clear=True):
+                record = worktree_records.read_record(self.record_path(tree))
+                worktrees.write_record(replace(record, owner=folder.split("/")[0]))
+        self.migration_unit("i1716-p7h-prod", staff.PresentWorktree(remote.local_machine(), self.trees / "missing"))
+        output, errors = StringIO(), StringIO()
+        scan = checkout_safety.ProcessDirectoriesRead(())
+        with (patch.dict(os.environ, self.environment, clear=True), chdir(self.repository),
+              patch.object(checkout_safety, "process_directories", return_value=scan),
+              redirect_stdout(output), redirect_stderr(errors)):
+            for folder in folders:
+                result = finished_worktrees.finish_command(self.trees / folder)
+                self.assertEqual(result, 0, output.getvalue() + errors.getvalue())
+        for folder in folders:
+            self.assert_ended(self.trees / folder, folder.replace("/", "-"))
+        self.assertEqual(errors.getvalue().splitlines().count("skipped i1716-p7h-prod: owner branch is unreadable"), 1)
+        self.assertEqual((output.getvalue() + errors.getvalue()).count("i1716-p7h-prod"), 1)
+
+    def test_finish_keeps_a_checkout_when_its_recorded_owner_branch_is_unreadable(self) -> None:
+        self.layout_fixture()
+        tree = self.trees / "own"
+        self.make(tree, "own")
+        with patch.dict(os.environ, self.environment, clear=True):
+            unit, = staff.snapshot().find(kind="unit")
+            _ = staff.set_worktree(unit.id, staff.PresentWorktree(remote.local_machine(), self.trees / "missing"),
+                                   expected=unit.worktree)
+        before = self.repository_state()
+        result = self.finish_worktree(tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("fixture-unit: owner branch is unreadable", result.stdout)
+        self.assertNotIn("skipped", result.stderr)
+        self.assertEqual(self.repository_state(), before)
+
+    def test_finish_keeps_a_branch_checked_out_by_a_damaged_row(self) -> None:
+        self.layout_fixture()
+        tree, peer = self.trees / "shared", self.trees / "peer"
+        self.make(tree, "shared")
+        _ = self.git(self.repository, "worktree", "add", "--force", str(peer), "shared")
+        self.migration_unit("damaged", staff.PresentWorktree(remote.local_machine(), peer))
+        before = self.repository_state()
+        read_branch = session_staff.RowResolver.unit_branch
+
+        def branch(resolver: session_staff.RowResolver, row: staff.StaffRow) -> session_staff.Branch | session_staff.BranchUnreadable:
+            if row.name == "damaged":
+                return session_staff.BranchUnreadable("bad")
+            found = read_branch(resolver, row)
+            assert isinstance(found, session_staff.Branch)
+            return found
+
+        with patch.object(session_staff.RowResolver, "unit_branch", branch):
+            result = self.finish_worktree(tree)
+            with patch.dict(os.environ, self.environment, clear=True), redirect_stderr(StringIO()):
+                record = worktree_records.read_record(self.record_path(tree))
+                reason = worktrees.branch_keep_reason(self.repository, "shared", staff.snapshot(),
+                                                      removing=tree, finishing=record)
+                self.assertEqual(reason, f"worktree {peer} uses this branch")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"Git registers branch shared at {peer}", result.stdout)
+        self.assertEqual(self.repository_state(), before)
 
     def test_finish_releases_checkout_reservations(self) -> None:
         for recorded in (False, True):
