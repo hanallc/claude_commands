@@ -804,7 +804,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
 
             for _attempt in range(2):
                 with redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(send.deliver_kept(identity), send.EXIT["failed"])
+                    self.assertEqual(send.deliver_kept(identity), send.KeptBatchRetry(send.EXIT["failed"]))
                 self.assertIn(f": failed: {send.BEFORE_ACCEPTANCE}The recipient rejected the group.", errors.getvalue())
                 entry, = self.kept_entries(member)
                 receipt = entry.get("kept_receipt", "")
