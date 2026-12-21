@@ -1143,12 +1143,11 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(self.agent_starts(), [])
 
     def test_resume_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
-        from scripts.agents import code_mode
+        from scripts.agents import code_mode, remote
         from scripts.message.test_review_hold import held_release_inbox
 
         _ = self.enterContext(held_release_inbox(self.root))
-        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",
-                                     Path(os.environ["CONF_DIR"]) / "machines.conf")
+        _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
         account = self.numbered_account()
         document = self.root / "production.md"
         _ = document.write_text("# Fixture production\n")
