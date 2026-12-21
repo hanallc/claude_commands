@@ -328,8 +328,8 @@ A refresh clears a failed action notice when the saved row changes or leaves the
 No page or tool uses the reader yet.
 `scripts/production/workflow.py` uses the common config reader once per pass.
 For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
-If the live file is missing, the reader warns and uses the repository file.
-If a word is missing or blank, the reader warns and uses the repository word.
+If the live file is missing, the reader uses the repository file.
+If a word is missing or blank, the reader uses the repository word.
 It keeps the other live words.
 
 ## Work queue
