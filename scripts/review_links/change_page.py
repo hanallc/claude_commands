@@ -1098,9 +1098,6 @@ def _finish_unstarted_question(path: Path, error: Exception,
         print(f"review-links question {record.source.row}: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
-UNSENT_QUESTION = "The server stopped before it sent the question. Ask again."
-
-
 class StudioAlertWriteError(OSError):
     """The team received the alert, but the journal write failed."""
 
@@ -1239,11 +1236,20 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
 
 
 def has_unsent_questions(status: DeliveryStatus) -> bool:
-    return any(path.is_relative_to(status.root) for path in tuple(_unsent_questions))
+    return bool(status.unsent_review_questions) or any(
+        path.is_relative_to(status.root) for path in tuple(_unsent_questions))
 
 
 def resend_questions(status: DeliveryStatus, *, stopping: Callable[[], bool] = lambda: False) -> None:
     """Send each question that its recipient does not have yet."""
+    for delivery in status.take_unsent_questions():
+        if stopping():
+            return
+        try:
+            deliver_unsent_review_question(delivery, status)
+        except (OSError, ValueError) as error:
+            _question_error(delivery.row, error)
+            status.keep_unsent_question(delivery)
     for path in tuple(_unsent_questions):
         if not path.is_relative_to(status.root):
             continue
@@ -1345,6 +1351,7 @@ class DeliveryStatus:
         self.question_jobs: WeakSet[IO[str]] = WeakSet()
         self.startup_recovery_pending: threading.Event = threading.Event()
         self.deferred_studio_notices: dict[Path, MessageDelivery] = {}
+        self.unsent_review_questions: dict[Path, MessageDelivery] = {}
         self.deferred_alerts: set[Path] = set()
         self.sending_alerts: set[Path] = set()
         self.deferred_delivery_lock: threading.Lock = threading.Lock()
@@ -1364,6 +1371,16 @@ class DeliveryStatus:
             deliveries = self.deferred_studio_notices
             self.deferred_studio_notices = {}
         return deliveries
+
+    def keep_unsent_question(self, delivery: MessageDelivery) -> None:
+        """Keep a Review question for the next resend. Its saved intent keeps it across a restart."""
+        with self.deferred_delivery_lock:
+            self.unsent_review_questions[self.path(delivery.page, delivery.row)] = delivery
+
+    def take_unsent_questions(self) -> tuple[MessageDelivery, ...]:
+        with self.deferred_delivery_lock:
+            deliveries, self.unsent_review_questions = self.unsent_review_questions, {}
+        return tuple(deliveries.values())
 
     def has_deferred_alerts(self) -> bool:
         with self.deferred_delivery_lock:
@@ -1557,10 +1574,11 @@ class DeliveryStatus:
         if question:
             dispatch = fields.get("question_dispatch")
             has_receipt = intent.kind == "question" and self.has_review_save_receipt(page, row, intent)
-            if has_receipt or (dispatch is not None and dispatch["attempt"] == intent.attempt):
-                # A started send can already have reached the recipient.
+            if has_receipt or (dispatch is not None and dispatch["attempt"] == intent.attempt
+                               and dispatch["state"] in ("finished", "unknown")):
                 self.finish_intent_locked(delivery, slots, intent)
                 return False
+            # A started or failed send goes again with the same key, so the recipient gets one copy.
             started: StoredDeliveryCloseout = {**fields, "question_dispatch": {
                 "attempt": intent.attempt, "state": "started"}}
             self.save_dispatch_start(page, row, fields, started)
@@ -3739,9 +3757,14 @@ def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:
 
 
 def _fail_review_question(status: DeliveryStatus, delivery: MessageDelivery, intent: DeliveryIntent,
-                          question: OpenQuestion, failures: list[DeliveryFailure]) -> FailedDelivery:
+                          question: OpenQuestion, failures: list[DeliveryFailure], *, send_again: bool) -> FailedDelivery:
+    """Save the failure and send one alert for each attempt."""
     page, row = delivery.page, delivery.row
-    reason = _alert_question_failure(status, delivery, failures, studio=studio_review_delivery(page))
+    previous = status.failed_delivery(page, row)
+    if isinstance(previous, FailedDelivery) and previous.attempt == intent.attempt:
+        reason = failures[-1].error
+    else:
+        reason = _alert_question_failure(status, delivery, failures, studio=studio_review_delivery(page))
     refusal = FailedDelivery(intent.attempt, page.review_list, row, failures[-1].error)
     try:
         with status.locked():
@@ -3755,8 +3778,11 @@ def _fail_review_question(status: DeliveryStatus, delivery: MessageDelivery, int
                     fields = status.closeout_fields(page, row)
                     fields["question_dispatch"] = {"attempt": intent.attempt, "state": "failed",
                                                    "question_id": question.question_id, "error": refusal.last_error}
+                    fields["failed_delivery"] = {"attempt": intent.attempt, "row": row, "last_error": refusal.last_error,
+                                                 "review_list": str(page.review_list.resolve())}
                     status.write_closeout(status.closeout_path(page, row), fields)
-                status.finish_intent_locked(delivery, slots, intent)
+                if not send_again:
+                    status.finish_intent_locked(delivery, slots, intent)
     except (OSError, ValueError) as failure:
         reason += f" (result write failed: {failure})"
     _question_error(row, ValueError(reason))
@@ -3765,7 +3791,7 @@ def _fail_review_question(status: DeliveryStatus, delivery: MessageDelivery, int
 
 def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, intent: DeliveryIntent,
                             question: OpenQuestion) -> DeliveryOutcome:
-    """Send the saved question once to each recipient."""
+    """Send the saved question to each recipient. Keep it for a resend until each recipient has it."""
     page, row = delivery.page, delivery.row
     studio = studio_review_delivery(page)
     started = False
@@ -3836,7 +3862,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             if finished and intent.kind == "verdict":
                 status.send_pending_alerts(status.closeout_path(page, row))
             return DeliveryUnconfirmed()
-        if isinstance(error, ClosedQuestionSource):
+        if (isinstance(error, ClosedQuestionSource)
+                or isinstance(error, FileNotFoundError) and not page.review_list.exists()):
             with status.locked():
                 slots = status.slots(page, row)
                 if intent in slots.intents() and review_open_question(page, slots, intent) == question:
@@ -3844,14 +3871,21 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             return DeliveryUnconfirmed()
         if isinstance(error, reply_tokens.UnavailableReplyToken):
             _question_error(row, error)
+            status.keep_unsent_question(delivery)
             return DeliveryUnconfirmed()
         if studio and error is not None and not started:
             _question_error(row, error)
             return defer_studio_review(status, delivery, intent, [DeliveryFailure(recipients[0], str(error))])
+        # The sender refuses the key after all relay tries. A question that does not match its record cannot go out.
+        send_again = isinstance(error, OSError) or any(not relay_failed(failure.error) for failure in failures)
         if error is not None and not failures:
             failures = [DeliveryFailure(MissingRecipient(), " ".join(str(error).splitlines()))]
         if failures:
-            return _fail_review_question(status, replace(delivery, message=outbound.text), intent, question, failures)
+            refusal = _fail_review_question(status, replace(delivery, message=outbound.text), intent, question, failures,
+                                            send_again=send_again)
+            if send_again:
+                status.keep_unsent_question(delivery)
+            return refusal
         with status.locked():
             slots = status.slots(page, row)
             if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
@@ -3864,6 +3898,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         return DeliveryUnconfirmed() if unknown else DeliveryConfirmed()
     except (OSError, ValueError) as failure:
         _question_error(row, failure)
+        status.keep_unsent_question(delivery)
         return DeliveryUnconfirmed()
     finally:
         status.release_owned_claims((delivery.attempt,))
@@ -3968,7 +4003,7 @@ def studio_question_message(delivery: MessageDelivery, status: DeliveryStatus) -
 def defer_studio_review(status: DeliveryStatus, delivery: MessageDelivery, intent: DeliveryIntent,
                         failures: list[DeliveryFailure]) -> DeliveryUnconfirmed:
     page, row = delivery.page, delivery.row
-    retry = not (isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question")
+    retry = True
     try:
         with status.locked():
             if intent not in status.slots(page, row).intents():
@@ -3984,7 +4019,9 @@ def defer_studio_review(status: DeliveryStatus, delivery: MessageDelivery, inten
         print(f"review-links delivery alert {row}: {error}", file=sys.stderr)
     finally:
         status.release_owned_claims((delivery.attempt,))
-        if retry:
+        if retry and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question":
+            status.keep_unsent_question(delivery)
+        elif retry:
             status.defer_studio_notice(status.path(page, row), delivery)
     status.send_pending_alerts(status.closeout_path(page, row))
     return DeliveryUnconfirmed()
@@ -4225,28 +4262,18 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
     return unready
 
 
-def _recover_delivery(delivery: MessageDelivery, status: DeliveryStatus, intent: DeliveryIntent) -> None:
-    """Keep ordinary notice recovery. Fail an unsent Ask without a transport call."""
+def deliver_unsent_review_question(delivery: MessageDelivery, status: DeliveryStatus) -> None:
+    """Send a kept Review question again. An answered or replaced question does not go again."""
     page, row = delivery.page, delivery.row
     with status.locked():
         slots = status.slots(page, row)
-        if intent not in slots.intents():
+        intent = next((intent for intent in slots.intents() if intent.attempt == delivery.attempt), None)
+        if intent is None:
             return
-        question = review_open_question(page, slots, intent)
-    if isinstance(question, NoQuestion):
-        deliver(delivery, status)
-        return
-    if not studio_review_delivery(page):
-        delivery, question = restore_review_ask_save(delivery, status, intent, question)
-        page = delivery.page
-    with status.locked():
-        slots = status.slots(page, row)
-        if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
+        if isinstance(review_open_question(page, slots, intent), NoQuestion):
+            status.finish_intent_locked(delivery, slots, intent)
             return
-        if not status.start_review_dispatch_locked(delivery, slots, intent, question=True):
-            return
-    recipient = next(iter(delivery.recipients), MissingRecipient())
-    _ = _fail_review_question(status, delivery, intent, question, [DeliveryFailure(recipient, UNSENT_QUESTION)])
+    deliver(delivery, status)
 
 
 def recover_pending(status: DeliveryStatus, *,
@@ -4362,8 +4389,8 @@ def recover_pending(status: DeliveryStatus, *,
                                                  f"User feedback: {verdict}")
                     alerts = recipients if validation_question else owner.showrunner_recipients
                     show_delivery_result = intent.kind == "verdict" and test_delivery_recipient(routing.record, recipients)
-                    _recover_delivery(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
-                                            show_delivery_result=show_delivery_result), status, intent)
+                    deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
+                                            show_delivery_result=show_delivery_result), status)
             except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError) as error:
                 print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             finally:
@@ -4437,8 +4464,8 @@ def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bo
             for intent in slots.intents():
                 if stopping():
                     return
-                _recover_delivery(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
-                                        (staff.StaffId(saved['owner']),)), status, intent)
+                deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
+                                        (staff.StaffId(saved['owner']),)), status)
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             print(f'review-links recovery {path.name}: {error}',file=sys.stderr)
         finally:
@@ -4499,7 +4526,7 @@ def recover_question_answers(status: DeliveryStatus, *, stopping: Callable[[], b
                 delivery = MessageDelivery(page, row, intent.recipients, saved["message"], intent.attempt,
                                            (staff.StaffId(saved["owner"]),))
                 try:
-                    _recover_delivery(delivery, status, intent)
+                    deliver(delivery, status)
                 except (OSError, ValueError) as error:
                     if not studio_review_delivery(page):
                         raise

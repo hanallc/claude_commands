@@ -66,7 +66,7 @@ def read(operation: str, **inputs: object) -> dict[str, object]:
                 _history_reader = _history_lifetime.enter_context(_stream(shared=True))
             output = _exchange(_history_reader, request)
     elif process is None:
-        result = subprocess.run([str(style_reader.reader_binary()), "ticket-work"], input=request,
+        result = subprocess.run([str(style_reader.reader_binary(use="ticket")), "ticket-work"], input=request,
                                 text=True, capture_output=True, check=False)
         if result.returncode:
             raise style_reader.ReaderError(result.stderr.strip() or f"ticket-work exited {result.returncode}")

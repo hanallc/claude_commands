@@ -118,6 +118,42 @@ At or after the deadline, the worker records one notice attempt per late message
 A refusal or hold ends the notice attempt. The worker continues to retry the original message.
 The worker delivers older messages without a deadline and sends no late notice for them.
 Each producer timer retry checks for late messages.
+
+When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
+The request names the staff ID and the previous session.
+Staff skips a previous Codex owner.
+For a legacy owner without a receipt, Staff requests recovery even if the session kept a Codex home.
+If the caller holds the previous transcript, the authority returns the previous host and session with the updated row.
+The caller then saves the request in its local inbox.
+For a direct change on the authority, its release worker forwards the request to the previous host through Staff.
+The authority keeps the request until that host confirms the local request.
+
+The release worker reads the previous transcript immediately.
+The worker marks the request for a final read if the registry cannot confirm that all previous processes ended.
+Each normal retry checks the registry for all processes of the previous session.
+The request stays open without another transcript read until the registry confirms that none remain.
+The worker then reads the transcript again to recover late messages.
+
+The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.
+A user record, a queued command attachment, a remove or a popAll in either session confirms the matching message.
+A bare dequeue gives no evidence of receipt.
+The worker reports the file and line of a damaged record and continues.
+It keeps each remaining message in the staff mailbox and sends it to the current session.
+The mailbox follows later session changes.
+The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
+Codex keeps the Sent time and group text but omits the Delivery ID from the message text.
+The pending reader shows the original Sent line and the ID beside the queue time.
+
+A temporary failure leaves the request for the normal retry without a charge against the attempt limit.
+The worker prints a temporary error only when it starts or changes.
+An incomplete account search requires a retry even when another account has a transcript.
+A missing folder does not make the search incomplete.
+After all processes exit, a complete search without a transcript counts as a failed attempt.
+A Codex rollout ends the search without a failure report.
+At the limit, the worker reports a missing transcript, an invalid request or a removed mailbox.
+A stop after the staff commit or a lost remote reply can prevent the request.
+Missing receipt evidence can cause a second delivery.
+
 One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
@@ -1020,6 +1056,14 @@ The `start` and `fixed` commands send no follow-up push.
   `open_items()` prints each stored full question.
 
 ### State and config
+
+Send stores delivery locks in `~/.local/state/message/delivery-locks/`.
+Each lock covers a key alone or a key with a recipient or pane.
+Send tries to lock the file without waiting.
+Only the owner removes the file when delivery ends, before it releases the lock.
+If another sender opened the old file, it checks the link count after it takes the lock.
+A zero count prevents that sender from starting delivery.
+If the operating system kills the owner, the file can remain until the next owner finishes.
 
 | Path (`~/.local/state/notify/`; `NOTIFY_STATE_DIR` names another base for review.py, send.py's marker and the gate) | Role |
 | --- | --- |

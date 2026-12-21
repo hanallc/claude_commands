@@ -7,13 +7,14 @@ import json
 import os
 import shutil
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 from unittest.mock import patch
 
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.production import list_destination, issues, list_exchange, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, list_page, staff_names
 from scripts.review_links.browser_test_support import PageChrome
@@ -39,7 +40,11 @@ def linked_questions(state: Path, keys: set[str]) -> dict[str, Path]:
 
 
 def copy_records(source: Path, target: Path) -> dict[str, Path]:
-    _ = shutil.copytree(source, target / source.parent.name / "list", ignore=shutil.ignore_patterns(".*"))
+    def ignore(folder: str, names: Sequence[str]) -> set[str]:
+        return {name for name in names if name.startswith(".")
+                and not (Path(folder) == source and name in list_settings.SETTINGS_PATHS)}
+
+    _ = shutil.copytree(source, target / source.parent.name / "list", ignore=ignore)
     keys: set[str] = set()
     for path in (target / source.parent.name / "list").glob("L*.md"):
         with path.open(encoding="utf-8") as stream:

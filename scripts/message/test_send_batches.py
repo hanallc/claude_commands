@@ -21,6 +21,7 @@ import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -3028,6 +3029,7 @@ class SendTests(SendFixture):
         released = at + timedelta(seconds=60)
         self.run_producer_callback(released, rescheduled)
         delivered, = self.relayed
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
         batch = self.batch_text(delivered)
         self.assertEqual(batch.count("First update."), 1)
         self.assertEqual(batch.count("Second update."), 1)
@@ -3582,22 +3584,26 @@ class SendTests(SendFixture):
                 args.append("second-timer")
             write_text_atomic(path, json.dumps(args))
             os.utime(path, (100 + index, 100 + index))
-        elapsed = 0.0
+        elapsed = ContextVar[float]("recipient_elapsed", default=0.0)
         next_started = Event()
+        slow_expired = Event()
         budgets: list[tuple[str, float]] = []
 
         def release(key: review_hold.BatchRecipientKey, **_options: object) -> send.Result:
-            nonlocal elapsed
             budgets.append((key.value, operation_deadline.remaining()))
             if key.value == "slow":
-                self.assertTrue(next_started.wait(2))
-                elapsed += limit
+                self.assertTrue(next_started.wait(TEST_HANG_GUARD_SECS))
+                _ = elapsed.set(limit)
+                slow_expired.set()
                 operation_deadline.check()
-            next_started.set()
+            else:
+                next_started.set()
+                self.assertTrue(slow_expired.wait(TEST_HANG_GUARD_SECS))
+                budgets.append(("next after slow timeout", operation_deadline.remaining()))
             return send.Result("sent", "Delivered.")
 
-        with (mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
-              mock.patch.object(time, "time_ns", side_effect=lambda: int((103 + elapsed) * 1e9)),
+        with (mock.patch.object(time, "monotonic", new=elapsed.get),
+              mock.patch.object(time, "time_ns", return_value=103_000_000_000),
               mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
               mock.patch.object(send, "release_batch_from_timer") as second,
               mock.patch.object(send, "release_producer_batch", side_effect=release)):
@@ -3606,7 +3612,7 @@ class SendTests(SendFixture):
             second.assert_not_called()
         self.assertEqual(set(deferred), {folder / "0.json", folder / "1.json"})
         self.assertTrue(all(path.exists() for path in deferred))
-        self.assertCountEqual(budgets, [("slow", limit), ("next", limit)])
+        self.assertCountEqual(budgets, [("slow", limit), ("next", limit), ("next after slow timeout", limit)])
         rows = [(row["to"], row["wait_seconds"]) for row in self.log() if row["summary"] == "Release inbox wait"]
         self.assertCountEqual(rows, [("slow", 3), ("next", 1)])
 
