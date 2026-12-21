@@ -1033,6 +1033,21 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
               patch.object(pane_reader.HerdrReader, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "foreground_launch", side_effect=foreground),
               patch.object(herdr.Herdr, "prompt", side_effect=native_prompt)):
+            with self.subTest(plan="absent"), patch.object(document_job, "start_document_job"):
+                path = str(checkout / "design.md")
+                revision = astra_work.job_revision(checkout, path)
+                self.assertEqual(revision.digest, "absent")
+                brief = astra_work.DocumentBrief(producer.id, "new-plan", "designer", "layout #1", str(checkout),
+                                                "Write the design.", (revision,), (path,))
+                folder = astra_work.job_folder(astra_work.document_job_id(producer.id, brief.request_id))
+                _ = document_job.open_document_job(folder, brief, producer)
+                job = astra_work.read_document_job(folder)
+                self.assertEqual(job.profile.family, "codex")
+                _, options = document_job.document_job_launch_options(job, folder, caller_kind=producer.kind)
+                self.assertFalse((folder / "documents.md").exists())
+                self.assertNotIn("Use the named documents supplied with this prompt.", (folder / "brief.md").read_text())
+                self.assertFalse(any("model_instructions_file" in option for option in options))
+
             for caller in (producer, showrunner, director):
                 for role, default_family, named_family in (("designer", "claude", "codex"), ("reviewer", "codex", "claude")):
                     for profile, family in (("", default_family), ("layout #1", named_family), ("other", default_family)):

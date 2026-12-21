@@ -310,11 +310,12 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
             if hashlib.sha256(content).hexdigest() != item.digest:
                 raise ValueError("A document revision changed before launch.")
             bodies.append(f"{item.path}\n{content.decode('utf-8')}")
-        documents = "\n\n".join(bodies)
-        _ = atomic_file.create_text_atomic(documents_path, documents)
-        if documents_path.read_text(encoding="utf-8") != documents:
-            raise ValueError("The saved document job inputs changed.")
-        task += " Use the named documents supplied with this prompt."
+        if bodies:
+            documents = "\n\n".join(bodies)
+            _ = atomic_file.create_text_atomic(documents_path, documents)
+            if documents_path.read_text(encoding="utf-8") != documents:
+                raise ValueError("The saved document job inputs changed.")
+            task += " Use the named documents supplied with this prompt."
     finish = f"End your final reply with DONE {job.id}.\nPut the marker on a line by itself. Omit the period.\n"
     header = ""
     request = brief.prompt
