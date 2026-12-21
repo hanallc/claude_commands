@@ -4962,9 +4962,6 @@ class Ledger:
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
-            if operation == "yield_path":
-                request = json.dumps({"operation": operation, **inputs})
-                return json_object(cast(object, json.loads(style_reader._ticket_snapshot(action, self.repo, self.database, request))))
             result = subprocess.run([style_reader.reader_binary(use="ticket"), "ticket", action, "--repo", self.repo,
                                      "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
                                     text=True, capture_output=True, check=False)
