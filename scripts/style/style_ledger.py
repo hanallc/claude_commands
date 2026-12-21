@@ -5003,12 +5003,15 @@ class Ledger:
             findings = tuple(self._held(finding_id) for finding_id in ticket["finding_ids"])
             revision = self.revision() if self._ticket_writer is not None else None
             needs = tuple(self.finding_needs(item.finding_id) for item in findings) if revision is not None else ()
+            reservation: dict[str, object] | None = None
             if self._ticket_writer is None:
                 read = self._yielded_findings(ticket, findings, path)
             else:
-                plan = self._ticket_read("yield_path", id=id, path=path)
+                words = self._reader_word_class.value if self._maintaining_findings else "ascii"
+                plan = self._ticket_read("yield_path", id=id, path=path, reservation=words)
                 if plan.get("revision") != revision:
                     raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                reservation = json_object(plan["reservation"])
                 read = (FindingYield(tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"]))),
                                      style_reader.json_text(plan["commit"])) if "commit" in plan else FileYield())
             freed = read.freed if isinstance(read, FindingYield) else ()
@@ -5026,9 +5029,11 @@ class Ledger:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
                 now = _now()
                 updated = None
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), release=True,
-                                                       locked=True, freed=freed, yielded=[path])
+                if reservation is not None:
+                    result = self._reservation_reply(ticket, revision, reservation)
+                    if isinstance(result, RefusedReservation):
+                        raise LedgerError(result.reason)
+                    updated = result
                     self._rust_ticket_edit(ticket, "yield-path", now, {"path": path}, self.open_ticket_reservation(ticket))
                 else:
                     _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
@@ -5676,6 +5681,10 @@ class Ledger:
         reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
                                   word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",
                                   **inputs)
+        return self._reservation_reply(ticket, revision, reply)
+
+    def _reservation_reply(self, ticket: TicketRecord, revision: int | None,
+                           reply: dict[str, object]) -> TicketReservation | RefusedReservation:
         expected = "absent" if revision is None else {"revision": revision}
         if (reply["revision"] != expected or self.selection_revision() != revision
                 or self._ticket(ticket["id"]) != ticket):
