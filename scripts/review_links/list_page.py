@@ -4925,6 +4925,12 @@ def deliver(submission: ListActionSubmission) -> None:
     _ = deliver_with_outcome(submission)
 
 
+def send_start_notice(owner: staff.StaffId, words: str, key: str) -> None:
+    failures = change_page.send_once(the_list.list_sender_name(staff.snapshot()), (owner,), words, key=key, confirm=True)
+    if failures:
+        raise list_records.ListError(failures[0].error)
+
+
 def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) -> None:
     status = change_page.DeliveryStatus(review_link.review_root())
     deliver(review_actions.StudioNoticeDelivery(keeper, identity, request, status))
@@ -5353,6 +5359,9 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
+                if feedback.action == "follower-start":
+                    the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
+                    continue
                 if _feedback_needs_preparation(feedback):
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
                                                              feedback.request.removesuffix("-words"), wait=True)
