@@ -3274,6 +3274,35 @@ class StaffTests(StaffCommandTestCase):
         _ = staff.set_worktree(unit.id, staff.RemovedWorktree("natedev", path), expected=staff.PresentWorktree("natedev", path))
         self.assertIsNone(staff.snapshot().by_worktree("natedev", path))
 
+    def test_producer_session_changes_save_the_previous_claude_sessions_for_release(self) -> None:
+        _ = self.private_publication_build_root()
+        inbox = review_hold.release_inbox()
+        home = staff.SessionHome(self.root / ".claude5")
+        folder = staff.PresentWorktree("natedev", self.root / "launch")
+        at = datetime.now(timezone.utc)
+        with (inbox / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            producer = fixture_member("producer", name="reader")
+            alternate = fixture_member("test_producer", name="i1716-reader-1")
+            first = staff.publish_owner(alternate, alternate.current_session, "claude", "natedev", started_at=at)
+            with self.assertRaises(staff.StaffRefused):
+                _ = staff.transfer_producer(producer.id, alternate.current_session, home, folder)
+            self.assertEqual(list(inbox.glob("*.json")), [])
+
+            moved = staff.transfer_producer(producer.id, staff.native_id(fixture_runtime_id("transfer")), home, folder)
+            _ = staff.ensure("producer", name=producer.name, runtime_id=fixture_runtime_id("admission"))
+            second = staff.publish_owner(first, staff.native_id(fixture_runtime_id("next")), "claude", "natedev",
+                                         started_at=at + timedelta(seconds=1))
+            proof = staff.NativeOwnerStart("codex", "natedev", at + timedelta(seconds=2))
+            switched = staff.publish_switch_owner(staff.fence_switch_owner(second),
+                                                   staff.native_id(fixture_runtime_id("switch")), proof,
+                                                   home=staff.SessionHome(self.root / ".codex2"))
+            _ = staff.publish_owner(switched, staff.native_id(fixture_runtime_id("return")), "claude", "natedev",
+                                    started_at=at + timedelta(seconds=3))
+            self.assertCountEqual([cast(object, json.loads(path.read_text())) for path in inbox.glob("*.json")],
+                                  [["deliver-kept", row.id, "--unread", row.current_session]
+                                   for row in (producer, moved, first, second)])
+
     def test_a_producer_transfer_sets_the_session_home_and_launch_folder_in_one_write(self) -> None:
         _ = self.private_publication_build_root()
 

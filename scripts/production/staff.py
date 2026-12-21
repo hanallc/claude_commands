@@ -3244,6 +3244,30 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
 _NO_KEYS: frozenset[str] = frozenset()
 
 
+def _request_unread(row: StaffRow) -> None:
+    """Use the previous owner even when the new session uses Codex."""
+    try:
+        from scripts.agents import remote
+
+        if isinstance(row.ownership, RecordedOwnership):
+            if row.ownership.family != "claude":
+                return
+            host = row.ownership.host
+        else:
+            receipt = next((item for item in reversed(row.owner_receipts)
+                            if item.native_session == row.current_session), None)
+            if receipt is not None and receipt.family != "claude":
+                return
+            host = receipt.host if receipt is not None else member_machine(row)
+        if not host or same_worktree_host(host, remote.local_machine()):
+            _pause_storage().request_unread_delivery(row.id, row.current_session)
+        else:
+            print(f"Cannot request unread messages for {row.id}: the previous session is on {host}.", file=sys.stderr)
+    except (Exception, SystemExit) as error:
+        # The staff handoff already committed.
+        print(f"Cannot request unread messages for {row.id}: {error}", file=sys.stderr)
+
+
 def _staff_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
@@ -3322,7 +3346,12 @@ def _staff_transaction(
                 _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
-            return result
+        # Only a committed replacement of an existing session needs recovery.
+        for member in proposed:
+            prior = original.rows_by_id.get(member.id)
+            if prior is not None and prior.current_session != member.current_session:
+                _request_unread(prior)
+        return result
     except worker_lifecycle.OperationDeadlineExpired:
         raise
     except OSError as error:
@@ -4996,24 +5025,6 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
                                before_replace=before_replace)
 
 
-def _request_unread(row: StaffRow, previous: StaffId) -> None:
-    """The authority and the caller each handle only their local Claude sessions."""
-    from scripts.agents import remote
-
-    try:
-        if isinstance(row.ownership, RecordedOwnership):
-            if row.ownership.family != "claude":
-                return
-            host = row.ownership.host
-        else:
-            host = member_machine(row)
-        if not host or same_worktree_host(host, remote.local_machine()):
-            _pause_storage().request_unread_delivery(row.id, previous)
-    except (Exception, SystemExit) as error:
-        # The staff handoff already committed.
-        print(f"Cannot request unread messages for {row.id}: {error}", file=sys.stderr)
-
-
 def update_current_session(old_session: StaffId, new_session: StaffId, *,
                            home: SessionHome | HomeUnknown = _KEEP_SESSION_HOME,
                            expected_owner: StaffRow | None = None,
@@ -5025,19 +5036,12 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
         owner_start = _producer_start(new_session) if expected_owner is not None else UNPROVED_NATIVE_START
     if not is_owner():
         proof = owner_start.encode() if isinstance(owner_start, NativeOwnerStart) else ""
-        result = _remote_handoff(["update-current-session", old_session, new_session,
+        return _remote_handoff(["update-current-session", old_session, new_session,
                                 *([f"--producer-start={proof}"] if proof else []),
                                 *(["--home", str(home.path)] if isinstance(home, SessionHome) else []),
                                 *(["--recover-committed"] if recover_committed and expected_owner is not None else [])],
                                expected_owner)
-        if old_session != new_session:
-            _request_unread(expected_owner or result, old_session)
-        return result
-
-    previous: StaffRow | None = None
-
     def edit(rows: list[StaffRow]) -> StaffRow:
-        nonlocal previous
         old = (_row_by_id(rows, expected_owner.id) if expected_owner is not None else
                next((row for row in rows if row.current_session == old_session), None))
         destination = next((row for row in rows if row.current_session == new_session), None)
@@ -5066,13 +5070,9 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
         changed = replace(_changed_native_session(old, new_session, owner_start),
                           home=home if isinstance(home, SessionHome) else old.home)
         rows[rows.index(old)] = changed
-        previous = old
         return changed
     with row_operation(expected_owner.id if expected_owner is not None else old_session):
-        result = _transaction(edit)
-    if previous is not None:
-        _request_unread(previous, old_session)
-    return result
+        return _transaction(edit)
 
 
 def _transfer_producer_command(identity: StaffId, session: StaffId, home: SessionHome,
