@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from contextvars import Context
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -151,6 +151,10 @@ def _reset_publisher() -> None:
     showrunners.SCRATCH_ROOT = Path(os.environ.get("SHOWRUNNER_SCRATCH_ROOT") or "/tmp")
 
 
+type PublisherFixture = Callable[[], AbstractContextManager[object]]
+_publisher_fixture = ContextVar[PublisherFixture]("publisher_fixture", default=nullcontext)
+
+
 def _publisher_child() -> int:
     sys.argv = sys.argv[3:]
     sys.dont_write_bytecode = True
@@ -158,7 +162,8 @@ def _publisher_child() -> int:
     for sig in (signal.SIGHUP, signal.SIGALRM, signal.SIGQUIT):
         _ = signal.signal(sig, signal.SIG_DFL)
     _reset_publisher()
-    with production_paths(os.environ):
+    fixture = _publisher_fixture.get()
+    with production_paths(os.environ), fixture():
         return Context().run(merge_checkpoint._publish_review_command, sys.argv[2:])  # pyright: ignore[reportPrivateUsage]
 
 
@@ -1519,20 +1524,14 @@ class CheckpointRerunFixture(MergeCheckpointFixture):
         self.env["GIT_COMMITTER_DATE"] = "2026-11-06T12:00:00-05:00"
         self.env["GIT_AUTHOR_DATE"] = self.env["GIT_COMMITTER_DATE"]
 
-    def review_publisher(self, fixture: str) -> AbstractContextManager[object]:
-        root = self.root.parent / "review-publisher"
-        self.write(root, "scripts/production/merge_checkpoint.py", f"""\
-import os
-import sys
-from datetime import datetime
-from unittest.mock import patch
-
-sys.path.insert(0, {str(code_pin.CODE_ROOT)!r})
-from scripts.production import change_review, merge_checkpoint, staff
-
-{fixture}
-""")
-        return patch.object(code_pin, "CODE_ROOT", root)
+    @contextmanager
+    def review_publisher(self, fixture: PublisherFixture) -> Generator[None]:
+        """Select a fixture for the child to enter after it resets the parent patches."""
+        token = _publisher_fixture.set(fixture)
+        try:
+            yield
+        finally:
+            _publisher_fixture.reset(token)
 
     def after_input(self, change: Callable[[Path], object]) -> AbstractContextManager[object]:
         """Change the staff file after the checkpoint reads its unit from that file."""
@@ -1561,14 +1560,15 @@ from scripts.production import change_review, merge_checkpoint, staff
         else:
             snapshot, checkpoint, review = baseline.snapshot, baseline.checkpoint, baseline.review
         self.freeze_merge_date()
-        # One clock for every row time: the rows added before the push (this process) and the
-        # publisher (its own process) both read GIT_COMMITTER_DATE, so a minute boundary changes no row.
+
+        def publisher_clock() -> AbstractContextManager[object]:
+            stamp = datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])
+            return patch.object(change_review, "now", return_value=stamp)
+
+        # The parent adds rows before the push. The child resets that patch before it sets its clock.
         _ = self.enterContext(patch.object(change_review, "now",
                                            return_value=datetime.fromisoformat(self.env["GIT_COMMITTER_DATE"])))
-        _ = self.enterContext(self.review_publisher("""\
-with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])):
-    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
-"""))
+        _ = self.enterContext(self.review_publisher(publisher_clock))
         if baseline is None:
             uninterrupted = self.run_checkpoint(checkpoint).process
         else:
