@@ -3328,11 +3328,13 @@ def end(parent: StaffId, name: WorkerName, *,
                 return ExitCode.KEPT
         if recovery is not CompletionRecovery.RECOVERED:
             # A dead worker sends no DONE: a stopped pane closes when that wait is its only hold.
-            result = worker_panes.close(parent, name, lock=hold, park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
+            with worker_panes.defer_worker_anomalies():
+                result = worker_panes.close(parent, name, lock=hold, park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
             if isinstance(result, worker_panes.Kept):
                 print(_end_refusal(row, record, result.reason), file=sys.stderr)
                 return ExitCode.KEPT
             if isinstance(result, worker_panes.UncertainWorker):
+                print(f"{row.name}: {' '.join(result.reason.splitlines())}", file=sys.stderr)
                 return ExitCode.UNCERTAIN
         if retire:
             _ = staff.retire(row.id)
@@ -3807,6 +3809,16 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             message = notice or f"{row.name}: {reason}"
             print(" ".join(message.splitlines()), file=sys.stderr)
 
+    def failed_scan(state: worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker) -> None:
+        nonlocal outcome
+        evidence = pane_reader.current_pane_evidence.get()
+        if (report is None and isinstance(state, worker_panes.ProcessUnknownWorker)
+                and isinstance(evidence, herdr.RestorePaneEvidenceRun)
+                and (herdr.shared_session(), state.pane, state.reason) in evidence.reported):
+            outcome = ExitCode.UNCERTAIN
+            return
+        failed(state.row, state.reason)
+
     def read_locked_pane(current: staff.StaffRow, current_holder: staff.StaffRow, record: staff.StaffSnapshot,
                          selection: frozenset[StaffId] | worker_panes.SelectedWorkerRows | Literal["all"]
                          ) -> worker_panes.WorkerPane | worker_panes.WorkerNotObserved:
@@ -3858,7 +3870,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                 failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
                 continue
             if isinstance(previous, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
-                failed(previous.row, previous.reason)
+                failed_scan(previous)
                 continue
             resume_sent = False
             try:
@@ -3893,7 +3905,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     state = refreshed_state
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
-                        failed(state.row, state.reason)
+                        failed_scan(state)
                         continue
                     plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
