@@ -871,7 +871,8 @@ Recovery resumes the retained conversation only when no other live session carri
 
 `agents cast SESSION producer NAME` checks the live profile and validates the proposed row before it writes the cast journal.
 The preview also validates an existing row that matches the proposed profile.
-Repeat the same command after an interruption. The journal records three stages.
+The command resolves the session ID or tab name first. Several matching tabs always cause a refusal.
+Only the same conversation can continue the saved job. The journal records three stages.
 
 1. At `started`, the command reads the same conversation again and uses its current model and effort.
    It saves the profile, prepares the README, admits the staff row and publishes the pane.
@@ -881,7 +882,17 @@ Repeat the same command after an interruption. The journal records three stages.
 A test cast tells the producer to contact no session. Test producers skip the List notice during creation and cast.
 Retirement removes the cast journal if it identifies the same conversation or staff row.
 
-If the session already holds the producer name and has no journal, the command reports success without a restart.
+At `admitted` and `resumed`, the producer staff row must still name the saved conversation.
+If the conversation stopped, give its ID, the original selector, the saved tab name or the producer name.
+Without a matching staff row, only a live conversation can start a new cast at these stages.
+
+A different conversation uses the new job. It replaces the journal at the first write after the checks.
+A refusal before that write leaves the journal intact. A preview never changes the journal.
+If the live conversation already holds the name, the command removes any unrelated journal and reports success without a restart.
+
+If the journal has no valid stage, use the removal command in the error message. Then repeat the cast.
+After an interrupted write, repeat the cast if the error gives that instruction.
+To remove the matching staff row and journal instead, run `agents retire NAME`.
 
 `agents stop NAME` resolves a producer name to its row's `current_session` before tab label selection.
 Several tabs with the producer label therefore do not select a different conversation.

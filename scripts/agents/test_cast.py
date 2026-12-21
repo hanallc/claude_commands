@@ -4,12 +4,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import time
 import unittest
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Mapping
 from typing import cast as typed
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -47,10 +48,12 @@ class CastTests(unittest.TestCase):
               patch.object(pane_launch, "native_sessions", side_effect=[{first}, {second}])):
             status, text = self.invoke("same", "producer", "--dry-run")
             self.assertEqual(status, 2, text)
+            self.assertNotIn("Repeat the same command", text)
             self.assertIn(f"pane p1, session {first}", text)
             self.assertIn(f"pane p2, session {second}", text)
             status, text = self.invoke(first, "producer", "--dry-run")
             self.assertEqual(status, 2)
+            self.assertNotIn("Repeat the same command", text)
             self.assertIn("give NAME", text)
 
     def test_name_and_role_conflicts(self) -> None:
@@ -65,6 +68,7 @@ class CastTests(unittest.TestCase):
                     status, text = self.invoke("dwight", "producer")
                     save.assert_not_called()
                     self.assertEqual(status, 2)
+                    self.assertNotIn("Repeat the same command", text)
                     self.assertIn("another staff row" if role == "producer" else "already unit", text)
                     self.assertIn("agents ", text)
 
@@ -107,6 +111,7 @@ class CastTests(unittest.TestCase):
                   patch.object(stop_resume, "stop_producer") as stop):
                 status, text = self.invoke("dwight", "producer")
                 self.assertEqual(status, 2, text)
+                self.assertNotIn("Repeat the same command", text)
                 self.assertIn(f"agents move {world.identity} claude4", text)
                 save.assert_not_called()
                 stop.assert_not_called()
@@ -208,6 +213,7 @@ class CastTests(unittest.TestCase):
                     with self.subTest(matching=matching, flags=flags):
                         status, text = self.invoke("dwight", "producer", *flags)
                         self.assertEqual(status, 2, text)
+                        self.assertNotIn("Repeat the same command", text)
                         for message in messages:
                             self.assertIn(message, text)
                         self.assertEqual(models_registry.current_launch_snapshot().text, before)
@@ -234,6 +240,7 @@ class CastTests(unittest.TestCase):
                                        accounts.ObservedSessionModel(model, effort)]
                 status, text = self.invoke("dwight", "producer")
                 self.assertEqual(status, 2, text)
+                self.assertNotIn("Repeat the same command", text)
                 self.assertIn(f"the conversation uses codex:{model}:{effort}", text)
                 save.assert_not_called()
                 prepare.assert_not_called()
@@ -241,6 +248,158 @@ class CastTests(unittest.TestCase):
                 self.assertFalse((world.folder / "README.md").exists())
                 self.assertIsNone(staff.initial_snapshot().by_current_session(world.identity))
                 self.assertFalse(producer_creation.cast_path("dwight").exists())
+
+    @contextmanager
+    def journal_fixture(self) -> Generator[ProducerAdmissionWorld]:
+        with (producer_first_fixture("codex") as world,
+              patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
+              patch.object(accounts.WorkerModelRecorder, "codex_transcript_model",
+                           return_value=accounts.ObservedSessionModel("gpt-test", "medium")),
+              patch.object(producer_lifecycle, "install_producer_media_rules"),
+              patch.object(producer_lifecycle, "tell_list_producer"),
+              patch.object(stop_resume, "stop_producer", return_value=stop_resume.NotRunning(world.identity)),
+              patch.object(stop_resume, "resume", return_value=stop_resume.ClaudeUp(world.identity, world.pane, "fixture")),
+              patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"})):
+            (world.folder / "README.md").unlink()
+            self.live_pane(world, "original")
+            yield world
+
+    def test_new_conversation_replaces_only_at_the_first_write(self) -> None:
+        old = fixture_runtime_id("previous")
+        for active, by_id in ((False, True), (True, True), (True, False)):
+            with self.subTest(active=active, by_id=by_id), self.journal_fixture() as world:
+                journal = producer_creation.cast_path("dwight")
+                producer_creation.write_record(journal, {"stage": "started", "session": "previous",
+                                                        "identity": old, "job": "Old work"})
+                before = journal.read_bytes()
+                if active:
+                    world.case.client.rows.append({"pane_id": "w1:p9", "workspace_id": "w1", "terminal_id": "old",
+                                                   "label": "previous", "session_id": old})
+                args = (world.identity if by_id else "original", "producer", "dwight", "--job", "New work")
+
+                def sessions(_client: herdr.Herdr, pane: Mapping[str, object]) -> set[str]:
+                    return {str(pane["session_id"])}
+
+                with patch.object(pane_launch, "native_sessions", side_effect=sessions):
+                    status, text = self.invoke(*args, "--dry-run")
+                    self.assertEqual(status, 0, text)
+                    self.assertIn("job New work", text)
+                    self.assertEqual(journal.read_bytes(), before)
+                    with patch.object(stop_resume, "prove_producer_adoption", side_effect=ValueError("profile changed")):
+                        status, text = self.invoke(*args)
+                    self.assertEqual(status, 2, text)
+                    self.assertIn("profile changed", text)
+                    self.assertNotIn("Repeat the same command", text)
+                    self.assertEqual(journal.read_bytes(), before)
+                    status, text = self.invoke(*args)
+                self.assertEqual(status, 0, text)
+                row, = staff.initial_snapshot().rows
+                self.assertEqual(row.current_session, world.identity)
+                self.assertIn("producer.dwight=codex:gpt-test:medium", models_registry.current_launch_snapshot().text)
+                self.assertEqual((world.folder / "README.md").read_text(), producer_lifecycle.producer_readme("dwight", "New work"))
+                self.assertFalse(journal.exists())
+
+    def test_started_cast_accepts_another_selector_after_staff_admission(self) -> None:
+        for by_id in (True, False):
+            with self.subTest(by_id=by_id), self.journal_fixture() as world:
+                first, second = (world.identity, "original") if by_id else ("original", world.identity)
+                with patch.object(pane_record, "write", side_effect=OSError("pane write")):
+                    status, text = self.invoke(first, "producer", "dwight", "--job", "Saved work")
+                self.assertEqual(status, 2, text)
+                self.assertIn("agents retire dwight", text)
+                journal = producer_creation.cast_path("dwight")
+                self.assertEqual(producer_creation.read_record(journal)["stage"], "started")
+                original, = staff.initial_snapshot().rows
+                status, text = self.invoke(second, "producer", "dwight")
+                self.assertEqual(status, 0, text)
+                self.assertIn("job Saved work", text)
+                self.assertNotIn("already producer", text)
+                row, = staff.initial_snapshot().rows
+                self.assertEqual(row.id, original.id)
+                self.assertFalse(journal.exists())
+
+    def test_stopped_cast_accepts_only_its_own_selectors(self) -> None:
+        for selector in ("id", "original", "dwight"):
+            with self.subTest(selector=selector), self.journal_fixture() as world:
+                with patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed(world.identity, "stopped")):
+                    status, text = self.invoke(world.identity, "producer", "dwight")
+                self.assertEqual(status, 2, text)
+                self.assertIn("Repeat the same command", text)
+                self.assertIn("agents retire dwight", text)
+                journal = producer_creation.cast_path("dwight")
+                self.assertEqual(producer_creation.read_record(journal)["stage"], "admitted")
+                world.case.client.rows.clear()
+                world.active = False
+                status, text = self.invoke("unrelated", "producer", "dwight")
+                self.assertEqual(status, 2, text)
+                self.assertIn("no live conversation", text)
+                self.assertNotIn("Repeat the same command", text)
+                panes = [{"pane_id": pane, "label": "original", "session_id": world.identity} for pane in ("p1", "p2")]
+                with (patch.object(world.case.client, "panes", return_value=panes),
+                      patch.object(pane_launch, "native_sessions", return_value={world.identity})):
+                    status, text = self.invoke("original", "producer", "dwight")
+                self.assertEqual(status, 2, text)
+                self.assertIn("several tabs match", text)
+                self.assertNotIn("Repeat the same command", text)
+                status, text = self.invoke(world.identity if selector == "id" else selector, "producer", "dwight")
+                self.assertEqual(status, 0, text)
+                self.assertIn(f"before {world.identity}, after {world.identity}", text)
+                self.assertFalse(journal.exists())
+
+    def test_staff_owner_controls_a_stale_journal(self) -> None:
+        with self.journal_fixture() as world:
+            journal = producer_creation.cast_path("dwight")
+            old = fixture_runtime_id("previous")
+            producer_creation.write_record(journal, {"stage": "admitted", "session": old, "identity": old})
+            before = journal.read_bytes()
+            for current in (old, world.identity):
+                row = staff.StaffRow(staff.native_id(old), "producer", "dwight", staff.STAFF_ROOT,
+                                     current_session=staff.native_id(current))
+                with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))):
+                    args = (world.identity, "producer", "dwight")
+                    if current == old:
+                        status, text = self.invoke(*args)
+                        self.assertEqual(status, 2, text)
+                        self.assertIn(f"agents cast {world.identity} producer NEW_NAME", text)
+                        self.assertNotIn("Repeat the same command", text)
+                        self.assertEqual(journal.read_bytes(), before)
+                    else:
+                        for flags in (("--dry-run",), ()):
+                            status, text = self.invoke(*args, *flags)
+                            self.assertEqual(status, 0, text)
+                            self.assertIn("already producer dwight", text)
+                            self.assertEqual(journal.exists(), bool(flags))
+
+    def test_unowned_journal_cannot_resume_a_stopped_producer(self) -> None:
+        for stage in ("started", "admitted", "resumed"):
+            with self.subTest(stage=stage), self.journal_fixture() as world:
+                journal = producer_creation.cast_path("dwight")
+                producer_creation.write_record(journal, {"stage": stage, "session": "original", "identity": world.identity,
+                                                        "job": "Old work", "tab": "original", "pane": world.pane})
+                with patch.object(world.case.client, "panes", return_value=[]):
+                    status, text = self.invoke("original", "producer", "dwight")
+                self.assertEqual(status, 2, text)
+                self.assertIn("no live conversation", text)
+                self.assertNotIn("Repeat the same command", text)
+                status, text = self.invoke("original", "producer", "dwight", "--job", "New work")
+                self.assertEqual(status, 0, text)
+                self.assertIn("job Old work" if stage == "started" else "job New work", text)
+                self.assertFalse(journal.exists())
+
+    def test_invalid_stage_gives_the_removal_command(self) -> None:
+        with self.journal_fixture() as world:
+            journal = producer_creation.cast_path("dwight")
+            for fields in ({}, {"stage": "unknown"}):
+                producer_creation.write_record(journal, {"identity": world.identity, "session": "original", **fields})
+                status, text = self.invoke("original", "producer", "dwight")
+                self.assertEqual(status, 2, text)
+                self.assertIn(f"rm {shlex.quote(str(journal))}\nThen repeat the command.", text)
+                self.assertNotIn("Repeat the same command", text)
+                self.assertTrue(journal.exists())
+            journal.unlink()
+            status, text = self.invoke("original", "producer", "dwight")
+            self.assertEqual(status, 0, text)
 
     def test_cast_repeats_each_interrupted_write(self) -> None:
         name = "i1716-p7h-prod"
@@ -395,6 +554,7 @@ class CastTests(unittest.TestCase):
                 world.arguments.append(["resume", world.identity, *flags])
                 status, text = self.invoke("dwight", "producer")
                 self.assertEqual(status, 2, text)
+                self.assertNotIn("Repeat the same command", text)
                 self.assertIn("send one message", text)
                 self.assertFalse(readme.exists())
                 self.assertFalse(producer_creation.cast_path("dwight").exists())

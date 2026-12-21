@@ -1,6 +1,7 @@
 """Give a live conversation a producer role without changing its native identity."""
 from __future__ import annotations
 
+import shlex
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -62,6 +63,10 @@ def save_profile(edit: models_registry.ConditionalProfileRows) -> models_registr
     return models_registry.current_launch_snapshot()
 
 
+class NoLiveConversation(ValueError):
+    """The selector has no live match."""
+
+
 def resolve(client: herdr.Herdr, session: str, by_id: bool) -> tuple[str, str, str]:
     panes = client.panes()
     titles = {tab["tab_id"]: tab.get("label") for tab in client.listed("tab")}
@@ -77,7 +82,7 @@ def resolve(client: herdr.Herdr, session: str, by_id: bool) -> tuple[str, str, s
             if not by_id or identity == session:
                 matches.append((pane["pane_id"], identity, str(title)))
     if not matches:
-        raise ValueError(f"{session}: no live conversation. Run agents status.")
+        raise NoLiveConversation(f"{session}: no live conversation. Run agents status.")
     if len(matches) > 1:
         choices = "\n".join(f"pane {pane}, session {identity}: agents cast {identity} producer NAME"
                             for pane, identity, _ in matches)
@@ -124,6 +129,52 @@ def _recover(saved: dict[str, object]) -> Target:
     return Target(field("pane"), field("tab"), field("identity"), settings, Path(field("home")), field("account"))
 
 
+@dataclass(frozen=True)
+class CastSelection:
+    pane: str
+    identity: str
+    tab: str
+    job: str
+    stage: CastStage
+    journal_record: dict[str, object]
+
+
+def _holds_name(record: staff.StaffSnapshot, name: str, identity: str) -> bool:
+    row = record.by_current_session(identity)
+    return row is not None and row.name == name and base_kind(row.kind) == "producer"
+
+
+def _select_cast(client: herdr.Herdr, session: str, by_id: bool, name: str, job: str,
+                 record: staff.StaffSnapshot, journal: Path) -> CastSelection:
+    try:
+        live = resolve(client, session, by_id)
+    except NoLiveConversation as error:
+        live = error
+    try:
+        saved = producer_creation.read_record(journal)
+        if not saved:
+            if isinstance(live, NoLiveConversation):
+                raise live
+            return CastSelection(*live, job, CastStage.STARTED, {})
+        stage = CastStage(saved.get("stage"))
+        previous = pane_reader.json_text(saved.get("identity"), "cast identity")
+    except NoLiveConversation:
+        raise
+    except (ValueError, herdr_types.HerdrFailure) as error:
+        raise ValueError(f"{journal}: invalid cast record.\nrm {shlex.quote(str(journal))}\nThen repeat the command.") from error
+
+    admitted = _holds_name(record, name, previous)
+    if isinstance(live, NoLiveConversation):
+        if (stage is CastStage.STARTED or not admitted
+                or session not in (previous, saved.get("session"), saved.get("tab"), name)):
+            raise live
+        live = (pane_reader.json_text(saved.get("pane"), "cast pane"), previous,
+                pane_reader.json_text(saved.get("tab"), "cast tab"))
+    if live[1] != previous or (stage is not CastStage.STARTED and not admitted):
+        return CastSelection(*live, job, CastStage.STARTED, {})
+    return CastSelection(*live, pane_reader.json_text(saved.get("job", job), "cast job"), stage, saved)
+
+
 @contextmanager
 def _report_interruption(journal: Path, name: str, folder: Path) -> Generator[None]:
     try:
@@ -132,18 +183,28 @@ def _report_interruption(journal: Path, name: str, folder: Path) -> Generator[No
         if not journal.is_file():
             raise
         remaining = ["cast journal"]
+        advice = ""
+        try:
+            saved = producer_creation.read_record(journal)
+            identity = pane_reader.json_text(saved.get("identity"), "cast identity")
+            admitted = _holds_name(staff.initial_snapshot(), name, identity)
+            if admitted:
+                remaining.append("staff row")
+            if admitted or saved.get("stage") == CastStage.STARTED.value:
+                advice = " Repeat the same command to complete the cast."
+            if admitted:
+                advice += f" To remove the staff row and journal, run agents retire {shlex.quote(name)}."
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure):
+            remaining.append("staff ownership unconfirmed")
         try:
             key = "producer." + registry_rows.encode_component(name)
             if ("roles", key) in registry_rows.values(models_registry.current_launch_snapshot().text):
                 remaining.append("model row")
             if (folder / "README.md").is_file():
                 remaining.append("README")
-            if any(row.name == name and base_kind(row.kind) == "producer" for row in staff.initial_snapshot().rows):
-                remaining.append("staff row")
         except (OSError, ValueError, staff.StaffRefused):
             remaining.append("other records unconfirmed")
-        raise ValueError(f"{error} Remaining records include {', '.join(remaining)}. "
-                         + "Repeat the same command to complete the cast.") from error
+        raise ValueError(f"{error} Remaining records include {', '.join(remaining)}.{advice}") from error
 
 
 def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
@@ -160,37 +221,26 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
     client = herdr.Herdr(herdr.shared_session())
     folder = stop_resume.producer_folder(name)
     journal = producer_creation.cast_path(name)
-    with (nullcontext() if dry_run else producer_creation.operation(name),
-          nullcontext() if dry_run else _report_interruption(journal, name, folder)):
+    with nullcontext() if dry_run else producer_creation.operation(name):
         record = staff.initial_snapshot()
-        saved = producer_creation.read_record(journal)
-        if saved and saved.get("session") != session:
-            raise ValueError(f"{name}: another cast is incomplete for {saved.get('session')}")
-        # Earlier journals only exist after admission.
-        stage = CastStage(saved.get("stage", CastStage.ADMITTED.value)) if saved else CastStage.STARTED
-        if saved:
-            job = pane_reader.json_text(saved.get("job", job), "cast job")
-        if stage is CastStage.STARTED:
-            if saved:
-                pane, identity, tab = resolve(client, pane_reader.json_text(saved.get("identity"), "cast identity"), True)
-            else:
-                pane, identity, tab = resolve(client, session, by_id)
-        else:
-            identity = pane_reader.json_text(saved.get("identity"), "cast identity")
-            pane = pane_reader.json_text(saved.get("pane"), "cast pane")
-            tab = pane_reader.json_text(saved.get("tab"), "cast tab")
+        choice = _select_cast(client, session, by_id, name, job, record, journal)
+        pane, identity, tab = choice.pane, choice.identity, choice.tab
+        stage, job = choice.stage, choice.job
         own = record.by_current_session(identity)
         if own is not None and (base_kind(own.kind) != "producer" or own.name != name):
             raise ValueError(f"{identity}: already {own.kind} {own.name}. Run agents status.")
-        if own is not None and not saved:
+        if own is not None and not choice.journal_record:
+            if not dry_run:
+                journal.unlink(missing_ok=True)
             print(f"{identity} is already producer {name}.")
             return 0
         if stage is CastStage.RESUMED:
             if own is None:
                 raise ValueError(f"{identity}: the producer changed. Run agents status.")
             if not dry_run:
-                producer_lifecycle.tell_list_producer(own, job)
-                journal.unlink()
+                with _report_interruption(journal, name, folder):
+                    producer_lifecycle.tell_list_producer(own, job)
+                    journal.unlink()
             return 0
         try:
             producer_lifecycle.require_free_name(name, record, own=own, pane=pane)
@@ -199,7 +249,7 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
         if stage is CastStage.STARTED:
             target = observe(client, pane, identity, tab)
         else:
-            target = _recover(saved)
+            target = _recover(choice.journal_record)
         if target.settings.kind == "claude":
             destination = accounts.role_account("producer")
             label = destination.label
@@ -223,40 +273,42 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
         if stage is CastStage.STARTED:
             _ = stop_resume.prove_producer_adoption(identity, pane, client, target.settings, target.home)
             target.record(journal, session, job, CastStage.STARTED)
-            configuration = save_profile(edit)
-            producer_lifecycle.prepare_folder(folder, producer_lifecycle.producer_readme(name, job))
-            _ = stop_resume.adopt_named_producer(stop_resume.ProducerFirstStart(name, folder), identity, pane, client,
-                settings=target.settings, configured_home=target.home, configuration=configuration, source_owner=own,
-                profile_check=pane_launch.ProducerProfileCheck.LIVE_ADOPTION)
-            own = staff.initial_snapshot().by_current_session(identity)
-        else:
-            _ = save_profile(edit)
-        if own is None:
-            raise ValueError(f"{identity}: producer admission did not record the conversation")
-        target.record(journal, session, job, CastStage.ADMITTED)
-        with staff.row_operation(own.id):
-            if staff.initial_snapshot().by_current_session(identity) is None:
-                raise ValueError(f"{name}: the producer changed. Run agents status.")
-            stopped = stop_resume.stop_producer(own.id, f"cast as producer {name}", deadline=worker_lifecycle.effective_deadline())
-            if not isinstance(stopped, (stop_resume.Stopped, stop_resume.NotRunning)):
-                raise ValueError(stopped.reason if isinstance(stopped, stop_resume.StopFailed) else f"{name}: stop failed")
-            if is_test_kind(own.kind):
-                message = stop_resume.ProducerCastMessage(
-                    f"You are now test producer {name}. You have no assignments. Contact no session. "
-                    + "Reply only to a message that you receive.")
+        with _report_interruption(journal, name, folder):
+            if stage is CastStage.STARTED:
+                configuration = save_profile(edit)
+                producer_lifecycle.prepare_folder(folder, producer_lifecycle.producer_readme(name, job))
+                _ = stop_resume.adopt_named_producer(stop_resume.ProducerFirstStart(name, folder), identity, pane, client,
+                    settings=target.settings, configured_home=target.home, configuration=configuration, source_owner=own,
+                    profile_check=pane_launch.ProducerProfileCheck.LIVE_ADOPTION)
+                own = staff.initial_snapshot().by_current_session(identity)
             else:
-                command = command_for_family("/producer:produce", target.settings.kind)
-                message = stop_resume.ProducerCastMessage(
-                    f"You are now producer {name}. Run {command} and continue your last unfinished work.")
-            resumed = stop_resume.resume(str(own.id), why=message, client=client)
-        if not isinstance(resumed, stop_resume.ClaudeUp):
-            raise ValueError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else f"{name}: resume failed")
-        if resumed.session_id != identity:
-            raise ValueError(f"{name}: expected conversation {identity}, resumed {resumed.session_id}. Run agents status.")
-        target.record(journal, session, job, CastStage.RESUMED)
-        print(f"Producer {name}, staff {own.id}, tab {name}, pane {resumed.pane_id}")
-        print(target.account_report(resumed.account))
-        print(f"Conversation before {identity}, after {resumed.session_id}")
-        producer_lifecycle.tell_list_producer(own, job)
-        journal.unlink()
-        return 0
+                _ = save_profile(edit)
+            if own is None:
+                raise ValueError(f"{identity}: producer admission did not record the conversation")
+            target.record(journal, session, job, CastStage.ADMITTED)
+            with staff.row_operation(own.id):
+                if staff.initial_snapshot().by_current_session(identity) is None:
+                    raise ValueError(f"{name}: the producer changed. Run agents status.")
+                stopped = stop_resume.stop_producer(own.id, f"cast as producer {name}", deadline=worker_lifecycle.effective_deadline())
+                if not isinstance(stopped, (stop_resume.Stopped, stop_resume.NotRunning)):
+                    raise ValueError(stopped.reason if isinstance(stopped, stop_resume.StopFailed) else f"{name}: stop failed")
+                if is_test_kind(own.kind):
+                    message = stop_resume.ProducerCastMessage(
+                        f"You are now test producer {name}. You have no assignments. Contact no session. "
+                        + "Reply only to a message that you receive.")
+                else:
+                    command = command_for_family("/producer:produce", target.settings.kind)
+                    message = stop_resume.ProducerCastMessage(
+                        f"You are now producer {name}. Run {command} and continue your last unfinished work.")
+                resumed = stop_resume.resume(str(own.id), why=message, client=client)
+            if not isinstance(resumed, stop_resume.ClaudeUp):
+                raise ValueError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else f"{name}: resume failed")
+            if resumed.session_id != identity:
+                raise ValueError(f"{name}: expected conversation {identity}, resumed {resumed.session_id}. Run agents status.")
+            target.record(journal, session, job, CastStage.RESUMED)
+            print(f"Producer {name}, staff {own.id}, tab {name}, pane {resumed.pane_id}")
+            print(target.account_report(resumed.account))
+            print(f"Conversation before {identity}, after {resumed.session_id}")
+            producer_lifecycle.tell_list_producer(own, job)
+            journal.unlink()
+            return 0
