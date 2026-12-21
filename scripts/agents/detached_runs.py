@@ -2926,7 +2926,8 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
         from scripts.message import send
 
         failure = " ".join(failure.splitlines())
-        print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
+        if timeout is None:
+            print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
         try:
             send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
                                        f"{_exit_words(command_result(record))}\nLog: {record['log']}")

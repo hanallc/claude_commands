@@ -11369,7 +11369,8 @@ def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, det
                     or entry["to"] != owner or entry.get("after_stop") or entry.get("result_director_accepted")):
                 continue
             if "resume_failure" not in entry:
-                entry["resume_failure"] = f"{reason}\nDetached run: {run_id}\nResult: {details}"
+                summary = f"Result: {details}"
+                entry["resume_failure"] = reason if summary in entry["text"] else f"{reason}\n{summary}"
                 rows[index] = _new_queue_row(entry)
                 _rewrite_queue(path, rows)
             break
@@ -11912,7 +11913,7 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
         heading = f"The run result for {row.name} still awaits worker delivery."
     else:
         heading = f"The session for {row.name} is not live."
-    text = heading if failure else f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
+    text = f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
     options = parse(["--to", address, "--from", "send.py", "--text", text,
                      "--key", "kept-handoff:" + receipt, "--once-per-key"])
     try:
