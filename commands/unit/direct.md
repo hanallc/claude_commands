@@ -387,7 +387,9 @@ only to complete a report.
   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>` with its record in
   `${SESSION_DIR}/detached_runs/` (the `.json` beside its log) or its bare run id. It checks the
   supervisor and the command identity, so a reused pid is never hit, and stops
-  the command's process group. The supervisor delivers the stopped result.
+  the command's process group. The pass stays open.
+  The worker receives the STOPPED result and the reason as its next message.
+  The sender restores a parked worker for delivery.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
   detaches through `detached_runs.py` and handles TERM to stop its step.
 - For a run in the memory queue, cancel its owning run as above. The queue

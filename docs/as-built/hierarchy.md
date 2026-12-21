@@ -117,7 +117,8 @@ Records and logs live under `<run>/detached_runs/`.
 The command runs in its own session, and the record saves its process group.
 `detached_runs.py stop` signals the command group.
 The supervisor stays alive and delivers the result.
-A worker that stops its own run keeps its pass active and receives the STOPPED result.
+A stop ends only the detached run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
 The supervisor installs no signal handler.
 The orphan reaper finishes a dead supervisor's record and delivers its result during start, restore, or explicit recovery.
 Results return to the worker or its current holder. Callers do not poll.
@@ -231,6 +232,7 @@ A busy repository copy can remain through the separate `copies.py remove` step.
 
 The director creates a model worktree for a parallel phase or trial project.
 The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
+The command releases the checkout's Berth reservations before removal. A release error keeps the checkout.
 Workers use numbered copies for tests and proofs that need source copies.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 Workers use `scratch.py new --worker [--name <word>]` only for downloads and files unrelated to builds, tests, gates, or source copies.

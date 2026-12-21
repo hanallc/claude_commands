@@ -48,6 +48,10 @@ When the stop budget is unusable, `worker.py end` prints the configuration refus
 The worker row stays.
 Correct the named configuration and run `end <name>` again.
 
+The command `detached_runs.py stop` ends only the run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
+The sender restores a parked worker for delivery.
+
 When the last turn of a pass ended with no DONE, for any reason, `end` stops the pass.
 It saves what the turn left in the reply file: the reply text, the error line, or "The turn left no reply.", and any finished run results.
 It then cancels the pass, closes an idle pane and retires the worker.
