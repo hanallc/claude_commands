@@ -6600,7 +6600,7 @@ class Ledger:
             if held is not None and held.worktree is not None:
                 self._save_phase_claim(id, held.reservation_id, held.worktree, checkpoint_folder, "dropped")
         claims: list[tuple[str, str, str, str]] = []
-        if self._has_berth_table("ticket_berth_claims"):
+        if self._ticket_writer is not None or self._has_berth_table("ticket_berth_claims"):
             if self._ticket_writer is not None:
                 claims = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "claim-dropped", id))
             else:
@@ -6620,9 +6620,12 @@ class Ledger:
             state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
             if state.get("owner_staff_id") != ticket["unit"]:
                 raise LedgerError(f"ticket {id}: cannot confirm the phase owner in {run}")
-            for phase in recorder_state.open_phases(state):
-                if phase.get("title") != id:
-                    continue
+            phases = recorder_state.open_phases(state)
+            if self._ticket_writer is not None:
+                phases = cast(list[dict[str, object]], _decision(self._ticket_writer, "claim-phases", id, phases))
+            else:
+                phases = [phase for phase in phases if phase.get("title") == id]
+            for phase in phases:
                 phase_id = phase.get("id")
                 if not isinstance(phase_id, str) or not phase_id:
                     raise LedgerError(f"ticket {id}: missing phase ID in {run}")
@@ -7123,6 +7126,9 @@ class Ledger:
 
     def _ticket_reservation(self, id: str) -> tuple[str, str]:
         """The run folder and phase of the reservation record the ticket's checkpoint kept."""
+        if self._ticket_writer is not None:
+            run, phase = cast(list[str], _decision(self._ticket_writer, "claim-reference", id))
+            return run, phase
         return cast(tuple[str, str], self._connection.execute(
             "SELECT reservation_session_dir,reservation_phase FROM tickets WHERE id=?", (id,)).fetchone())
 
@@ -7244,11 +7250,14 @@ class Ledger:
     def _remember_assigned_worktree(self, ticket: TicketRecord, branch: str) -> None:
         """Record the holder worktree while the ticket is assigned."""
         output = _git(self.repo, "for-each-ref", "--format=%(refname)%00%(worktreepath)", branch)
-        for line in output.splitlines():
-            ref, _, worktree = line.partition("\0")
-            if ref == branch and worktree:
-                self._save_ticket_berth_worktree(ticket["id"], Path(worktree).resolve())
-                return
+        refs = [(ref, path) for ref, _, path in (line.partition("\0") for line in output.splitlines())]
+        if self._ticket_writer is not None:
+            worktree = cast(str | None, _decision(self._ticket_writer, "claim-branch", branch, refs))
+        else:
+            worktree = next((path for ref, path in refs if ref == branch and path), None)
+        if worktree:
+            self._save_ticket_berth_worktree(ticket["id"], Path(worktree).resolve())
+            return
         row = self.unit_row(ticket["unit"]).worktree
         if isinstance(row, staff.PresentWorktree):
             self._save_ticket_berth_worktree(ticket["id"], row.path.resolve())
@@ -7330,7 +7339,7 @@ class Ledger:
                     raise _HolderReleaseCheckRefused(f"ticket {ticket}: {error}") from error
                 checked.add(directory)
             holders = phase_reservation.phase_claim_holders(self.repo, checked, unit, self._reported_missing_holders)
-            if self._has_berth_table("ticket_berth_claims"):
+            if self._ticket_writer is not None or self._has_berth_table("ticket_berth_claims"):
                 if self._ticket_writer is not None:
                     exact = cast(list[tuple[object, str, str | None]], _decision(self._ticket_writer, "claim-exact"))
                 else:
@@ -7369,11 +7378,15 @@ class Ledger:
                 _ = journal.stat()
             except FileNotFoundError:
                 return None
-            row: tuple[str] | None = None
-            if self._has_berth_table("ticket_berth_worktrees"):
-                row = cast(tuple[str] | None, self._connection.execute(
-                    "SELECT worktree FROM ticket_berth_worktrees WHERE ticket=?", (id,)).fetchone())
-            worktree = Path(row[0]) if row else self._legacy_berth_worktree(unit)
+            if self._ticket_writer is not None:
+                saved = cast(str | None, _decision(self._ticket_writer, "claim-holder", id))
+            else:
+                row: tuple[str] | None = None
+                if self._has_berth_table("ticket_berth_worktrees"):
+                    row = cast(tuple[str] | None, self._connection.execute(
+                        "SELECT worktree FROM ticket_berth_worktrees WHERE ticket=?", (id,)).fetchone())
+                saved = row[0] if row else None
+            worktree = Path(saved) if saved is not None else self._legacy_berth_worktree(unit)
             if worktree is None:
                 raise LedgerError("the ticket has no recorded holder worktree")
             worktree = phase_reservation.holder_path(worktree)
@@ -7441,7 +7454,7 @@ class Ledger:
         from scripts.direct import phase_reservation
 
         releases: list[HeldReservationRelease] = []
-        if self._has_berth_table("ticket_berth_claims"):
+        if self._ticket_writer is not None or self._has_berth_table("ticket_berth_claims"):
             if self._ticket_writer is not None:
                 rows = cast(list[tuple[str, str, str, str, str, str, str]], _decision(self._ticket_writer, "claim-merged", id))
             else:
@@ -7501,7 +7514,7 @@ class Ledger:
                 release = HeldReservationRelease(f"ticket {ticket}: phase release stays pending: {error}", True)
             if release is not None:
                 releases.append(release)
-        if self._has_berth_table("ticket_berth_releases"):
+        if self._ticket_writer is not None or self._has_berth_table("ticket_berth_releases"):
             if self._ticket_writer is not None:
                 holders = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "claim-holders", id))
             else:
@@ -7513,9 +7526,14 @@ class Ledger:
                 with self._connection:
                     # Keep assignment from changing the result until Berth answers.
                     _ = self._connection.execute("BEGIN IMMEDIATE")
+                    values: list[str] = []
                     if self._ticket_writer is not None:
-                        pair = cast(list[str] | None, _decision(self._ticket_writer, "claim-current", reservation, ticket))
-                        current = (pair[0], pair[1]) if pair is not None else None
+                        selected = cast(tuple[str, str, list[str]] | None,
+                                        _decision(self._ticket_writer, "claim-current", reservation, ticket))
+                        if selected is None:
+                            continue
+                        current = (selected[0], selected[1])
+                        values = selected[2]
                     else:
                         current = cast(tuple[str, str] | None, self._connection.execute(
                             "SELECT r.worktree,t.unit FROM ticket_berth_releases r JOIN tickets t ON t.id=r.ticket "
@@ -7528,9 +7546,11 @@ class Ledger:
                         holder = Path(worktree)
                         if phase_reservation.holder_path(holder) != holder:
                             raise LedgerError(f"{worktree}: the saved holder path changed")
-                        claim_rows = cast(list[tuple[object]], self._connection.execute(
-                            "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
-                        candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for (value,) in claim_rows}
+                        if self._ticket_writer is None:
+                            claim_rows = cast(list[tuple[str]], self._connection.execute(
+                                "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
+                            values = [row[0] for row in claim_rows]
+                        candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for value in values}
                         live = self._holder_has_live_ticket(ticket, unit, holder)
                         needed = live or reservation in self._holder_release_exclusions(unit, holder, candidates)
                     except _HolderReleaseCheckRefused as error:
