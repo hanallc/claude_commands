@@ -3750,6 +3750,14 @@ class StaffTests(StaffCommandTestCase):
                 [*review_hold.kept_command(producer.id), "--unread", session])
             self.assertEqual(request.read_text(), payload)
 
+        with (mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "message"),
+              (review_hold.release_inbox() / "owner").open("a") as lock):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            inbox = review_hold.release_inbox()
+            _ = staff.update_current_session(successor, staff.native_id(fixture_runtime_id("in-process")))
+            self.assertEqual([json.loads(path.read_text()) for path in inbox.glob("*.json")],
+                             [["deliver-kept", producer.id, "--unread", successor, "mac"]])
+
     def test_a_remote_producer_transfer_uses_one_owner_write(self) -> None:
         morty = fixture_member("producer", name="morty")
         session = staff.native_id(fixture_runtime_id("morty-claude"))
