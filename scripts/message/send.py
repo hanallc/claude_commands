@@ -14449,12 +14449,34 @@ def unreadable_release_request(request: Path, version: tuple[int, int] | None, e
 
 PEER_HEADER = re.compile(
     r"([^\n]*)\nSender native id: ([^\n]+)(?:\nShown sender: ([^\n]+))?"
-    r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32})(?=\n|$)"
-    r"|(?=\n[\s\S]*\nBatch receipt: ([0-9a-f]{32})\s*\Z))")
+    r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32}))?(?=\n|$)")
+PEER_RECEIPT = re.compile(r"\nBatch receipt: ([0-9a-f]{32})\s*\Z")
+
+
+def transcript_peer(text: str, owner: str) -> Message | None:
+    envelope = transcript_relay_envelope(text)
+    if not envelope:
+        return None
+    body = envelope[1]
+    header = PEER_HEADER.match(body)
+    name = re.search(r' from-name="([^"]+)"', text[:envelope.start(1)])
+    shown = header[3] if header else ""
+    sender = name[1].removeprefix("relay/") if name else shown or "Claude"
+    receipt = PEER_RECEIPT.search(body)
+    delivery = header[5] if header else ""
+    tag = delivery or (receipt[1] if receipt else text_hash(body)[:32])
+    original = header[1] + body[header.end():] if header else body
+    stamp: SenderStamp = UnavailableSender()
+    if header:
+        with suppress(ValueError):
+            stamp = read_sender_stamp(header[2])
+    return Message(owner, sender, original.partition("\n")[0], original, None, shown or sender,
+                   stamp=stamp, sent_header=(header[4] or "") if header else "",
+                   delivery_id=tag, kept_batch_text=bool(receipt and not delivery))
 
 
 def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
-    """Replay each Claude queue separately. A user record confirms delivery across account copies."""
+    """Only evidence for the same message can confirm receipt."""
     pending: dict[str, Message] = {}
     received: set[str] = set()
     for session in (previous, current):
@@ -14462,58 +14484,49 @@ def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
         if session == previous and not sources:
             raise FileNotFoundError(f"No transcript for {previous}")
         for source in sources:
-            queue: list[str] = []
-            for line in transcripts.transcript_lines(source):
-                if b'"queue-operation"' not in line and b'Delivery ID:' not in line and b"Batch receipt:" not in line:
+            for number, line in enumerate(transcripts.transcript_lines(source), 1):
+                if b"cross-session-message" not in line and b'"queue-operation"' not in line:
                     continue
                 row = transcripts.transcript_fields(line)
                 if row is None:
-                    raise ValueError(f"Cannot read a queue or delivery record in {source}")
-                if row.get("type") == "user":
-                    content = as_dict(row.get("message")).get("content")
-                    texts = ([content] if isinstance(content, str) else
-                             [as_str(as_dict(block).get("text")) for block in as_list(content)])
-                elif row.get("type") == "queue-operation" and session == current:
-                    texts = [as_str(row.get("content"))]
-                elif row.get("type") == "queue-operation":
-                    item = as_str(row.get("content"))
-                    operation = row.get("operation")
-                    if operation == "enqueue":
-                        # A bare dequeue consumes one slot, including timers and empty prompts.
-                        queue.append(item)
-                    elif operation == "dequeue" and not item and queue:
-                        _ = queue.pop(0)
-                    elif operation in ("dequeue", "remove", "popAll") and item in queue:
-                        queue.remove(item)
+                    print(f"{source}:{number}: skipped a damaged transcript record.", file=sys.stderr)
                     continue
-                else:
-                    continue
+                match row:
+                    case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
+                        if session == previous and (message := transcript_peer(item, owner)):
+                            pending[message.delivery_id] = message
+                        continue
+                    case {"type": "queue-operation", "operation": "remove" | "popAll", "content": content}:
+                        pass
+                    case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": content}}:
+                        pass
+                    case {"type": "user", "message": {"content": content}}:
+                        pass
+                    case _:
+                        continue
+                texts = ([content] if isinstance(content, str) else
+                         [as_str(as_dict(block).get("text")) for block in as_list(content)])
                 for text in texts:
-                    envelope = transcript_relay_envelope(text)
-                    if envelope and (header := PEER_HEADER.match(envelope[1])):
-                        received.add(header[5] or header[6])
-            for item in queue:
-                envelope = transcript_relay_envelope(item)
-                if not envelope or not (header := PEER_HEADER.match(envelope[1])):
-                    continue
-                name = re.search(r' from-name="([^"]+)"', item.partition("\n")[0])
-                sender = name[1].removeprefix("relay/") if name else header[3]
-                receipt = header[5] or header[6]
-                pending[receipt] = Message(
-                    owner, sender, header[1], header[1] + envelope[1][header.end():], None,
-                    header[3] or sender, stamp=read_sender_stamp(header[2]), sent_header=header[4] or "",
-                    delivery_id=receipt, kept_batch_text=bool(header[6]))
+                    if message := transcript_peer(text, owner):
+                        received.add(message.delivery_id)
         if not pending.keys() - received:
             return []
     return [message for tag, message in pending.items() if tag not in received]
 
 
-def keep_unread(identity: staff.StaffId, previous: str) -> None:
-    member = staff.authority_snapshot().by_id(identity)
+class InvalidUnreadRequest(ValueError):
+    """The request cannot identify a previous session or a remaining mailbox."""
+
+
+def keep_unread(identity: staff.StaffId, previous: staff.StaffId) -> None:
+    membership = staff.authority_snapshot()
+    if membership.completeness is staff.StaffCompleteness.INCOMPLETE:
+        raise staff.StaffUnreadable("The staff authority snapshot is incomplete.")
+    member = membership.by_id(identity)
     if member is None:
-        raise OSError(f"Cannot find the current session for {identity}")
+        raise InvalidUnreadRequest(f"Cannot find the current session for {identity}")
     owner = staff_queue_key(identity)
-    messages = unread_peers(staff.native_id(previous), member.current_session, owner)
+    messages = unread_peers(previous, member.current_session, owner)
     if not messages:
         return
     path = queue_path(owner)
@@ -14536,6 +14549,38 @@ def keep_unread(identity: staff.StaffId, previous: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_queue(path, rows)
     review_hold.request_kept_delivery(identity)
+
+
+def recover_unread(identity: staff.StaffId, args: list[str], request: Path) -> bool:
+    """Save the process evidence with the request so the next worker also skips the large read."""
+    if len(args) < 4:
+        raise InvalidUnreadRequest("Missing previous session.")
+    try:
+        previous = staff.native_id(args[3])
+    except staff.StaffRefused as error:
+        raise InvalidUnreadRequest(str(error)) from error
+    match args[4:]:
+        case [host] if host != "--after-exit":
+            machine = machine_routes.machine_alias(host)
+            if not isinstance(machine, machine_routes.MachineAlias):
+                raise InvalidUnreadRequest(machine.reason)
+            staff.forward_unread(identity, previous, machine.alias)
+            return True
+        case ["--after-exit", pid, start] if pid.isdecimal() and start:
+            process = sessions.process_liveness(int(pid), start)
+        case [] | ["--after-exit"]:
+            process = sessions.session_liveness(previous)
+        case _:
+            raise InvalidUnreadRequest("Invalid unread message request.")
+    ended = isinstance(process, sessions.SessionNotLive)
+    if ended or len(args) == 4:
+        keep_unread(identity, previous)
+        if ended:
+            return True
+        evidence = ([str(process.pid), process.started] if isinstance(process, sessions.LiveSessionProcess)
+                    and isinstance(process.started, str) else [])
+        write_atomic(request, json.dumps([*args, "--after-exit", *evidence]))
+    return False
 
 
 def drain_release_requests(folder: Path, owner_unit: str = "",
@@ -14569,12 +14614,18 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 return
             if (current.st_mtime_ns, current.st_ino) != info:
                 return
-            if args[0] == "deliver-kept" and len(args) == 4 and args[2] == "--unread":
+            if args[0] == "deliver-kept" and args[2:3] == ["--unread"]:
                 try:
-                    keep_unread(staff.StaffId(key.value), args[3])
-                    request.unlink()
-                except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+                    if recover_unread(staff.StaffId(key.value), args, request):
+                        request.unlink()
+                        return
+                except InvalidUnreadRequest as error:
                     unreadable_release_request(request, info, OSError(str(error)), deferred, interval)
+                    return
+                except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+                    print(f"release request: {request}: {error}", file=sys.stderr)
+                saved = request.stat()
+                deferred[request] = DeferredRelease((saved.st_mtime_ns, saved.st_ino), time.monotonic() + interval)
                 return
             request.unlink()
             log_release_wait(key.value, None, f"{args[0]}: {request.name}", None, inbox_ns=info[0])

@@ -6001,14 +6001,17 @@ class SendTests(SendFixture):
                     if title == "Attached":
                         print(json.dumps({"type": "attachment", "attachment": {"type": "queued_command",
                                                                               "prompt": text}}), file=stream)
-            with redirect_stdout(io.StringIO()):
+            with redirect_stdout(io.StringIO()) as result:
                 self.assertEqual(staff.main(["update-current-session", reader.current_session, current, "--json"]), 0)
-            self.staff_rows[current] = replace(reader, current_session=staff.native_id(current))
+            self.staff_rows[current] = staff.StaffRow.from_json(json.loads(result.getvalue()))
             with redirect_stderr(io.StringIO()) as errors:
                 _ = send.drain_release_requests(folder)
             self.assertIn(f"{source}:2", errors.getvalue())
-            _ = send.drain_release_requests(folder)
-            self.assertEqual([(message.summary, message.to) for message in self.relayed],
+            for _ in range(3):
+                _ = send.drain_release_requests(folder)
+            addresses = {"uds:" + row["messagingSocketPath"]: "session:" + row["sessionId"]
+                         for row in sessions.live_sessions()}
+            self.assertEqual([(message.summary, addresses[message.to]) for message in self.relayed],
                              [(title, f"session:{current}") for title in ("Question", "Group", "Announcement")])
 
     def test_release_retries_until_the_transcript_arrives(self) -> None:
@@ -6037,11 +6040,13 @@ class SendTests(SendFixture):
         folder = review_hold.release_inbox()
         source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
         source.parent.mkdir(parents=True)
-        def append(title: str) -> None:
+
+        def append(title: str) -> str:
             text = (f'<cross-session-message from-name="relay/Writer">\n{title}\nSender native id: unavailable'
                     f'\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n</cross-session-message>')
             with source.open("a") as stream:
                 print(json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}), file=stream)
+            return text
 
         with (folder / "owner").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -6050,11 +6055,13 @@ class SendTests(SendFixture):
                 write_text_atomic(self.root / "sessions" / f"{child.pid}.json", json.dumps({
                     "pid": child.pid, "procStart": sessions.process_start(child.pid), "sessionId": previous,
                     "name": "Old", "updatedAt": 1, "messagingSocketPath": str(self.root / "old.sock")}))
-                append("Early")
+                early = append("Early")
                 _ = send.drain_release_requests(folder)
-                append("Late")
+                _ = append("Late")
                 _ = send.drain_release_requests(folder)
                 self.assertEqual([m.summary for m in self.relayed], ["Early"])
+                write_text_atomic(source.with_name("recipient.jsonl"),
+                                  json.dumps({"type": "user", "message": {"content": early}}))
                 self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(member.id))), [])
             _ = send.drain_release_requests(folder)
             _ = send.drain_release_requests(folder)

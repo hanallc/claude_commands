@@ -123,23 +123,30 @@ When a staff member changes Claude sessions, Staff saves a release request after
 The request names the staff ID and the previous session.
 If the caller holds the previous transcript, the authority returns the previous host and session with the updated row.
 The caller then saves the request in its local inbox.
-The local release worker sends the kept messages to the member's current session.
-The release worker reads the previous queue in order.
-A bare `dequeue` consumes the oldest item, including a timer.
-A `remove` or `popAll` row consumes the matching item.
-The worker keeps peer messages with a Delivery ID or a final batch receipt.
-It uses the receipt as the group ID and keeps the whole group together.
-It skips IDs in user records of either session or in the current queue.
-It saves the messages in the staff mailbox before it removes the request.
+For a direct change on the authority, its release worker forwards the request to the previous host through Staff.
+The authority keeps the request until that host confirms the local request.
+
+The release worker reads the previous transcript immediately.
+If the previous process still runs, the worker saves the process ID and start time when available.
+Each normal retry checks the process or session registry without another transcript read.
+The request stays open while the process runs or the worker cannot confirm its exit.
+The worker reads the transcript again after exit to recover late messages.
+
+The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.
+A user record, a queued command attachment, a remove or a popAll in either session confirms the matching message.
+A bare dequeue gives no evidence of receipt.
+The worker reports the file and line of a damaged record and continues.
+It keeps each remaining message in the staff mailbox and sends it to the current session.
+The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
 Codex keeps the Sent time and group text but omits the Delivery ID from the message text.
 The pending reader shows the original Sent line and the ID beside the queue time.
+
+A temporary failure leaves the request for the normal retry without a charge against the attempt limit.
+The worker reports an invalid request or a removed mailbox at the limit.
 A stop after the staff commit or a lost remote reply can prevent the request.
-A Mac owner restore through state_backup_peer.py does not request recovery.
-A worker that changes agent families can leave a failed release request if the previous session has no Claude transcript.
-The mailbox follows the member through later session changes.
-The worker retries a transcript read error up to the release request limit.
-At the limit, it records the failure and retains the request for inspection.
+A missing previous transcript leaves the request open.
+Missing receipt evidence can cause a second delivery.
 
 One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.

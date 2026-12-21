@@ -3277,10 +3277,15 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
         elif is_owner() and (reply := _unread_sessions.get(None)) is not None:
             reply[identity] = host, previous
         else:
-            print(f"Cannot request unread messages for {identity}: the previous session is on {host}.", file=sys.stderr)
+            _pause_storage().request_unread_delivery(identity, previous, worktree_host(host))
     except (Exception, SystemExit) as error:
         # The staff handoff already committed.
         print(f"Cannot request unread messages for {identity}: {error}", file=sys.stderr)
+
+
+def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
+    if _remote(["request-unread", identity, previous], machine=host) is not True:
+        raise StaffUnreadable(f"{host} did not confirm the unread message request.")
 
 
 def _recover_previous_session(row: StaffRow, membership: StaffSnapshot) -> None:
@@ -6400,7 +6405,7 @@ class _PauseFiles(Protocol):
 
 
 class _PauseStorage(Protocol):
-    def request_unread_delivery(self, identity: StaffId, previous: StaffId) -> None: ...
+    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "") -> None: ...
     PauseFiles: Callable[[StaffId, str], _PauseFiles]
     def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
     def message_state_directory(self) -> Path: ...
@@ -7760,6 +7765,7 @@ class _Arguments:
     unit_process: str = ""
     under: str | None = None
     target: str = ""
+    previous: str = ""
     destination: str | None = None
     name: str = ""
     parent: str | None = None
@@ -7883,6 +7889,10 @@ def _parser() -> argparse.ArgumentParser:
     _ = worker_parser.add_argument("--parent", required=True)
     _ = worker_parser.add_argument("--json", action="store_true")
     _ = worker_parser.add_argument("--row-write", action="store_true", help=argparse.SUPPRESS)
+    unread = verbs.add_parser("request-unread", help=argparse.SUPPRESS)
+    _ = unread.add_argument("target")
+    _ = unread.add_argument("previous")
+    _ = unread.add_argument("--json", action="store_true")
     session_parser = verbs.add_parser("update-current-session", help=argparse.SUPPRESS)
     _ = session_parser.add_argument("target")
     _ = session_parser.add_argument("new_id")
@@ -8317,6 +8327,12 @@ def _profile_owner_command(action: str, request: object) -> object:
 def _main(arguments: _Arguments) -> int:
     from scripts.lib import ssh_text
 
+    if arguments.verb == "request-unread":
+        if not _valid_id(arguments.target):
+            raise StaffRefused("Invalid staff ID for unread messages.")
+        _pause_storage().request_unread_delivery(StaffId(arguments.target), native_id(arguments.previous))
+        print(json.dumps(True))
+        return 0
     if arguments.verb == "unit-process-proof":
         from scripts.agents import remote
 
