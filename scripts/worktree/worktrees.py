@@ -5431,24 +5431,37 @@ def branch_only_origin(repo: Path, ref: str, *, all_heads: bool) -> BranchOrigin
         return BranchOrigin("", "", "", {})
     url = single_push_url(urls)
     check_push_destination(repo, url)
-    pattern = "refs/heads/*" if all_heads else ref
-    lines = git(repo, "ls-remote", "--symref", "--", url, "HEAD", pattern).stdout.splitlines()
-    default_ref = ""
+    # A server that falls back to v0 hides symbolic refs other than HEAD.
+    lines = git(repo, "-c", "protocol.version=2", "ls-remote", "--symref", "--", url,
+                "HEAD", "refs/heads/*").stdout.splitlines()
+    return parse_branch_origin(url, ref, lines, all_heads=all_heads)
+
+
+def parse_branch_origin(url: str, ref: str, lines: list[str], *, all_heads: bool) -> BranchOrigin:
     heads: dict[str, str] = {}
-    symbolic: set[str] = set()
+    links: dict[str, str] = {}
     for line in lines:
         value, name = line.split("\t", 1)
         if value.startswith("ref: "):
-            if name == "HEAD":
-                default_ref = value.removeprefix("ref: ")
-            elif all_heads:
-                symbolic.add(name)
-        elif name.startswith("refs/heads/"):
+            links[name] = value.removeprefix("ref: ")
+        elif name.startswith("refs/heads/") and (all_heads or name == ref):
             heads[name] = value
-    for name in symbolic:
-        _ = heads.pop(name, None)
-    if default_ref == ref:
-        raise Refused(1, f"{ref}: protected origin default branch")
+
+    default_ref = ""
+    for start in links:
+        name = start
+        seen: set[str] = set()
+        while name in links:
+            if name in seen:
+                raise Refused(1, f"{name}: origin symbolic ref cycle")
+            seen.add(name)
+            name = links[name]
+            if start == "HEAD" and name == ref:
+                raise Refused(1, f"{ref}: protected origin default branch")
+        if start == "HEAD":
+            default_ref = name
+        elif all_heads:
+            _ = heads.pop(start, None)
     return BranchOrigin(url, heads.get(ref, ""), default_ref, heads)
 
 

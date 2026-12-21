@@ -2363,7 +2363,8 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
     def test_discard_without_a_local_branch_requires_another_origin_holder(self) -> None:
         unique = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Only on origin")
         for case, refusal in (("missing", "no local or origin branch"), ("unique", "1 commit"),
-                              ("shared", ""), ("merged", ""), ("ancestor", ""), ("symbolic", "1 commit")):
+                              ("shared", ""), ("merged", ""), ("ancestor", ""), ("symbolic", "1 commit"),
+                              ("indirect", "protected origin default branch")):
             with self.subTest(case=case):
                 ref = f"refs/heads/{case}"
                 tip = self.base if case == "merged" else unique
@@ -2373,16 +2374,27 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
                 if case == "ancestor":
                     main_tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "Later")
                     _ = self.git(self.origin, "update-ref", "refs/heads/main", main_tip)
-                if case == "symbolic":
+                if case == "indirect":
+                    _ = self.git(self.origin, "update-ref", "refs/heads/holder", tip)
+                    _ = self.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/peer")
+                if case in ("symbolic", "indirect"):
                     _ = self.git(self.origin, "symbolic-ref", "refs/heads/peer", ref)
                 if case != "missing":
                     _ = self.git(self.origin, "update-ref", ref, tip)
                 if case == "shared":
                     _ = self.git(self.origin, "update-ref", "refs/heads/peer", tip)
+                if case == "symbolic":
+                    _ = self.git(self.repository, "config", "protocol.version", "0")
                 result = self.run_branch("branch-only-preview", self.repository, ref, self.previews, "600")
                 if refusal:
                     self.assertEqual(result.returncode, 1)
                     self.assertIn(refusal, result.stdout)
+                    if case == "indirect":
+                        # Local Git reports the final target of HEAD. Some servers report each link.
+                        lines = ["ref: refs/heads/peer\tHEAD", f"{tip}\tHEAD", f"ref: {ref}\trefs/heads/peer",
+                                 f"{tip}\trefs/heads/peer", f"{tip}\t{ref}", f"{tip}\trefs/heads/holder"]
+                        with self.assertRaisesRegex(worktrees.Refused, refusal):
+                            _ = worktrees.parse_branch_origin(str(self.origin), ref, lines, all_heads=True)
                     if case == "unique":
                         _ = self.git(self.origin, "update-ref", "-d", ref, tip)
                     continue
