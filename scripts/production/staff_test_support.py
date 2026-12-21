@@ -1204,6 +1204,23 @@ class SharedStaffOwner:
         self.lifetime.close()
 
 
+def guard_unread_notices(test: unittest.TestCase, root: Path) -> None:
+    """Refuse a notice before it can write outside the test folder."""
+    from scripts.message import review_hold, send
+
+    report = send.report_unread_failure
+
+    def checked(owner: str, previous: str, detail: str) -> None:
+        for path in (send.STATE, review_hold.message_state_directory(), review_hold.release_log_directory(), Path.home()):
+            if not path.resolve().is_relative_to(root.resolve()):
+                # Staff catches errors after a commit. Fail the test at cleanup too.
+                test.addCleanup(test.fail, f"Unsafe unread notice path {path}")
+                raise AssertionError(f"Unsafe unread notice path {path}")
+        report(owner, previous, detail)
+
+    _ = test.enterContext(mock.patch.object(send, "report_unread_failure", checked))
+
+
 class StaffTestCase(unittest.TestCase):
     private_model_config: bool = False
     root: Path = Path()
@@ -1248,6 +1265,7 @@ class StaffTestCase(unittest.TestCase):
             **run_environment(),
             **fixture_git_environment(self.root),
             "HOME": str(self.root / "home"),
+            "XDG_STATE_HOME": str(self.root / "state"),
             **interpreter_cache_environment(self.root / "cache"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "STAFF_TEST_SSH_LOG": str(self.ssh_log),
@@ -1264,6 +1282,12 @@ class StaffTestCase(unittest.TestCase):
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
+        from scripts.message import review_hold, send
+
+        _ = self.enterContext(mock.patch.object(send, "STATE", review_hold.message_state_directory()))
+        guard_unread_notices(self, self.root)
+        owner_lock = self.enterContext((review_hold.release_inbox() / "owner").open("a"))
+        fcntl.flock(owner_lock, fcntl.LOCK_EX)
         _ = self.enterContext(self.machine("natedev"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
 
