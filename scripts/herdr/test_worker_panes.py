@@ -53,7 +53,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
-from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, pane_starts, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -3167,16 +3167,45 @@ worker.{row.id}=320000
             self.assertEqual(lock_seconds, lib_conf.read("shutdown").number("upkeep_row_wait_seconds"))
             return outcomes[pane]
 
-        def unrecorded(_session: str, pane: str, _terminal: str, _label: str, *, lock_seconds: float) -> str:
+        def unrecorded(_session: str, pane: str, _terminal: str, _label: str, *, lock_seconds: float,
+                       started: pane_starts.PaneStart | None = None) -> str:
+            del started
             return check(_session, pane, _terminal, lock_seconds=lock_seconds)
 
         with (patch.object(herdr, "Herdr", return_value=Client()),
               patch.object(pane_launch, "read", return_value={"w1:p1": {}, "w1:p2": {}, "w1:p4": {}}),
+              patch.object(pane_starts, "read", return_value={"w1:p3": pane_starts.PaneStart("x", 1.0), "w1:gone": pane_starts.PaneStart("y", 1.0)}),
+              patch.object(pane_starts, "forget") as forget,
               patch.object(pane_end, "close_unrecorded", side_effect=unrecorded) as unrecorded_check,
               patch.object(pane_end, "close_ended", side_effect=check) as checked):
             self.assertEqual(pane_end.sweep("agents"), ["pane w1:p1: closed", "pane w1:p3: closed"])
         self.assertEqual([item.args for item in checked.call_args_list], [("agents", "w1:p1", "t1"), ("agents", "w1:p4", "t4")])
         self.assertEqual([item.args for item in unrecorded_check.call_args_list], [("agents", "w1:p3", "t3", "")])
+        self.assertEqual(unrecorded_check.call_args.kwargs["started"], pane_starts.PaneStart("x", 1.0))
+        forget.assert_called_once_with("agents", "w1:gone")
+
+    def test_a_start_record_proves_a_failed_start_after_its_deadline(self) -> None:
+        row = {"pane_id": "w1:p6", "label": "", "terminal_id": "terminal-6"}
+        cases = ((pane_starts.PaneStart("astra-review", time.time() + 600), "kept: the agent start is under way"),
+                 (pane_starts.PaneStart("astra-review", time.time() - 1), "closed"))
+        for started, outcome in cases:
+            with self.subTest(outcome=outcome):
+                with (patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_unrecorded("agents", "w1:p6", "terminal-6", "", lock_seconds=5,
+                                                               started=started), outcome)
+                self.assertEqual(close.call_count, 1 if outcome == "closed" else 0)
+
+    def test_the_ended_process_check_closes_the_pane_of_a_worker_that_left_staff(self) -> None:
+        entry = {"staff_id": "01a00000-0000-7000-8000-000000000000"}
+        row = {"pane_id": "w1:p5", "label": "gone", "terminal_id": "terminal-5"}
+        with (patch.object(pane_launch, "read", return_value={"w1:p5": entry}),
+              patch.object(self.world, "pane_row", return_value=row, create=True),
+              patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+              patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+            self.assertEqual(pane_end.close_ended("agents", "w1:p5", "terminal-5", lock_seconds=5), "closed")
+        close.assert_called_once_with("w1:p5", terminal="terminal-5")
 
     def test_the_ended_process_check_closes_an_ended_probe_pane_only_at_its_shell(self) -> None:
         entry = {"session_id": "probe-session", "name": "", "environment": {PROBE_ENV: "1"}}

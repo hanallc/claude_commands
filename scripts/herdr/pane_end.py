@@ -4,7 +4,8 @@ The pane shell starts this in the background after the agent command returns.
 An account move or a restart holds the worker lock and starts the next agent in the same pane, so that pane stays.
 Each outcome goes to pane_end.log in the launch record folder.
 Herdr upkeep runs sweep, which applies the same check to each pane with no agent (List 3003).
-The sweep also closes an ended probe pane, and a pane with no launch record whose label proves a failed worker start.
+The sweep also closes an ended probe pane, the pane of a worker that left staff,
+and a pane with no launch record whose start record or label proves a failed agent start.
 """
 from __future__ import annotations
 try:
@@ -23,7 +24,7 @@ from typing import final
 
 from scripts.accounts import moves
 from scripts.agents import shutdown_record
-from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, pane_starts, worker_panes
 from scripts.lib import conf
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.production import staff
@@ -50,23 +51,30 @@ def _close_consultation(session: str, pane: str, terminal: str, label: str) -> s
     return _close_at_shell(session, pane, terminal, label, "consultation")
 
 
-def close_unrecorded(session: str, pane: str, terminal: str, label: str, *, lock_seconds: float) -> str:
-    """Close a pane with no launch record when its label proves a failed worker start (List 3003).
+def close_unrecorded(session: str, pane: str, terminal: str, label: str, *, lock_seconds: float,
+                     started: pane_starts.PaneStart | None = None) -> str:
+    """Close a pane with no launch record when its start record or label proves a failed agent start (List 3003).
 
-    The launcher labels a worker pane with agent_name(owner, worker) before the agent starts.
-    A failed start leaves that label on a pane with no launch record.
-    A pane with any other label, or with no label, stays.
+    The launcher records the pane and labels a worker pane with agent_name(owner, worker) before the agent starts.
+    A failed start leaves that record or label on a pane with no launch record.
+    A pane with neither stays.
     """
+    if started is not None and time.time() < started.deadline:
+        return "kept: the agent start is under way"
+    name = started.name if started is not None else label
     record = staff.snapshot()
     owners = [row for row in record.rows if base_kind(row.kind) != "worker" and row.name
-              and label.startswith(f"{row.name}-") and len(label) > len(row.name) + 1]
+              and name.startswith(f"{row.name}-") and len(name) > len(row.name) + 1]
     if not owners:
-        return "kept: the pane has no launch record"
+        if started is None:
+            return "kept: the pane has no launch record"
+        return _close_at_shell(session, pane, terminal, None, "failed start")
     owner = max(owners, key=lambda row: len(row.name))
     worker = next((row for row in record.children(owner.id, "worker")
-                   if worker_panes.agent_name(owner, row.name) == label), None)
+                   if worker_panes.agent_name(owner, row.name) == name), None)
+    label_check = None if started is not None else label
     if worker is None:
-        return _close_at_shell(session, pane, terminal, label, "failed start")
+        return _close_at_shell(session, pane, terminal, label_check, "failed start")
     name = staff.WorkerName.parse(worker.name)
     with worker_panes.worker_lock(owner.id, name, deadline=time.monotonic() + lock_seconds) as hold:
         if isinstance(hold, worker_panes.Kept):
@@ -74,7 +82,7 @@ def close_unrecorded(session: str, pane: str, terminal: str, label: str, *, lock
         state = worker_panes.observe_worker(owner.id, worker, staff.snapshot())
         if getattr(state, "pane", None) == pane:
             return "kept: the worker holds this pane"
-        return _close_at_shell(session, pane, terminal, label, "failed start")
+        return _close_at_shell(session, pane, terminal, label_check, "failed start")
 
 
 def close_ended(session: str, pane: str, terminal: str, *, lock_seconds: float) -> str:
@@ -89,6 +97,9 @@ def close_ended(session: str, pane: str, terminal: str, *, lock_seconds: float) 
     row = record.by_member_reference(reference) if reference else None
     if row is None and entry.get("environment", {}).get(PROBE_ENV):
         return _close_at_shell(session, pane, terminal, None, "probe")
+    if row is None and reference:
+        # The worker left staff; nothing can resume it in this pane.
+        return _close_at_shell(session, pane, terminal, None, "departed worker")
     if row is None or base_kind(row.kind) != "worker":
         return "kept: the pane holds no worker"
     parent = record.parent_of(row)
@@ -125,14 +136,19 @@ def sweep(session: str) -> list[str]:
     client = herdr.Herdr(session)
     entries = pane_launch.read(pane_launch.record_directory() / f"{session}.json")
     seconds = conf.read("shutdown").number("upkeep_row_wait_seconds")
+    starts = pane_starts.read(session)
     closed: list[str] = []
-    for row in client.listed("pane"):
+    listed = client.listed("pane")
+    for pane in set(starts) - {str(row.get("pane_id", "")) for row in listed}:
+        pane_starts.forget(session, pane)
+    for row in listed:
         pane = str(row.get("pane_id", ""))
         if row.get("agent") is not None:
             continue
         terminal = str(row.get("terminal_id", ""))
         outcome = (close_ended(session, pane, terminal, lock_seconds=seconds) if pane in entries
-                   else close_unrecorded(session, pane, terminal, str(row.get("label") or ""), lock_seconds=seconds))
+                   else close_unrecorded(session, pane, terminal, str(row.get("label") or ""), lock_seconds=seconds,
+                                         started=starts.get(pane)))
         if outcome == "closed":
             closed.append(f"pane {pane}: closed")
     return closed
