@@ -224,7 +224,8 @@ def _close_source(client: herdr.Herdr, target: Target, producer_pane: str) -> No
     if not target.terminal or not producer_pane or target.pane == producer_pane:
         return
     try:
-        _ = client.close_tab_confirmed(target.pane, terminal=target.terminal)
+        if not client.close_tab_confirmed(target.pane, terminal=target.terminal):
+            print(f"Kept the source pane {target.pane}. Herdr did not confirm that the tab closed.")
     except (herdr_types.HerdrFailure, OSError, ValueError) as error:
         print(f"Kept the source pane {target.pane}. {error}")
 

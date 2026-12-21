@@ -1821,12 +1821,38 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(scan.call_count, 2)
         self.wait.assert_not_called()
 
+    def test_codex_stop_accepts_proof_at_the_budget_boundaries(self) -> None:
+        identity = self.entry["session_id"]
+        grace = stop_resume.stop_grace_seconds()
+        budget = grace + float(conf.read("shutdown").text("kill_grace_seconds"))
+        for exit_time, drop_time, read_time in ((grace, grace + 1, 0), (0, 0, budget + 1), (budget + 1, 0, 0)):
+            self.clock.elapsed = 0.0
+
+            def process(*_args: object) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+                if self.kill.called:
+                    self.clock.elapsed = exit_time
+                    return sessions.SessionNotLive()
+                return sessions.LiveSessionProcess(123)
+
+            def scan(*, wanted: str) -> herdr.CodexConversations:
+                self.clock.elapsed += read_time
+                return herdr.CodexConversations({wanted: ()} if self.clock.elapsed < drop_time else {}, ())
+
+            self.kill.reset_mock()
+            self.process.side_effect = process
+            with (self.subTest(exit_time=exit_time), patch.object(herdr, "codex_conversations", side_effect=scan)):
+                result = stop_resume.stop(identity, "codex", exact_native=True,
+                                          codex=herdr.CodexConversations({identity: (123,)}, ()))
+                self.assertEqual(result, stop_resume.Stopped(identity, 123))
+                self.assertGreaterEqual(self.clock.elapsed, drop_time)
+
     def test_codex_stop_uses_the_earlier_deadline_when_the_thread_remains(self) -> None:
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("stable-row"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
         grace = stop_resume.stop_grace_seconds()
-        for rows, name, limit in (((row,), "alpha", grace / 2), ((), identity, grace * 2)):
+        budget = grace + float(conf.read("shutdown").text("kill_grace_seconds"))
+        for rows, name, limit in (((row,), "alpha", grace / 2), ((), identity, budget * 2)):
             self.clock.elapsed = 0.0
             self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
             with (self.subTest(name=name), patch.object(time, "monotonic", lambda: self.clock.elapsed),
@@ -1837,7 +1863,7 @@ class StopResumeTests(unittest.TestCase):
                 assert isinstance(result, stop_resume.StopUnproved), result
                 self.assertIn("daemon still lists the thread after the process ended", result.reason)
                 self.assertIn(f"agents resume {name}", result.reason)
-                self.assertAlmostEqual(self.clock.elapsed, min(limit, grace))
+                self.assertAlmostEqual(self.clock.elapsed, min(limit, budget))
         self.start.assert_not_called()
 
     def test_stop_without_a_publication_still_finds_a_live_codex_session(self) -> None:

@@ -18,7 +18,7 @@ from scripts.accounts import accounts
 from scripts.agents import cast, pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture, set_producer_profile
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import models_registry, session_footer
+from scripts.lib import conf, models_registry, session_footer
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster
 from scripts.production import staff
@@ -658,12 +658,21 @@ class CastTests(unittest.TestCase):
                 self.assertEqual(status, 2, text)
                 self.assertIn("agents resume dwight", text)
                 start.assert_not_called()
-                self.assertAlmostEqual(case.clock.elapsed, stop_resume.stop_grace_seconds())
+                budget = stop_resume.stop_grace_seconds() + float(conf.read("shutdown").text("kill_grace_seconds"))
+                self.assertAlmostEqual(case.clock.elapsed, budget)
                 return
             self.assertEqual(status, 0, text)
             start.assert_called_once()
             self.assertAlmostEqual(case.clock.elapsed, 0.2)
             self.assertLessEqual(case.clock.elapsed, stop_resume.stop_grace_seconds())
+
+    def test_cast_reports_an_unconfirmed_source_close(self) -> None:
+        with self.journal_fixture() as world:
+            with (patch.object(stop_resume, "resume", return_value=stop_resume.ClaudeUp(world.identity, "w2:p8", "codex1")),
+                  patch.object(world.case.client, "close_tab_confirmed", return_value=False)):
+                status, text = self.invoke(world.identity, "producer", "dwight")
+            self.assertEqual(status, 0, text)
+            self.assertIn(f"Kept the source pane {world.pane}.", text)
 
     def test_cast_closes_only_its_empty_source_terminal(self) -> None:
         for route in ("new", "same", "retry", "resumed", "busy", "replacement"):

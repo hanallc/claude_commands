@@ -29,7 +29,9 @@ The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
 A Codex stop requires the client process to exit and a fresh conversation read to return `StoppedConversation`.
-The check uses the time left after SIGTERM or SIGKILL, up to the operation deadline.
+The read window ends `stop_grace_seconds` + `kill_grace_seconds` after the first signal or at the operation deadline, whichever comes first.
+The stop always checks the conversation once, even if the window has closed.
+The stop accepts a `StoppedConversation` result even if the read ends after the window closes.
 If the daemon still lists the thread at the deadline, the stop returns `StopUnproved` with this message.
 
 > The Codex daemon still lists the thread after the process ended. Run agents resume NAME

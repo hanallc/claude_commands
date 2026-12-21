@@ -2542,17 +2542,18 @@ def _stop(session: str, kind: str = "", *,
             listed = "The Codex daemon still lists the thread after the process ended."
             reason = listed
             try:
-                while monotonic() < deadline:
-                    operation_deadline.check()
+                while True:
                     current = herdr.read_conversation(identity, "codex")
-                    operation_deadline.check()
-                    if isinstance(current, herdr.StoppedConversation) and monotonic() <= deadline:
+                    if isinstance(current, herdr.StoppedConversation):
                         release_after_stop = True
                         return Stopped(identity, pid)
                     reason = current.reason if isinstance(current, herdr.UnknownConversation) else listed
                     remaining = deadline - monotonic()
-                    if remaining > 0:
-                        _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
+                    if remaining <= 0:
+                        break
+                    _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
+                    if monotonic() >= deadline:
+                        break
             except TimeoutError:
                 pass
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
@@ -2665,8 +2666,9 @@ def _stop(session: str, kind: str = "", *,
                     except herdr.IdleRestartBecameBusy as error:
                         return IdleRestartBusy(identity, str(error))
                 _signal_process(live.pid, signal.SIGTERM)
-                first_signal = monotonic() if stop_started is not None else None
-            if isinstance(attempt, MoveStopAttempt) and stop_started is not None and first_signal is not None:
+                first_signal = monotonic()
+                read_deadline = min(first_signal + stop_grace + kill_grace, worker_lifecycle.effective_deadline())
+            if isinstance(attempt, MoveStopAttempt) and stop_started is not None:
                 attempt.step_times[moves.MoveStep.FIRST_SIGNAL] = first_signal - stop_started
                 if attempt.triggered_at is not None:
                     attempt.step_times[moves.MoveStep.TRIGGER_TO_SIGNAL] = first_signal - attempt.triggered_at
@@ -2681,7 +2683,7 @@ def _stop(session: str, kind: str = "", *,
                 break
             _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
         else:
-            return after_exit(live.pid, deadline)
+            return after_exit(live.pid, read_deadline)
         if _same_process(live.pid, started):
             limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), stop_grace,
                                f"session {identity} (pid {live.pid}) still ran after SIGTERM")
@@ -2689,7 +2691,7 @@ def _stop(session: str, kind: str = "", *,
                 if not herdr.check_native_target(live.pid, kind, proved):
                     return StopFailed(identity, "process identity changed; no signal sent")
             except ProcessLookupError:
-                return after_exit(live.pid, monotonic() + kill_grace)
+                return after_exit(live.pid, read_deadline)
             except pane_reader.NativeRegistryUnavailable:
                 pass
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
@@ -2705,7 +2707,7 @@ def _stop(session: str, kind: str = "", *,
                 if remaining <= 0:
                     return StopFailed(identity, f"pid {live.pid} is still running after {last_signal}")
                 _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
-        return after_exit(live.pid, deadline)
+        return after_exit(live.pid, read_deadline)
     except moves.GroupAdmissionClosed as error:
         if str(error) == moves.USER_STOP_REASON:
             return moves.MoveStoppedByUser(identity)
