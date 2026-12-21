@@ -825,13 +825,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refill_cells(self) -> None:
         rule = self.rule("refill")
-        self.set_tip(self.initial_tip)
-        self.record(rule, self.sources[0], self.initial_tip)
-        seed = self.ledger()
+        extra = "crates/alpha/src/café.rs"
+        self.write(extra, "pub fn café() {}\n")
+        added = self.commit("Add a source with a non-ASCII name")
         results: list[tuple[tuple[style_ledger.Cell, ...], dict[str, int]]] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
-            copy.tip_done(self.initial_tip)
+            copy.tip_done(tip)
             location = style_ledger.LedgerLocation(self.repo, copy.database)
             with mock.patch.object(style_ledger, "ledger_location", return_value=location):
                 def save() -> None:
@@ -841,9 +841,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 save()
                 save()
             self._check_coverage_rollback(copy, lambda: tuple(copy.cells()))
-            paths = tuple(self.sources)
-            for _ in range(2):
-                results.append((tuple(copy.cells()), copy.line_counts(self.initial_tip, paths)))
+            shared = tip == added and style_config.ticket_source() is style_config.ReaderSource.RUST
+            with (_rule_request.session() if shared else nullcontext(),
+                  mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request):
+                for _ in range(2):
+                    results.append((tuple(copy.cells()), copy.line_counts(tip, paths)))
+                if shared:
+                    self.assertIn("ticket_coverage", [call.args[0] for call in request.call_args_list])
             self.assertEqual(results[-2], results[-1])
             if style_config.ticket_source() is style_config.ReaderSource.RUST:
                 self.assertFalse(any(map(_python_coverage_fact, self.ledger_contents(copy))))
@@ -853,8 +857,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 for table in ("refill_cells", "refill_cell_ancestors", "refill_objects", "refill_results"):
                     self.assertIsNotNone(cast(tuple[int] | None, db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()))
 
-        self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise, coverage=True)
-        self.assertEqual(results[:2], results[2:])
+        for tip, paths in ((self.initial_tip, tuple(self.sources)), (added, (*self.sources, extra))):
+            with self.subTest(tip=tip):
+                self.set_tip(tip)
+                self.record(rule, self.sources[0], tip)
+                seed = self.ledger()
+                results.clear()
+                with (mock.patch.object(style_config, "refill_reader", side_effect=lambda: style_config.ticket_source())
+                      if tip == added else nullcontext()):
+                    self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise, coverage=True)
+                self.assertEqual(results[:2], results[2:])
+                if tip == added:
+                    self.assertIn(extra, {cell.path for cell in results[-1][0]})
+                    self.assertEqual(results[-1][1][extra], 1)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refresh(self) -> None:
