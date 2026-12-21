@@ -5963,7 +5963,23 @@ class Ledger:
     def applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
         """Whether the finding's change is in the code at commit."""
         if self._ticket_snapshot_available():
-            return self.proposal_applied_check(finding, commit)
+            revision = self.selection_revision()
+            policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+            reply = self._ticket_read("rename_proofs", ids=[finding.finding_id], commit=commit, policy=str(policy),
+                                      applied_only={"kind": finding.kind, "path": finding.path, "line": finding.line,
+                                                    "text": finding.text, "before": finding.before, "after": finding.after})
+            if self._held(finding.finding_id) != finding or self.selection_revision() != revision:
+                raise ChangedBeforeLock("the finding changed while Rust read its rename proofs; rerun")
+            try:
+                if "applied" in reply:
+                    return style_finding.applied_check(reply["applied"])
+                row, = map(json_object, json_list(reply["findings"]))
+                expected = "absent" if revision is None else {"revision": revision}
+                if row["id"] != finding.finding_id or json_object(reply["observed"])["ledger_revision"] != expected:
+                    raise ChangedBeforeLock("the ledger changed while Rust read finding proofs; rerun")
+                return style_finding.applied_check(row["rename_applied"])
+            except (KeyError, ValueError, style_reader.ReaderError) as error:
+                raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
         rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
         if isinstance(rename, BindingRename):
             # Releasing a blocked finding's claim does not discard the merged ticket's
