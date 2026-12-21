@@ -1287,7 +1287,15 @@ esac
                 boot_script = root / 'boot.sh'
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
-                _ = environment.pop('PYTHONPATH', None)
+                # The guest selects the candidate checkout after the clone. Load only the guard before that step.
+                startup = root / 'startup'
+                startup.mkdir()
+                guard = ROOT / 'scripts/lib/python_startup/message_guard_test_support.py'
+                _ = (startup / 'sitecustomize.py').write_text(
+                    'import runpy\ntry:\n'
+                    + f'    runpy.run_path({str(guard)!r})["install"]()\n'
+                    + 'except Exception as error:\n    raise SystemExit(str(error)) from error\n')
+                environment['PYTHONPATH'] = str(startup)
                 # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
                 # The bash folder holds few tools, so the loop runs with few links.
                 bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent
