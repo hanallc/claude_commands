@@ -4227,37 +4227,61 @@ class Ledger:
             raise LedgerError(f"cargo style ticket {action} did not apply the checked change")
 
     def set_tip(self, tip: str, style_branch: str | None = None) -> None:
-        commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+        self._sync_tip(tip, style_branch, ensure=False)
+
+    def _sync_tip(self, tip: str, style_branch: str | None, *, ensure: bool) -> None:
+        version = expected = 0
+        updates: object = None
         if self._ticket_writer is not None:
-            style_branch = cast(str | None, _decision(self._ticket_writer, "sync", commit, style_branch, False))
-        elif style_branch is not None:
-            style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
-        if style_branch is not None:
-            _check_ref_format(self.repo, style_branch)
+            result = _decision(self._ticket_writer, "sync", str(self.repo), tip, style_branch, ensure)
+            if result is None:
+                return
+            if isinstance(result, dict):
+                failure = cast(dict[str, object], result)
+                raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], failure["git"])),
+                                    cast(int, failure["status"]), str(failure["stderr"]))
+            commit, style_branch, expected, version, updates = cast(tuple[str, str | None, int, int, object], result)
+        else:
+            commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+            if style_branch is not None:
+                style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
+                _check_ref_format(self.repo, style_branch)
         # The sites exist before the tip is visible, so the write lock holds only the sync row.
+        changes = self._connection.total_changes
         self._catalog = self._load_rules()
         self._refresh_sites(self._tip(commit))
+        if updates is not None and changes != self._connection.total_changes:
+            # Site refresh can advance our own revision. Only other connections change data_version.
+            expected = self.revision()
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if updates is not None:
+                if self.revision() != expected or self._connection.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise ChangedBeforeLock("the ledger changed before sync")
+                if isinstance(updates, dict):
+                    holder, paths = cast(tuple[str, list[str]], cast(dict[str, object], updates)["overlap"])
+                    raise TicketPathOverlap(frozenset(paths), holder)
             self._write_row(
                 "set-tip", "INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,?,?,?) "
                 + "ON CONFLICT(id) DO UPDATE SET tip=excluded.tip,"
                 + "style_branch=COALESCE(NULLIF(excluded.style_branch,''),sync.style_branch),synced_at=excluded.synced_at",
                 (commit, style_branch or "", _now()),
             )
-            for ticket in self.open_tickets():
-                previous = self.open_ticket_reservation(ticket)
-                updated = self._reserve_references(previous, frozenset({commit}))
-                if updated != previous:
-                    self._store_reservation_update(ticket, previous, updated)
+            if updates is not None:
+                for identity, plan in cast(list[tuple[str, dict[str, object]]], updates):
+                    self._save_reservation(identity, self._decode_reservation(plan))
+            else:
+                for ticket in self.open_tickets():
+                    previous = self.open_ticket_reservation(ticket)
+                    updated = self._reserve_references(previous, frozenset({commit}))
+                    if updated != previous:
+                        self._store_reservation_update(ticket, previous, updated)
             self._check_ticket_pipelines()
 
     def ensure_synced_tip(self, tip: str, style_branch: str) -> None:
         """Initialize a production at its style branch tip without rewriting an exact match."""
         if self._ticket_writer is not None:
-            branch = cast(str | None, _decision(self._ticket_writer, "sync", tip, style_branch, True))
-            if branch is not None:
-                self.set_tip(tip, branch)
+            self._sync_tip(tip, style_branch, ensure=True)
             return
         style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
         sync = cast(list[tuple[str, str]], self._connection.execute("SELECT tip,style_branch FROM sync WHERE id=1").fetchall())

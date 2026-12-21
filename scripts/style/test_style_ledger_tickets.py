@@ -369,6 +369,27 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_sync_branch(self) -> None:
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for branch in ("main", "main", "bad..branch"):
+                    result = self.cli("set-tip", "--tip", "HEAD", "--style-branch", branch, success=branch == "main")
+                    self.assertEqual(result.returncode, 0 if branch == "main" else 2)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            before = copy.revision()
+            copy.ensure_synced_tip(self.initial_tip, "refs/heads/main")
+            self.assertEqual(copy.revision(), before)
+            self._check_writer_rollback(copy, "UPDATE ON sync", lambda: copy.set_tip("HEAD"))
+
+        self.compare_ticket_writers(seed, ("set-tip",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_sync(self) -> None:
         first, _second = self.fixed_style_units()
         unit = str(first.id)
