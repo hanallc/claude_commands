@@ -1021,6 +1021,14 @@ The `start` and `fixed` commands send no follow-up push.
 
 ### State and config
 
+Send stores delivery locks in `~/.local/state/message/delivery-locks/`.
+Each lock covers a key alone or a key with a recipient or pane.
+Send tries to lock the file without waiting.
+Only the owner removes the file when delivery ends, before it releases the lock.
+If another sender opened the old file, it checks the link count after it takes the lock.
+A zero count prevents that sender from starting delivery.
+If the operating system kills the owner, the file can remain until the next owner finishes.
+
 | Path (`~/.local/state/notify/`; `NOTIFY_STATE_DIR` names another base for review.py, send.py's marker and the gate) | Role |
 | --- | --- |
 | `pushover.jsonl` (fixed path) | Each post or refusal: time, source, priority, title, posted message, outcome and detail |
