@@ -5,18 +5,22 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import resource
 import runpy
 import selectors
 from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 import subprocess
 import sys
 import time
 import unittest
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import wraps
+from threading import local
 from typing import NamedTuple, TypedDict, cast, final
 
 
@@ -24,22 +28,119 @@ def seconds(usage: resource.struct_rusage) -> float:
     return usage.ru_utime + usage.ru_stime
 
 
-def command(args: object) -> str:
-    if not isinstance(args, (list, tuple)) or not args:
+GIT_VALUES = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+READS = {"merge-base", "diff", "log", "merge-tree", "rev-list", "cat-file", "show", "ls-tree", "rev-parse", "diff-tree"}
+CLASSES = ("fixed", "fixed-writes", "refs", "stdin", "other")
+REVISION = re.compile(r"[0-9a-fA-F]{40}(?:\^(?:\{tree\}|\{commit\}|[0-9]*)|~[0-9]+)*")
+READ_FLAGS = {
+    "--is-ancestor", "--octopus", "--independent", "--write-tree", "--name-only", "--name-status",
+    "--raw", "--no-renames", "--ignore-submodules=none", "--no-diff-merges", "--quiet", "--exit-code",
+    "--first-parent", "--reverse", "--topo-order", "--no-merges", "--merges", "--parents", "--ancestry-path",
+    "--no-walk", "--no-walk=unsorted", "--no-commit-header", "--count", "--verify", "--revs-only",
+    "--end-of-options", "--root", "--no-commit-id", "--full-tree", "-s", "-r", "-z", "-q", "-e", "-t", "-p",
+}
+
+
+def git_index(words: tuple[str, ...]) -> int:
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in GIT_VALUES else 1
+    return index
+
+
+def command(words: tuple[str, ...]) -> str:
+    if not words:
         return "shell"
-    words = [str(word) for word in cast(list[object], args)]
     name = os.path.basename(words[0])
     if name == "git":
-        rest = iter(words[1:])
-        for word in rest:
-            if word in ("-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"):
-                _ = next(rest, "")
-            elif not word.startswith("-"):
-                return "git " + word
-        return "git options"
+        index = git_index(words)
+        return "git " + (words[index] if index < len(words) else "options")
     if (name.startswith("python") or name == "py") and len(words) > 1:
         return "python " + os.path.basename(words[1])
     return name
+
+
+def classify(name: str, args: tuple[str, ...]) -> str:
+    """Only known read options and explicit object IDs can prove a fixed question."""
+    if name not in READS:
+        return "other"
+    options = args[:args.index("--")] if "--" in args else args
+    paths = args[len(options) + 1:]
+    if any(path.startswith(":(") and "attr:" in path for path in paths):
+        return "refs"
+    if "--stdin" in options or (name == "cat-file" and any(
+            word.partition("=")[0] in {"--batch", "--batch-check", "--batch-command"} for word in options)):
+        return "stdin"
+    positive = negative = 0
+    exclude = False
+    remaining = iter(options)
+    for word in remaining:
+        if word == "--not" and name in {"rev-list", "log"}:
+            exclude = not exclude
+            continue
+        if word == "-n" and name in {"rev-list", "log", "show"}:
+            if not next(remaining, "").isdigit():
+                return "refs"
+            continue
+        if word == "--all" and name == "merge-base":
+            # This option lists all best bases of the supplied commits. It does not select refs.
+            continue
+        if word in READ_FLAGS or re.fullmatch(r"-(?:n)?[0-9]+|--max-count=[0-9]+", word):
+            continue
+        if re.fullmatch(r"--(?:format|pretty)=(?:[^%]|%(?:[HhPsnB%]|c[It]|x[0-9a-fA-F]{2}))*", word):
+            continue
+        if name == "cat-file" and word in {"blob", "commit", "tree", "tag"} and not positive:
+            continue
+        revision, colon, _ = word.partition(":")
+        if colon and name not in {"cat-file", "show", "rev-parse", "ls-tree", "diff", "diff-tree"}:
+            return "refs"
+        if ".." in revision and not colon and name in {"diff", "diff-tree", "log", "rev-list", "rev-parse", "show"}:
+            ends = re.split(r"\.\.\.?", revision)
+            if len(ends) != 2 or not all(REVISION.fullmatch(end) for end in ends):
+                return "refs"
+            positive += 2
+        elif REVISION.fullmatch(revision.removeprefix("^")):
+            if exclude != revision.startswith("^"):
+                negative += 1
+            else:
+                positive += 1
+        else:
+            return "refs"
+    if not positive or (negative and name not in {"rev-list", "log", "rev-parse", "show"}):
+        return "refs"
+    if name == "merge-base" and positive == 1 and "--independent" in options:
+        return "fixed"
+    if name in {"diff", "merge-base"} and positive < 2:
+        return "refs"
+    if name == "merge-tree":
+        if "--write-tree" in options:
+            return "fixed-writes" if positive == 2 else "refs"
+        return "fixed" if positive == 3 else "refs"
+    return "fixed"
+
+
+def git_environment(environment: object) -> frozenset[tuple[str, str]]:
+    source = os.environ if environment is None else cast(Mapping[str | bytes, str | bytes], environment)
+    return frozenset((os.fsdecode(key), os.fsdecode(value)) for key, value in source.items()
+                     if os.fsdecode(key).startswith("GIT_"))
+
+
+def repository(prefix: tuple[str, ...], cwd: object) -> str:
+    folder = Path.cwd() if cwd is None else Path(os.fsdecode(cast(str | bytes | Path, cwd)))
+    directory = ""
+    words = iter(prefix)
+    for word in words:
+        if word == "-C":
+            folder /= next(words, "")
+        elif word.startswith("-C"):
+            folder /= word[2:]
+        elif word == "--git-dir":
+            directory = next(words, "")
+        elif word.startswith("--git-dir="):
+            directory = word.partition("=")[2]
+        elif word in GIT_VALUES:
+            _ = next(words, "")
+    return os.path.realpath(folder / directory)
 
 
 SCRIPTS = str(Path(__file__).resolve().parents[1]) + "/"
@@ -53,6 +154,74 @@ class Call(NamedTuple):
     label: str
     site: str
     caller: str
+
+
+class StdinSource(Enum):
+    NO_INPUT = auto()
+
+
+class Question(NamedTuple):
+    repository: str
+    args: tuple[str, ...]
+    environment: frozenset[tuple[str, str]]
+    stdin: str | bytes | StdinSource
+
+
+@dataclass
+class GitChild:
+    call: Call
+    kind: str
+    question: Question
+    launch_cpu: float
+    read_cpu: float = 0.0
+    communicated: bool = False
+    reaped: bool = False
+    cpu: float = 0.0
+
+
+@dataclass
+class RepeatCost:
+    calls: int = 0
+    cpu: float = 0.0
+    repeats: int = 0
+    repeat_cpu: float = 0.0
+    after_fetch: int = 0
+
+    def add(self, calls: int, cpu: float, repeats: int, repeat_cpu: float, after_fetch: int) -> None:
+        self.calls += calls
+        self.cpu += cpu
+        self.repeats += repeats
+        self.repeat_cpu += repeat_cpu
+        self.after_fetch += after_fetch
+
+
+class RepeatRow(NamedTuple):
+    kind: str
+    call: Call
+    calls: int
+    cpu: float
+    repeats: int
+    repeat_cpu: float
+    after_fetch: int
+
+
+def repeat_rows(runs: list[list[GitChild]]) -> list[RepeatRow]:
+    costs = defaultdict[tuple[str, Call], RepeatCost](RepeatCost)
+    for run in runs:
+        seen: dict[Question, int] = {}
+        generation = 0
+        for child in run:
+            if child.call.label in {"git fetch", "git pull", "git push"}:
+                generation += 1
+            if not child.reaped:
+                continue
+            previous = seen.get(child.question)
+            seen[child.question] = generation
+            repeated = previous is not None
+            after = child.kind == "fixed" and repeated and previous != generation
+            costs[child.kind, child.call].add(1, child.cpu, int(repeated), child.cpu if repeated else 0.0, int(after))
+    return [RepeatRow(kind, call, cost.calls, cost.cpu, cost.repeats, cost.repeat_cpu, cost.after_fetch)
+            for (kind, call), cost in costs.items()]
 
 
 def locate(phase: str, label: str) -> Call:
@@ -82,6 +251,11 @@ class Meter:
         self.calls = Counter[Call]()
         self.count = Counter[str]()
         self.launched: dict[int, Call] = {}
+        self.thread = local()
+        self.in_cli = False
+        self.initial_git = git_environment(None)
+        self.runs: list[list[GitChild]] = []
+        self.git_children: dict[int, GitChild] = {}
         self.overhead = 0.0
         self.popen = cast(Callable[..., None], subprocess.Popen.__init__)
         self.fork = os.fork
@@ -100,26 +274,71 @@ class Meter:
             if previous == phase:
                 return function(*args, **kwargs)
             self.shift(phase)
+            outer = phase == "cli" and not self.in_cli
+            if outer:
+                self.in_cli = True
+                start = time.thread_time()
+                self.runs.append([])
+                self.charge(start)
             self.count[phase] += 1
             try:
                 return function(*args, **kwargs)
             finally:
+                if outer:
+                    self.in_cli = False
                 self.shift(previous)
 
         return call
 
     def launch(self, process: subprocess.Popen[bytes], args: object, *extra: object, **kwargs: object) -> None:
+        before = time.thread_time()
         self.popen(process, args, *extra, **kwargs)
         if not self.record:
             return
         start = time.thread_time()
-        self.launched[process.pid] = locate(self.phase, command(args))
+        words: tuple[str, ...] = ()
+        if isinstance(args, (list, tuple)):
+            words = tuple(os.fsdecode(word) for word in cast(tuple[str | bytes | Path, ...], args))
+        call = locate(self.phase, command(words))
+        self.launched[process.pid] = call
+        if call.phase == "cli" and call.label.startswith("git "):
+            index = git_index(words)
+            cwd = kwargs.get("cwd", extra[8] if len(extra) > 8 else None)
+            env = kwargs.get("env", extra[9] if len(extra) > 9 else None)
+            question = Question(repository(words[1:index], cwd), words[1:],
+                                git_environment(env) ^ self.initial_git, StdinSource.NO_INPUT)
+            child = GitChild(call, classify(call.label[4:], words[index + 1:]), question, start - before)
+            self.runs[-1].append(child)
+            self.git_children[process.pid] = child
+            if process.stdin is not None:
+                # update-ref writes its transaction directly to the pipe.
+                write = cast(Callable[[str | bytes], int], process.stdin.write)
+
+                def record_write(data: str | bytes) -> int:
+                    count = write(data)
+                    started = time.thread_time()
+                    if not child.communicated:
+                        prior = child.question.stdin
+                        chunk = data[:count]
+                        if isinstance(prior, str) and isinstance(chunk, str):
+                            chunk = prior + chunk
+                        elif isinstance(prior, bytes) and isinstance(chunk, bytes):
+                            chunk = prior + chunk
+                        child.question = child.question._replace(stdin=chunk)
+                    self.charge(started)
+                    return count
+
+                setattr(process.stdin, "write", record_write)
         self.charge(start)
 
     def charge(self, start: float) -> None:
         elapsed = time.thread_time() - start
         self.overhead += elapsed
+        self.thread.overhead = self.thread_overhead() + elapsed
         self.own[self.phase] -= elapsed
+
+    def thread_overhead(self) -> float:
+        return cast(float, getattr(self.thread, "overhead", 0.0))
 
     def start_fork(self) -> int:
         pid = self.fork()
@@ -140,6 +359,9 @@ class Meter:
         if self.record and actual and (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
             start = time.thread_time()
             key = self.launched.pop(actual, None) or locate(self.phase, "adopted")
+            if child := self.git_children.pop(actual, None):
+                child.cpu = seconds(usage)
+                child.reaped = True
             self.child[key] += seconds(usage)
             self.calls[key] += 1
             self.charge(start)
@@ -159,6 +381,28 @@ class Meter:
         def launch(process: subprocess.Popen[bytes], args: object, *extra: object, **kwargs: object) -> None:
             self.launch(process, args, *extra, **kwargs)
 
+        communicate = cast(Callable[..., object], subprocess.Popen.communicate)
+
+        @wraps(communicate)
+        def read(process: subprocess.Popen[bytes], *args: object, **kwargs: object) -> object:
+            start = time.thread_time()
+            child = self.git_children.get(process.pid)
+            if child is None or not self.record:
+                return communicate(process, *args, **kwargs)
+            data = args[0] if args else kwargs.get("input")
+            if isinstance(data, (str, bytes)):
+                child.question = child.question._replace(stdin=data)
+            child.communicated = True
+            self.charge(start)
+            before = time.thread_time()
+            overhead = self.thread_overhead()
+            try:
+                return communicate(process, *args, **kwargs)
+            finally:
+                end = time.thread_time()
+                child.read_cpu += end - before - (self.thread_overhead() - overhead)
+                self.charge(end)
+
         def install(owner: object, name: str, phase: str) -> None:
             method = cast(Callable[..., object], getattr(owner, name))
             setattr(owner, name, self.wrap(method, phase))
@@ -173,6 +417,7 @@ class Meter:
         cleanup = cast(Callable[..., object], getattr(fixture.doClassCleanups, "__func__"))
         setattr(fixture, "doClassCleanups", classmethod(self.wrap(cleanup, "cleanup")))
         setattr(subprocess.Popen, "__init__", launch)
+        setattr(subprocess.Popen, "communicate", read)
         setattr(os, "fork", self.start_fork)
         self.set_wait(self.reap)
 
@@ -183,11 +428,18 @@ class Sample(TypedDict):
     failures: int
     parts: dict[str, tuple[float, int]]
     commands: list[tuple[Call, float, int]]
+    repeats: list[RepeatRow]
+    parent: tuple[int, float, float]
     measured: float
     overhead: float
 
 
 def report(meter: Meter, name: str, result: unittest.TestResult) -> str:
+    start = time.thread_time()
+    repeats = repeat_rows(meter.runs)
+    paired = [child for run in meter.runs for child in run if child.reaped and child.communicated]
+    parent = (len(paired), sum(child.launch_cpu for child in paired), sum(child.read_cpu for child in paired))
+    meter.charge(start)
     meter.shift("output")
     own = seconds(resource.getrusage(resource.RUSAGE_SELF))
     children = seconds(resource.getrusage(resource.RUSAGE_CHILDREN))
@@ -211,7 +463,7 @@ def report(meter: Meter, name: str, result: unittest.TestResult) -> str:
         failures=len(result.failures) + len(result.errors) + len(result.unexpectedSuccesses),
         parts={part: (cpu[part], counts[part]) for part in PARTS},
         commands=[(call, cost, meter.calls[call]) for call, cost in meter.child.items()],
-        measured=own + startup + children, overhead=meter.overhead,
+        repeats=repeats, parent=parent, measured=own + startup + children, overhead=meter.overhead,
     )
     return json.dumps(sample, separators=(",", ":"))
 
@@ -220,16 +472,14 @@ def compact(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
-def emit(group: str, rows: list[object]) -> None:
-    part = 1
-    chunk: list[object] = []
+def lines(group: str, rows: list[object]) -> list[str]:
+    chunks: list[list[object]] = [[]]
     for row in rows:
-        if len(compact(chunk + [row])) > 3900:
-            print("CHECKPOINT_TOTAL", compact({"group": group, "part": part, "rows": chunk}), flush=True)
-            part += 1
-            chunk = []
-        chunk.append(row)
-    print("CHECKPOINT_TOTAL", compact({"group": group, "part": part, "rows": chunk}), flush=True)
+        if chunks[-1] and len(compact([*chunks[-1], row])) > 3900:
+            chunks.append([])
+        chunks[-1].append(row)
+    return ["CHECKPOINT_TOTAL " + compact(dict(group=group, part=part, rows=chunk))
+            for part, chunk in enumerate(chunks, 1)]
 
 
 @final
@@ -239,6 +489,11 @@ class Totals:
         self.count = Counter[tuple[str, ...]]()
         self.overhead = 0.0
         self.runner = 0.0
+        self.repeats = defaultdict[tuple[str, ...], RepeatCost](RepeatCost)
+        self.parent_calls = 0
+        self.launch_cpu = 0.0
+        self.read_cpu = 0.0
+        self.log_bytes = 0
         self.worst = (0.0, "", 0.0)
         self.raw = (0.0, "")
 
@@ -253,10 +508,21 @@ class Totals:
         self.raw = max(self.raw, (100 * abs(gap) / total, sample["module"]))
         difference = abs(gap - overhead - runner)
         self.worst = max(self.worst, (100 * difference / total, sample["module"], difference))
-        print("CHECKPOINT_COST", compact(dict(module=sample["module"], tests=sample["tests"],
+        line = "CHECKPOINT_COST " + compact(dict(module=sample["module"], tests=sample["tests"],
               failures=sample["failures"], status=status, total_s=round(total, 2),
               overhead=round(overhead, 2), runner=round(runner, 2),
-              parts=[(round(cost, 2), count) for cost, count in parts.values()])), flush=True)
+              parts=[(round(cost, 2), count) for cost, count in parts.values()]))
+        print(line, flush=True)
+        self.log_bytes += len(line) + 1
+        parent_calls, launch, read = sample["parent"]
+        self.parent_calls += parent_calls
+        self.launch_cpu += launch
+        self.read_cpu += read
+        for kind, (_, label, site, caller), calls, cpu, repeats, repeat_cpu, after in sample["repeats"]:
+            self.repeats["repeat", kind].add(calls, cpu, repeats, repeat_cpu, after)
+            if kind in {"fixed", "fixed-writes"}:
+                self.repeats["repeat_git", kind, label[4:]].add(calls, cpu, repeats, repeat_cpu, after)
+            self.repeats["repeat_sites", kind, label[4:], site, caller].add(calls, cpu, repeats, repeat_cpu, after)
         for name, (cost, count) in parts.items():
             self.cpu["parts", name] += cost
             self.count["parts", name] += count
@@ -270,15 +536,36 @@ class Totals:
                 self.count[key] += count
 
     def finish(self) -> None:
+        required: list[str] = []
+        optional: list[str] = []
         for group, limit in (("parts", None), ("git", None), ("other", None), ("sites", 50), ("pairs", 25)):
             keys = [key for key in self.cpu if key[0] == group]
             if group != "parts":
                 keys.sort(key=self.cpu.__getitem__, reverse=True)
-            emit(group, [(*key[1:], round(self.cpu[key], 2), self.count[key]) for key in keys[:limit]])
+            output = required if group in {"parts", "git"} else optional
+            output.extend(lines(group, [(*key[1:], round(self.cpu[key], 2), self.count[key]) for key in keys[:limit]]))
+        classes = [self.repeats["repeat", kind] for kind in CLASSES]
+        for group in ("repeat", "repeat_git", "repeat_sites"):
+            rows = [(key, cost) for key, cost in self.repeats.items() if key[0] == group]
+            rows.sort(key=lambda row: row[1].repeat_cpu, reverse=True)
+            if group == "repeat_sites":
+                rows = [(key, cost) for key, cost in rows if cost.repeats][:40]
+            required.extend(lines(group, [(*key[1:], cost.calls, round(cost.cpu, 6), cost.repeats,
+                                           round(cost.repeat_cpu, 6), cost.after_fetch) for key, cost in rows]))
         percent, module, difference = self.worst
-        print("CHECKPOINT_TOTAL", compact(dict(group="check", module=module, max_pct=round(percent, 6),
-              raw_pct=round(self.raw[0], 4), raw_module=self.raw[1],
-              diff_s=round(difference, 6), overhead_s=round(self.overhead, 2), runner_s=round(self.runner, 2))), flush=True)
+        check = dict(group="check", module=module, max_pct=round(percent, 6),
+                     raw_pct=round(self.raw[0], 4), raw_module=self.raw[1],
+                     diff_s=round(difference, 6), overhead_s=round(self.overhead, 2), runner_s=round(self.runner, 2),
+                     cli_git_diff_calls=self.count["parts", "cli_git"] - sum(cost.calls for cost in classes),
+                     cli_git_diff_s=round(self.cpu["parts", "cli_git"] - sum(cost.cpu for cost in classes), 9),
+                     parent_calls=self.parent_calls, launch_s=round(self.launch_cpu, 6), read_s=round(self.read_cpu, 6),
+                     parent_s_per_git=round((self.launch_cpu + self.read_cpu) / self.parent_calls, 9)
+                     if self.parent_calls else None)
+        required.append("CHECKPOINT_TOTAL " + compact(check))
+        if self.log_bytes + sum(len(line) + 1 for line in required + optional) <= 25_000:
+            required.extend(optional)
+        for line in required:
+            print(line, flush=True)
 
 
 def measure(name: str) -> int:
