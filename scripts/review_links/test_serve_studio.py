@@ -874,20 +874,25 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
     def test_console_probe_reports_the_firefox_exit_status(self) -> None:
         process = self.enterContext(launch_process([sys.executable, "-c", "raise SystemExit(7)"]))
 
+        log = self.root.parent / "firefox.log"
+        _ = log.write_bytes("earlier probe — done\n".encode())
+
         @contextmanager
         def page(*_args: object, **_kwargs: object) -> Generator[None]:
+            with log.open("ab") as stream:
+                _ = stream.write(b"fixture exit\n")
             yield
 
         @contextmanager
         def open_browser(*, timeout: float) -> Generator[SimpleNamespace]:
             self.assertEqual(timeout, TEST_HANG_GUARD_SECS)
-            log = self.root.parent / "firefox.log"
-            _ = log.write_text("fixture exit\n")
             yield SimpleNamespace(process=process, page=page, close=process.close, log=log)
 
         with patch.object(sys.modules[__name__], "studio_firefox", side_effect=open_browser), \
-             self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
+             self.assertRaisesRegex(AssertionError, "Firefox exited with status 7") as raised:
             _ = self.check_console_browser(b"")
+        self.assertIn("fixture exit", str(raised.exception))
+        self.assertNotIn("earlier probe", str(raised.exception))
 
     def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
         # The workload runs until the browser closes, so the watch registers before the exit.
@@ -929,7 +934,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         @contextmanager
         def open_browser(*_args: object, **_kwargs: object) -> Generator[SimpleNamespace]:
             _ = patches.enter_context(patch.object(threading, "Thread", side_effect=make_watcher))
-            yield SimpleNamespace(process=process, page=Mock(side_effect=failure), close=close_browser)
+            log = self.root.parent / "firefox.log"
+            log.touch()
+            yield SimpleNamespace(process=process, page=Mock(side_effect=failure), close=close_browser, log=log)
 
         with (ExitStack() as patches, patch.object(sys.modules[__name__], "studio_firefox", side_effect=open_browser),
               patch.object(process_group, "sys", SimpleNamespace(platform="darwin")),
@@ -1040,13 +1047,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 def run(place: str) -> None:
                     nonlocal step
                     step = "Load the console."
+                    log_start = browser.log.stat().st_size
                     with browser.page(origin + place, 1440, 900, dark=True, reduced_motion=True):
                         try:
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
                             self.fail(f"The console probe stopped at this step. {step}")
                         if isinstance(result, FirefoxExited):
-                            log = browser.log.read_text(errors="replace")
+                            with browser.log.open("rb") as stream:
+                                _ = stream.seek(log_start)
+                                log = stream.read().decode(errors="replace")
                             raise FirefoxExited(f"during this step. {step}\n{log}")
                         self.assertEqual(result, [])
 
