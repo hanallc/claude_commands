@@ -7964,33 +7964,13 @@ class Ledger:
     def _holding_inputs(self, writer: style_reader.TicketWriter, definition: Rule, path: str,
                         tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
         rule = definition.rule_id
-        ids = self._open_cell_finding_ids(rule, path, tip.commit)
-        if not ids:
+        crates = tip.crate_dirs if definition.tier == "D" and definition.input_scope == "manifest" else None
+        findings = _decision(writer, "finding-inputs", rule, path, crates)
+        if not findings:
             return ()
-        pins = cast(list[tuple[str]], self._connection.execute(
-            "WITH live AS (SELECT ticket,rule_blob FROM held_findings WHERE finding_id IN (SELECT value FROM json_each(?))) "
-            "SELECT rule_blob FROM live UNION SELECT rule_blob FROM active_judgments WHERE rule=? AND ticket IN (SELECT ticket FROM live)",
-            (json.dumps(ids), rule)).fetchall())
-        identities = rule_catalog.historical_identities({rule_blob, *(pin for pin, in pins)}, definition)
-        rows = cast(list[tuple[str, tuple[str, str, str, str, str] | None]],
-                    _decision(writer, "finding-inputs", rule, ids, identities, rule_blob))
-        scope = _cell_scope(definition, path, tip)
-        contradictions: list[str] = []
-        for identity, evidence in rows:
-            if evidence is not None:
-                fingerprint, commit, stored, declared, reads = evidence
-                row = Judgment(rule_blob, fingerprint, commit, "held", CellInputScope(stored),
-                               DeclaredInputScope(declared), _read_files(reads))
-                if self._judgment_inputs_match(row, tip, scope, path, None):
-                    contradictions.append(identity)
-            else:
-                anchor = self.finding_anchor(self._held(identity))
-                if isinstance(anchor, FindingAnchor):
-                    original = self._tip(anchor.commit)
-                    if (_finding_cell(definition, anchor.path, original) == path
-                            and self._fingerprint(original, scope, path) == self._fingerprint(tip, scope, path)):
-                        contradictions.append(identity)
-        return tuple(contradictions)
+        result = self._ticket_coverage(holdings={"rule": rule, "pin": rule_blob, "path": path,
+                                               "commit": tip.commit, "findings": findings})
+        return tuple(cast(list[str], result["conflicts"]))
 
     def _same_input_open_findings(self, rule: str, path: str, tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
         """Prove that a live finding and a clean judgment read the same rule and cell inputs."""
@@ -12082,13 +12062,12 @@ class Ledger:
                        else self._fingerprint(tip, scope, path))
         with self._record_write(ticket, rule, path, rule_blob) as generation:
             if verdict in ("clean", "held"):
-                open_findings = self._open_cell_finding_ids(rule, path, tip.commit)
                 if verdict == "clean":
                     contradictions = self._same_input_open_findings(rule, path, tip, rule_blob)
                     if contradictions:
                         identities = ", ".join(contradictions)
                         raise LedgerError(f"{rule}: {path}: cannot record clean with open held rows: {identities}")
-                if verdict == "held" and not open_findings:
+                if verdict == "held" and not self._open_cell_finding_ids(rule, path, tip.commit):
                     findings = self._cell_findings(rule, path, tip.commit)
                     inactive = "".join(f"\n{finding.finding_id}: {held_state_name(finding.state)}" for finding in findings)
                     raise LedgerError(
@@ -12540,7 +12519,7 @@ class Ledger:
                 action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
                 raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
             expected = "absent" if revision is None else {"revision": revision}
-            if (("checkpoint" not in selection and "decline" not in selection and "history" not in selection
+            if (("holdings" not in selection and "checkpoint" not in selection and "decline" not in selection and "history" not in selection
                  and "ledger_revision" not in reply)
                     or reply.get("ledger_revision", expected) != expected
                     or self.selection_revision() != revision):

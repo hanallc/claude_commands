@@ -1387,6 +1387,33 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("add",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_proposal_inputs(self) -> None:
+        rule, source, ids = self.decision_findings()
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip, "main")
+        path = self.sources[0]
+        blob = self.blob(rule)
+        seed.record(rule, path, self.initial_tip, blob, "held", ticket="outside")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            target = self.root / "new.md"
+            self._check_writer_rollback(copy, "UPDATE ON held_findings",
+                                        lambda: copy.move_issue_findings(source, {ids[0]: target}))
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    with self.assertRaisesRegex(style_ledger.LedgerError, "cannot record clean with open held rows: " + ids[0]):
+                        copy.record(rule, path, self.initial_tip, blob, "clean", ticket="outside")
+                    self.assertEqual(copy.proposal_paths(), (source,))
+                    result = self.cli("status", "--json")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            copy.move_issue_findings(source, {ids[0]: target})
+
+        self.compare_ticket_writers(seed, ("generation", "generation", "move-issue"), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_proposal_filters_and_move_refusals(self) -> None:
         _, source, ids = self.decision_findings()
         ledger = self.ledger()
