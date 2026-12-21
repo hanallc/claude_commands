@@ -10066,7 +10066,8 @@ def recover_broadcast_notice(entry: QueuedMessage) -> Result:
 
 def archive_failed_message(target: str, sender: str, body: str, reason: str, receipt: str) -> Result:
     result = save_failed_message(target, sender, body, reason, receipt)
-    review_hold.request_kept_delivery(PENDING_READER)
+    if review_hold.request_kept_delivery(PENDING_READER):
+        return ReaderNoticeRequested(result.outcome, result.detail)
     return result
 
 

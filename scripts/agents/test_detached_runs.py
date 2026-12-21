@@ -4255,7 +4255,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 deadline = datetime.fromtimestamp(entry.get("kept_notice_at", 0), timezone.utc)
                 with (patch.object(send, "now", return_value=deadline),
                       patch.object(send, "hand_off_kept", return_value=send.DirectorHandoff.RETRY) as first,
-                      patch.object(send, "keep_for_reader")):
+                      patch.object(send, "keep_for_reader", return_value=send.ReaderNoticeRequested("kept", "queued"))):
                     send.release_kept(row.id, {})
                     first.assert_called_once()
                 parked, = send.read_queue(queue)
@@ -4267,7 +4267,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
                 limit = datetime.fromtimestamp(resumed.get("kept_notice_at", 0), timezone.utc)
                 with (patch.object(send, "hand_off_kept", return_value=outcome) as second,
-                      patch.object(send, "keep_for_reader")):
+                      patch.object(send, "keep_for_reader", return_value=send.ReaderNoticeRequested("kept", "queued"))):
                     _ = send.deliver_kept(row.id)
                     self.assertFalse(self.inputs)
                     self.assertEqual(send.read_queue(queue), [resumed])
@@ -4398,8 +4398,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 director = self.fixture.parent.id
                 address = send.staff_queue_key(director)
                 send.queue_path(address).unlink(missing_ok=True)
+                def request(identity: staff.StaffId) -> bool:
+                    review_hold.mark_kept(identity)
+                    return True
+
                 with (patch.object(send, "now", return_value=expiry),
-                      patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept)):
+                      patch.object(review_hold, "request_kept_delivery", side_effect=request)):
                     if case == "old-park":
                         _ = queued.pop("director_id", None)
                         _ = queued.pop("result_origin", None)
@@ -4449,7 +4453,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 send.queue_path(address).unlink(missing_ok=True)
                 if case == "partial-staff":
                     partial = staff.StaffSnapshot((self.fixture.parent,), completeness=staff.StaffCompleteness.INCOMPLETE)
-                    with patch.object(staff, "authority_snapshot", return_value=partial), patch.object(send, "now", return_value=expiry):
+                    with (patch.object(staff, "authority_snapshot", return_value=partial),
+                          patch.object(review_hold, "request_kept_delivery", return_value=True),
+                          patch.object(send, "now", return_value=expiry)):
                         with patch.object(send, "_send", return_value=send.Result("retry", "director busy")):
                             self.assertEqual(send.deliver_kept(row.id), send.EXIT["failed"])
                         retained, = send.read_queue(queue)
@@ -4551,7 +4557,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
                     uncertain = send.WorkerMessageUnconfirmed("retry", "no worker receipt")
                     with (patch.object(send, "_send", refuse), patch.object(send, "delivery_copy_limit", return_value=1),
-                          patch.object(send, "send_kept", return_value=uncertain), patch.object(send, "keep_for_reader")):
+                          patch.object(send, "send_kept", return_value=uncertain), patch.object(send, "keep_for_reader", return_value=send.ReaderNoticeRequested("kept", "queued"))):
                         self.assertEqual(send.deliver_kept(row.id), 0)
                     self.assertEqual(attempts, ["kept-handoff:" + send.kept_attempt_key(pending)])
                     return
