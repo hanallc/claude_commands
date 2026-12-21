@@ -122,7 +122,7 @@ Each producer timer retry checks for late messages.
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
 The request names the staff ID and the previous session.
 Staff skips a previous Codex owner.
-For a legacy owner without a receipt, Staff recognizes a default or numbered Codex home.
+For a legacy owner without a receipt, Staff requests recovery even if the session kept a Codex home.
 If the caller holds the previous transcript, the authority returns the previous host and session with the updated row.
 The caller then saves the request in its local inbox.
 For a direct change on the authority, its release worker forwards the request to the previous host through Staff.

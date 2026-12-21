@@ -3304,10 +3304,14 @@ class StaffTests(StaffCommandTestCase):
                                     started_at=at + timedelta(seconds=3))
             legacy = fixture_member("producer", name="legacy", doc=staff.LiveDoc("natedev", self.root / "legacy.md"))
             _ = staff.set_home(legacy.id, staff.SessionHome(self.root / ".codex2"))
-            _ = staff.update_current_session(legacy.current_session, staff.native_id(fixture_runtime_id("legacy-next")))
+            claude = staff.update_current_session(
+                legacy.current_session, staff.native_id(fixture_runtime_id("legacy-next")),
+                owner_start=staff.NativeOwnerStart("claude", "natedev", at),
+            )
+            _ = staff.update_current_session(claude.current_session, staff.native_id(fixture_runtime_id("legacy-last")))
             self.assertCountEqual([cast(object, json.loads(path.read_text())) for path in inbox.glob("*.json")],
                                   [["deliver-kept", row.id, "--unread", row.current_session]
-                                   for row in (producer, moved, first, second)])
+                                   for row in (producer, moved, first, second, legacy, claude)])
 
     def test_a_producer_transfer_sets_the_session_home_and_launch_folder_in_one_write(self) -> None:
         _ = self.private_publication_build_root()
