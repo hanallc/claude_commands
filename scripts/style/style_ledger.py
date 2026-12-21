@@ -12014,9 +12014,8 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             _ = self._check_pin(ticket, rule, rule_blob)
             if self._ticket_writer is not None:
-                if self.selection_revision() != revision:
+                if not _decision(self._ticket_writer, "record-lock", ticket, path, revision):
                     raise ChangedBeforeLock("the ledger changed during record")
-                _ = _decision(self._ticket_writer, "record-lock", ticket, rule, path)
             else:
                 if self._connection.execute(
                     "SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?", (ticket, path),
@@ -12574,7 +12573,10 @@ class Ledger:
             return reply
 
         reply = retry_on_change(attempt)
-        self._catalog = rule_catalog.load_rules(checkout, catalog=reply)
+        if "lint" in selection:
+            self._loaded_catalog = UnloadedRuleCatalog()
+        else:
+            self._catalog = rule_catalog.load_rules(checkout, catalog=reply)
         return style_reader.json_object(reply["result"])
 
     def judged_at_base(self, cells: Iterable[Cell], base: str) -> tuple[Cell, ...]:
