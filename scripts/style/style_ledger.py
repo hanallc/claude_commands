@@ -12933,6 +12933,9 @@ class Ledger:
 
     def unclassified_rules(self) -> tuple[str, ...]:
         self._catalog = self._load_rules()
+        return self._unclassified_rules()
+
+    def _unclassified_rules(self) -> tuple[str, ...]:
         return tuple(rule.rule_id for rule in self._catalog if rule.tier == "unclassified")
 
     def _rule(self, rule_id: str) -> Rule:
@@ -13911,13 +13914,14 @@ class Ledger:
     def status(self, rule: str | None = None, scope: CoverageScope = _WHOLE_REPOSITORY, as_json: bool = False) -> None:
         if as_json:
             coverage = tuple(self.cells(rule, _crate_filter(scope)))
-            unclassified = self.unclassified_rules()
+            unclassified = self._unclassified_rules()
             print(json.dumps({"cells": [asdict(cell) for cell in coverage], "unclassified_rules": unclassified}, sort_keys=True))
         else:
             rows = self._rule_counts(scope, rule)
-            repository_rows = self.rule_counts(scope) if rule or isinstance(scope, CrateCoverage) else rows
+            # A component needs the parent rule's completion state in the same scope.
+            repository_rows = self.rule_counts(scope) if rule else rows
             complete = {row.rule_id: row.complete for row in repository_rows}
-            unclassified = self.unclassified_rules()
+            unclassified = self._unclassified_rules()
             if unclassified:
                 print(f"unclassified: {len(unclassified)} rules — pull nate_style")
             print("rule\tcurrent\tstale\topen\tawaiting merge\theld\tdone")

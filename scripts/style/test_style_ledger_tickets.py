@@ -1075,6 +1075,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_crate_status(self) -> None:
+        self._use_reader_protocol()
+        _ = self.rule("crate-status", "tier: A\nmechanism: clippy\n")
+        self.set_tip(self.initial_tip)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              closing(style_ledger.open_ledger(self.repo)) as ledger,
+              mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(ledger)),
+              mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as read):
+            result = self.cli("status", "--crate", "crates/alpha")
+            self.assertIn("crate-status", result.stdout)
+            self.assertEqual([call.args[0] for call in read.call_args_list], ["ticket_coverage"])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_coverage_cli(self) -> None:
         rule = self.rule("cli-coverage")
         self.set_tip(self.initial_tip)
