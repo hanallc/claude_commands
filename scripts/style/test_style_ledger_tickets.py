@@ -2137,6 +2137,36 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("reserve-id",) * 3, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_publication_snapshot(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        for path in self.sources[:2]:
+            self.record(rule, path, base, "clean", ticket="1")
+        self.write(self.sources[0], "pub fn changed() {}\n")
+        candidate = self.commit("Change one source")
+        publication = style_ledger.PendingPublication("1", "refs/heads/main", base, candidate,
+                                                       (self.sources[0],), str(self.root), "7")
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("1")
+            plan = copy.open_ticket_reservation(ticket)
+            stale: style_ledger.TicketRecord = {**ticket, "files": []}
+            with self.assertRaisesRegex(style_ledger.LedgerError, "ticket changed during verification"):
+                copy.prepare_publication("1", publication, stale, plan)
+            self._check_writer_rollback(copy, "INSERT ON ticket_publications",
+                                        lambda: copy.prepare_publication("1", publication, ticket, plan))
+            copy.prepare_publication("1", publication, ticket, plan)
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    result = self.cli("ticket", "drop", "--id", "1", success=False)
+                    replies.append((result.returncode, result.stdout, result.stderr))
+            copy.finish_publication(publication)
+            copy.finish_publication(publication)
+
+        self.compare_ticket_writers(seed, ("prepare-publication",) * 2 + ("finish-publication",) * 2, exercise)
+        self.assertEqual(replies[:2], replies[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_publication_restart(self) -> None:
         seed, rule, base = self.removed_ticket()
         for path in self.sources[:2]:

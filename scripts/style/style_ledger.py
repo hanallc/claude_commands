@@ -6851,13 +6851,14 @@ class Ledger:
         """Save the candidate and its complete reservation before the branch moves."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            ticket = self._ticket(id)
-            self._check_publication_mutation(id)
-            self.check_blocked_needs(ticket)
             if self._ticket_writer is not None:
-                valid = ticket == checked and bool(_decision(self._ticket_writer, "reservation-prepare", id,
-                                                           publication.branch, self._reservation_json(checked_plan)))
+                valid = bool(_decision(self._ticket_writer, "publication", id, publication.branch,
+                                       self._reservation_json(checked_plan), checked))
+                ticket = checked
             else:
+                ticket = self._ticket(id)
+                self._check_publication_mutation(id)
+                self.check_blocked_needs(ticket)
                 valid = (ticket == checked and ticket["state"] == "assigned" and ticket["branch"] == publication.branch
                          and self.open_ticket_reservation(ticket) == checked_plan)
             if not valid:
