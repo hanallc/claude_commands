@@ -27,10 +27,36 @@ def source_name(path: str) -> str:
     return path
 
 
+CAUSES = ("import", "wait", "git_fixture", "child_process", "code_under_test", "test_code", "other")
+
+
+@cache
+def frame_priority(path: str, function: str) -> int:
+    """Lower indexes take priority across the entire stack."""
+    file = path.rsplit("/", 1)[-1]
+    name = function.lower()
+    if path.startswith("<frozen importlib._bootstrap") or "/importlib/" in path or path.startswith("importlib/"):
+        return CAUSES.index("import")
+    if (any(word in name for word in ("wait", "poll", "until", "sleep"))
+            or file == "selectors.py" or (file == "queue.py" and name == "get")):
+        return CAUSES.index("wait")
+    test = file.startswith("test_") or any(word in file for word in ("test_support", "fixture", "conftest"))
+    if test and any(word in name for word in ("git", "repo", "commit", "clone", "worktree")):
+        return CAUSES.index("git_fixture")
+    if file == "subprocess.py" or ("/multiprocessing/" in path and (file, name) in {
+            ("popen_fork.py", "_launch"), ("forkserver.py", "main"), ("util.py", "spawnv_passfds")}):
+        return CAUSES.index("child_process")
+    # The test runner is on every stack. It does not identify the code under test.
+    if path.startswith("scripts/") and not test and path != "scripts/test_times/module_run.py":
+        return CAUSES.index("code_under_test")
+    return CAUSES.index("test_code" if test else "other")
+
+
 def sample(module: str, report: Path) -> Callable[[], None]:
     owner = getpid()
     start = times()
     total = 0
+    cause: Counter[str] = Counter()
     leaf: Counter[str] = Counter()
     inclusive: Counter[str] = Counter()
     scripts: Counter[str] = Counter()
@@ -41,12 +67,15 @@ def sample(module: str, report: Path) -> Callable[[], None]:
             return
         total += 1
         seen: set[str] = set()
+        priority = CAUSES.index("other")
         need_script = True
         while frame is not None:
             code = frame.f_code
             if code is run_worker.__code__:
                 break
             path = source_name(code.co_filename)
+            if priority:
+                priority = min(priority, frame_priority(path, code.co_name))
             name = code.co_qualname
             line = f"{path}:{frame.f_lineno} {name}"
             if not seen:
@@ -56,6 +85,7 @@ def sample(module: str, report: Path) -> Callable[[], None]:
                 scripts[line] += 1
                 need_script = False
             frame = frame.f_back
+        cause[CAUSES[priority]] += 1
         inclusive.update(seen)
 
     def finish() -> None:
@@ -67,7 +97,7 @@ def sample(module: str, report: Path) -> Callable[[], None]:
         children = end.children_user + end.children_system - start.children_user - start.children_system
         with report.open("w") as out:
             json.dump({"module": module, "self_s": round(own, 6), "children_s": round(children, 6),
-                       "samples": total, "counts": {"self": leaf, "inclusive": inclusive, "scripts": scripts}}, out)
+                       "samples": total, "counts": {"self": leaf, "inclusive": inclusive, "scripts": scripts, "cause": cause}}, out)
 
     _ = signal.signal(signal.SIGPROF, tick)
     _ = signal.setitimer(signal.ITIMER_PROF, 0.005, 0.005)

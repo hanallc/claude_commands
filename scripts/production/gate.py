@@ -2590,6 +2590,12 @@ for path in paths:
 """
 
 
+PROFILE_SETS = {
+    "hooks/test_session_start_temp_root.py": "l643_set_a.txt",
+    "hooks/test_staff_hold.py": "l643_set_b.txt",
+}
+
+
 SCAN_MODULES = frozenset({
     "lib/test_source_scans.py", "lib/test_live_state_tests.py",
     "copies/test_copy_guard_sources.py", "lib/test_process_launch_policy.py",
@@ -2612,6 +2618,24 @@ def runner_frame(name: str) -> bool:
 
 
 def shared_samples(reports: list[ModuleSamples], *, workers: bool = False) -> None:
+    from scripts.test_times.cpu_samples import CAUSES
+
+    totals = dict.fromkeys(CAUSES, 0.0)
+    samples = dict.fromkeys(CAUSES, 0)
+    for report in reports:
+        weight = report["self_s"] / report["samples"] if report["samples"] else 0.0
+        fields: list[str] = []
+        for cause in CAUSES:
+            count = report["counts"]["cause"].get(cause, 0)
+            cpu = weight * count
+            samples[cause] += count
+            totals[cause] += cpu
+            fields.append(f"{cause}={cpu:.6f}")
+        if not workers:
+            print("L643MODCAUSE", report["module"], *fields)
+    for cause in CAUSES:
+        print("L643CHILDCAUSE" if workers else "L643CAUSE", cause, f"{totals[cause]:.6f}", samples[cause])
+
     prefix = "L643CHILD" if workers else "L643SHARED"
     for kind, limit in (("self", 150), ("inclusive", 400), ("scripts", 250)):
         contributions: dict[str, dict[str, float]] = {}
@@ -2718,7 +2742,12 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
     if (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
             and isinstance(selected, SelectedModules) and selected.paths):
         modules = tuple(path.removeprefix("scripts/") for path in selected.paths)
-        if SCAN_MODULES.issuperset(modules) or set(modules) == {"agents/test_stop_resume.py"}:
+        keys = set(modules)
+        if len(keys) == 1 and modules[0] in PROFILE_SETS:
+            filename = PROFILE_SETS[modules[0]]
+            paths = (repo / "scripts/test_times" / filename).read_text().splitlines()
+            measure_cases(repo, suite_location, tuple(paths))
+        elif SCAN_MODULES.issuperset(modules) or keys == {"agents/test_stop_resume.py"}:
             measure_cases(repo, suite_location, modules)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
