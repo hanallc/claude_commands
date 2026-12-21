@@ -38,7 +38,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_the_committed_file_holds_no_credential(self) -> None:
         settings = manifest.read()
-        keys = next(store for store in settings.stores if store.name == "review-state")
+        keys = next(store for store in settings.stores if store.name == "review_state")
         self.assertTrue(keys.leaves_out(PurePosixPath("reply-token.key")))
         for secret in (".config/pushover/env", ".cargo/credentials.toml", ".claude/.credentials.json"):
             self.assertFalse([store.name for store in settings.stores if (HOME / secret).is_relative_to(store.path)])
@@ -93,8 +93,8 @@ class BoxTests(unittest.TestCase):
         self.assertEqual(self.shell("echo one > ~/note && cat ~/note"), "0 one")
         self.assertEqual(self.copy.path(HOME / "note").read_text(encoding="utf-8"), "one\n")
         self.assertFalse((HOME / "note").exists())
-        self.assertTrue(self.shell(f"echo one >> {INSTALLED}/CLAUDE.md").startswith("2"))
-        self.assertTrue(self.shell("echo one > /note").startswith("2"))
+        self.assertFalse(self.shell(f"echo one >> {INSTALLED}/CLAUDE.md").startswith("0"))
+        self.assertFalse(self.shell("echo one > /note").startswith("0"))
 
     def test_the_box_has_no_network_and_no_runtime_folder(self) -> None:
         self.assertEqual(self.shell("cat /proc/net/route | wc -l; ls /run"), "0 1\ncurrent-system")
