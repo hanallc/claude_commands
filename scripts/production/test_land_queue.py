@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import fcntl
 import io
 import json
 import os
@@ -22,7 +23,7 @@ from unittest.mock import Mock, patch
 from scripts.build_targets import target_config
 from scripts.build_targets.exempt_test_support import EXEMPT_ROW
 from scripts.production import list_records
-from scripts.lib import file_lock
+from scripts.lib import code_pin, file_lock, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -1765,6 +1766,21 @@ class LandQueueTests(unittest.TestCase):
             self.assertEqual(merge_checkpoint._resume_reloaded_group(  # pyright: ignore[reportPrivateUsage]
                 f"g-1 {merge_fd} {code_fd}"), 0)
         self.assertEqual(run.call_args.kwargs["daily_limit_words"], words)
+
+    def test_a_group_run_pins_its_code_under_the_shared_code_lock(self) -> None:
+        pins: list[str] = []
+
+        def pin() -> None:
+            # A checkout move takes the code lock exclusive, so no move can run while the pin is set.
+            with file_lock.open_lock_file(waiting_rows.journal_path().with_suffix(".lock")) as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pins.append("pinned")
+
+        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+              patch.object(code_pin, "pin_code", side_effect=pin)):
+            land_queue.pin_group_code()
+        self.assertEqual(pins, ["pinned"])
 
     def test_run_group_releases_an_unstarted_claim_after_input_refusal(self) -> None:
         self._private_list()

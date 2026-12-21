@@ -2360,6 +2360,77 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
         self.assertIn(f"branch=old local={self.base} origin=-", self.log.read_text())
         self.check_tips("", "")
 
+    def test_discard_without_a_local_branch_requires_another_origin_holder(self) -> None:
+        unique = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Only on origin")
+        for case, refusal in (("missing", "no local or origin branch"), ("unique", "1 commit"),
+                              ("shared", ""), ("merged", ""), ("ancestor", ""), ("symbolic", "1 commit"),
+                              ("indirect", "protected origin default branch")):
+            with self.subTest(case=case):
+                ref = f"refs/heads/{case}"
+                tip = self.base if case == "merged" else unique
+                main_tip = self.base
+                if case in ("ancestor", "symbolic"):
+                    tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", case)
+                if case == "ancestor":
+                    main_tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "Later")
+                    _ = self.git(self.origin, "update-ref", "refs/heads/main", main_tip)
+                if case == "indirect":
+                    _ = self.git(self.origin, "update-ref", "refs/heads/holder", tip)
+                    _ = self.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/peer")
+                if case in ("symbolic", "indirect"):
+                    _ = self.git(self.origin, "symbolic-ref", "refs/heads/peer", ref)
+                if case != "missing":
+                    _ = self.git(self.origin, "update-ref", ref, tip)
+                if case == "shared":
+                    _ = self.git(self.origin, "update-ref", "refs/heads/peer", tip)
+                if case == "symbolic":
+                    _ = self.git(self.repository, "config", "protocol.version", "0")
+                result = self.run_branch("branch-only-preview", self.repository, ref, self.previews, "600")
+                if refusal:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(refusal, result.stdout)
+                    if case == "indirect":
+                        # Local Git reports the final target of HEAD. Some servers report each link.
+                        for target, message in ((ref, refusal), ("refs/meta/alias", "default branch chain leaves refs/heads")):
+                            with self.subTest(target=target):
+                                output = (f"ref: refs/heads/peer\tHEAD\n{tip}\tHEAD\nref: {target}\trefs/heads/peer\n"
+                                          f"{tip}\trefs/heads/peer\n{tip}\t{ref}\n{tip}\trefs/heads/holder\n")
+                                with self.assertRaisesRegex(worktrees.Refused, message):
+                                    _ = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                        with self.subTest(case="Unicode separator"):
+                            neighbor = "refs/heads/release\u2028candidate"
+                            output = f"{tip}\t{ref}\n{self.base}\t{neighbor}\n"
+                            origin = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                            self.assertEqual(origin.heads, {ref: tip, neighbor: self.base})
+                    if case == "unique":
+                        _ = self.git(self.origin, "update-ref", "-d", ref, tip)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                fields = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual(fields["origin_commit"], tip)
+                holder = "peer" if case == "shared" else "main"
+                self.assertEqual(fields["held_by"], {"branch": holder, "tip": tip if holder == "peer" else main_tip})
+                previews = {ref: cast(str, fields["preview_id"])}
+                if case == "shared":
+                    peer = self.run_branch("branch-only-preview", self.repository, "refs/heads/peer", self.previews, "600")
+                    self.assertEqual(peer.returncode, 0, peer.stdout)
+                    peer_fields = cast(dict[str, object], json.loads(peer.stdout))
+                    previews["refs/heads/peer"] = cast(str, peer_fields["preview_id"])
+                for branch, preview in previews.items():
+                    confirmed = self.run_branch("confirm-deletion", self.previews, preview)
+                    self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+                for branch, preview in previews.items():
+                    removed = self.run_branch("delete-branch-only", self.previews, preview, self.repository, branch)
+                    remaining = self.git(self.origin, "for-each-ref", "--format=%(objectname)", branch)
+                    if branch == ref:
+                        self.assertEqual(removed.returncode, 0, removed.stderr)
+                        self.assertEqual(remaining, "")
+                        self.assertIn(f"branch={case} local=- origin={tip}", self.log.read_text())
+                    else:
+                        self.assertEqual(removed.returncode, 1)
+                        self.assertIn("1 commit", removed.stderr)
+                        self.assertEqual(remaining, tip)
+
     def test_discard_refuses_changed_local_tip(self) -> None:
         preview = self.preview_branch()
         new = self.commit(self.repository, "later", "new")

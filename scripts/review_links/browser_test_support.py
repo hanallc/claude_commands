@@ -472,10 +472,39 @@ FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
 # Each tab of a site-isolated Firefox starts its own content process, and a spare process starts after it.
 # All test pages come from 127.0.0.1, so one content process serves every tab of a test Firefox.
+# These preferences stop updates, telemetry, Safe Browsing, add-on services and network checks.
+# Firefox keeps extensions and privileged pages in processes that already run.
 FIREFOX_TEST_PREFS = ('user_pref("marionette.port", 0);\n'
                       'user_pref("fission.autostart", false);\n'
                       'user_pref("dom.ipc.processCount", 1);\n'
-                      'user_pref("dom.ipc.processPrelaunch.enabled", false);\n')
+                      'user_pref("dom.ipc.processPrelaunch.enabled", false);\n'
+                      'user_pref("toolkit.telemetry.enabled", false);\n'
+                      'user_pref("toolkit.telemetry.unified", false);\n'
+                      'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+                      'user_pref("datareporting.healthreport.uploadEnabled", false);\n'
+                      'user_pref("app.update.auto", false);\n'
+                      'user_pref("app.update.checkInstallTime", false);\n'
+                      'user_pref("app.normandy.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.malware.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.phishing.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.downloads.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.blockedURIs.enabled", false);\n'
+                      'user_pref("extensions.update.enabled", false);\n'
+                      'user_pref("extensions.getAddons.cache.enabled", false);\n'
+                      'user_pref("extensions.blocklist.enabled", false);\n'
+                      'user_pref("extensions.webextensions.remote", false);\n'
+                      'user_pref("browser.tabs.remote.separatePrivilegedContentProcess", false);\n'
+                      'user_pref("browser.newtabpage.enabled", false);\n'
+                      'user_pref("browser.startup.page", 0);\n'
+                      'user_pref("network.captive-portal-service.enabled", false);\n'
+                      'user_pref("network.connectivity-service.enabled", false);\n'
+                      'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+                      'user_pref("browser.search.update", false);\n'
+                      'user_pref("browser.discovery.enabled", false);\n'
+                      'user_pref("media.gmp-manager.updateEnabled", false);\n'
+                      'user_pref("browser.sessionstore.resume_from_crash", false);\n'
+                      'user_pref("geo.provider.network.url", "");\n'
+                      'user_pref("browser.region.network.url", "");\n')
 
 
 def private_firefox_command(profile: Path, width: int, height: int, *, dark: bool) -> tuple[list[str], dict[str, str]]:

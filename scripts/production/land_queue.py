@@ -1921,5 +1921,19 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def pin_group_code() -> None:
+    """Read the code of a group run from one commit until the run ends or reloads.
+
+    A merge by another run can move the installed checkout while this run waits on its tests (List 5884).
+    """
+    from scripts.lib import code_pin
+    from scripts.production import gate
+
+    with gate.hold_checkout_code(fcntl.LOCK_SH):
+        _ = code_pin.pin_code()
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["run-group"]:
+        pin_group_code()
     sys.exit(main())

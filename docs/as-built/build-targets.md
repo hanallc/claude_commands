@@ -15,12 +15,15 @@ A held target admits only work that its hold rules permit.
 ### Targets: `config/build_targets.conf` and `scripts/build_targets/target_config.py`
 
 - `scripts/lib/conf.py` reads the config as `key=value` lines.
-  `targets=mac,natedev` lists the shipped targets in selection order.
+  No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
+  The target accepts only direct `cargo nextest run` tests for cargo-liner with the merge test mark.
+  Local steps, tree writes and macOS tests cannot use it.
+  The hourly Spot cap is 0.157 USD. The queue tries the next target if the box cannot run the test.
   natedev uses `kind.natedev=local` and `platform.natedev=linux`.
   The Mac uses `kind.mac=ssh`, `platform.mac=macos`, and `settings.mac=mac_test.conf`.
   `config/mac_test.conf` retains the Mac settings.
   The user removed the permanent AWS builder.
-  Cloud gates remain separate from this target registry.
+  The registry lists the cloud gate scaler and the Cargo test target.
 - The `needs` key beside an AWS lane names its machine kind.
 - The `cap` key gives its maximum Spot price in USD per hour.
 - A Hana GPU test counts in the Hana lane and the GPU test lane.

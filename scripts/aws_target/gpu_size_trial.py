@@ -521,7 +521,7 @@ def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> No
     started: set[str] = set()
     passed: set[str] = set()
     reported = 0
-    for line in stdout.splitlines():
+    for line in stdout.removesuffix('\n').split('\n') if stdout else ():
         event = mapping(cast(object, json.loads(line)))
         kind, status = event.get('type'), event.get('event')
         if kind == 'test' and status in ('started', 'ok'):
@@ -2255,6 +2255,14 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
         reporter.join()
 
 
+def nextest_options(arguments: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
+    build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
+    offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
+    empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
+    return locked, offline, empty_policy
+
+
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
                      environment: dict[str, str], steps: dict[str, float], *, deadline: float = math.inf,
                      require_hardware_vulkan: bool = True) -> dict[str, object]:
@@ -2265,9 +2273,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     verb = str(request.get('hana_cargo', ''))
     is_archive = request.get(HANA_ARCHIVE) is True
     is_archive_run = HANA_ARCHIVE_RUN in request
-    build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
-    locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
-    offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
+    locked, offline, empty_policy = nextest_options(arguments)
     target = root / 'target'
     if not is_archive_run:
         target.mkdir()
@@ -2298,7 +2304,6 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, verb, *locked, *offline, '--color', 'never', *arguments]
     else:
         environment.update(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})))
-        empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
         if is_archive_run:
             location = ['--archive-file', str(archive), '--workspace-remap', str(source), '--extract-to', str(root)]
         else:
@@ -2577,7 +2582,7 @@ def _verified_guest_definitions() -> str:
              'GpuCargoProgress', 'upload_final_gpu_progress',
              'read_test_environment', 'aws_timestamp', 'toml_value', 'hana_junit_arguments', 'record_junit_start',
              'archive_transfer', 'archive_part_count', 'download_hana_archive', 'upload_hana_archive_parts',
-             'upload_hana_archive', 'wait_for_measured_cargo', 'run_hana_nextest')
+             'upload_hana_archive', 'wait_for_measured_cargo', 'nextest_options', 'run_hana_nextest')
     return '\n'.join([*(records[name] for name in record_names), *(gpu[name] for name in names),
                       *(signals[function.__name__] for function in functions)])
 

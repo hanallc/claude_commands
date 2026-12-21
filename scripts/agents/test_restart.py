@@ -58,7 +58,7 @@ from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_test_support import (
-    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, write_staff_launch_accounts,
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, isolated_unread_requests, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.worktree import worktree_links
@@ -357,6 +357,7 @@ class RestartTestCase(ShutdownTestCase):
             "UNIT_RUN_DIR": str(home / "run"), "PLAN_DELEGATE_BOARD_DIR": "",
             "XDG_STATE_HOME": str(home / "state"), "SHUTDOWN_STATE_DIR": str(home / "shutdown"),
         })))
+        _ = self.enterContext(isolated_unread_requests(home))
         seed_restart_accounts(home)
         _ = self.enterContext(patch.object(pane_reader, "_PLATFORM", "linux"))
         _ = cast(object, self.enterContext(patch.multiple(unit_runs, RUN_ROOT=home / "runs",
@@ -392,6 +393,19 @@ class IdleRestartTests(RestartTestCase):
     def test_worker_restart_keeps_the_turn_hook_and_read_only_tools(self) -> None:
         self.check_restart("claude", worker_row=True)
 
+    def test_restart_one_waits_for_the_codex_daemon(self) -> None:
+        self.check_restart("codex", daemon_reads=2)
+
+    def test_restart_one_names_the_resume_command_for_a_stopped_role(self) -> None:
+        native = staff.native_id(fixture_runtime_id("idle-native"))
+        row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "producer", "alpha",
+                             staff.STAFF_ROOT, current_session=native)
+        with (redirect_stdout(io.StringIO()) as output,
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation())):
+            self.assertEqual(shutdown.main(["restart-one", str(row.id), "--why", "Memory is high."]), 1)
+        self.assertIn("agents resume alpha", output.getvalue())
+
     def test_restart_one_looks_up_only_the_staff_id(self) -> None:
         native = staff.native_id(fixture_runtime_id("idle-native"))
         row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "session", "idle", staff.STAFF_ROOT, current_session=native)
@@ -405,7 +419,7 @@ class IdleRestartTests(RestartTestCase):
                 read.assert_not_called()
 
     def check_restart(self, kind: Literal["claude", "codex"], *, busy: bool = False, expired: bool = False,
-                      worker_row: bool = False) -> None:
+                      worker_row: bool = False, daemon_reads: int = 0) -> None:
         native = staff.native_id(fixture_runtime_id("idle-native"))
         home = Path.home() / (".claude2" if kind == "claude" else ".codex1")
         row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "session", "idle", staff.STAFF_ROOT, current_session=native,
@@ -434,8 +448,16 @@ class IdleRestartTests(RestartTestCase):
         why = "The agents reached the memory limit."
 
         def read_session(identity: str, *_args: object, **_kwargs: object) -> herdr.LiveConversation | herdr.StoppedConversation:
+            nonlocal daemon_reads
             self.assertEqual(identity, native)
+            if stopped and daemon_reads:
+                daemon_reads -= 1
+                return herdr.LiveConversation("codex", ())
             return herdr.StoppedConversation() if stopped else herdr.LiveConversation(kind, (pid,))
+
+        def advance(seconds: float) -> None:
+            nonlocal clock
+            clock += seconds
 
         def signal_fixture(selected: int, number: int) -> None:
             nonlocal stopped
@@ -473,6 +495,8 @@ class IdleRestartTests(RestartTestCase):
             for fixture in (
               patch.dict(os.environ, {"HERDR_PLATFORM": "linux"}),
               patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(stop_resume, "monotonic", side_effect=lambda: clock),
+              patch.object(stop_resume, "Event", return_value=Mock(wait=advance)),
               patch.object(staff, "initial_snapshot", return_value=record),
               patch.object(staff, "snapshot", return_value=record),
               patch.object(herdr, "read_conversation", side_effect=read_session),
@@ -1525,8 +1549,10 @@ class MixedRestartTests(ShutdownTestCase):
                 self.assertIn(workers[1].current_session, launched_sessions)
                 continue
             self.assertEqual(errors.getvalue(), "", output.getvalue())
-            # Both commands use direct native pane reads.
-            self.assertEqual((searches.call_count, scans.call_count, processes.call_count),
+            # Both commands share one full scan. Each Codex stop checks its own thread.
+            targets = [cast(str, seen.kwargs.get("wanted", "")) for seen in scans.call_args_list]
+            self.assertEqual({target for target in targets if target}, {row.current_session for row in workers})
+            self.assertEqual((searches.call_count, targets.count(""), processes.call_count),
                              (1, 1, 0), command)
             self.assertNotIn("w1:p2", launches)
             self.assertCountEqual(signals, [991100 + index for index in (0, 1, 3, 4, 5)])
@@ -1728,6 +1754,7 @@ class RestartTests(RestartTestCase):
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
         _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
+        _ = self.enterContext(isolated_unread_requests(self.root))
         seed_restart_accounts(self.root)
         settings = config / ".claude.json"
         fields = cast(dict[str, object], json.loads(settings.read_text()))
@@ -1905,12 +1932,32 @@ class RestartTests(RestartTestCase):
         self.assertEqual(scans.call_count, 1)
         self.assertIn(f"{row.name}: unchanged", output.getvalue())
 
+    def test_restart_keeps_a_daemon_thread_pending_after_process_exit(self) -> None:
+        self.running.clear()
+        row = self.rows[0]
+        with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({str(row.current_session): ()}, ()),
+                  herdr.CodexConversations({str(row.current_session): ()}, ())]),
+              patch.object(restart, "stop_row", return_value=False),
+              patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
+              patch.object(pane_reader, "native_process", side_effect=ProcessLookupError("target exited")),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p0", herdr.PromptSubmissionNotRequired())) as launch,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(restart.restart(stop_all=True), 0)
+        launch.assert_not_called()
+        self.assertEqual(shutdown_record.read(), [str(row.id)])
+        self.assertIn(f"agents resume {row.name}", errors.getvalue())
+
     def test_unconfirmed_stop_of_exited_codex_launches(self) -> None:
         self.running.clear()
         row = self.rows[0]
         with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
-                  {str(row.current_session): (990100,)}, ())) as scans,
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({}, ())]) as scans,
               patch.object(restart, "stop_row", return_value=False),
               patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
               patch.object(pane_reader, "native_process", side_effect=ProcessLookupError("target exited")),
@@ -1919,7 +1966,7 @@ class RestartTests(RestartTestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(restart.restart(stop_all=True), 0)
         launch.assert_called_once()
-        self.assertEqual(scans.call_count, 1)
+        self.assertEqual(scans.call_count, 2)
         self.assertIn(f"{row.name}: restarted", output.getvalue())
 
     def test_unclear_identity_after_stop_keeps_the_running_target_pending(self) -> None:
@@ -1951,8 +1998,10 @@ class RestartTests(RestartTestCase):
         self.running.clear()
         row = self.rows[0]
         with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
-                  {str(row.current_session): (990100,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({}, ()),
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ())]),
               patch.object(restart, "stop_row", return_value=False),
               patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
               patch.object(herdr, "launch_prepared_agent", side_effect=OSError("launch failed")) as launch,
@@ -1965,8 +2014,10 @@ class RestartTests(RestartTestCase):
         self.running.clear()
         row = self.rows[0]
         with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
-                  {str(row.current_session): (990100,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({}, ()),
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ())]),
               patch.object(restart, "stop_row", return_value=False),
               patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
               patch.object(herdr, "launch_prepared_agent", side_effect=OSError("launch failed")),

@@ -33,7 +33,6 @@ from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
 )
 from scripts.lib.build_folder_lock import ProtectedBuildNames, USER_REMOVAL_ROOTS
-from scripts.production import staff
 
 OWNER_MARKER = ".build-folder-owner.json"
 
@@ -190,6 +189,7 @@ class _MainCheckoutReader(Protocol):
 
 def known_names() -> KnownNames:
     from importlib import import_module
+    from scripts.production import staff
 
     try:
         rows = staff.snapshot().all_rows

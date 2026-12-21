@@ -28,8 +28,7 @@ from typing import BinaryIO, cast
 from scripts.shot_report.changes import Change, MeasurementChange, ProductChange, read_changes
 from scripts.shot_report.episodes import (GAP_CATEGORIES, Episode, EpisodeTimeline, GapCategory,
                        LegacyEvidenceUnavailable, NoObservablePath, NoneCited, OneCitedShot,
-                       SeveralCitedShots, SURVEY_SOURCES, read_episodes, split_episodes,
-                       write_episodes)
+                       SeveralCitedShots, SURVEY_SOURCES, read_episodes, write_scan_episodes)
 from scripts.shot_report.transcripts import (AttemptCountInferredFromImages, ExactAttemptCountFromOrderedCaptures,
                           AvailableTimingSource,
                           CODEX_PREFILTER, PREFILTER, RELATED_WRITE, PersistentScanCache,
@@ -894,24 +893,11 @@ def _scan_locked(state_dir: Path, claude_root: Path, codex_root: Path,
     groups: dict[str, list[ToolCall]] = defaultdict(list)
     for call in calls:
         groups[call.transcript_path].append(call)
-    episodes: list[Episode] = []
-    seed_episodes: list[Episode] = []
-    for path, group in groups.items():
-        if not any(call.kind == "shot" and call.source in counted for call in group):
-            continue
-        events = event_records[path]
-        for gap in (300, 900):
-            episodes.extend(split_episodes(group, gap, counted, events))
-        seed = [call for call in group
-                if call.agent == "Claude" and call.source in {"mcp_brp", "hana_shot", "brp"}]
-        seed_episodes.extend(split_episodes(seed, 300, {"mcp_brp", "hana_shot"}, events))
-        del events
-    episodes.sort(key=lambda episode: (episode.split, episode.start, episode.transcript_path))
+    episodes, seed_episodes = write_scan_episodes(state_dir / "episodes.jsonl", groups, counted, event_records)
     window_start = datetime.fromisoformat("2026-09-09T07:00:00+00:00")
     rollout = datetime.fromisoformat("2026-10-06T16:35:00+00:00")
     baseline = [episode for episode in seed_episodes if episode.method == "by hand" and window_start <= episode.start < rollout]
     full = [episode for episode in episodes if episode.split == 300 and episode.method == "by hand" and window_start <= episode.start < rollout]
-    write_episodes(state_dir / "episodes.jsonl", episodes)
     _ = (state_dir / "survey.json").write_text(json.dumps(counts, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     _ = read_changes(state_dir / "changes.json")
     with (state_dir / "invocations.jsonl").open("w", encoding="utf-8") as output:
