@@ -823,6 +823,11 @@ class MoveWrites(TypedDict):
     files_written_by_git: NotRequired[dict[str, FileVersion | None]]
 
 
+class IndexLock(TypedDict):
+    device: int
+    inode: int
+
+
 class MovePlan(TypedDict):
     source: str
     target: str
@@ -831,6 +836,7 @@ class MovePlan(TypedDict):
     kept_settings: NotRequired[list[str]]
     before_index_write: NotRequired[Literal[True]]
     writes: NotRequired[MoveWrites]
+    index_lock: NotRequired[IndexLock]
 
 
 def changed_paths(checkout: Path, before: str, after: str, *paths: str) -> set[str]:
@@ -842,6 +848,44 @@ def changed_paths(checkout: Path, before: str, after: str, *paths: str) -> set[s
 
 def index_path(checkout: Path) -> Path:
     return Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+
+
+def private_index(checkout: Path) -> Path:
+    """The index that a move writes before HEAD moves; it replaces the live index after HEAD moves."""
+    return Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "waiting-rows.index").strip())
+
+
+def take_index_lock(checkout: Path) -> IndexLock:
+    """Hold Git's index lock for the whole move, so a Git command or a lock-aware reader waits for HEAD."""
+    lock = index_path(checkout).with_suffix(".lock")
+    try:
+        descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        raise OSError(f"{lock} exists: another Git command changes the index. Move again after it ends") from None
+    try:
+        state = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    return IndexLock(device=state.st_dev, inode=state.st_ino)
+
+
+def _end_index_lock(checkout: Path, plan: MovePlan, head: str) -> None:
+    """Put the moved index in place when HEAD moved, or drop it, then remove the move's own index lock."""
+    if (held := plan.get("index_lock")) is None:
+        return
+    private = private_index(checkout)
+    if head == plan["target"] and private.exists():
+        os.replace(private, index_path(checkout))
+    else:
+        private.unlink(missing_ok=True)
+        if (writes := plan.get("writes")) is not None:
+            # The live index was never written, so the rollback starts from the index before the move.
+            _ = writes.pop("index_after_give", None)
+    lock = index_path(checkout).with_suffix(".lock")
+    current = file_version(lock)
+    if current is not None and (current["device"], current["inode"]) == (held["device"], held["inode"]):
+        lock.unlink()
+    del plan["index_lock"]
 
 
 def staged_paths(checkout: Path, tree: str) -> set[str]:
@@ -873,6 +917,7 @@ def _recover_move(checkout: Path, head: str, marker: Path) -> None:
     plan = cast(MovePlan, json.loads(record))
     if head == "HEAD":
         head = git(checkout, "rev-parse", "HEAD").strip()
+    _end_index_lock(checkout, plan, head)
     if head == plan["source"] and plan.get("before_index_write"):
         marker.unlink()
         return
@@ -1130,10 +1175,16 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
         plan["writes"] = writes
         try:
             write_text_atomic(marker, json.dumps(plan) + "\n")
-            give(checkout, rows)
+            # Until HEAD moves, other processes read the old index; the lock makes Git commands wait (List 5889).
+            plan["index_lock"] = take_index_lock(checkout)
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            private = private_index(checkout)
+            git_index.private_copy(index_path(checkout), private)
+            environment = {**os.environ, "GIT_INDEX_FILE": str(private)}
+            give(checkout, rows, environment)
             writes["index_after_give"] = rows.index_after_give
             write_text_atomic(marker, json.dumps(plan) + "\n")
-            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
+            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target, environment=environment)
             writes["index_after_git"] = rows.index_after_git
             written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
             writes["files_written_by_git"] = {
@@ -1142,6 +1193,7 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
             }
             write_text_atomic(marker, json.dumps(plan) + "\n")
             _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
+            os.replace(private, index_path(checkout))
         finally:
             _recover_move(checkout, "HEAD", marker)
             pending.restore_rows(checkout, "HEAD")

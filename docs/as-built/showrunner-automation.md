@@ -195,6 +195,10 @@ Main synchronization, local promotion, the Mac pull and the registry fast-forwar
 The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
 It keeps the journal lock first and checks the move before it takes the write lock.
 Recovery also takes the write lock.
+The move holds Git's `index.lock` from before Git writes the files until HEAD moves (List 5889).
+Git writes the new index to the private `waiting-rows.index`, which replaces the index after `update-ref` moves HEAD.
+So another process never reads a new index with an old HEAD, and a Git command or a lock-aware hook waits for the move.
+After a stop, recovery puts the private index in place when HEAD moved, or drops it, then removes the move's own lock.
 Outside a merge, publication requests a Mac pull or queues it.
 A merge publishes waiting settings without contacting the Mac or queuing a pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
