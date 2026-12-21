@@ -525,3 +525,15 @@ On main, a send can still fail and require manual recovery.
    At the limit or deadline, Send attempts director handoff.
 3. M1a remains open on main.
    A removed worker enters the missing-recipient recovery path before the deadline.
+
+## Phase unread — no unread message is lost at a session change (List 5855)  · status: done (on main 8ef48ad90c)
+1. Cut (postmaster-unread-r1 a3aa2bcde3, main 8ef48ad90c): at a session change, Send reads the old transcript and delivers each queued message that the old session did not read.
+2. Second row (phase unread2, postmaster-unread2-r1 cbfde0410f) is with the merge unit. Third row (phase unread3) is in work: each loss path ends in a recovered message or a notice.
+
+## Phase laterun — a late worker result reaches the worker or the director (List 5860)  · status: done (on main 8ef48ad90c)
+1. Cut (postmaster-laterun-r1 8aab17f454, main 8ef48ad90c): a pane change during a resume is retried; restore defers worker anomalies; worker.end prints its close reason; one line for each unreadable pane.
+2. morty's four gaps are in phase laterun2.
+
+## Phase waittest — release log rows of two recipients are not lost (List 5857)  · status: done (on main 8ef48ad90c)
+1. Cut (postmaster-waittest-r1 0b3db76c3a, main 8ef48ad90c): log_release_wait writes under one lock; the test gives each thread its own clock.
+2. One write path for every message log row is in phase waittest2.
