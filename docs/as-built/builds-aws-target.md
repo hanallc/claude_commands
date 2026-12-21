@@ -383,6 +383,9 @@ scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
 ```
 
 The controller sends separate Git packs for the guest and the local cargo-liner commit.
+The queued Cargo worker saves the offer order before it uploads the two packs in sequence.
+Each pack uses the same host lock as a Python gate.
+The worker checks the key again after the upload and before each launch attempt.
 The box checks both checksums, commits and trees. The commit needs no remote branch.
 The box installs the minimal Rust toolchain and the components from `rust-toolchain.toml`.
 In parallel, it downloads the caller's cargo-nextest version and gets system libraries with `nix develop`.
@@ -1037,6 +1040,20 @@ With form C, gate setup checks the pinned Linux tool paths in the Nix binary cac
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
+A lock in the build-targets state folder permits one source pack upload per host at a time.
+Other inputs upload in parallel with their usual timeout.
+The scaler excludes variants that the placement history rules out.
+It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
+The scaler takes the host lock before the shared account stack lock.
+Then it reads the current result margin and calculates the time left again.
+If the lock wait consumes the launch budget, the scaler refuses the upload and ends the run.
+Otherwise, the upload timeout is the greater of the remaining time and `api_timeout_s`.
+After the upload, the scaler reads live Spot offers and checks the launch deadline again.
+After the Spot price read, the scaler reads the result margin again.
+The reserved hourly rate and the current Spot cap both limit the bid, including on resume.
+If history excludes every offer, the scaler records the reasons and skips the upload.
+If the estimate and reserve exceed the remaining time before or after upload, the queue ends the run.
+An expired request or booking takes precedence over the estimate.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.
@@ -1601,10 +1618,10 @@ A manifest without the list keeps every configured type.
 An `UnauthorizedOperation` refusal skips that type for the rest of the launch while another type remains.
 `launch.json` saves the skipped types in `unauthorized_types`.
 For a new unpinned CPU gate, the assigned worker reserves costs before it uploads the inputs.
-With the compact ledger, it checks the booking while it reads Spot prices and exports credentials.
+For gates without a source pack, the compact ledger checks the booking while the worker reads Spot prices and exports credentials.
 With either ledger, the assigned worker checks the booking before it uploads the inputs in parallel.
 It checks the booking again after the uploads because the spending cap or bill can change during transfer.
-The worker saves `uploads_pending` in `launch.json` so a restart can complete the uploads before launch.
+If the worker ranks offers before upload, it saves `uploads_pending` in `launch.json` so a restart can complete the uploads before launch.
 Trials and retries keep the serial order.
 Before its first ranking, it reads live Spot prices in parallel from each deployed region.
 Each region receives one Linux/UNIX request for the types of the run's deployed variants.
