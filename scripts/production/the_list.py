@@ -4835,7 +4835,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
 
 def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, datetime], ListItem],
             what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
-            unread: bool | Callable[[ListItem], bool] = True,
+            unread: bool | Callable[[ListItem], bool] = True, keep_unread: bool = False,
             page_action: PageItemNotice | PageRequest | NoPageRequest = NoPageRequest.ABSENT,
             assigned_to: staff.StaffId | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED,
             question_move: QuestionMove = QuestionMove.OTHER,
@@ -4852,7 +4852,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
-                            read_recipient=read_recipient, refusal=refusal)
+                            read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread)
     if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
             and result.item.state is ItemState.CLOSED and result.item.reviews):
         from scripts.production import change_review
@@ -4912,7 +4912,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    action_words: str,
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
                    review_keys: tuple[str, ...], reply_cutoff: Callable[[], Timestamp] | None = None,
-                   locked_store: _LockedListStore | None = None,
+                   locked_store: _LockedListStore | None = None, keep_unread: bool = False,
                    read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
                    refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
     store = item_store(keeper) if locked_store is None else locked_store.records()
@@ -5008,7 +5008,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                or (is_question_type(changed) and staff_field_update(event, source))
                                or keep_reply_update and not stays_unread)
             unread_since = (changed.unread_since if isinstance(cutoff, datetime)
-                            else item.unread_since if preserve_unread
+                            else item.unread_since if keep_unread or preserve_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
             changed = replace(changed, updated=moment, unread_since=unread_since)
             if (isinstance(event, FieldChange) and event.action == "Updated"
@@ -7633,15 +7633,18 @@ def _stored_proposal_key(selection: ReviewByShownId | ReviewByKey, members: staf
     return found
 
 
-def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
+def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str,
+         keep_unread: bool = False) -> ListItem:
     """Assign the review keys to this item."""
     chosen = tuple(dict.fromkeys(reviews))
     validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
         return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *chosen))))
     with record_store.list_destination_lock():
+        if keep_unread:
+            _require_available_reviews(keeper, identity, chosen)
         return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
-                       review_keys=chosen).item
+                       review_keys=chosen, keep_unread=keep_unread).item
 
 
 def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...]) -> None:
@@ -8227,9 +8230,10 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
     return updates
 
 
-def unlink(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
+def unlink(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str,
+           keep_unread: bool = False) -> ListItem:
     """Remove review keys while retaining the order of the other keys."""
-    return _unlink_reviews(keeper, identity, reviews, source=source, open_only=False)
+    return _unlink_reviews(keeper, identity, reviews, source=source, open_only=False, keep_unread=keep_unread)
 
 
 def _require_open_for_shown_unlink(item: ListItem) -> None:
@@ -8239,7 +8243,7 @@ def _require_open_for_shown_unlink(item: ListItem) -> None:
 
 
 def _unlink_reviews(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str,
-                    open_only: bool) -> ListItem:
+                    open_only: bool, keep_unread: bool = False) -> ListItem:
     chosen = tuple(dict.fromkeys(reviews))
     validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
@@ -8247,7 +8251,8 @@ def _unlink_reviews(keeper: staff.StaffId, identity: str, reviews: Sequence[str]
             _require_open_for_shown_unlink(item)
         return replace(item, reviews=tuple(review for review in item.reviews if review not in chosen))
     with record_store.list_destination_lock():
-        return _change(keeper, identity, edit, ReviewLinksChanged("Unlinked reviews", chosen), source).item
+        return _change(keeper, identity, edit, ReviewLinksChanged("Unlinked reviews", chosen), source,
+                       keep_unread=keep_unread).item
 
 
 def _change_tags(keeper: staff.StaffId, identity: str, tag: Tag, *, remove: bool, source: str,

@@ -12,8 +12,9 @@ from typing import override
 import unittest
 from unittest.mock import patch
 
+from scripts.lib import atomic_file
 from scripts.message import session_send
-from scripts.production import change_review, investigation, list_records, obsolete_records as archive, staff, the_list
+from scripts.production import change_review, investigation, list_records, obsolete_records as archive, record_store, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER
 from scripts.review_links import change_page, list_page, settings_page
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY
@@ -101,6 +102,115 @@ class ObsoleteRecordsTests(unittest.TestCase):
         finding = f"{len(self.sources):016x}"
         self.sources.append((finding, str(self.folder / f"{target}.md"), str(self.folder / f"{source}.md")))
         return finding
+
+    def join_list(self, name: str, *keys: str, item: str = "L1") -> Path:
+        path = self.root / f"{name}.tsv"
+        _ = path.write_text("kind\tkey\titem\taction\treason\n"
+                            + "".join(f"proposal\t{self.key(key)}\t{item}\tjoin\tEvidence\n" for key in keys))
+        return path
+
+    def interrupt_join(self, path: Path, stop: int) -> None:
+        create = atomic_file.create_text_atomic
+        save = the_list.save_item
+        writes = 0
+
+        def journal(target: Path, text: str) -> bool:
+            created = create(target, text)
+            if stop == 0:
+                raise RuntimeError("interrupted")
+            return created
+
+        def publish(store: record_store.NumberedRecords, item: list_records.ListItem,
+                    *, previous_producer: staff.StaffId | None = None) -> None:
+            nonlocal writes
+            save(store, item, previous_producer=previous_producer)
+            writes += 1
+            if writes == stop:
+                raise RuntimeError("interrupted")
+
+        with (patch.object(atomic_file, "create_text_atomic", journal), patch.object(the_list, "save_item", publish),
+              self.assertRaisesRegex(RuntimeError, "interrupted")):
+            _ = archive.run_joins(path)
+
+    def test_join_recovery_and_undo(self) -> None:
+        before = list_records.load(OTHER.id, "L1")
+        request = f"r1-{'a' * 32}-investigation-{OTHER.id}"
+        submission = json.dumps({"request_id": request, "request_digest": "a" * 64, "images": [], "evidence": {"kind": "none"}})
+        report = investigation.folder(OTHER.id) / "I1.md"
+        _ = report.write_text(report.read_text().replace("id: ", f"review_submission: {json.dumps(submission)}\nid: ", 1))
+        records = archive.old_records()
+        self.assertEqual(archive.destination_map(records), archive.destination_map(archive.old_records()))
+        self.assertIn(f"proposal\t{self.key('P570')}\tL1", archive.destination_map(records))
+        self.assertIn(f"investigation\tsubmission/investigation/{OTHER.id}/I1/{request}\tnone\tno stored link\n",
+                      archive.destination_map(records))
+        for stop in (0, 1, 2):
+            with (self.subTest(stop=stop), patch.object(session_send, "send_argv") as send,
+                  patch.object(the_list, "notify_producer_assignment") as notify):
+                path = self.join_list(f"stop{stop}", "P570", "P571", "P800")
+                journal = path.with_name(path.name + ".recovery.json")
+                self.assertEqual(archive.plan_joins(records, archive.joins(path)), 0)
+                self.assertFalse(journal.exists())
+                self.interrupt_join(path, stop)
+                original = journal.read_bytes()
+                with patch.object(the_list, "save_item", wraps=the_list.save_item) as saves:
+                    self.assertEqual(archive.run_joins(path), 0)
+                    self.assertEqual(archive.run_joins(path), 0)
+                    self.assertEqual(saves.call_count, 2 - stop)
+                    linked = list_records.load(OTHER.id, "L1")
+                    self.assertEqual(linked.reviews, (*before.reviews, self.key("P571"), self.key("P800")))
+                    saves.reset_mock()
+                    self.assertEqual(archive.run_joins(path, undo=True), 0)
+                    self.assertEqual(archive.run_joins(path, undo=True), 0)
+                    self.assertEqual(saves.call_count, 2)
+                restored = list_records.load(OTHER.id, "L1")
+                self.assertEqual(restored.reviews, before.reviews)
+                for item in (linked, restored):
+                    self.assertEqual(item.state, list_records.ItemState.CLOSED)
+                    self.assertEqual(item.closed, before.closed)
+                    self.assertEqual(item.unread_at, list_records.NoTimestamp.UNSET)
+                self.assertEqual(journal.read_bytes(), original)
+                send.assert_not_called()
+                notify.assert_not_called()
+        self.assertEqual(archive.run_joins(path), 0)
+        self.assertEqual(list_records.load(OTHER.id, "L1").reviews, linked.reviews)
+
+    def test_join_refuses_changed_records(self) -> None:
+        bad = self.join_list("bad", "P571", "missing")
+        self.assertEqual(archive.run_joins(bad), 1)
+        self.assertFalse(bad.with_name(bad.name + ".recovery.json").exists())
+        self.assertNotIn(self.key("P571"), list_records.load(OTHER.id, "L1").reviews)
+
+        item = the_list.add(OTHER.id, "Second", owner=OTHER.id, source="test", changes={})
+        path = self.join_list("changes", "P571", "P800", item=item.id)
+        self.interrupt_join(path, 0)
+        source = self.folder / "P571.md"
+        original = source.read_bytes()
+        self.proposal("P571", "Changed")
+        self.assertEqual(archive.run_joins(path), 1)
+        self.assertEqual(list_records.load(OTHER.id, item.id).reviews, (self.key("P800"),))
+        _ = source.write_bytes(original)
+        _ = shutil.copyfile(Path(__file__).resolve().parents[2] / "config/the_list.conf",
+                            self.root / ".claude/config/the_list.conf")
+        tagged = the_list.add_tag(OTHER.id, item.id, list_records.Tag("retain"), source="person")
+        self.assertEqual(archive.run_joins(path), 0)
+        joined = list_records.load(OTHER.id, item.id)
+        self.assertEqual(joined.reviews, (self.key("P800"), self.key("P571")))
+        self.assertEqual(joined.tags, tagged.tags)
+        self.assertEqual(archive.run_joins(path, undo=True), 0)
+        restored = list_records.load(OTHER.id, item.id)
+        self.assertEqual((restored.tags, restored.unread_since, restored.reviews), (tagged.tags, tagged.unread_since, ()))
+        self.assertEqual(archive.run_joins(path), 0)
+        removed = the_list.unlink(OTHER.id, item.id, [self.key("P571")], source="person")
+        self.assertEqual(archive.run_joins(path), 1)
+        self.assertEqual(list_records.load(OTHER.id, item.id), removed)
+        _ = the_list.link(OTHER.id, item.id, [self.key("P571")], source="person")
+        self.assertEqual(archive.run_joins(path, undo=True), 0)
+        self.assertEqual(list_records.load(OTHER.id, item.id).reviews, (self.key("P571"),))
+
+        _ = the_list.link(OTHER.id, item.id, [self.key("P800")], source="person")
+        removed = the_list.unlink(OTHER.id, item.id, [self.key("P800")], source="person")
+        self.assertEqual(archive.run_joins(path), 1)
+        self.assertEqual(list_records.load(OTHER.id, item.id), removed)
 
     def test_plan_selects_only_the_five_groups_and_keeps_protected_records(self) -> None:
         rows = archive.read_plan(self.plan)
