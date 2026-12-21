@@ -39,12 +39,34 @@ class GitFilesTests(unittest.TestCase):
                          Path(git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")))
         self.assertEqual(git_files.current_branch(folder), git(folder, "branch", "--show-current"))
 
+    def assert_worktree_config(self, checkout: git_files.Checkout, branch: str) -> None:
+        folder = checkout.toplevel
+        _ = git(folder, "config", "extensions.worktreeConfig", "true")
+        self.assertEqual(git_files.standard_checkout(folder), (checkout, git_files.OnBranch(branch)))
+        config = checkout.git_dir / "config.worktree"
+        _ = config.write_text("[core]\n\tbare = false\n")
+        self.assert_same_as_git(folder)
+        self.assertEqual(git_files.standard_checkout(folder), (checkout, git_files.OnBranch(branch)))
+        for setting in ("[core]\nworktree = ..", "[core]\nbare = true", "[extensions]\nworktreeConfig = true",
+                        "[include]\npath = other", "[core] bare = true", "[core] worktree = /tmp",
+                        "\ufeff[extensions]\nunknown = true"):
+            with self.subTest(setting=setting), self.assertRaises(git_files.GitFilesError):
+                _ = config.write_text(setting + "\n")
+                _ = git_files.standard_checkout(folder)
+
     def test_main_checkout_and_its_subfolder(self) -> None:
         (self.main / "sub").mkdir()
         for folder in (self.main, self.main / "sub"):
             with self.subTest(folder=folder):
                 self.assert_same_as_git(folder)
+                self.assertEqual(git_files.standard_checkout(folder),
+                                 (git_files.at(self.main), git_files.OnBranch("trunk")))
         self.assertEqual(git_files.current_branch(self.main), "trunk")
+        with mock.patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="maintenance.auto"):
+            _ = os.environ.pop("GIT_CONFIG_VALUE_0", None)
+            with self.assertRaises(git_files.GitFilesError):
+                _ = git_files.standard_checkout(self.main)
+        self.assert_worktree_config(git_files.at(self.main), "trunk")
 
     def test_worktree_file_names_git_dir_and_common_dir(self) -> None:
         worktree = self.root / "linked"
@@ -55,6 +77,8 @@ class GitFilesTests(unittest.TestCase):
         self.assertEqual(checkout.common_dir, self.main / ".git")
         self.assertEqual(checkout.git_dir.parent, self.main / ".git" / "worktrees")
         self.assertEqual(git_files.current_branch(worktree), "side")
+        self.assertEqual(git_files.standard_checkout(worktree), (checkout, git_files.OnBranch("side")))
+        self.assert_worktree_config(checkout, "side")
 
     def test_moved_worktree_reads_the_new_folder(self) -> None:
         worktree = self.root / "before"
@@ -115,6 +139,9 @@ class GitFilesTests(unittest.TestCase):
         self.assertEqual(git_files.head(checkout), git_files.OnBranch("trunk"))
         _ = git(self.main, "switch", "-q", "--detach")
         self.assertEqual(git_files.head(checkout), git_files.DetachedHead(git(self.main, "rev-parse", "HEAD")))
+        _ = (checkout.git_dir / "HEAD").write_text(" ref: refs/heads/trunk\n")
+        with self.assertRaises(git_files.GitFilesError):
+            _ = git_files.standard_checkout(self.main)
 
     def test_internal_head_allows_absence_and_reports_inspection_errors(self) -> None:
         checkout = git_files.at(self.main)
