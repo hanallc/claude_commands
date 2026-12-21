@@ -6007,6 +6007,9 @@ class SendTests(SendFixture):
             with redirect_stderr(io.StringIO()) as errors:
                 _ = send.drain_release_requests(folder)
             self.assertIn(f"{source}:2", errors.getvalue())
+            with self.subTest(case="damaged enqueue"):
+                notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                self.assertIn(f"{source}:2", notice["text"])
             for _ in range(3):
                 _ = send.drain_release_requests(folder)
             addresses = {"uds:" + row["messagingSocketPath"]: "session:" + row["sessionId"]
@@ -6030,8 +6033,17 @@ class SendTests(SendFixture):
             projects.parent.mkdir()
             projects.symlink_to(projects)
             with redirect_stderr(io.StringIO()) as errors:
-                for _ in range(5):
+                pending_path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+                for attempt in range(1, 6):
                     _ = send.drain_release_requests(folder)
+                    with self.subTest(attempt=attempt):
+                        notices = send.read_queue(pending_path)
+                        self.assertEqual(len(notices), int(attempt >= 3))
+                        if notices:
+                            for value in (previous, member.id, str(projects)):
+                                self.assertIn(value, notices[0]["text"])
+            if pending_path.is_file():
+                _ = pending_path.rename(self.root / "search-notices.jsonl")
             projects.unlink()
             source = projects / "private" / source.name
             source.parent.mkdir(parents=True)
@@ -6051,6 +6063,64 @@ class SendTests(SendFixture):
                     _ = send.drain_release_requests(folder)
             pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
             self.assertEqual([missing in item["text"] for item in pending], [True], report.getvalue())
+
+    def test_authority_forwards_unread_without_the_session_change_reply(self) -> None:
+        folder = review_hold.release_inbox()
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            producer = fixture_member("producer", name="planner", doc=staff.LiveDoc("mac", self.root / "plan.md"))
+            previous = producer.current_session
+            current = str(uuid4())
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(staff.main(["update-current-session", previous, current, "--json"]), 0)
+            self.staff_rows[current] = replace(producer, current_session=staff.native_id(current))
+            with mock.patch.dict(os.environ, {"SSH_SNAPSHOT": "true"}):
+                _ = send.drain_release_requests(folder)
+            commands = [cast(list[str], json.loads(line)) for line in (self.root / "ssh.jsonl").read_text().splitlines()]
+            command, = [args for args in commands if "request-unread" in args[-1]]
+            self.assertEqual(command[-2], "mac")
+            with redirect_stdout(io.StringIO()) as reply:
+                self.assertEqual(staff.main(shlex.split(command[-1])[2:]), 0)
+            self.assertEqual(reply.getvalue().strip(), "true")
+            source = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/private" / f"{previous}.jsonl"
+            source.parent.mkdir(parents=True)
+            text = '<cross-session-message from-name="relay/Writer">\nForwarded\n</cross-session-message>'
+            write_text_atomic(source, json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+            _ = send.drain_release_requests(folder)
+            self.assertEqual([item["summary"] for item in send.read_queue(send.queue_path(send.staff_queue_key(producer.id)))],
+                             ["Forwarded"])
+
+    def test_unknown_host_checks_local_codex_rollouts_and_reports_a_missing_session(self) -> None:
+        folder = review_hold.release_inbox()
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            runner = fixture_member("showrunner", name="runner")
+            rollout = self.root / ".codex2/archived_sessions" / f"rollout-{runner.current_session}.jsonl"
+            rollout.parent.mkdir(parents=True)
+            rollout.touch()
+            missing = staff.native_id(str(uuid4()))
+            row = staff.update_current_session(runner.current_session, missing)
+            self.staff_rows["runner"] = row
+            _ = send.drain_release_requests(folder)
+            rollout.unlink()
+            self.staff_rows["runner"] = staff.update_current_session(missing, staff.native_id(str(uuid4())))
+            for _ in range(3):
+                _ = send.drain_release_requests(folder)
+            pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertEqual([missing in item["text"] for item in pending], [True])
+
+    def test_session_change_reports_a_request_that_cannot_be_saved(self) -> None:
+        folder = review_hold.release_inbox()
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            row = fixture_member("producer", name="planner", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
+            request, _ = review_hold.release_request([*review_hold.kept_command(row.id), "--unread", row.current_session])
+            request.mkdir()
+            current = staff.native_id(str(uuid4()))
+            self.assertEqual(staff.update_current_session(row.current_session, current).current_session, current)
+            notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertIn(row.current_session, notice["text"])
+            self.assertIn(str(request), notice["text"])
 
     def test_release_reads_late_messages_after_the_previous_process_exits(self) -> None:
         previous = str(uuid4())
