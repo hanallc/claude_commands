@@ -14,7 +14,7 @@ from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader
 from scripts.lib import models_registry, registry_rows
 from scripts.lib.transcripts import transcript_paths
 from scripts.production import staff
-from scripts.production.development_roles import base_kind
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.whoami import agent_accounts
 
 
@@ -226,7 +226,8 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
             configuration = save_profile(edit)
             producer_lifecycle.prepare_folder(folder, producer_lifecycle.producer_readme(name, job))
             _ = stop_resume.adopt_named_producer(stop_resume.ProducerFirstStart(name, folder), identity, pane, client,
-                settings=target.settings, configured_home=target.home, configuration=configuration, source_owner=own)
+                settings=target.settings, configured_home=target.home, configuration=configuration, source_owner=own,
+                profile_check=pane_launch.ProducerProfileCheck.LIVE_ADOPTION)
             own = staff.initial_snapshot().by_current_session(identity)
         else:
             _ = save_profile(edit)
@@ -239,9 +240,14 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
             stopped = stop_resume.stop_producer(own.id, f"cast as producer {name}", deadline=worker_lifecycle.effective_deadline())
             if not isinstance(stopped, (stop_resume.Stopped, stop_resume.NotRunning)):
                 raise ValueError(stopped.reason if isinstance(stopped, stop_resume.StopFailed) else f"{name}: stop failed")
-            command = command_for_family("/producer:produce", target.settings.kind)
-            message = stop_resume.ProducerCastMessage(
-                f"You are now producer {name}. Run {command} and continue your last unfinished work.")
+            if is_test_kind(own.kind):
+                message = stop_resume.ProducerCastMessage(
+                    f"You are now test producer {name}. You have no assignments. Contact no session. "
+                    + "Reply only to a message that you receive.")
+            else:
+                command = command_for_family("/producer:produce", target.settings.kind)
+                message = stop_resume.ProducerCastMessage(
+                    f"You are now producer {name}. Run {command} and continue your last unfinished work.")
             resumed = stop_resume.resume(str(own.id), why=message, client=client)
         if not isinstance(resumed, stop_resume.ClaudeUp):
             raise ValueError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else f"{name}: resume failed")

@@ -857,6 +857,7 @@ The first-start path uses this order:
 It checks live agents in producer workspace tabs and panes with the producer label.
 An empty labeled shell does not count as a live session.
 `adopt_named_producer` adopts exactly one proved native conversation without a launch.
+Adoption by name checks the launch arguments for a bound profile. Only cast checks the live conversation during adoption.
 It records that session as `current_session` and preserves its account and working folder.
 It records the configured producer folder as the document location.
 It publishes a retained binding when the live session has a proved pane.
@@ -875,7 +876,10 @@ Repeat the same command after an interruption. The journal records three stages.
 1. At `started`, the command reads the same conversation again and uses its current model and effort.
    It saves the profile, prepares the README, admits the staff row and publishes the pane.
 2. At `admitted`, the command uses the saved profile to stop and resume the same conversation.
-3. At `resumed`, the command sends only the List notice. It removes the journal after the notice succeeds.
+3. At `resumed`, the command sends the List notice for a regular producer. It then removes the journal.
+
+A test cast tells the producer to contact no session. Test producers skip the List notice during creation and cast.
+Retirement removes the cast journal if it identifies the same conversation or staff row.
 
 If the session already holds the producer name and has no journal, the command reports success without a restart.
 

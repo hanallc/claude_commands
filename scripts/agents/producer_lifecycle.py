@@ -124,7 +124,10 @@ def _print_started(row: staff.StaffRow, account: str, tab: str) -> None:
 
 
 def tell_list_producer(row: staff.StaffRow, job: str) -> None:
-    """Tell the List producer the new name, staff ID and job; the key stops a second notice on a repeat."""
+    """Tell the List producer about a regular producer once per staff ID."""
+    if is_test_kind(row.kind):
+        print(f"{row.name}: test producers send no notice to the List producer.")
+        return
     try:
         keeper = staff.list_keeper_id()
     except staff.ListKeeperUnset as error:
@@ -227,6 +230,12 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
         with staff.slot_operation("producer-first-" + name, name):
             if producer_creation.read_record(path).get("staff") == row.id:
                 path.unlink(missing_ok=True)
+            journal = producer_creation.cast_path(name)
+            if not journal.exists():
+                continue
+            saved = producer_creation.read_record(journal)
+            if saved.get("identity") == row.current_session or saved.get("staff") == row.id:
+                journal.unlink(missing_ok=True)
 
 
 def _list_keeper_id(record: staff.StaffSnapshot, action: str) -> staff.StaffId:

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest.mock import patch
 
-from scripts.accounts import accounts
 from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, shutdown_record, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
@@ -270,16 +269,13 @@ class CreateProducerTests(unittest.TestCase):
                     producer_creation.write_record(producer_creation.record_path(name), {
                         "creation_id": marker.creation_id, "opening_confirmed": world.identity})
                     _ = world.open_tab("agents", "producers", name, str(world.folder), {"CODEX_HOME": str(world.home)})
-                    world.record_start(world.pane, ["--model", "gpt-test"])
+                    world.record_start(world.pane, ["--model", model])
                     entry = pane_record.launch(world.pane, world.identity, str(world.folder), world.environment,
                                                [world.kind, *world.arguments[-1]], kind=world.kind)
                     entry["name"] = name
                     pane_record.write("agents", entry)
                 expected_snapshot = models_registry.launch_snapshot()
                 with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
-                      patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
-                      patch.object(accounts.WorkerModelRecorder, "codex_transcript_model",
-                                   return_value=accounts.ObservedSessionModel(model, "high")),
                       patch.object(world.case.client, "foreground_launch", side_effect=foreground),
                       patch.object(pane_record, "process_arguments", side_effect=native_arguments),
                       opening_transcript(world, [])):
@@ -289,7 +285,7 @@ class CreateProducerTests(unittest.TestCase):
                 row = staff.initial_snapshot().by_current_session(world.identity)
                 if model == "gpt-wrong":
                     self.assertNotEqual(code, 0)
-                    self.assertIn("the conversation uses codex:gpt-wrong:high. Expected codex:gpt-test:", errors)
+                    self.assertIn("Expected gpt-test:", errors)
                     self.assertIsNone(row)
                     self.assertEqual(pane_record.read("agents"), before)
                     continue
@@ -853,6 +849,23 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(record.by_id(row.id))
         self.assertEqual(staff.duty_holder(record, duty), replace(cleaner, duties=(duty,)))
         self.assertEqual(list_records.load(keeper.id, item.id).producer, list_recipient.id)
+
+    def test_retirement_removes_only_the_admitted_cast_for_this_producer(self) -> None:
+        _ = self.list_producer()
+        for match in ("identity", "staff", "other"):
+            with self.subTest(match=match):
+                row = self.producer("dwight-" + match)
+                journal = producer_creation.cast_path(row.name)
+                saved = {"stage": "admitted", "identity": row.current_session if match == "identity" else "other"}
+                if match == "staff":
+                    saved["staff"] = row.id
+                producer_creation.write_record(journal, saved)
+                _ = (self.root / "documents" / row.name / "handoff.md").write_text("No work.")
+                with (patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"),
+                      patch.object(restart_support, "send_message", return_value={"kind": "sent"})):
+                    code, _, errors = command("retire", row.name)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(producer_creation.read_record(journal), saved if match == "other" else {})
 
     def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")
