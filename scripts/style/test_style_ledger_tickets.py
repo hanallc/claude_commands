@@ -2452,6 +2452,29 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("yield-findings", "reservation"), yield_named)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_widen_cli(self) -> None:
+        seed, _ = self.widen_ticket()
+        other = self.sources[1]
+        rule = self.rule("queued")
+        seed.ticket_add("2", ticket_owner_id("proposal"), "read", "names", "crates/alpha", [other], [rule])
+        replies: list[list[tuple[int, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            extra = "crates/alpha/src/extra.rs"
+            self._check_writer_rollback(copy, "INSERT ON ticket_widened_paths",
+                                        lambda: copy.ticket_widen("1", (extra,), "move", "worker", frozenset[str]))
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                replies.append([self.widen(extra), self.widen(extra), self.widen(other)])
+            self.assertEqual(replies[-1][0], replies[-1][1])
+            self.assertEqual(replies[-1][0][0], 0, replies[-1])
+            self.assertIn("held by ticket 2", replies[-1][2][1])
+            self.assertNotEqual(replies[-1][2][0], 0)
+
+        self.compare_ticket_writers(seed, ("widen", "widen"), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_widen_and_release(self) -> None:
         ledger, _, ids = self.refusal_ticket()
 
