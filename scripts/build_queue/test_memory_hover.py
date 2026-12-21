@@ -1699,7 +1699,10 @@ document.querySelector('#result').textContent = JSON.stringify({
 const reading = __READING__;
 renderWalk(reading);
 renderOutsideQueue(reading);
+const table = document.querySelector('#outside-queue-rows table');
 document.querySelector('#result').textContent = JSON.stringify([
+  [...table.tHead.rows[0].cells].map(cell => cell.textContent),
+  [...table.tBodies[0].rows[0].cells].slice(-2).map(cell => cell.className),
   [...document.querySelectorAll('#walk .row-add, #outside-queue-rows .row-add')].map(button => button.ariaLabel),
   ['held:4242-99', 'outside:4321:7'].map(key => buildStepEvidence(
     key, reading, actionRow(key, reading), [], tooltipRows(key, reading), __LIMITS__).evidence.title)]);
@@ -1713,7 +1716,9 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(cast(list[list[str]], json.loads(html.unescape(output))),
-                         [["New item for queue kept place", "New item for cargo test"],
+                         [["Command", "Owner", "Age", "Current CPU", "CPU total", "", ""],
+                          ["row-action", "kill"],
+                          ["New item for queue kept place", "New item for cargo test"],
                           ["queue kept place", "cargo test"]])
 
     def test_new_item_evidence_uses_the_readings_memory_and_tooltip(self) -> None:
@@ -3987,16 +3992,16 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             + " awsDayDetail(data.days[16], data.price_day), awsDayDetail(data.days[17], data.price_day)]",
             aws_cost_fixture(), walk=True))
         for words in ("Hana check and lint", "integrate", "For one run", "Run time", "Group by", "Download CSV",
-                      "us-east-1", "c7i.8xlarge", "Spot", "9m 34s", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
+                      "us-east-1", "c7i.8xlarge", "Spot", "9m", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
             self.assertIn(words, estimate)
         self.assertIn("<td class=\"num\">~$1.52</td><td class=\"num\">~$0.018</td>", estimate)
         self.assertIn('Hana check and lint</button></td><td class="num">7</td><td class="num">21s</td>'
                       + '<td class="num">~$0.78</td><td class="num">—</td>', estimate)
-        self.assertRegex(estimate, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
-        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">29h 39m 45s</td>')
+        self.assertRegex(estimate, r'Hana machine with no run</td>.*<td class="num">2h 22m</td>.*~\$0\.30</td>')
+        self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">1d 5h</td>')
         self.assertIn('Unit not recorded</button><span class="aws-dim aws-hint">Run records before this release have no unit.',
                       units)
-        self.assertRegex(units, r'Hana machine with no run</td>.*<td class="num">2h 22m 55s</td>.*~\$0\.30</td>')
+        self.assertRegex(units, r'Hana machine with no run</td>.*<td class="num">2h 22m</td>.*~\$0\.30</td>')
         self.assertRegex(units, r'Costs with no run.*<td class="num">~\$1\.27</td>')
         self.assertIn("Job not recorded", billed)
         self.assertNotIn("Our estimate before the AWS amount", billed)
@@ -4053,7 +4058,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             "<td>Hana machine with no run</td>" + cells, detail)) else None for detail in details]
         group = [re.findall(r"<td[^>]*>([^<]*)</td>", match[1])[1] if (match := re.search(
             "Hana check and lint</button></td>" + cells, detail)) else None for detail in details]
-        self.assertEqual(idle, ["2h 22m 55s", "—", "58m 41s"])
+        self.assertEqual(idle, ["2h 22m", "—", "58m"])
         # A group with no run has no run time, as other groups with no run.
         self.assertEqual(group, ["21s", "—", "—"])
 
