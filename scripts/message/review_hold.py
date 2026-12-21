@@ -1063,11 +1063,12 @@ def mark_kept(identity: StaffId) -> None:
     path.touch()
 
 
-def request_kept_delivery(identity: StaffId) -> None:
+def request_kept_delivery(identity: StaffId) -> bool:
     """The sender starts delivery when it releases its own pause lock."""
     mark_kept(identity)
     if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
-        start_kept_delivery(identity)
+        return start_kept_delivery(identity)
+    return False
 
 
 def clear_kept_mark(identity: StaffId) -> None:
@@ -1082,11 +1083,11 @@ def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = ""
     _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
 
 
-def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> None:
+def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> bool:
     command = kept_command(identity)
     if timer:
         command.append("timer")
-    _start_release(command)
+    return _start_release(command)
 
 
 def wake_kept_at_turn_end(address: str) -> None:
@@ -1949,17 +1950,19 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     return state
 
 
-def _start_release(command: list[str]) -> None:
+def _start_release(command: list[str]) -> bool:
     # The release runs in its own scope. In the caller's scope, a caller over its memory limit
     # stalls the release while it holds a conversation lock (rca 261215-1).
     from scripts.lib import process_stop
 
+    saved = False
     try:
         with ExitStack() as resources:
             descriptor = subprocess.DEVNULL
             if command[2:3] in (["deliver-kept"], ["release-producer-batch"]):
                 path, payload = release_request(command)
                 write_text_atomic(path, payload)
+                saved = True
                 with suppress(OSError):
                     with os.fdopen(os.open(path.parent / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
                         _ = wake.write(b"x")
@@ -1969,7 +1972,7 @@ def _start_release(command: list[str]) -> None:
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return
+                    return saved
                 descriptor = owner.fileno()
             environment = os.environ.copy()
             if descriptor != subprocess.DEVNULL:
@@ -1993,6 +1996,7 @@ def _start_release(command: list[str]) -> None:
         if command[4:5] == ["--unread"]:
             raise
         report_release_error("release worker", f"producer batch release: {error}")
+    return saved
 
 
 def director_retry_unit(identity: StaffId) -> str:

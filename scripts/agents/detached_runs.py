@@ -1458,10 +1458,11 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
         if dispatch:
             link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
         # A custom completion message can omit the exit status and log path.
-        send.queue_run_result(identity, record["run_id"], text, result_pass=link,
+        send.queue_run_result(identity, record["run_id"], text, result_pass=link, result_run=str(path.parent.parent),
                               result_details=resume_details(record) if record.get("done_message_file") else "")
     else:
-        send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
+        send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False),
+                              result_run=str(path.parent.parent))
     record["status"] = "finished"
     return _write_record_locked(path, record)
 

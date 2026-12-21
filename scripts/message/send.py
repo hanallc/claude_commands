@@ -422,7 +422,6 @@ KeyedMessage = TypedDict(
         "kept_notice_at": NotRequired[float],
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
-        "resume_requested_delivery": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
         "resume_failure": NotRequired[str],
         "result_details": NotRequired[str],
@@ -470,7 +469,6 @@ UnkeyedMessage = TypedDict(
         "kept_notice_at": NotRequired[float],
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
-        "resume_requested_delivery": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
         "resume_failure": NotRequired[str],
         "result_details": NotRequired[str],
@@ -1743,7 +1741,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
     flags = ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender",
-             "after_stop", "result_escalated", "result_director_accepted", "resume_requested_delivery")
+             "after_stop", "result_escalated", "result_director_accepted")
     if any(field in values and not isinstance(values[field], bool) for field in flags):
         return None
     if "sender_native_id" in values:
@@ -1938,6 +1936,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX,
             generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION,
             director_group: bool = False,
+            result_run: str = "",
             result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS,
             result_details: str = "",
             kept_after_busy: bool = False,
@@ -2008,6 +2007,13 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             if (target is not None and base_kind(target.kind) in ("worker", "unit")
                     and isinstance(target.parent, staff.ReportsTo)):
                 entry["director_id"] = target.parent.id
+            elif result_run and reason == RUN_RESULT:
+                from scripts.lib import unit_runs
+
+                with suppress(OSError, ValueError):
+                    owner_id = unit_runs.read_run_fields(Path(result_run)).get(unit_runs.OWNER_FIELD)
+                    if isinstance(owner_id, str) and owner_id:
+                        entry["director_id"] = staff.StaffId(owner_id)
         entry["kept_id"] = uuid.uuid4().hex
         if result_details:
             entry["result_details"] = result_details
@@ -11353,7 +11359,7 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
 
 
 def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
-                     result_details: str = "",
+                     result_details: str = "", result_run: str = "",
                      result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS) -> None:
     """A repeated finish must not replace a queued result or reset its retry budget."""
     address = staff_queue_key(identity)
@@ -11363,8 +11369,13 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
     except staff.StaffUnreadable:
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     enqueue(message, RUN_RESULT, now(), recipient=StableRecipient(address), membership=membership,
-            kept_after_busy=True, result_pass=result_pass, result_details=result_details, after_stop=after_stop)
+            kept_after_busy=True, result_pass=result_pass, result_details=result_details, after_stop=after_stop,
+            result_run=result_run)
     review_hold.mark_kept(identity)
+
+
+# Coalesce an immediate repeat in the same finisher. A new process always checks the queue.
+_resume_requests: ContextVar[frozenset[str]] = ContextVar("resume_requests", default=frozenset())
 
 
 def request_queued_run_result(identity: staff.StaffId, run_id: str) -> None:
@@ -11374,7 +11385,8 @@ def request_queued_run_result(identity: staff.StaffId, run_id: str) -> None:
         if (entry["reason"] != RUN_RESULT or entry["key"] != "detached-run:" + run_id
                 or _saved_mailbox_key(entry) != owner or not active_kept(entry)):
             continue
-        if entry.get("resume_requested_delivery"):
+        if not entry.get("kept_receipt") and entry.get("kept_id", "") in _resume_requests.get():
+            _ = _resume_requests.set(_resume_requests.get().difference((entry["kept_id"],)))
             return
         if entry.get("kept_receipt"):
             # The release worker owns this attempt. Wake it without bypassing its retry deadline.
@@ -11500,20 +11512,8 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             _rewrite_queue(path, rows)
             _forget_kept_receipts_locked(receipts)
     if wake:
-        review_hold.request_kept_delivery(identity)
-    if unclaimed:
-        # Record the request only after it succeeds. A later finish can recover an interrupted restore.
-        with locked():
-            rows = _read_queue_rows(path)
-            changed = False
-            for index, row in enumerate(rows):
-                if (isinstance(row, ReadableQueueRow) and row.message.get("kept_id", "") in unclaimed
-                        and not row.message.get("kept_receipt") and not row.message.get("resume_requested_delivery")):
-                    row.message["resume_requested_delivery"] = True
-                    rows[index] = _new_queue_row(row.message)
-                    changed = True
-            if changed:
-                _rewrite_queue(path, rows)
+        saved = review_hold.request_kept_delivery(identity)
+        _ = _resume_requests.set(frozenset(unclaimed) if saved else frozenset())
 
 
 class CanceledRunResult(Result):

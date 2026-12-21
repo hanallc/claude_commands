@@ -262,9 +262,9 @@ if sys.argv[1] == "launch-command":
         os.dup2(log.fileno(), 2)
 
 def queue(identity: StaffId, run_id: str, text: str, *, after_stop: bool = False,
-          result_details: str = "",
+          result_details: str = "", result_run: str = "",
           result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
-    del identity, run_id, result_details, result_pass
+    del identity, run_id, result_details, result_pass, result_run
     if after_stop:
         raise AssertionError("This run started before cancellation.")
     Path(sys.argv[2]).with_suffix(".result").write_text(text)

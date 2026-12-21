@@ -36,9 +36,9 @@ from scripts.production import session_staff, staff
 from scripts.lib.atomic_file import write_text_atomic
 
 def deliver(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
-            result_details: str = "",
+            result_details: str = "", result_run: str = "",
             result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
-    del run_id, result_details, result_pass
+    del run_id, result_details, result_pass, result_run
     if after_stop:
         raise AssertionError("This run started before cancellation.")
     path = session_staff.inbox_path(identity)

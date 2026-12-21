@@ -3600,10 +3600,11 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         queue = send.queue_run_result
 
         def save(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
-                 result_details: str = "",
+                 result_details: str = "", result_run: str = "",
                  result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
             self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
-            queue(identity, run_id, text, after_stop=after_stop, result_details=result_details, result_pass=result_pass)
+            queue(identity, run_id, text, after_stop=after_stop, result_details=result_details, result_pass=result_pass,
+                  result_run=result_run)
             raise OSError("interrupted after the queue write")
 
         with patch.object(send, "queue_run_result", side_effect=save), contextlib.redirect_stderr(io.StringIO()):
