@@ -8,6 +8,7 @@ except FileNotFoundError:
 
 import math
 import os
+import re
 import argparse
 import json
 import select
@@ -39,6 +40,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
+from scripts.hooks import staff_session_identity
 from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
@@ -2335,7 +2337,7 @@ def _move_lookup_deadline(deadline: float = math.inf, *, settings: conf.ConfigRe
     return time.monotonic() + settings.number("start_seconds")
 
 
-def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound | StopFailed:
+def stop_target(session: str, *, strict: bool = False, follow_copy: bool = False) -> str | SessionNotFound | StopFailed:
     """Resolve the same local target for a stop and its preview."""
     try:
         try:
@@ -2347,6 +2349,8 @@ def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound 
             record = staff.StaffSnapshot(())
         member = record.by_current_session(session) if strict else _stop_staff_row(record, session)
         if member is not None:
+            if follow_copy:
+                member = staff_session_identity.rebind_copy(member)
             return member.current_session
         registry = None
         if strict:
@@ -2386,7 +2390,7 @@ def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound 
         if registry is not None and registry.unreadable:
             return StopUnproved(session, "session registry unreadable")
         return SessionNotFound(session)
-    except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+    except (OSError, ValueError, herdr_types.HerdrFailure, staff.StaffRefused, staff.StaffNotFound) as error:
         return StopFailed(session, str(error))
 
 
@@ -2435,7 +2439,7 @@ def _stop(session: str, kind: str = "", *,
             target = (pinned.identity if isinstance(pinned.member.owner, pane_launch.StaffLaunchReference)
                       else stop_target(pinned.identity, strict=True))
         else:
-            target = stop_target(session)
+            target = stop_target(session, follow_copy=kind != "codex")
         if isinstance(target, (SessionNotFound, StopFailed)):
             return target
         if isinstance(pinned, MoveStopTarget):
@@ -3276,6 +3280,13 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
             route = remote.machine_alias(machine)
             if not isinstance(route, remote.MachineAlias) or route.alias != remote.this_machine():
                 return ResumeFailed(session, f"session is on {machine}")
+        try:
+            current = staff_session_identity.rebind_copy(member)
+        except (OSError, ValueError, herdr_types.HerdrFailure, staff.StaffRefused, staff.StaffNotFound) as error:
+            return ResumeFailed(session, str(error))
+        if current.current_session != member.current_session:
+            names = LaunchNames(replace(record, rows=tuple(current if row.id == current.id else row for row in record.rows)))
+            member = current
         if base_kind(member.kind) == "producer":
             try:
                 saved = producer_creation.read_record(producer_creation.record_path(member.name))
@@ -4520,6 +4531,28 @@ def _prove_unit_move(result: ClaudeUp, target: str, process: sessions.LiveSessio
     return replace(result, account=target, pid=observed.pid)
 
 
+def _continue_account_copy(client: herdr.Herdr, result: ClaudeUp) -> ClaudeUp:
+    """Select only the copy option on the visible Claude account screen."""
+    if not result.account.startswith("claude") or not result.pane_id:
+        return result
+    question = "This session belongs to another account"
+    try:
+        screen = herdr.plain_screen(client.run("pane", "read", result.pane_id, "--source", "visible"))
+        if question not in screen:
+            return result
+        menu = screen.rpartition(question)[2]
+        choice = re.search(r"(?m)^\s*[❯›>]?\s*([1-9])\.\s+Copy to .+ and continue\s*$", menu)
+        if choice is None:
+            return result
+        client.send_keys(result.pane_id, choice[1], target=result.session_id, expected_text=question)
+        row = staff.initial_snapshot().by_current_session(result.session_id)
+        if row is not None:
+            return replace(result, session_id=staff_session_identity.rebind_copy(row).current_session)
+    except (OSError, ValueError, herdr_types.HerdrFailure, staff.StaffRefused, staff.StaffNotFound):
+        print(f"{result.session_id}: could not confirm the Claude account copy", file=sys.stderr)
+    return result
+
+
 def _resume_move(identity: str, target: str, requester: str, why: str, began: float,
                  client: herdr.Herdr, deadline: float) -> ResumeResult | MoveTargetNotReached:
     scope = _move_resume.get()
@@ -4542,8 +4575,10 @@ def _resume_move(identity: str, target: str, requester: str, why: str, began: fl
                     return MoveTargetNotReached(identity, reason, result.account)
                 result = replace(result, elapsed_seconds=monotonic() - began)
                 if move.attempt is not None and move.attempt.launched is not None:
-                    return _prove_unit_move(result, target, move.attempt.launched, move.attempt)
-                return _confirm_move_start(result, requester, why)
+                    confirmed = _prove_unit_move(result, target, move.attempt.launched, move.attempt)
+                else:
+                    confirmed = _confirm_move_start(result, requester, why)
+                return _continue_account_copy(client, confirmed) if isinstance(confirmed, ClaudeUp) else confirmed
         if isinstance(result, PauseMovePromptRefused) or (move.attempt is not None and move.attempt.launched is not None):
             return result
         reason = "session has no tab after stop" if isinstance(result, SessionNotFound) else result.reason
@@ -4872,6 +4907,7 @@ def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapp
             owner = member.staff_row(staff.initial_snapshot())
             if owner is None:
                 return StopFailed(member.reference, "staff member is unavailable")
+            owner = staff_session_identity.rebind_copy(owner)
             identity = str(owner.current_session)
         if batch.needs_transferred_claim() and not _owns_detached_request(identity, batch.request_id):
             if not user_command or not moves.hand_move_is_queued(identity, batch.request_id):
@@ -4952,7 +4988,7 @@ def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapp
             blocker = SlotLockHolder(error.slot_key) if error.slot_key else UnprovedRowHolder()
             return _hold_row(session, member, identity, target, str(error), error.holder, blocker)
         return _held_row_result(session, member, identity, target, str(error), error.holder)
-    except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+    except (OSError, ValueError, herdr_types.HerdrFailure, staff.StaffNotFound) as error:
         lock.close()
         return StopFailed(session, str(error))
 
@@ -6507,7 +6543,8 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             _leave_hand_queue(batch, locked.identity)
         if attempt.launched is not None:
             account = outcome.account if isinstance(outcome, MoveTargetNotReached) else target
-            _ = watches.submit(_watch_resume, identity, attempt.launch_pane, account, attempt.launched, requester, why)
+            watched = outcome.session_id if isinstance(outcome, ClaudeUp) else identity
+            _ = watches.submit(_watch_resume, watched, attempt.launch_pane, account, attempt.launched, requester, why)
             if attempt.opening is not None:
                 try:
                     message = attempt.opening()

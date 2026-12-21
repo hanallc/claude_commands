@@ -3745,6 +3745,8 @@ class StopResumeTests(unittest.TestCase):
         return reply
 
     def pane_run(self, *arguments: str) -> str:
+        if arguments[:2] == ("pane", "read") and arguments[3:] == ("--source", "visible"):
+            return "────────\n❯ \n────────"
         if arguments[:2] == ("pane", "send-keys"):
             self.assertEqual(arguments[3:], ("ctrl+g",))
             return ""

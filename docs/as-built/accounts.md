@@ -268,6 +268,17 @@ Codex showrunners, unit directors and producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
 The `producer` row in `[roles]` sets the producer default.
+
+Claude normally resumes on the new account with the same session ID.
+After a move resumes Claude, the move reads the visible pane once.
+The move uses a fallback only when Claude still shows “This session belongs to another account”.
+It selects “Copy to <account> and continue” by number.
+Herdr checks the target session and protects unsaved input before it sends the key.
+The move checks the Claude registry for the new session ID without waiting for the copy.
+Later move and resume checks can also detect a manual copy.
+A copy leaves the old transcript on disk.
+The [transcript retention rules](usage-ledger.md#transcript-retention) apply to the old file.
+
 When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
