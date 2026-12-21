@@ -9959,12 +9959,14 @@ def archive_failed_message(target: str, sender: str, body: str, reason: str, rec
     return result
 
 
-def save_failed_message(target: str, sender: str, body: str, reason: str, receipt: str) -> Result:
+def save_failed_message(target: str, sender: str, body: str, reason: str, receipt: str, *,
+                        print_archive: bool = True) -> Result:
     archive = STATE / "undelivered-messages" / f"{text_hash(receipt)}.jsonl"
     original = Message(target, sender, "Delivery failure", body, receipt)
     _write_queue(archive, [_new_queue_row(_queue_entry(original, reason, now()))])
     detail = f"{reason} Archived the message in {archive}"
-    print(f"send.py: {detail}", file=sys.stderr)
+    if print_archive:
+        print(f"send.py: {detail}", file=sys.stderr)
     address = staff_queue_key(PENDING_READER)
     pending = Message(address, sender, target, body,
                       "missing-recipient:pending:" + receipt, once_per_key=True)
@@ -14495,7 +14497,9 @@ def unread_sources(session: str) -> list[Path]:
 
 def report_unread_failure(owner: str, previous: str, detail: str) -> None:
     body = f"Cannot recover unread messages for {owner} from session {previous}. {detail}"
-    _ = archive_failed_message(owner, "send.py", body, "Check unread message recovery.", text_hash(body))
+    _ = save_failed_message(owner, "send.py", body, "Check unread message recovery.", text_hash(body),
+                            print_archive=False)
+    review_hold.request_kept_delivery(PENDING_READER)
 
 
 def record_unread_failure(warning: Path, owner: str, previous: str, detail: str) -> None:

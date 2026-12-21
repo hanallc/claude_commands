@@ -3287,7 +3287,7 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
             send.report_unread_failure(send.staff_queue_key(identity), previous, f"Cannot save the request. {error}")
         except (Exception, SystemExit) as failure:
             print(f"Cannot request unread messages for {identity} from {previous}: {error}. "
-                  f"Cannot save the notice: {failure}", file=sys.stderr)
+                  f"Cannot complete the notice: {failure}", file=sys.stderr)
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
