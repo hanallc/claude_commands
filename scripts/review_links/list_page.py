@@ -5538,6 +5538,14 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                         change_page.deliver(pending, status)
                     except (OSError, ValueError) as error:
                         print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
+        else:
+            for receipt in the_list.open_questions_back(entry.item):
+                if stopping():
+                    return
+                try:
+                    change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
+                except (OSError, ValueError) as error:
+                    print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
         for feedback in the_list.feedback_requests(entry.item).values():
             if stopping():
                 return
@@ -5896,7 +5904,8 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "replies": replies,
         "search_words": search_words_for_item(item),
         "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
-                                 for notice in the_list.feedback_requests(item).values()),
+                                 for notice in the_list.feedback_requests(item).values())
+                             or bool(the_list.open_questions_back(item)),
     }
     if item.state is not list_records.ItemState.CLOSED:
         return facts, None
