@@ -80,7 +80,7 @@ class DeadlineTests(unittest.TestCase):
 
     def test_expired_deadline_sends_no_signal(self) -> None:
         with (operation_deadline.within(99),
-              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"]}, clear=True),
+              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"], "HOME": os.environ["HOME"]}, clear=True),
               patch.object(os, "kill") as send):
             for number in (signal.SIGTERM, signal.SIGKILL):
                 with self.subTest(number=number):
@@ -97,7 +97,7 @@ class DeadlineTests(unittest.TestCase):
                   pane_reader.EnvironmentThread("session"), "started", {})),
               patch.object(stop_resume, "_same_process", return_value=True),
               patch.object(herdr, "check_native_target", return_value=True),
-              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"]}, clear=True), patch.object(os, "kill") as send):
+              patch.dict(os.environ, {"CONF_DIR": os.environ["CONF_DIR"], "HOME": os.environ["HOME"]}, clear=True), patch.object(os, "kill") as send):
             result = stop_resume.stop("session", deadline=99)
         self.assertIsInstance(result, stop_resume.StopFailed)
         self.assertIn("deadline passed", str(result))

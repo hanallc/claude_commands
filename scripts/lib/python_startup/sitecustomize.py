@@ -594,6 +594,8 @@ def _install_message_guard() -> None:
     # A child can select a partial checkout. Load the guard beside this hook.
     from importlib import import_module
 
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         from scripts.lib.python_startup.message_guard_test_support import install
     except ModuleNotFoundError:
@@ -601,6 +603,8 @@ def _install_message_guard() -> None:
         guard.install()
     else:
         install()
+    finally:
+        sys.dont_write_bytecode = previous
 
 
 def _prepare_test_process() -> None:
