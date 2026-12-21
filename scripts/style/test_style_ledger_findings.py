@@ -209,6 +209,43 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                             case.tearDown()
                             case.doCleanups()
 
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_bulk_release_matches_local_rename_refusals(self) -> None:
+        from scripts.style.test_approved_renames import PARAMETER_CHANGES
+        for label, original, current, blocked in PARAMETER_CHANGES:
+            with self.subTest(parameter=label):
+                case = StyleLedgerFindingsTests()
+                case.setUp()
+                try:
+                    ledger, issue, _ = case.binding_ticket(original, ((2, "g", "checkout_info"),))
+                    finding, = ledger.proposal_findings(issue)
+                    case.write(case.sources[0], current)
+                    _ = case.commit("Change the parameter before release")
+                    for variant in ("current", "unproved"):
+                        if variant == "unproved":
+                            case.write(case.sources[0], "#[inject] " + current)
+                            _ = case.commit("Add an attribute before release")
+                        readings: list[style_ledger.HeldFinding] = []
+                        for source in ("python", "rust"):
+                            copy = case.root / f"release-{variant}-{source}.sqlite"
+                            style_ledger.backup_ledger(ledger.database, copy)
+                            with (assert_finding_proof_source(source, "local_rename_admission"),
+                                  style_ledger.Ledger(case.repo, copy) as reading):
+                                released = reading.bulk_release("1", {finding.finding_id: "execution failed"})
+                                self.assertEqual(len(released), 1)
+                                reopened, = reading.proposal_findings(issue)
+                                readings.append(reopened)
+                        self.assertEqual(readings[0], readings[1])
+                        if variant == "unproved":
+                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingUnproved)
+                        elif blocked:
+                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingBlocked)
+                        else:
+                            self.assertIsInstance(readings[0].rename_disposition, NoOuterBindingBlock)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+
     def test_bulk_release_records_only_current_parameter_blockers(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
         for label, source, current, blocked in PARAMETER_CHANGES:

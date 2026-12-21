@@ -19,6 +19,7 @@ from unittest.mock import patch
 from scripts.agents.test_member_launch import codex_launch_bypasses, codex_launch_files
 from scripts.copies import copy_guard, remote_copy_records, test_copy_guard_sources as copy_policy
 from scripts.lib import live_state_tests, test_live_state_tests as live_policy, test_process_launch_policy as launch_policy
+from scripts.lib import test_config_form as config_policy
 from scripts.lib.py_floor_test_support import floor
 from scripts.lib.source_scan_test_support import module_nodes, parse_module, repository_scan
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
@@ -28,6 +29,8 @@ from scripts.lib.test_process_group import group_signal_findings, scans_group_si
 from scripts.lib.test_transcript_reader_guard import (ALLOW_LIST, DirectTranscriptEnumeration, direct_enumerations,
                                                       guard_failures)
 from scripts.lint.test_origin_deletion_guard import origin_faults, python_tree_mutations, scans_origin_mutations
+from scripts.mac_test import test_mac_ssh_status_guard as mac_policy
+from scripts.message import test_session_send_sources as sender_policy
 
 
 def reads_transcripts(path: Path, relative: str) -> bool:
@@ -153,14 +156,21 @@ class SourceCacheTests(unittest.TestCase):
             self.assertEqual(found.copy_findings, [copy_guard.TreeCreation(scripts / "work.sh", 1, "git clone")])
 
             bad_sources = {
-                scripts / "broken.py": b"\x00",
+                scripts / "broken.py": b"# ssh session_send os.getenv('X_CONFIG')\n\x00",
                 scripts / "launch.zsh": b"\xff",
                 scripts / "shared.py": b"\xff",
                 Path(folder) / "outside.py": b"\xff",
             }
             for path, data in bad_sources.items():
                 _ = path.write_bytes(data)
-            found = SourceScanTests.scan(scripts, codex_files=set(bad_sources))
+            invalid = {scripts / "broken.py", scripts / "shared.py"}
+            missing = scripts / "missing.py"
+            found = SourceScanTests.scan(scripts, codex_files=set(bad_sources), config_files=invalid | {missing})
+            for errors, paths in ((found.mac_errors, invalid), (found.config_errors, invalid | {missing})):
+                self.assertCountEqual([error.partition(":")[0] for error in errors],
+                                      [path.relative_to(folder).as_posix() for path in paths])
+            self.assertCountEqual([error.partition(":")[0] for error in found.sender_errors],
+                                  ["scripts/broken.py", "scripts/shared.py", "scripts/launch.zsh"])
             self.assertCountEqual([error.partition(":")[0] for error in found.codex_errors],
                                   [path.relative_to(folder).as_posix() for path in bad_sources])
             for errors in (found.floor_failures, found.copy_errors, found.group_signals, found.launch_errors):
@@ -204,6 +214,12 @@ class SourceCacheTests(unittest.TestCase):
 class ScanResults:
     """Keep findings and counts. Elapsed time varies between passes."""
 
+    mac_errors: list[str] = field(default_factory=list)
+    mac_reads: list[tuple[str, str, int, str]] = field(default_factory=list)
+    sender_errors: list[str] = field(default_factory=list)
+    sender_bypasses: list[str] = field(default_factory=list)
+    config_errors: list[str] = field(default_factory=list)
+    config_scans: dict[Path, config_policy.CodeScan] = field(default_factory=dict)
     codex_errors: list[str] = field(default_factory=list)
     codex_bypasses: dict[str, list[str]] = field(default_factory=dict)
     copy_errors: list[str] = field(default_factory=list)
@@ -227,6 +243,12 @@ class ScanResults:
     transcript_seconds: float = field(default=0.0, compare=False)
 
     def extend(self, other: ScanResults) -> None:
+        self.mac_errors.extend(other.mac_errors)
+        self.mac_reads.extend(other.mac_reads)
+        self.sender_errors.extend(other.sender_errors)
+        self.sender_bypasses.extend(other.sender_bypasses)
+        self.config_errors.extend(other.config_errors)
+        self.config_scans.update(other.config_scans)
         self.codex_errors.extend(other.codex_errors)
         self.codex_bypasses.update(other.codex_bypasses)
         self.copy_errors.extend(other.copy_errors)
@@ -260,31 +282,40 @@ class ScanInput:
     test_launch: bool
     group: bool
     launch: bool
-    data: bytes | str  # File bytes or the read error for a broken link.
-    codex: bool = False
+    codex: bool
+    mac: bool
+    sender: bool
+    config: config_policy.ConfigHints | None
+    data: bytes | str  # File bytes or the read error.
 
 
-def scan_inputs(scripts: Path, files: list[Path], codex_files: Set[Path]) -> Generator[ScanInput]:
+def scan_inputs(scripts: Path, files: list[Path], codex_files: Set[Path],
+                config_files: Set[Path]) -> Generator[ScanInput]:
     # The gate records only the reads of the test process.
     version = floor()
+    hints = config_policy.config_hints(scripts.parent) if config_files else None
     copy_allow_list = remote_copy_records.load_config().allow_list
     for path in files:
         script = path.relative_to(scripts)
         copies = copy_policy.scans_copies(path, script.as_posix(), copy_allow_list)
         live = live_policy.scans_live_state(path)
         test_launch = launch_policy.scans_test_launches(path)
-        if path.is_symlink() and not path.is_file():
-            if (copies or live or test_launch) and not path.exists():
-                try:
-                    _ = path.read_bytes()
-                except OSError as error:
-                    yield ScanInput(scripts, script, version, copies, live, test_launch, False, False, str(error))
-            continue
-        group = scans_group_signals(path)
-        launch = scans_launches(path)
+        regular = path.is_file()
+        if not regular and path.exists():
+            copies = live = test_launch = False
+        group = regular and scans_group_signals(path)
+        launch = regular and scans_launches(path)
         codex = path in codex_files
-        if group or launch or copies or live or codex:
-            yield ScanInput(scripts, script, version, copies, live, test_launch, group, launch, path.read_bytes(), codex)
+        mac = mac_policy.scans_mac_status(path)
+        sender = sender_policy.scans_sender(path, script.as_posix())
+        config = hints if path in config_files else None
+        if group or launch or copies or live or test_launch or codex or mac or sender or config:
+            try:
+                data = path.read_bytes()
+            except OSError as error:
+                data = str(error)
+            yield ScanInput(scripts, script, version, copies=copies, live=live, test_launch=test_launch,
+                            group=group, launch=launch, codex=codex, mac=mac, sender=sender, config=config, data=data)
 
 
 @repository_scan()
@@ -307,7 +338,8 @@ def scan_file(item: ScanInput) -> ScanResults:
         for selected, errors in ((item.copies, found.copy_errors), (item.live, found.live_errors),
                                  (item.test_launch, found.test_launch_errors), (item.group, found.group_signals),
                                  (item.launch, found.launch_errors), (item.codex, found.codex_errors),
-                                 (floor_scan, found.floor_failures)):
+                                 (item.mac, found.mac_errors), (item.sender, found.sender_errors),
+                                 (item.config is not None, found.config_errors), (floor_scan, found.floor_failures)):
             if selected:
                 errors.append(f"{relative}: {raw}")
         return found
@@ -343,6 +375,15 @@ def scan_file(item: ScanInput) -> ScanResults:
             if "local_path" in source:
                 found.mirror_unheld_readers.extend(scan_tree(parsed,
                                                            lambda module: module_unheld_readers(relative, module)))
+    if item.mac:
+        with scan_errors(relative, found.mac_errors):
+            found.mac_reads.extend(mac_policy.mac_status_reads(relative, source, tree))
+    if item.sender:
+        with scan_errors(relative, found.sender_errors):
+            found.sender_bypasses.extend(sender_policy.sender_bypasses(path, script.as_posix(), source, tree))
+    if item.config is not None:
+        with scan_errors(relative, found.config_errors):
+            found.config_scans[path] = config_policy.config_findings(Path(relative), source, item.config, tree)
     if item.codex and original:
         with scan_errors(relative, found.codex_errors):
             found.codex_bypasses[relative] = codex_launch_bypasses(relative, original, tree)
@@ -377,20 +418,25 @@ class SourceScanTests(unittest.TestCase):
     """Each test checks its own findings from the shared pass."""
 
     results: ClassVar[ScanResults]
+    config_files: ClassVar[list[Path]]
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         scripts = Path(__file__).resolve().parents[1]
-        cls.results = cls.scan(scripts, codex_launch_files(scripts.parent))
+        root = scripts.parent
+        cls.config_files = [root / path for path in config_policy.tracked_form_files(root).code
+                            if config_policy.scans_config_code(root, path)]
+        cls.results = cls.scan(scripts, codex_launch_files(root), set(cls.config_files))
 
     @staticmethod
     @repository_scan()
-    def scan(scripts: Path, codex_files: Set[Path] = NO_TRACKED_FILES) -> ScanResults:
+    def scan(scripts: Path, codex_files: Set[Path] = NO_TRACKED_FILES,
+             config_files: Set[Path] = NO_TRACKED_FILES) -> ScanResults:
         files = [path for path in sorted(scripts.rglob("*")) if path.is_file() or path.is_symlink()]
         directories = {path.parent for path in files}
         workers = min(os.process_cpu_count() or 1, len(directories))
-        inputs = scan_inputs(scripts, files, codex_files)
+        inputs = scan_inputs(scripts, files, codex_files, config_files)
         results = ScanResults()
         if workers <= 1:
             for item in inputs:
@@ -400,6 +446,8 @@ class SourceScanTests(unittest.TestCase):
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 for found in pool.map(scan_file, inputs, chunksize=1):
                     results.extend(found)
+        for path in sorted(config_files - set(files)):
+            results.config_errors.append(f"{path.relative_to(scripts.parent).as_posix()}: the tracked file is missing")
         # Only the Codex policy also reads tracked scripts outside the shared walk.
         for path in codex_files - set(files):
             relative = path.relative_to(scripts.parent).as_posix()
@@ -410,6 +458,29 @@ class SourceScanTests(unittest.TestCase):
         results.copy_findings = sorted(set(results.copy_findings),
                                        key=lambda item: (str(item.path), item.line, item.operation))
         return results
+
+    def test_mac_command_callers_do_not_use_the_ssh_exit_as_the_command_result(self) -> None:
+        self.assertEqual(self.results.mac_errors, [])
+        violations: list[str] = []
+        exceptions: set[tuple[str, str, str]] = set()
+        for path, scope, line, statement in self.results.mac_reads:
+            key = (path, scope, statement)
+            if key in mac_policy.ALLOW and key not in exceptions:
+                exceptions.add(key)
+            else:
+                violations.append(f"{path}:{line} ({scope}): {statement}")
+        self.assertEqual(violations, [])
+        self.assertEqual(exceptions, mac_policy.ALLOW)
+
+    def test_scripts_use_the_shared_sender(self) -> None:
+        self.assertEqual(self.results.sender_errors, [])
+        self.assertEqual(self.results.sender_bypasses, [], "Use the shared sender in scripts")
+
+    def test_config_readers_variables_and_tunable_literals(self) -> None:
+        self.assertEqual(self.results.config_errors, [])
+        # Git and Path sort directory names differently.
+        scan = config_policy.combine_scans(self.results.config_scans[path] for path in self.config_files)
+        self.assertEqual(list(config_policy.code_problems(scan)), [])
 
     def test_one_module_builds_codex_start_arguments(self) -> None:
         """Check tracked production Python and sh, Bash, and Zsh scripts.

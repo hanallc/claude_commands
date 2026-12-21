@@ -712,6 +712,9 @@ The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) 
 5. Nothing in the folder changed in the last 4 hours, and its Git work is saved.
 A folder with an unreadable record, or with an item that the List cannot find or read, stays. The sweep names it.
 A folder with no `work.json` is outside this kind. A retired run goes as one `retired-unit-run` row.
+`scripts/direct/record_old_work.py --dry-run` prints the record of each work folder that is older than work records. Without `--dry-run`, the command writes the records.
+It removes no file and replaces no record. It reads the phase history, the List item and the merge order of the folder (List 1103).
+A folder with no proof gets no record and stays. The command prints its reason.
 `end_old_phases.py` ends the open phases that had no event for `work_folder.keep_days` days, because an open phase keeps its folder.
 `scripts/direct/end_old_phases.py <unit> --dry-run` prints each such phase with its answer. `--all` covers each unit. Without `--dry-run`, the command ends the phases. It removes no file.
 - A pass, a wait, a file claim, an open List item or a commit that is not on main keeps the phase open. The newest open phase of a unit stays open.

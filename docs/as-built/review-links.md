@@ -2328,7 +2328,9 @@ A Blocked row shows **Waits for item N** below the mark in the Blocked color.
 Two dependencies show as **items N and M**.
 With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
-A Closed row shows — as its next step.
+The title line shows the next step once. Its links open in a new tab and keep the row open or closed.
+Two cases show — in the title line and put the next step below Description.
+A Closed item uses **Next step**. A report that waits for nate to check it uses **How to try**.
 The ETA cell shows the date on one line and the time under it (List 1088).
 On desktop, each ETA line shows an ellipsis if the text is too long.
 Hover or focus on the ETA to see the full text.
@@ -2493,7 +2495,7 @@ A selected Show chip that the question rule does not hide falls back to All when
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
 
-The expanded row shows the saved state, status, next step, ETA, and done condition.
+The expanded row keeps the title line visible. The panel shows the status and the done condition.
 It also shows the questions, answers, actions, and log.
 Open Details in a log row to see its evidence.
 The address identifies the open item or the target of its link.
@@ -2677,12 +2679,12 @@ One match function ignores case for every field.
 Parked items also match the word `Parked`.
 The address retains the owner, producer, status chip, search, column, and direction.
 
-A row opens to show one column (List 1084, 1087 and 1088):
-1. the latest status card or the newest question card;
-2. the description, Next step and Done when;
-3. the Sequence, the Links, and the other sections
-4. the words box and the buttons;
-5. the folded log.
+The open panel has one column (List 1084, 1087 and 1088).
+1. The latest status card or the newest question card.
+2. Description, the next step when the title line shows —, and Done when.
+3. Sequence, Links and the other sections.
+4. The words box and the buttons.
+5. The folded log.
 The Log row spans the open item and uses the same chevron as the rows.
 The latest status card is the only accent card. The description has no box border.
 The open item shows its creation time beside **Latest status** (List 2238).
@@ -2701,7 +2703,7 @@ The parking note stands next to **Unpark** and **Park**.
 In the Studio, write `Run this command:` in its own Next step paragraph.
 Leave a blank line and put one command in the final paragraph.
 Use one code fence to include blank lines in the command.
-The row and the open item show the command in a code block with a copy button.
+The command appears once with its Copy button, in the same place as the next step.
 The button copies the command text with LF line endings.
 A long command scrolls inside its block.
 HTTP and HTTPS links in the open row's item text and log open in a new tab.
@@ -2829,7 +2831,11 @@ Send, answer, Close and replacement use the same question lock.
 The server stores question locks in the shared showrunner state folder.
 The lock name uses a hash of the full source path and question ID.
 The sender releases the Review and store locks before it calls `send.py`.
-At startup, the server reports each unsent question once. It sends one alert even if the showrunner is the only recipient.
+The server sends a saved List or Mockups question until the recipient has it. A failed or unconfirmed send goes again each minute.
+At startup, the server sends each question that has no accepted send.
+Each send uses the same message ID, so the recipient gets one copy.
+A question that fails again sends no second alert.
+At startup, the server reports each unsent Review question once. It sends one alert even if the showrunner is the only recipient.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
@@ -2999,8 +3005,8 @@ A missing confirmation leaves the outcome `unknown`.
 Recovery takes the row lock, the saved attempt lock, and the lock named by the saved job ID without waiting.
 Recovery creates missing lock files.
 Recovery skips a busy lock. If a lock fails to open, recovery logs one line.
-Recovery verifies the saved question before it reports an unsent attempt.
-A send marker prevents another send.
+Recovery verifies the saved question before it sends the question again.
+A live sender holds its locks, so recovery starts no second send beside it.
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
@@ -4870,10 +4876,10 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-Recovery never sends a question. Recovery and live sends use the same function to alert the team before the result write.
+Recovery sends List and Mockups questions again. It never sends a Review question.
+Recovery and live sends use the same function to alert the team before the result write.
 If the result write fails, the server reports the original failure and the write error on one line.
-For an unsent List or Images question, the server saves the failure in the closeout record if the attempt write fails.
-The next startup uses the attempt ID to restore the result without another report or alert.
+If a List or Mockups attempt write fails, the server sends the question again with the same attempt ID.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.

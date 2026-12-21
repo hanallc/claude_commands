@@ -286,7 +286,8 @@ class RepositoryReadAudit:
         self.current_frame = currentframe
         self.file_status = os.stat
         self.is_regular = stat.S_ISREG
-        self.write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+        self.non_read_flags = (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+                               | getattr(os, "O_PATH", 0))
 
     def absolute_path(self, path: str, cwd: str) -> str:
         return self.normalize(path if path.startswith("/") else cwd + "/" + path)
@@ -377,7 +378,7 @@ class RepositoryReadAudit:
             target = self.folders
             if event == "open":
                 mode, flags = arguments[1:3]
-                if (not isinstance(flags, int) or flags & self.write_flags
+                if (not isinstance(flags, int) or flags & self.non_read_flags
                         or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
                     return
                 paths = self.listed_folder(arguments[0], self.current_directory())
@@ -461,7 +462,8 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     config_inputs = bool(os.environ.get("CONF_INPUT_SCOPE") and os.environ.get("CONF_READ_LOG"))
     written: set[str] = set()
     state = {"descriptor": -1, "device": -1, "inode": -1}
-    write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+    non_read_flags = (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+                      | getattr(os, "O_PATH", 0))
     copy_names = frozenset({"copy_file", "copy_with_bytecode", "copy_config_file_fixture"})
 
     def under_roots(path: str) -> bool:
@@ -538,7 +540,7 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             cwd = current_directory()
             if event == "open":
                 mode, flags = arguments[1:3]
-                if (not isinstance(flags, int) or flags & write_flags
+                if (not isinstance(flags, int) or flags & non_read_flags
                         or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
                     return
                 path = absolute(arguments[0], cwd)
@@ -771,7 +773,23 @@ def start_watch(module_folder: Path, log: Path) -> ChildReadWatch | NoChildReadW
 
 def install_live_config_guard(folder: str, violation_log: str, startup_hook: str) -> None:
     """Reject Python writes to the live config and record the first attempt."""
-    canonical = os.path.realpath
+    realpath = os.path.realpath
+    open_path, read_link, close = os.open, os.readlink, os.close
+    path_flag = getattr(os, "O_PATH", 0) if sys.platform == "linux" else 0
+
+    def canonical(path: str) -> str:
+        if path_flag:
+            try:
+                descriptor = open_path(path, path_flag | os.O_CLOEXEC)
+                try:
+                    resolved = read_link(f"/proc/self/fd/{descriptor}")
+                finally:
+                    close(descriptor)
+                if resolved.startswith("/") and not resolved.endswith(" (deleted)"):
+                    return resolved
+            except (OSError, ValueError):
+                pass
+        return realpath(path)
 
     def entry_path(path: str) -> str:
         parent, name = os.path.split(path.rstrip(os.sep) or os.sep)
@@ -787,7 +805,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             # macOS uses command 50 for F_GETPATH.
             raw = fcntl.fcntl(descriptor, 50, bytes(1024)).split(b"\0", 1)[0]
             return os.fsdecode(raw)
-        return os.readlink(f"/proc/self/fd/{descriptor}")
+        return read_link(f"/proc/self/fd/{descriptor}")
 
     def check(value: object, directory_fd: object = -1, *, follow_entry: bool) -> None:
         nonlocal reported
