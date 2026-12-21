@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import ClassVar, override
 import unicodedata
@@ -96,6 +98,15 @@ def scan_tree(parsed: ast.Module | str, scan: Callable[[ast.Module], list[str]])
     return [parsed] if isinstance(parsed, str) else scan(parsed)
 
 
+@contextmanager
+def scan_errors(relative: str, errors: list[str]) -> Generator[None]:
+    """Keep a parse failure with the reader that requested the tree."""
+    try:
+        yield
+    except SyntaxError as error:
+        errors.append(f"{relative}: {error}")
+
+
 class SourceCacheTests(unittest.TestCase):
     def test_scans_share_one_parse_and_walk_until_the_source_changes(self) -> None:
         with repository_scan():
@@ -109,10 +120,48 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(parse_module.cache_info().currsize, 0)
         self.assertEqual(module_nodes.cache_info().currsize, 0)
 
+    def test_broken_links_report_read_errors_only_for_the_selected_scans(self) -> None:
+        class Fixture(SourceScanTests):
+            pass
+
+        with TemporaryDirectory() as folder:
+            scripts = Path(folder) / "scripts"
+            scripts.mkdir()
+            for name in ("test_sample.py", "script.py", "other.txt"):
+                (scripts / name).symlink_to("missing")
+            Fixture.scan(scripts)
+            self.assertEqual(len(Fixture.live_errors), 1)
+            self.assertIn("scripts/test_sample.py", Fixture.live_errors[0])
+            self.assertEqual(Fixture.test_launch_errors, Fixture.live_errors)
+            self.assertEqual(len(Fixture.copy_errors), 1)
+            self.assertIn("scripts/script.py", Fixture.copy_errors[0])
+            self.assertEqual(Fixture.floor_failures, [])
+
+    def test_syntax_error_keeps_the_other_scans_running(self) -> None:
+        class Fixture(SourceScanTests):
+            pass
+
+        with TemporaryDirectory() as folder:
+            scripts = Path(folder) / "scripts"
+            scripts.mkdir()
+            _ = (scripts / "test_sample.py").write_text("if HOME", encoding="utf-8")
+            _ = (scripts / "work.sh").write_text("git clone repo", encoding="utf-8")
+            Fixture.scan(scripts)
+            for errors in (Fixture.floor_failures, Fixture.live_errors, Fixture.test_launch_errors):
+                self.assertEqual(len(errors), 1)
+                self.assertIn("scripts/test_sample.py", errors[0])
+            self.assertEqual(Fixture.copy_errors, [])
+            self.assertEqual(Fixture.copy_findings, [copy_guard.TreeCreation(scripts / "work.sh", 1, "git clone")])
+
 
 class SourceScanTests(unittest.TestCase):
     """Each scan keeps its own test; the pass in setUpClass gives each one its results."""
 
+    copy_errors: ClassVar[list[str]] = []
+    live_errors: ClassVar[list[str]] = []
+    test_launch_errors: ClassVar[list[str]] = []
+    launch_errors: ClassVar[list[str]] = []
+    transcript_errors: ClassVar[list[str]] = []
     copy_findings: ClassVar[list[copy_guard.TreeCreation]] = []
     live_findings: ClassVar[list[live_state_tests.Finding]] = []
     test_launches: ClassVar[list[tuple[launch_policy.LaunchSite, int]]] = []
@@ -130,9 +179,14 @@ class SourceScanTests(unittest.TestCase):
 
     @classmethod
     @override
-    @repository_scan()
     def setUpClass(cls) -> None:
-        scripts = Path(__file__).resolve().parents[1]
+        cls.scan(Path(__file__).resolve().parents[1])
+
+    @classmethod
+    @repository_scan()
+    def scan(cls, scripts: Path) -> None:
+        cls.copy_errors, cls.live_errors, cls.test_launch_errors = [], [], []
+        cls.launch_errors, cls.transcript_errors = [], []
         version = floor()
         copy_allow_list = remote_copy_records.load_config().allow_list
         cls.copy_findings, cls.live_findings, cls.test_launches = [], [], []
@@ -141,17 +195,30 @@ class SourceScanTests(unittest.TestCase):
         cls.mirror_lease_uses, cls.mirror_unheld_readers, cls.stream_fallbacks = [], [], []
         cls.transcript_files, cls.transcript_seconds = 0, 0.0
         for path in sorted(scripts.rglob("*")):
-            if not path.is_file():
+            regular = path.is_file()
+            if not regular and not path.is_symlink():
                 continue
             relative = path.relative_to(scripts.parent).as_posix()
-            group, launch, transcript = scans_group_signals(path), scans_launches(path), reads_transcripts(path, relative)
             script = path.relative_to(scripts)
             copies = copy_policy.scans_copies(path, script.as_posix(), copy_allow_list)
             live = live_policy.scans_live_state(path)
+            test_launch = launch_policy.scans_test_launches(path)
+            if not regular:
+                # Only these three policies selected broken links before the shared pass.
+                if (copies or live or test_launch) and not path.exists():
+                    try:
+                        _ = path.read_bytes()
+                    except OSError as error:
+                        for selected, errors in ((copies, cls.copy_errors), (live, cls.live_errors),
+                                                 (test_launch, cls.test_launch_errors)):
+                            if selected:
+                                errors.append(f"{relative}: {error}")
+                continue
+            group, launch, transcript = scans_group_signals(path), scans_launches(path), reads_transcripts(path, relative)
             if path.suffix != ".py" and not group and not launch and not copies and not live:
                 continue
             # The launch policy needs the original bytes for Python encoding declarations.
-            raw = path.read_bytes() if launch_policy.scans_test_launches(path) else None
+            raw = path.read_bytes() if test_launch else None
             source = (path.read_text(encoding="utf-8") if raw is None else
                       raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
             tree: ast.Module | None = None
@@ -188,27 +255,34 @@ class SourceScanTests(unittest.TestCase):
             if copies:
                 cls.copy_findings.extend(copy_policy.copy_findings(path, source, tree))
             if live:
-                cls.live_findings.extend(live_policy.live_state_findings(relative, source, tree))
+                with scan_errors(relative, cls.live_errors):
+                    cls.live_findings.extend(live_policy.live_state_findings(relative, source, tree))
             if raw is not None:
-                cls.test_launches.extend(launch_policy.file_launches(path, script.as_posix(), raw, tree))
+                with scan_errors(relative, cls.test_launch_errors):
+                    cls.test_launches.extend(launch_policy.file_launches(path, script.as_posix(), raw, tree))
             if group:
-                cls.group_signals.extend(group_signal_findings(path, script, source, tree))
+                with scan_errors(relative, cls.group_signals):
+                    cls.group_signals.extend(group_signal_findings(path, script, source, tree))
             if launch:
-                cls.launches.extend(file_launches(path, script.as_posix(), source, tree))
+                with scan_errors(relative, cls.launch_errors):
+                    cls.launches.extend(file_launches(path, script.as_posix(), source, tree))
             if transcript and ".jsonl" in source:
                 start = perf_counter()
                 cls.transcript_files += 1
-                cls.transcript_readers.extend(direct_enumerations(relative, source, tree))
+                with scan_errors(relative, cls.transcript_errors):
+                    cls.transcript_readers.extend(direct_enumerations(relative, source, tree))
                 cls.transcript_seconds += perf_counter() - start
 
         cls.copy_findings = sorted(set(cls.copy_findings), key=lambda item: (str(item.path), item.line, item.operation))
 
     def test_repository_uses_private_state_or_named_kept_places(self) -> None:
+        self.assertEqual(self.live_errors, [])
         repository = Path(__file__).resolve().parents[2]
         violations = live_policy.live_state_violations(repository, self.live_findings)
         self.assertEqual([finding.message() for finding in violations], [])
 
     def test_repository_scripts_use_the_single_checkout_service(self) -> None:
+        self.assertEqual(self.copy_errors, [])
         scripts = Path(__file__).resolve().parents[1]
         settings = remote_copy_records.load_config()
         findings = [finding for finding in self.copy_findings
@@ -216,6 +290,7 @@ class SourceScanTests(unittest.TestCase):
         self.assertEqual(findings, [], "\n".join(str(finding) for finding in findings))
 
     def test_repository_build_copy_makers_have_no_transitional_exemptions(self) -> None:
+        self.assertEqual(self.copy_errors, [])
         settings = remote_copy_records.load_config()
         transitional = copy_policy.TRANSITIONAL
         findings = self.copy_findings
@@ -223,6 +298,7 @@ class SourceScanTests(unittest.TestCase):
         self.assertEqual(set(settings.allow_list) & transitional, set())
 
     def test_isolated_test_launches_have_a_guardian(self) -> None:
+        self.assertEqual(self.test_launch_errors, [])
         failures = launch_policy.launch_failures(self.test_launches)
         self.assertFalse(failures, "\n".join(sorted(failures)))
 
@@ -260,9 +336,11 @@ class SourceScanTests(unittest.TestCase):
         self.assertEqual(self.stream_fallbacks, [])
 
     def test_repository_launches_use_shell_guards_and_shared_lookup(self) -> None:
+        self.assertEqual(self.launch_errors, [])
         self.assertEqual(self.launches, [])
 
     def test_repository_readers_use_shared_transcript_discovery(self) -> None:
+        self.assertEqual(self.transcript_errors, [])
         flagged = len(self.transcript_readers)
         print(f"Transcript reader scan: {self.transcript_files} files parsed; {flagged} scopes flagged; "
               + f"{self.transcript_seconds:.3f} seconds.")
