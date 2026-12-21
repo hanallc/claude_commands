@@ -5272,6 +5272,8 @@ A page can read a result again until the sweep deletes it, 10 minutes after the 
 A New item that waited through a restart gets the stale token answer. The Studio shows it.
 Other pages load a new token and send again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
+Review refuses a new hold for a record whose family moved to the List. An existing hold still finishes.
+An old address of a withdrawn change opens the item in the Item column of its row. With no item, it shows the stored change.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.
 It still checks the current item state and action requirements.

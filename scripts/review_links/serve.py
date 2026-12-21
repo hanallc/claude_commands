@@ -57,7 +57,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
+from scripts.review_links import family_routes, for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -68,6 +68,7 @@ QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
 AWS_IMAGE_READ_PATH = "/console/aws/image-read"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 NEW_ITEM_PATHS = frozenset((review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH))
+MOVED_RECORD = "This record is now an item on the List. Open the item in Studio to act on it."
 CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
@@ -4508,10 +4509,26 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.save_review(body, fields, attempt)
 
+    def moved_record_reply(self, key: str, *, hold: send_hold.HoldHeader | None = None) -> bool:
+        """Send the item address when the List holds the records of this family. Tell if it sent the reply."""
+        if not family_routes.is_moved(key):
+            return False
+        url = cast(ReviewLinksServer, self.server).review_cache.get().saved_item_url(key)
+        self.json_response(410, {"reason": MOVED_RECORD, "studio_url": url}, hold=hold)
+        return True
+
     def save_review(self, body: str, fields: dict[str, list[str]], attempt: str) -> None:
         """Save the review answer before its shared message delivery."""
         server = cast(ReviewLinksServer, self.server)
+        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         key = fields['row'][0]
+        try:
+            # An accepted hold still finishes. Only a new form from an old page needs the item.
+            if not replay and self.moved_record_reply(key):
+                return
+        except (OSError, ValueError) as error:
+            self.review_refusal(503, "The answer could not be saved.", error, fields, attempt)
+            return
         try:
             hold_id = server.review_attempts.start_save(attempt)
         except OSError as error:
@@ -4563,7 +4580,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             isinstance(saved.delivery, change_page.MessageDelivery)
             and isinstance(saved.delivery.page, change_page.ReviewMessagePage)
             and 'action_feedback' in saved.delivery.page.saved))
-        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         studio_delivery = (isinstance(action_delivery, review_actions.StudioNoticeDelivery) or
                            (isinstance(action_delivery, change_page.MessageDelivery)
                             and change_page.studio_review_delivery(action_delivery.page)))
@@ -5995,6 +6011,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             except ValueError as error:
                 self.hold_admission_refusal(route.path, 400, str(error))
+                return
+        if route.path in CARD_SAVE_PATHS and not (request_id and server.send_holds.has_hold(request_id)):
+            try:
+                key = review_page.review_fields(body.decode("utf-8"))["row"][0]
+            except ValueError:
+                key = ""  # The save reports an incorrect form after the hold ends.
+            try:
+                if self.moved_record_reply(key, hold=send_hold.HoldHeader.REFUSED):
+                    return
+            except (OSError, ValueError):
+                self.hold_admission_refusal(route.path, 503, "The answer could not be saved.")
                 return
         if route.path in NEW_ITEM_PATHS and self.headers.get_content_type() == "application/json":
             try:

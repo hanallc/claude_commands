@@ -704,7 +704,18 @@ class ReviewSnapshot:
                 return studio_report_url(item, targets=self.item_targets)
             if isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange) and handoff.hides_card:
                 return self.saved_links.get(item.key) or filed_item_target(handoff.destination, self.item_targets).studio_url()
+            return self.withdrawn_change_url(item)
         return ""
+
+    def withdrawn_change_url(self, item: ReviewItem) -> str:
+        """Open the item in the Item column. A withdrawal takes the change off the reviews of that item."""
+        if not isinstance(source := item.source, review_items.ChangeSource):
+            return ""
+        if source.row.get("Verdict") != change_page.change_review.WITHDRAWN or item.key in self.saved_links:
+            return ""
+        number = source.row.get(change_page.change_review.ITEM, "").removeprefix("L")
+        target = self.item_targets.get(int(number)) if number.isdecimal() else None
+        return target.studio_url() if target is not None else ""
 
     def list_review_at(self, root: Path, address: str, key: str) -> ReviewItem:
         """Select the Review copy linked from this List item."""
