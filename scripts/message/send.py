@@ -774,6 +774,10 @@ def next_queue_order_locked() -> QueueOrder:
             except (OSError, UnicodeError):
                 continue
             previous = max(previous, max((max(entry["turn_order"], entry.get("send_order", 0)) for entry in entries), default=0))
+        for claim in (STATE / "kept-claims").glob("*.json"):
+            for key, value in as_dict(loads(claim.read_text(encoding="utf-8"))).items():
+                if key.startswith("turn:"):
+                    previous = max(previous, claimed_turn(value))
     order = QueueOrder(previous + 1)
     write_atomic(path, str(order.value) + "\n")
     return order
@@ -5390,6 +5394,13 @@ def queued_text(entries: list[QueuedMessage]) -> str:
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
             batch_text=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
+
+
+def claimed_turn(value: object) -> int:
+    try:
+        return max(0, int(as_str(value)))
+    except ValueError:
+        return 0
 
 
 def kept_claim_path(owner: str) -> Path:
@@ -11864,7 +11875,8 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
             break
     reason = " ".join(result.reason.splitlines())
     run_id = (entry["key"] or "").removeprefix("detached-run:")
-    print(f"deliver-kept: {run_id}: {reason}", file=sys.stderr)
+    if not entry.get("result_director_accepted") or entry.get("resume_failure", "").partition("\n")[0] != reason:
+        print(f"deliver-kept: {run_id}: {reason}", file=sys.stderr)
     if not entry.get("result_director_accepted") and not entry.get("resume_failure"):
         if report_resume_failure(member.id, run_id, reason, result.details):
             entry["result_director_accepted"] = True
@@ -12148,7 +12160,13 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
             return EXIT["failed"] if lock_id != identity else 0
         with ExitStack() as delivery:
             paths, entries, receipt = claim_kept(member, delivery=delivery)
+            retrying_resume = bool(entries and entries[0].get("resume_failure") and entries[0].get("result_director_accepted"))
             code = deliver_kept_group(member, paths, entries, receipt)
+            if code and retrying_resume and review_hold.kept_marker(identity).exists():
+                # Give the next group a turn if an earlier resume still fails.
+                _ = report_late_kept(member, entries)
+                paths, entries, receipt = claim_kept(member, delivery=delivery)
+                _ = deliver_kept_group(member, paths, entries, receipt)
     # A keeper can arrive after the claim and lose its own try for the drain lock.
     if not code and review_hold.kept_marker(identity).exists():
         review_hold.start_kept_delivery(identity)
@@ -12238,6 +12256,9 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 entry = row.message
                 if not needs_release(entry) or _saved_mailbox_key(entry) != owner:
                     continue
+                ticket_key = "turn:" + entry["kept_id"]
+                if ticket_key in saved:
+                    other_claims[ticket_key] = saved[ticket_key]
                 if (entry.get("kept_id") in recovery) != use_recovery:
                     if "kept_id" in entry and entry["kept_id"] in saved:
                         other_claims[entry["kept_id"]] = saved[entry["kept_id"]]
@@ -12268,7 +12289,11 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 if path not in paths:
                     paths.append(path)
                 entries.append(entry)
-        entries.sort(key=lambda entry: entry["turn_order"])
+        # The queue owns the admission ticket. The claim owns each later turn.
+        def turn_order(item: QueuedMessage) -> int:
+            return max(item["turn_order"], claimed_turn(saved.get("turn:" + item["kept_id"])))
+
+        entries.sort(key=turn_order)
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
@@ -12300,28 +12325,22 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 break
         settle_queue_waits_locked(sent, member if isinstance(member, staff.StaffRow) else None)
         dropped = {id(entry) for entry in sent}
-        selected_ids = {id(entry) for entry in entries}
-        if entries or dropped:
+        if dropped:
             for path, rows in queues.items():
-                updated: list[QueueRow] = []
-                changed = False
-                for row in rows:
-                    if isinstance(row, ReadableQueueRow):
-                        if id(row.message) in dropped:
-                            changed = True
-                            continue
-                        if id(row.message) in selected_ids:
-                            row.message["turn_order"] = next_queue_order_locked().value
-                            row = _new_queue_row(row.message)
-                            changed = True
-                    updated.append(row)
-                if changed:
+                updated = [row for row in rows if not isinstance(row, ReadableQueueRow) or id(row.message) not in dropped]
+                if len(updated) != len(rows):
                     _rewrite_queue(path, updated)
             sync_folder(folder)
             for item in sent:
                 log_kept_locked(item, "delivered", "recovered receipt")
         claim = {item["kept_id"]: receipt for item in entries if "kept_id" in item}
         claim.update(other_claims)
+        for item in sent:
+            _ = claim.pop("turn:" + item["kept_id"], None)
+        if entries:
+            ticket = str(next_queue_order_locked().value)
+            for item in entries:
+                claim["turn:" + item["kept_id"]] = ticket
         if claim and claim != saved:
             path = kept_claim_path(owner)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -13050,7 +13069,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             for item in finished:
                 log_kept_locked(item, "parked" if park and not worker_result else event if accepted else "delivered-unconfirmed", result.detail)
         sync_folder(paths[0].parent)
-        remaining_claims = {key: value for key, value in kept_claim(owner).items() if key not in ids}
+        remaining_claims = {key: value for key, value in kept_claim(owner).items()
+                            if key.removeprefix("turn:") not in ids}
         if remaining_claims:
             write_atomic(kept_claim_path(owner), json.dumps(remaining_claims))
         else:

@@ -755,7 +755,8 @@ The sender retries uncertain delivery with a new attempt key. A crash can cause 
 The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
 It reserves the rest for delivery.
 The sender checks the session and the result body before it accepts an initial receipt.
-The queue assigns a turn number at admission and before each delivery attempt.
+The queue assigns a turn number at admission.
+The sender saves a new turn number with the claim before each delivery attempt.
 The lowest number goes first. File order and line order decide ties.
 Old rows with no valid turn number start at zero.
 The sender saves the result role and the stop policy with each result.

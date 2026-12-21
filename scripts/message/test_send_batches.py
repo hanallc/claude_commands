@@ -2151,7 +2151,8 @@ class SendTests(SendFixture):
                 with mock.patch.object(send.peer_reach, "run", return_value=(1, "QUEUED: busy", "")) as peer:
                     send.remote(message, "peer", options)
                 command, = peer.call_args.args[1]
-                remote = send.parse([*shlex.split(command.removeprefix(send.REMOTE)), "--text", body])
+                with mock.patch.dict(os.environ, {"SSH_CONNECTION": "127.0.0.1 50000 127.0.0.1 22"}):
+                    remote = send.parse([*shlex.split(command.removeprefix(send.REMOTE)), "--text", body])
 
                 def busy(incoming: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
                     return send.keep_after_busy_lock(replace(message, key=incoming.key), incoming,
@@ -2292,7 +2293,10 @@ class SendTests(SendFixture):
             self.skipTest("The checkout lacks the pre-upgrade main revision.")
         old = types.ModuleType("scripts.message.main_send")
         old.__file__ = send.__file__
-        with mock.patch.dict(sys.modules, {old.__name__: old}):
+        with (mock.patch.dict(sys.modules, {old.__name__: old}),
+              mock.patch.multiple(review_hold, release_marked_group=review_hold.release_marked_group,
+                                  release_clock=review_hold.release_clock,
+                                  release_log_directory=review_hold.release_log_directory)):
             exec(compile(source.stdout, send.__file__, "exec"), vars(old))
             old.STATE = send.STATE
             worker = self.staff_rows["recipient"]
