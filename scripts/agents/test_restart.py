@@ -1307,7 +1307,8 @@ class MixedRestartTests(ShutdownTestCase):
                 for folder in (sessions.sessions_dir(), Path(marks["CLAUDE_CONFIG_DIR"]) / "sessions"):
                     write_text_atomic(folder / f"{pid}.json", json.dumps(record))
             else:
-                loaded[pid] = codex_daemon.DaemonSession(row.current_session, str(root), "idle", user_thread=True)
+                if "--no-daemon" not in argv:
+                    loaded[pid] = codex_daemon.DaemonSession(row.current_session, str(root), "idle", user_thread=True)
                 rollout = root / ".codex1/sessions" / f"rollout-{row.current_session}.jsonl"
                 write_text_atomic(rollout, json.dumps({"type": "session_meta", "payload": {"id": row.current_session}}) + "\n")
             live[pane] = pid
@@ -1527,8 +1528,9 @@ class MixedRestartTests(ShutdownTestCase):
                     shell_pids[pane] = 991000 + index
                     process(shell_pids[pane], 990999, ["zsh"], {})
             for pane in panes:
-                kind = "codex" if pane == "w1:p5" or (pane == "w1:p4" and not invalid_role) else "claude"
-                start(pane, [kind, "resume" if kind == "codex" else "--resume", str(rows[int(pane[-1])].current_session)])
+                codex = pane == "w1:p5" or (pane == "w1:p4" and not invalid_role)
+                argv = ["codex", "--no-daemon", "resume"] if codex else ["claude", "--resume"]
+                start(pane, [*argv, str(rows[int(pane[-1])].current_session)])
 
             def serial_executor(**_options: object) -> ThreadPoolExecutor:
                 return ThreadPoolExecutor(max_workers=1)
