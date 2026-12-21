@@ -11458,7 +11458,8 @@ class Ledger:
             pins[base_rule(rule)].add(pin)
 
         def follow(rules: Path, approvals: Path) -> dict[str, object]:
-            reply = self._ticket_read("follow", locked=changes is not None, revalidate=changes is not None,
+            locked = self._connection.in_transaction
+            reply = self._ticket_read("follow", locked=locked, revalidate=locked,
                                       ids=ids, tip=at, rules=str(rules),
                                       approvals=str(approvals), outcomes_only=self._follow_outcomes_only)
             if changes is not None:
@@ -11533,12 +11534,23 @@ class Ledger:
             if self.synced_commit() != at:
                 raise moved_tip()
             tip = None if self._use_finding_reader() else self._tip(at)
+            ticket_read = self._ticket_snapshot_available()
+            revision = self.revision() if ticket_read and reading is None else None
+            decisions: dict[Path, bool] = {}
+            changes: dict[str, object] = {}
+
+            def observe(path: Path) -> bool:
+                answer = approved(path)
+                decisions[path] = answer
+                return answer
+
             if reading is None:
+                check = observe if ticket_read else approved
                 if tip is None:
-                    plan, _ = self._proposal_declarations(ids, at, approved)
+                    plan, _ = self._proposal_declarations(ids, at, check, changes=changes if ticket_read else None)
                 else:
                     with self._finding_observation():
-                        plan = self._declaration_reading(ids, tip, approved)
+                        plan = self._declaration_reading(ids, tip, check)
             else:
                 plan, reading = reading, None
             validate(plan)
@@ -11552,14 +11564,18 @@ class Ledger:
             changed = tuple(item for item in plan.outcomes
                             if isinstance(item, DeclarationMoved | DeclarationRenamed | DeclarationRemoved)
                             or isinstance(item, FindingSite) and isinstance(item.evidence, UnchangedSite))
-            ticket_read = self._ticket_snapshot_available()
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
                 changed_ids = tuple(item.finding.finding_id for item in changed)
                 anchors: Mapping[str, str]
-                changes: dict[str, object] = {}
-                if tip is None or ticket_read:
+                # Refill writes do not change the revision. A supplied reading has no revision.
+                if revision is not None and self.revision() == revision:
+                    if any(approved(path) != answer for path, answer in decisions.items()):
+                        raise ChangedBeforeLock("the proposal decisions changed during follow; rerun")
+                    current = DeclarationReading(at, changed)
+                    anchors = {}
+                elif tip is None or ticket_read:
                     current, anchors = self._proposal_declarations(
                         changed_ids, at, approved, changes=changes,
                         renamed=tuple(item.finding for item in renames) if ticket_read else ())
