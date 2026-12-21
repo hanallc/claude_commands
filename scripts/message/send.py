@@ -2604,17 +2604,58 @@ def is_key_window_skip(detail: str, key: str) -> bool:
     return detail.startswith(f"key {key!r} last sent to ")
 
 
+def accept_once_locked(states: KeyStates, key: str) -> None:
+    """Save the first receipt and end the waits for the words it delivered."""
+    receipt = states[key]
+    if receipt.get("once_accepted"):
+        return
+    receipt["once_accepted"] = True
+    files = review_hold.PauseFiles.for_key(key)
+    if files is None or receipt.get("once_confirmed"):
+        return
+    try:
+        _ = files.sealed_path.stat()
+    except FileNotFoundError:
+        # Only the receiving machine has the sealed file.
+        return
+    remaining = files.late_messages() if key == files.continuation_key else files.uncovered_messages()
+    if remaining:
+        return
+
+    # Each recipient has one open file. A new pause before the seal keeps its words.
+    # The receipt already marks the transaction as changed. Avoid copying every record.
+    addresses = {files.identity, staff_queue_key(files.identity), *receipt["last"]}
+    records = states.records if isinstance(states, review_hold.KeyChanges) else states
+    for state in records.values():
+        if "handoffs" not in state and "pause_acceptance" not in state:
+            continue
+        for address, handoff in tuple(state.get("handoffs", {}).items()):
+            if handoff["wait"] != HandoffWait.RESUME:
+                continue
+            origin = review_hold.PauseFiles.for_key(handoff.get("resume_key", ""))
+            matches = origin.identity == files.identity if origin is not None else address in addresses
+            if matches:
+                save_key_handoff(state, address, handoff["accepted_at"], None)
+        if "pause_acceptance" in state:
+            legacy = state["pause_acceptance"]
+            for address in addresses:
+                _ = legacy.pop(address, None)
+            if not legacy:
+                del state["pause_acceptance"]
+
+
 def record_once_locked(keys: Iterable[str], *, require_readable: bool = False, states: KeyStates | None = None) -> None:
     keys = tuple(keys)
     if not keys:
         return
     if states is None:
-        states = read_key_states(require_readable=require_readable)
+        states = read_key_states(require_readable=require_readable or any(
+            review_hold.PauseFiles.for_key(key) is not None for key in keys))
     changed = False
     for key in keys:
         state = states.setdefault(key, {"last": {}})
         if not state.get("once_accepted"):
-            state["once_accepted"] = True
+            accept_once_locked(states, key)
             changed = True
         if "once_remote" in state:
             del state["once_remote"]
@@ -3475,7 +3516,7 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
                         state["last"][slot] = attempt["started"]
                         save_key_handoff(state, slot, attempt["started"], None)
                 if attempt.get("once_per_key"):
-                    state["once_accepted"] = True
+                    accept_once_locked(states, key)
                 _ = resolve_postmaster_claim(states, key, address, reservation, "delivered")
                 if batch_key and batch_key.startswith("producer-batch:"):
                     review_hold.batch_event(STATE, batch_key, "relay", receipt["session"],
@@ -3811,7 +3852,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
     if reservation["outcome"] in ("delivered", "queued"):
         state["last"][recipient] = pending["started"]
         if pending.get("once_per_key"):
-            state["once_accepted"] = True
+            accept_once_locked(states, key)
         detail = "delivery" if reservation["outcome"] == "delivered" else "queue acceptance"
         wait = HandoffWait.QUEUED if reservation["outcome"] == "queued" else None
         save_key_handoff(state, recipient, pending["started"], wait, pending.get("text_hash", ""))
@@ -4047,7 +4088,7 @@ def finish_postmaster_claim(message: Message, entry_id: str,
     if message.key is None:
         return True
     record_postmaster_result(message, entry_id, delivery)
-    with key_states() as states:
+    with key_states(require_readable=review_hold.PauseFiles.for_key(message.key) is not None) as states:
         state = states.get(message.key, {"last": {}})
         marker = pending_deliveries(state).get(message.to)
         if marker is None or "postmaster" not in marker:
@@ -4063,7 +4104,7 @@ def finish_postmaster_claim(message: Message, entry_id: str,
                 state["last"][recipient.value] = marker["started"]
                 save_key_handoff(state, recipient.value, marker["started"], None)
             if message.once_per_key:
-                state["once_accepted"] = True
+                accept_once_locked(states, message.key)
             return True
         if reservation["stage"] == "publishing":
             return False
@@ -4080,7 +4121,7 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
     """Record the relay result before releasing ownership."""
     if message.key is None:
         return True
-    with key_states() as states:
+    with key_states(require_readable=review_hold.PauseFiles.for_key(message.key) is not None) as states:
         state = states.get(message.key, {"last": {}})
         marker = pending_deliveries(state).get(message.to)
         if marker is None or "postmaster" not in marker:
@@ -4122,7 +4163,7 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
             state["last"][recipient.value] = marker["started"]
             save_key_handoff(state, recipient.value, marker["started"], wait, text_hash(message.text) if wait else "")
         if message.once_per_key:
-            state["once_accepted"] = True
+            accept_once_locked(states, message.key)
         _ = state.get("pending", {}).pop(message.to, None)
         return not newer
 
@@ -4363,7 +4404,7 @@ def _settle_codex_pane_claim(key: str, recipient: StableRecipient, attempt: Pend
                 if last is None or datetime.fromisoformat(last) < datetime.fromisoformat(started):
                     state["last"][logical_recipient] = started
             if attempt.get("once_per_key"):
-                state["once_accepted"] = True
+                accept_once_locked(states, key)
     return confirmed
 
 
