@@ -448,7 +448,8 @@ def _has_resumable_workers(run: Path, state: dict[str, object], snapshot: staff.
         try:
             if path.read_text().strip() in ("implementing", "running"):
                 return True
-        except OSError:
+        except (OSError, UnicodeError):
+            # A saved picture can have "_status" in its name.
             continue
     if not names:
         return False

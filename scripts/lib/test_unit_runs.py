@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import override
 from unittest.mock import ANY, patch
 
+from scripts.hooks import direct_run
 from scripts.lib import build_folders, session_folder, unit_runs  # noqa: E402
 from scripts.lib.session_folder import Member
 from scripts.lib.atomic_file import write_text_atomic
@@ -266,6 +267,9 @@ class UnitRunsTest(StaffTestCase):
                     phase = run / "phases/1"
                     phase.mkdir(parents=True)
                     write_text_atomic(phase / "fixture-impl_status", "idle\n")
+                    # A saved picture with "_status" in its name stopped the daily tmp sweep.
+                    _ = (phase / "linked_status.png").write_bytes(b"\x89PNG")
+                    self.assertIsNone(direct_run.running_work(run))
                 record = staff.StaffSnapshot((replace(owner, current_session=staff.StaffId(session), run=staff.OpenRun(run)),))
                 with contextlib.redirect_stderr(io.StringIO()) as errors:
                     scanned = unit_runs.held_by_session(runs, record=record)
