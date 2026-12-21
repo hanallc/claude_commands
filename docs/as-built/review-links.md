@@ -2829,11 +2829,11 @@ Send, answer, Close and replacement use the same question lock.
 The server stores question locks in the shared showrunner state folder.
 The lock name uses a hash of the full source path and question ID.
 The sender releases the Review and store locks before it calls `send.py`.
-The server sends a saved List or Mockups question until the recipient has it. A failed or unconfirmed send goes again each minute.
+The server sends a saved List, Mockups or Review question until the recipient has it. A failed or unconfirmed send goes again each minute.
 At startup, the server sends each question that has no accepted send.
-Each send uses the same message ID, so the recipient gets one copy.
+Each send uses the same message ID or key, so the recipient gets one copy.
 A question that fails again sends no second alert.
-At startup, the server reports each unsent Review question once. It sends one alert even if the showrunner is the only recipient.
+A Review question ends without another send in two conditions: the relay used all its tries, or the saved words do not match the record.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
@@ -4874,7 +4874,8 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-Recovery sends List and Mockups questions again. It never sends a Review question.
+Recovery sends List, Mockups and Review questions again.
+`resend_questions` sends each failed question again while the server runs. An answered or replaced question does not go again.
 Recovery and live sends use the same function to alert the team before the result write.
 If the result write fails, the server reports the original failure and the write error on one line.
 If a List or Mockups attempt write fails, the server sends the question again with the same attempt ID.
