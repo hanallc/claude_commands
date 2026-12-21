@@ -123,6 +123,20 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
     raise task_cpu.MeasurementTimeout(timeout_s, task_cpu.stop_pending())
 
 
+def sample_environment(root: Path, module: str, environment: dict[str, str]) -> dict[str, str]:
+    hook = root / "sampler"
+    hook.mkdir()
+    source = Path(__file__).with_name("cpu_samples.py").read_text()
+    # Restore the startup path before the runner can start another Python process.
+    path = environment["PYTHONPATH"]
+    _ = (hook / "sitecustomize.py").write_text(source + f"""
+import os
+os.environ["PYTHONPATH"] = {path!r}
+arm({module!r}, Path({str(root / "samples.log")!r}))
+""")
+    return dict(environment, PYTHONPATH=path + os.pathsep + str(hook))
+
+
 def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place: QueuePlace | None, *,
             command_rows: bool, trace_only: bool = False) -> ModuleCost | StageTimeout:
     command = runner_command(tree, module)
@@ -141,7 +155,8 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
             test_status, cpu_s, wall_s = 0, 0.0, 0.0
             tests: list[MeasuredTest] = []
         else:
-            with (root / "time.log").open("w+") as output:
+            timed = sample_environment(root, module, environment) if box else environment
+            with (root / "time.log").open("w+", errors="replace") as output:
                 started = time.monotonic()
                 _ = os.write(stage_updates, STAGE_START.pack(started))
                 print(f"{module}: starting time run", file=sys.stderr, flush=True)
@@ -149,7 +164,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
                 if pid == 0:
                     try:
                         os.close(stage_updates)
-                        task_cpu.exec_stage(command, tree, environment, descriptors, output.fileno())
+                        task_cpu.exec_stage(command, tree, timed, descriptors, output.fileno())
                     except BaseException:
                         traceback.print_exc(file=output)
                         output.flush()
@@ -161,7 +176,16 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
                     print(f"module_cost: {module} time run: {error}", file=sys.stderr, flush=True)
                     return StageTimeout(module, "time", timeout_s)
                 wall_s = time.monotonic() - started
-                if test_status:
+                if box:
+                    samples = root / "samples.log"
+                    if samples.is_file():
+                        print(samples.read_text(), end="")
+                    else:
+                        print("L643SAMPLEMISSING", module)
+                    _ = output.seek(0)
+                    error = output.read()[-400:] if test_status else ""
+                    print("L643SAMPLESTATUS", module, test_status, json.dumps(error), flush=True)
+                elif test_status:
                     _ = output.seek(0)
                     _ = shutil.copyfileobj(output, sys.stderr)
             tests = []
@@ -484,7 +508,7 @@ def report_costs(request: CostArguments, timeout_s: float, stage_updates: int, p
             for cost in costs:
                 print("L643TIME", cost.module, cost.cpu_s, cost.wall_s)
                 tests = [test for test in cost.tests if test["kind"] == "test"]
-                for test in sorted(tests, key=lambda entry: -entry["cpu_s"])[:request.tests]:
+                for test in sorted(tests, key=lambda entry: -entry["cpu_s"]):
                     print("L643TEST", cost.module, json.dumps(test))
         rows = [[cost.module, row["test"], row["kind"], seconds(row["cpu_s"]), seconds(row["s"])]
                 for cost in costs
