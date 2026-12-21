@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -25,6 +26,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_list_producer, fixture_runtime_id
+from scripts.worktree import worktrees
 
 
 def fixture_version(key: str, home: Path, timeout: float) -> str:
@@ -266,6 +268,21 @@ class CastTests(unittest.TestCase):
             (world.folder / "README.md").unlink()
             self.live_pane(world, "original")
             yield world
+
+    def test_cast_test_producer_keeps_home_without_blocking_a_unit_branch(self) -> None:
+        with self.journal_fixture() as world, patch.object(remote, "local_machine", return_value="natedev"):
+            home = world.case.root
+            world.folder = home
+            status, text = self.invoke(world.identity, "producer", "i1716-dwight")
+            self.assertEqual(status, 0, text)
+            snapshot = staff.initial_snapshot()
+            row, = snapshot.rows
+            self.assertEqual(row.kind, "test_producer")
+            self.assertEqual(row.worktree, staff.PresentWorktree("natedev", home))
+
+            checkout = home / "checkout"
+            _ = subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            self.assertEqual(worktrees.branch_keep_reason(checkout, "unit-feature", snapshot), "")
 
     def test_new_conversation_replaces_only_at_the_first_write(self) -> None:
         old = fixture_runtime_id("previous")
