@@ -1084,6 +1084,7 @@ def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnap
 
 def worker_run(member: staff.StaffRow, *,
                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
+               read: Callable[[Path], dict[str, object]] | None = None,
                scanned: dict[str, list[str]] | None = None) -> Path:
     """Find dispatches by fixed worker id within the current parent's runs."""
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
@@ -1096,7 +1097,8 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
-    read = cache(run_state)
+    if read is None:
+        read = cache(run_state)
     held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
     runs = _parent_runs(parent, held, read=read)
     if base_kind(member.kind) != "worker":

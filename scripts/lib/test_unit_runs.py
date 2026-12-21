@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from dataclasses import replace
 from typing import override
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from scripts.hooks import direct_run
 from scripts.lib import build_folders, session_folder, unit_runs  # noqa: E402
@@ -127,6 +127,17 @@ class UnitRunsTest(StaffTestCase):
                     else:
                         _ = staff.clear_run(owner.id, path)
                     self.assertEqual(unit_runs.run_is_open(path), expected)
+
+    def test_director_opens_the_state_once(self) -> None:
+        owner = fixture_member("showrunner", name="owner")
+        run = self.root / "run"
+        run.mkdir()
+        path = run / unit_runs.STATE_FILE
+        self.write_json(path, {unit_runs.OWNER_FIELD: owner.id})
+        record = staff.snapshot()
+        with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+            self.assertEqual(unit_runs.director(run, record=record), owner.current_session)
+        self.assertEqual(sum(call.args[0] == path for call in opened.call_args_list), 1)
 
     def test_showrunner_run_uses_only_fixed_owner_records(self) -> None:
         owner = fixture_member("showrunner", name="production-owner")
@@ -310,7 +321,7 @@ class UnitRunsTest(StaffTestCase):
                            return_value=progress_history.ActiveDispatch("instance", ("fixture",))) as read,
               contextlib.redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(unit_runs.director(run), "")
-        read.assert_called_once_with(worker.id, run)
+        read.assert_called_once_with(worker.id, run, read=ANY)
         self.assertIn(f"anomaly: {run}:", errors.getvalue())
 
     def test_director_reports_existing_invalid_or_unreadable_progress_state(self) -> None:

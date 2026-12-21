@@ -3279,11 +3279,12 @@ def checked_named_accounts(*, allow_shared_repair: bool = True) -> list[NamedAcc
             ), AccountDirectoryReady)]
 
 
-def account_identity(config_dir: Path | agent_accounts.ClaudeConfigHome) -> agent_accounts.AccountIdentity:
+def account_identity(config_dir: Path | agent_accounts.ClaudeConfigHome, *,
+                     read: Callable[[Path], account.Account | None] | None = None) -> agent_accounts.AccountIdentity:
     """Distinguish a numbered destination from an unnoted or unreadable login."""
     if isinstance(config_dir, Path):
         directory = config_dir
-        identity = account.claude_account(directory)
+        identity = (read or account.claude_account)(directory)
     else:
         directory = config_dir.directory
         login = agent_accounts.claude_on_disk(config_dir).email
@@ -3376,20 +3377,21 @@ def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.Clau
     """Freeze readable accounts; usage-only selection repairs no links and reads no sessions."""
     from scripts.message import sessions
 
-    default = account_identity(main_config_dir())
+    read = cache(account.claude_account)
+    default = account_identity(main_config_dir(), read=read)
     home_state = (account.LegacyHomeLogin(account.Account("claude", default.login,
                   default.label if isinstance(default, agent_accounts.NumberedAccount) else default.login))
                   if isinstance(default, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin))
                   else account.ConfigOnlyHome())
     named_accounts: list[agent_accounts.CheckedNamedClaudeAccount] = []
     for named in checked_named_accounts(allow_shared_repair=not usage_only):
-        identity = account_identity(named.dir)
+        identity = account_identity(named.dir, read=read)
         if isinstance(identity, agent_accounts.NumberedAccount):
             named_accounts.append(agent_accounts.CheckedNamedClaudeAccount(note_file.canonical_label(named.label), named.dir, identity))
     live_logins: set[str] = set()
     live_directories: dict[Path, None] = {}
     for session in (() if usage_only else sessions.live_sessions()):
-        identity = account.account_of(session["pid"], home_state=home_state)
+        identity = account.account_of(session["pid"], home_state=home_state, read=read)
         setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
         directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
         if identity is not None:
