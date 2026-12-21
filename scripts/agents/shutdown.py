@@ -67,6 +67,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.build_hold import override_guard
@@ -3442,6 +3443,7 @@ def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) ->
     retirement_list_ownership(previous, owner, write=True)
 
 
+@admitted
 def retirement_list_ownership(previous: staff.StaffId, owner: staff.StaffId, *, write: bool) -> None:
     if sys.platform == "darwin":
         arguments = ["_retire-list-owner", previous, owner]
@@ -5209,6 +5211,7 @@ def _review_rename_path(identity: staff.StaffId) -> Path:
     return rename_notice_path(identity).with_name("rename-review.json")
 
 
+@admitted
 def _finish_test_review_rename(row: staff.StaffRow) -> bool:
     from scripts.production import change_review
 
@@ -5458,6 +5461,7 @@ def rename_prepare_notice(row: staff.StaffRow, name: str) -> None:
                       "pending": [str(member.id) for member in members]})
 
 
+@admitted
 def repair_unit_name_references(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
     """Repair saved unit names before clearing the rename notice."""
     from scripts.production import the_list, unit_queue

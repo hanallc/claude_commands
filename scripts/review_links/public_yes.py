@@ -34,6 +34,7 @@ import subprocess
 import sys
 from typing import NotRequired, TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.lib import atomic_file, transcripts
 from scripts.lib.showrunner_state import state_root
 from scripts.production import (
@@ -336,6 +337,7 @@ def approved_names(wanted: Collection[str]) -> set[str]:
     return approved
 
 
+@admitted
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)

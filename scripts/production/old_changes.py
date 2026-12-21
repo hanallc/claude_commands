@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 
+from scripts.list_stop.admission import admitted
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
@@ -361,6 +362,7 @@ class _Options(argparse.Namespace):
     every_item: bool = False
 
 
+@admitted
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     _ = parser.add_argument("--production", type=Path, required=True, help="the production document")

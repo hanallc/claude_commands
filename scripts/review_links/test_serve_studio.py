@@ -566,6 +566,41 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys),
                                  frozenset() if expected == 200 else keys)
 
+    def test_a_direct_save_in_a_list_stop_applies_one_time_after_a_restart(self) -> None:
+        self.server.verified_tailscale_address = "127.0.0.1"
+        _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=1\n")
+        path = f"{studio_page.PAGE_PATH}?{list_page.DELIVERED_SEEN_QUERY}"
+        keeper, item = self.list_keeper_item("Current Studio delivery")
+        with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((keeper,))):
+            item = the_list.update(keeper.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="morty")
+        delivered = item.state_entered
+        assert isinstance(delivered, datetime)
+        key = f"{keeper.id}/{item.id}/{delivered.isoformat()}"
+        keys = frozenset({key})
+
+        def body(token: str) -> bytes:
+            return json.dumps({"token": token, "keys": [key]}).encode()
+
+        with patch.object(list_page, "mark_delivered_seen", wraps=list_page.mark_delivered_seen) as save:
+            with self.list_stop():
+                self.assertEqual(self.held_http("POST", path, body("wrong"))[0], 403)
+                status, marker, fields = self.held_http("POST", path, body(self.server.new_item_token))
+                self.assertEqual((status, marker, fields["reason"]), (202, "held", serve.LIST_STOP_WAIT))
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                save.assert_not_called()
+                # A server that starts in the stop has another token.
+                restarted = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                                  send_hold.replay_to(self.server.bound_address, self.port))
+                _ = self.enterContext(patch.object(self.server, "send_holds", restarted))
+                _ = self.enterContext(patch.object(self.server, "new_item_token", "a later token"))
+                restarted.recover()
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")[0], 202)
+                self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys), keys)
+            _ = restarted.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
+            self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")[::2], (200, {}))
+            save.assert_called_once()
+        self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys), frozenset())
+
     def test_legacy_delivered_refresh_keeps_published_keys_until_repair(self) -> None:
         keeper = self.configure_list_keeper()
         item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,

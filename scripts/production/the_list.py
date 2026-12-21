@@ -40,6 +40,7 @@ if __name__ == "__main__":
     # The CLI and decision recorder must use the same List classes.
     sys.modules["scripts.production.the_list"] = sys.modules[__name__]
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.production.list_records import (
@@ -11580,6 +11581,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
 
 
+@admitted
 def main(argv: list[str] | None = None) -> int:
     parser = _parser(os.path.basename(sys.argv[0]))
     if argv is None:

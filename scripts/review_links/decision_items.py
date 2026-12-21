@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text import check as console_text
@@ -347,6 +348,7 @@ def close_ledger_line(ledger: Path, index: int, save: Callable[[], tuple[bool, s
     return changed, line
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["move", kind] if kind in DECISIONS:

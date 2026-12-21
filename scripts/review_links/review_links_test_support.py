@@ -72,7 +72,9 @@ from scripts.review_links import (
     settings_page, studio_page, staff_names,
 )
 from scripts.lib import atomic_file, conf, models_registry, conf_reads
+from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
+from scripts.list_stop import admission
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
@@ -659,6 +661,17 @@ class ReviewLinksServerFixture(unittest.TestCase):
         finally:
             connection.close()
             self.finish_new_item_posts()
+
+    @contextmanager
+    def list_stop(self) -> Generator[None]:
+        """Keep the List stopped until the block ends."""
+        folder = state_root()
+        folder.mkdir(parents=True, exist_ok=True)
+        admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
+        try:
+            yield
+        finally:
+            admission.write(admission.StopRecord("test", admission.StopState.RELEASED, folder / "backup"))
 
     def hold_states(self) -> list[str]:
         """Return the state of each saved hold file."""

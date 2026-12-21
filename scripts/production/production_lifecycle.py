@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 
+from scripts.list_stop.admission import admitted
 from scripts.production import session_staff, staff, unit_config
 from scripts.lib import build_folders, conf, git_files, git_merge_tree, land_main, main_push_lock, main_sync, merged_branch, origin_deletion
 from scripts.herdr import herdr
@@ -1420,6 +1421,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     return 1 if held else 0
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("action", choices=("load", "open", "promote-main", "wrap", "stage-notes"))

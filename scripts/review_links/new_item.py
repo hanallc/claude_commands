@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.agents import catch_up, staff_record
 from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
@@ -34,7 +35,9 @@ from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
 )
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_page, review_submissions
+from scripts.review_links import (
+    change_page, for_you, list_draft, new_item_dialog, page_frame, review_page, review_submissions, send_hold,
+)
 from scripts.console_text import check as console_text
 
 if TYPE_CHECKING:
@@ -413,7 +416,23 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
     if not isinstance(payload, dict):
         raise _unavailable(f"the console server at {origin} sent HTTP {status} without a JSON object",
                            sent=method == "POST")
-    return ServerReply(status, cast(dict[str, object], payload))
+    fields = cast(dict[str, object], payload)
+    if method == "POST" and status == 202 and isinstance(hold := fields.get("hold"), str):
+        return _held_result(address, hold)
+    return ServerReply(status, fields)
+
+
+def _held_result(address: for_you.ConsoleAddress, hold: str) -> ServerReply:
+    """Read the result of a send that the server holds, for example in a List stop. Each read waits on the server."""
+    print("The console server holds the send until it can apply it. This command waits for the result.",
+          file=sys.stderr)
+    while True:
+        try:
+            reply = exchange(address, "GET", f"{send_hold.HOLD_PATH}/{hold}")
+        except ServerUnavailable as error:
+            raise _unavailable(str(error), sent=True) from error
+        if reply.status != 202:
+            return reply
 
 
 def _server_error(reply: ServerReply) -> str:
@@ -1062,6 +1081,14 @@ def recover_scheduled_notices(root: Path, *, stopping: Callable[[], bool] = lamb
             print(f"Review Scheduled notice {draft_id.value}: {error}", file=sys.stderr)
 
 
+@admitted
+def _save_scheduled(filing: ScheduledFiling, source: str, requester: list_records.ListRequester,
+                    members: staff.StaffSnapshot) -> tuple[list_records.ListItem, str]:
+    """Save a Scheduled item from the command and tell its keeper, as one List operation."""
+    saved = filing.save(source=source, requested_by=requester)
+    return saved, scheduled_notice(saved, filing.keeper, members)
+
+
 def scheduled_notice(item: list_records.ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
     """Send the assignment notices after filing the item."""
     member = members.by_id(staff.StaffId(item.owner))
@@ -1099,6 +1126,7 @@ class ResendArguments(argparse.Namespace):
     item: str = ""
 
 
+@admitted
 def resend_reply(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="new_item.py resend-reply",
                                      description="Send the reply command of a waiting item to its current owner.",
@@ -1290,10 +1318,9 @@ def main(arguments: list[str] | None = None) -> int:
             requester = (list_records.RequestedBy.NATE if isinstance(caller, LegacyFilingCaller)
                          else caller.row.id)
             source = command_filing.source if isinstance(command_filing, new_item_dialog.CommandFiling) else SOURCE
-            saved = filing.save(source=source, requested_by=requester)
+            saved, warning = _save_scheduled(filing, source, requester, members)
             console_text.clear_refusal(key)
             print(filing_receipt(filing.assignment, saved.id))
-            warning = scheduled_notice(saved, filing.keeper, members)
             if warning:
                 print(warning)
             return Outcome.FILED

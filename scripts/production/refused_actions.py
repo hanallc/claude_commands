@@ -19,6 +19,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.agents import staff_record
 from scripts.agents.remote import local_machine
 from scripts.lib import conf, file_lock, transcripts
@@ -978,6 +979,7 @@ def _unknown_refusal(discovery: Discovery) -> ValueError:
     return ValueError("Use pending to find a refusal ID for this staff row.")
 
 
+@admitted
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)

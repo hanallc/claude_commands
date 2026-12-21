@@ -25,6 +25,7 @@ from types import MappingProxyType
 from typing import Literal, cast, overload, override
 from urllib.parse import parse_qs
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.production.list_records import ImageAnswerChange, ListItem
 from scripts.console_text import check as console_text
@@ -2465,6 +2466,7 @@ VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Register an image for the console's Mockups page, or delete one.")
     actions = parser.add_subparsers(dest="action", required=True)

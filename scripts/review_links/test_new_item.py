@@ -120,6 +120,36 @@ class SilentConnection:
         pass
 
 
+class HeldReply:
+    """Give one reply of a scripted held send."""
+
+    def __init__(self, status: int, fields: dict[str, object]) -> None:
+        self.status: int = status
+        self.body: bytes = json.dumps(fields).encode()
+
+    def read(self) -> bytes:
+        return self.body
+
+
+class HeldConnection:
+    """Hold a POST, answer one read with pending and the next read with the result."""
+
+    requests: list[tuple[str, str]] = []
+    replies: list[HeldReply] = []
+
+    def __init__(self, *_arguments: object, **_options: object) -> None:
+        pass
+
+    def request(self, method: str, target: str, *_arguments: object, **_options: object) -> None:
+        HeldConnection.requests.append((method, target))
+
+    def getresponse(self) -> HeldReply:
+        return HeldConnection.replies.pop(0)
+
+    def close(self) -> None:
+        pass
+
+
 class FakeServer:
     """Answer the window's two requests without a socket."""
 
@@ -734,6 +764,18 @@ class NewItemTests(ServerFixture):
                 with self.subTest(method=method), self.assertRaises(new_item.ServerUnavailable) as caught:
                     _ = EXCHANGE(ADDRESS, method, review_page.NEW_ITEM_PATH, b"{}")
                 self.assertEqual(new_item.MAY_BE_FILED in str(caught.exception), expected)
+
+    def test_a_held_post_waits_for_the_result_of_its_hold(self) -> None:
+        HeldConnection.requests = []
+        HeldConnection.replies = [HeldReply(202, {"hold": "h1", "reason": "held"}), HeldReply(202, {"pending": True}),
+                                  HeldReply(201, {"id": "L5"})]
+        with (mock.patch("scripts.review_links.new_item.HTTPConnection", new=HeldConnection),
+              redirect_stderr(io.StringIO()) as shown):
+            reply = EXCHANGE(ADDRESS, "POST", review_page.NEW_ITEM_PATH, b"{}")
+        self.assertEqual(reply, new_item.ServerReply(201, {"id": "L5"}))
+        held = f"{send_hold.HOLD_PATH}/h1"
+        self.assertEqual(HeldConnection.requests, [("POST", review_page.NEW_ITEM_PATH), ("GET", held), ("GET", held)])
+        self.assertIn("waits for the result", shown.getvalue())
 
     def test_the_mac_forwards_the_command_and_its_session_to_natedev(self) -> None:
         arguments = ["bug", "models", "Fix the chart.", "Today.", "--session", "draft-session"]

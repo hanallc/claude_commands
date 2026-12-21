@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from typing import cast
 from unittest.mock import patch
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.production import list_destination, issues, list_exchange, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, list_page, staff_names
@@ -207,6 +208,7 @@ def exercise(keeper: staff.StaffId, template: list_records.ListItem, recipient: 
     print("PASS replay returns the same message and send intent")
 
 
+@admitted
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("list_directory", type=Path)

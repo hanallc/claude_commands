@@ -34,6 +34,7 @@ from typing import IO, Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.review_links import console_paths
 from scripts.console_text import check as console_text
@@ -5040,6 +5041,7 @@ def _forward_reply(machine: str, key: str, words: str, token: str) -> int:
     return result.returncode
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     if arguments and arguments[0] == "answer-question":
         parser = argparse.ArgumentParser(description="Answer an Ask question action on a Review item.")

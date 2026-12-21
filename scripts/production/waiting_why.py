@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import cast
 
+from scripts.list_stop.admission import admitted
 from scripts.production import change_review, investigation, staff, update_registration
 from scripts.production.production_doc import Refusal
 from scripts.review_links import decision_store, review_events, review_items, review_link
@@ -42,6 +43,7 @@ def store(item: review_items.ReviewItem, text: str) -> None:
         raise ValueError('The item has no writable record.')
 
 
+@admitted
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument('--root', type=Path)

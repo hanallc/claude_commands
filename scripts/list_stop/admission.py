@@ -6,12 +6,15 @@ the locks go, but a new operation reads the file and waits until the recovery co
 """
 from __future__ import annotations
 
+import errno
 import fcntl
+import functools
 import json
 import os
+import sys
 import time
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -77,6 +80,11 @@ def write(record: StopRecord) -> None:
     write_text_atomic(state_root() / STATE_FILE, json.dumps(saved, indent=1) + "\n")
 
 
+def poll_seconds() -> float:
+    """Give the time between two checks of an operation that waits for the release."""
+    return conf.read_or_repository(CONFIG).number("wait_poll_seconds")
+
+
 def is_stopped() -> bool:
     """Report if the state file keeps new operations out."""
     record = read()
@@ -92,21 +100,41 @@ def operation(*, wait: bool = True) -> Generator[Admission]:
     """
     root = state_root()
     root.mkdir(parents=True, exist_ok=True)
-    pause = conf.read(CONFIG).number("wait_poll_seconds")
+    pause = poll_seconds()
+    told = False
     with file_lock.open_lock_file(root / ADMISSION_LOCK) as stream:
         while True:
             if _enter(root, stream.fileno()):
                 break
-            if _part_of_admitted_operation(root):
-                # The stop itself holds the lock exclusive, and it waits for the work of its own processes.
-                _ = _try_lock(stream.fileno(), fcntl.LOCK_SH)
+            if _part_of_admitted_operation(root, stream.fileno()):
                 break
             if not wait:
                 yield Admission.STOPPED
                 return
+            if not told:
+                print("The List is stopped. This command waits until the List is released.", file=sys.stderr)
+                told = True
             time.sleep(pause)
         with file_lock.recorded(stream.fileno(), root / ADMISSION_LOCK):
             yield Admission.ADMITTED
+
+
+# A process that cannot write the state folder, such as a read-only sandbox, cannot change the List either.
+_NO_WRITE_ACCESS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
+def admitted[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Run the function as one List operation. In a List stop it waits until the release."""
+    @functools.wraps(function)
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        with ExitStack() as stack:
+            try:
+                _ = stack.enter_context(operation())
+            except OSError as error:
+                if error.errno not in _NO_WRITE_ACCESS:
+                    raise
+            return function(*args, **kwargs)
+    return run
 
 
 def _enter(root: Path, admission: int) -> bool:
@@ -123,9 +151,14 @@ def _try_lock(descriptor: int, kind: int) -> bool:
     return True
 
 
-def _part_of_admitted_operation(root: Path) -> bool:
+def _part_of_admitted_operation(root: Path, admission: int) -> bool:
+    """Report if this process, or a process that started it, holds admission. Then hold it too."""
     lineage = {process.pid for process in caller_processes(PROC_ROOT, os.getpid())}
-    return bool(lineage & set(holders(root)))
+    if not lineage & set(holders(root)):
+        return False
+    # Another thread of the server can end its operation here, and a stop can then take the lock. The lock has only the
+    # stop as its holder then. A stop waits for the work of its own processes, so such a process continues.
+    return _try_lock(admission, fcntl.LOCK_SH) or bool(lineage & set(holders(root)))
 
 
 def holders(root: Path) -> tuple[int, ...]:

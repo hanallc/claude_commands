@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.list_stop import admission
 from scripts.review_links import page_frame, send_hold
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.send_hold import HeldResponse, Holds, HoldState, UndoResult
@@ -42,6 +43,12 @@ class HoldsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / send_hold.HOLD_FOLDER
         _ = self.enterContext(patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0))
+        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.folder.parent / "state")}))
+
+    def set_list_stop(self, state: admission.StopState) -> None:
+        folder = self.folder.parent / "state"
+        folder.mkdir(exist_ok=True)
+        admission.write(admission.StopRecord("test", state, folder / "backup"))
 
     def held_files(self) -> list[str]:
         return sorted(path.name for path in self.folder.glob("*.json"))
@@ -368,6 +375,34 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(after.result(waiting, wait=5), OK)
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertEqual(self.held_files(), [f"{waiting}.json", "not-a-hold.json"])
+
+    def test_a_list_stop_keeps_each_hold_until_the_release_and_a_restart_sends_it_one_time(self) -> None:
+        self.set_list_stop(admission.StopState.STOPPED)
+        before = Replays()
+        holds = Holds(self.folder, before)
+        sent = holds.hold("/review", {}, b"words", 0, token_checked=True)["hold"]
+        undone = holds.hold("/review", {}, b"other words", 0)["hold"]
+        self.assertIs(holds.result(sent, wait=0.5), HoldState.PENDING)
+        self.assertIs(holds.undo(undone), UndoResult.UNDONE)
+        self.assertTrue(holds.stop_when_idle(5))
+        self.assertEqual(before.sent, [])
+
+        after = Holds(self.folder, Replays())
+        checked: list[bool] = []
+
+        def replay(path: str, headers: Mapping[str, str], body: bytes) -> HeldResponse:
+            proof = headers[send_hold.REPLAY_PROOF_HEADER]
+            checked.extend((after.has_checked_token(proof), after.has_checked_token(f"{sent}.wrong")))
+            self.assertEqual((path, body), ("/review", b"words"))
+            return HeldResponse(303, "text/plain", b"", "/review?saved=1")
+
+        with patch.object(after, "_replay", replay):
+            after.recover()
+            self.assertIs(after.result(sent, wait=0.5), HoldState.PENDING)
+            self.set_list_stop(admission.StopState.RELEASED)
+            self.assertEqual(after.result(sent, wait=5), HeldResponse(303, "text/plain", b"", "/review?saved=1"))
+        self.assertEqual(checked, [True, False])
+        self.assertIs(after.result(undone, wait=0), HoldState.UNDONE)
 
 
 HELD_SEND_PROBE = r"""<script>

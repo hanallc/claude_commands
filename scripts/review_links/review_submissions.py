@@ -24,6 +24,7 @@ from functools import cache
 from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
@@ -3483,6 +3484,7 @@ def _move_reply_proofs(discovery: staff.StaffSnapshot | LocalProofMove,
     return tuple(refusals)
 
 
+@admitted
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m scripts.review_links.review_submissions")
     commands = parser.add_subparsers(required=True)

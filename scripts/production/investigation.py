@@ -20,6 +20,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast, override
 
+from scripts.list_stop.admission import admitted
 from scripts.production.list_destination import InvestigationError, ListDestination
 from scripts.console_text import check as console_text
 from scripts.notify import review
@@ -998,6 +999,7 @@ def set_waiting_why(owner: staff.StaffId, identity: str, text: str) -> None:
         _ = _save(store, replace(item, waiting_why=reason), path)
 
 
+@admitted
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)

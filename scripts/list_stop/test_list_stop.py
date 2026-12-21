@@ -31,6 +31,14 @@ print("start", flush=True)
 with admission.operation():
     print("admitted", flush=True)
 """
+ADMITTED = """
+from scripts.list_stop.admission import admitted
+@admitted
+def change() -> None:
+    print("changed", flush=True)
+print("start", flush=True)
+change()
+"""
 KILLED = """
 import os, signal, sys
 from pathlib import Path
@@ -122,6 +130,36 @@ class ListStopTest(unittest.TestCase):
         self.assertEqual(cast(IO[str], waiting.stdout).readline(), "start\n")
         self.assertEqual(list_stop.main(["release"]), 0)
         self.assertEqual(waiting.communicate(timeout=20)[0], "admitted\n")
+
+    def test_an_admitted_command_waits_in_a_stop_and_runs_one_time_after_the_release(self) -> None:
+        with list_stop.list_stop("test") as stop:
+            stop.back_up()
+            stop.start_change()
+            stop.start_check()
+            stop.switch()
+        waiting = subprocess.Popen([sys.executable, "-c", ADMITTED], cwd=ROOT, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.end, waiting)
+        self.assertEqual(cast(IO[str], waiting.stdout).readline(), "start\n")
+        self.assertIn("The List is stopped.", cast(IO[str], waiting.stderr).readline())
+        self.assertIsNone(waiting.poll())
+        self.assertEqual(list_stop.main(["release"]), 0)
+        self.assertEqual(waiting.communicate(timeout=20)[0], "changed\n")
+        self.assertEqual(waiting.returncode, 0)
+
+    def test_an_admitted_function_runs_without_admission_where_it_cannot_write_the_state(self) -> None:
+        read_only = self.root.parent / "read-only"
+        read_only.mkdir()
+        read_only.chmod(0o555)
+        self.addCleanup(read_only.chmod, 0o755)
+
+        @admission.admitted
+        def change(value: int) -> int:
+            return value + 1
+
+        with patch.dict("os.environ", {"SHOWRUNNER_STATE_DIR": str(read_only)}):
+            self.assertEqual(change(1), 2)
+        self.assertEqual(list(read_only.iterdir()), [])
 
     def test_recovery_from_each_state_after_the_tool_dies(self) -> None:
         for state in StopState:

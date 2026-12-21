@@ -54,6 +54,7 @@ from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.production.development_roles import is_test_kind
+from scripts.list_stop import admission as list_admission
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
@@ -220,6 +221,11 @@ CONSOLE_DOCUMENTS = {
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
 CONSOLE_NEWS_PATH = f"/{change_page.CONSOLE_FOLDER}/{console.NEWS_NAME}"
 FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
+# These sends change no List record, so a List stop does not hold them.
+OTHER_POST_PATHS = ATTACHMENT_PATHS | frozenset((
+    page_frame.PAGE_SAVE_REPORT_PATH, console_tune.PAGE_PATH, settings_page.PAGE_PATH, accounts_page.PAGE_PATH,
+    alerts_page.PAGE_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH))
+LIST_STOP_WAIT = "The server saved your action. It applies when the List change ends."
 LEGACY_DELIVERED_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered.html"
 LEGACY_DELIVERED_ITEM_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered-item/"
 STUDIO_DELIVERED_PLACE = f"{studio_page.PAGE_PATH}?show={list_page.ListChip.DELIVERED}"
@@ -2530,9 +2536,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.build_kill_post(route.query)
             return
-        if route.path == for_you_page.CLEAR_PATH and self.headers.get(send_hold.HOLD_HEADER) != "1":
-            self.for_you_clear_post(route.query)
-            return
         refusal = self.tailscale_refusal()
         if refusal:
             if (route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH, alerts_page.PAGE_PATH,
@@ -2551,6 +2554,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path.startswith(send_hold.HOLD_PATH + "/"):
             self.undo_post(route)
             return
+        if route.path in OTHER_POST_PATHS:
+            self._send_or_save(route, stopped=False)
+            return
+        with list_admission.operation(wait=False) as entered:
+            self._send_or_save(route, stopped=entered is list_admission.Admission.STOPPED)
+
+    def _send_or_save(self, route: SplitResult, *, stopped: bool) -> None:
+        """Hold a marked send for Undo, or save it now. A List stop holds each send until the List is released."""
+        server = cast(ReviewLinksServer, self.server)
         hold_kind = self.headers.get(send_hold.HOLD_HEADER)
         picture_delete = hold_kind == list_page.PICTURE_DELETE_HOLD and route.path in LIST_ACTION_PATHS
         if picture_delete or (hold_kind == "1" and self.held_send_path(route.path)):
@@ -2562,8 +2574,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             settings = conf.read("review_links")
             seconds = 0 if picture_delete else settings_page.undo_seconds(server.store_folder, settings)
             existing = bool(request_id and server.send_holds.has_hold(request_id))
-            if picture_delete or seconds or existing or route.path in LIST_ACTION_PATHS:
-                allow_direct = route.path in LIST_ACTION_PATHS and not (picture_delete or seconds or existing)
+            if picture_delete or seconds or existing or stopped or route.path in LIST_ACTION_PATHS:
+                allow_direct = route.path in LIST_ACTION_PATHS and not (picture_delete or seconds or existing or stopped)
                 if allow_direct:
                     self.hold_post(route, seconds, request_id, "", allow_direct=True)
                     return
@@ -2575,6 +2587,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     else:
                         self.review_attempt_reply(admission, hold_admission=True)
                 return
+        if stopped:
+            self.save_for_list_release(route)
+            return
         if route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY:
             self.delivered_seen_post()
             return
@@ -2874,6 +2889,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def valid_request_token(self, token: object) -> bool:
         server = cast(ReviewLinksServer, self.server)
+        if (self.headers.get(send_hold.REPLAY_HEADER) == "1"
+                and server.send_holds.has_checked_token(self.headers.get(send_hold.REPLAY_PROOF_HEADER, ""))):
+            return True
         return isinstance(token, str) and token.isascii() and secrets.compare_digest(token, server.new_item_token)
 
     def studio_delivered_seen(self) -> str:
@@ -5949,6 +5967,63 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                   if path in LIST_ACTION_PATHS or path in (for_you_page.CLEAR_PATH, console_tune.PAGE_PATH) else None)
         self.json_response(status, fields, hold=marker)
 
+    def save_for_list_release(self, route: SplitResult) -> None:
+        """Save a send that has no hold. Answer with its result, or say that it waits for the end of the List stop."""
+        server = cast(ReviewLinksServer, self.server)
+        if not self.same_origin():
+            self.json_response(403, {"reason": "Send from the console page."})
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        try:
+            limits = new_item_dialog.read_new_item_limits()
+            size = int(lengths[0]) if len(lengths) == 1 and re.fullmatch(r"[0-9]{1,10}", lengths[0]) else 0
+            if self.headers.get("Transfer-Encoding") or not 0 < size <= limits.body_read_bytes + limits.capture_read_chars:
+                raise ValueError("The send has no valid size.")
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise ValueError("The send is incomplete.")
+            token = self.json_token(body)
+            if token is not None and not self.valid_request_token(token):
+                raise PermissionError("The console token expired. Refresh the page.")
+            if route.path == for_you_page.CLEAR_PATH:
+                _ = self.for_you_clear_form(body)
+            with server.send_holds.answering():
+                held = server.send_holds.hold(self.path, dict(self.headers.items()), body, 0,
+                                              token_checked=token is not None)
+        except PermissionError as error:
+            self.json_response(403, {"reason": str(error)})
+            return
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        except send_hold.HoldsStopped:
+            self.json_response(503, {"reason": "The console is restarting. Send again."})
+            return
+        except OSError as error:
+            self.browser_failure(503, "The server could not record the hold.", error)
+            return
+        page_limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        result = server.send_holds.result(held["hold"], wait=send_hold.result_wait(page_limit))
+        if isinstance(result, send_hold.HeldResponse):
+            if result.location:
+                self.redirect(result.location)
+            else:
+                self.held_response(held["hold"], result)
+        elif self.accepts_html_without_metadata():
+            self.html_response(202, change_page.document(f"<p>{LIST_STOP_WAIT}</p>"))
+        else:
+            self.json_response(202, {**held, "reason": LIST_STOP_WAIT}, hold=send_hold.HoldHeader.HELD)
+
+    def json_token(self, body: bytes) -> object:
+        """Read the console token of a JSON send. A send of another form has none."""
+        if self.headers.get_content_type() != "application/json":
+            return None
+        try:
+            payload = cast(object, json.loads(body))
+        except (ValueError, RecursionError):
+            return None
+        return cast(dict[str, object], payload).get("token") if isinstance(payload, dict) else None
+
     def hold_post(self, route: SplitResult, seconds: int, request_id: str, review_attempt: str, *,
                   picture_delete: bool = False, allow_direct: bool = False) -> None:
         """Hold a marked send for Undo."""
@@ -6056,7 +6131,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if target is not None:
                 return server.send_holds.hold_sequence(target, route.path, headers, body, seconds, hold_id, validate_list)
             return server.send_holds.hold(route.path, headers, body, seconds, request_id=hold_id,
-                validate_list=validate_list if route.path in LIST_ACTION_PATHS else None)
+                validate_list=validate_list if route.path in LIST_ACTION_PATHS else None,
+                token_checked=self.valid_request_token(self.json_token(original)))
 
         with ExitStack() as answer:
             try:
@@ -6112,32 +6188,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(404, {"reason": "This send was undone or its result expired.", "hold_state": result.value},
                                hold_outcome="missing")
         else:
-            if result.body.startswith(b'{"review_save_record": true'):
-                fields = cast(dict[str, object], json.loads(result.body))
-                if fields.pop('review_save_record', False) is True:
-                    try:
-                        receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
-                    except (OSError, ValueError) as error:
-                        print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
-                        self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
-                        return
-                    if isinstance(receipt, SavedReviewAttempt):
-                        self.json_response(result.status, {**fields, **receipt.reply_fields()})
-                    elif isinstance(receipt, RefusedReviewSave):
-                        self.review_attempt_reply(receipt)
-                    else:
-                        self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
+            self.held_response(hold_id, result)
+
+    def held_response(self, hold_id: str, result: send_hold.HeldResponse) -> None:
+        """Give the page the response of a released send."""
+        server = cast(ReviewLinksServer, self.server)
+        if result.body.startswith(b'{"review_save_record": true'):
+            fields = cast(dict[str, object], json.loads(result.body))
+            if fields.pop('review_save_record', False) is True:
+                try:
+                    receipt = server.review_attempts.outcome(hold_id, server.delivery_status)
+                except (OSError, ValueError) as error:
+                    print(f"review-links Review hold result {hold_id}: {error}", file=sys.stderr)
+                    self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
                     return
-            if result.content_type.startswith("text/html"):
-                self.encoded_response(result.status, result.body, result.content_type, {}, apply_theme=False)
+                if isinstance(receipt, SavedReviewAttempt):
+                    self.json_response(result.status, {**fields, **receipt.reply_fields()})
+                elif isinstance(receipt, RefusedReviewSave):
+                    self.review_attempt_reply(receipt)
+                else:
+                    self.json_response(503, {"reason": send_hold.MAY_HAVE_LEFT})
                 return
-            self.send_response(result.status)
-            self.send_header("Content-Type", result.content_type)
-            self.send_header("Content-Length", str(len(result.body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            _ = self.wfile.write(result.body)
+        if result.content_type.startswith("text/html"):
+            self.encoded_response(result.status, result.body, result.content_type, {}, apply_theme=False)
+            return
+        self.send_response(result.status)
+        self.send_header("Content-Type", result.content_type)
+        self.send_header("Content-Length", str(len(result.body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        _ = self.wfile.write(result.body)
 
     def json_response(self, status: int, fields: Mapping[str, object], *,
                       hold: send_hold.HoldHeader | None = None,
@@ -6533,10 +6614,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         def recover_pending() -> None:
             def recover(name: str, operation: Callable[[], None]) -> None:
-                if stopping():
-                    return
                 try:
-                    operation()
+                    with self.list_operation(wait=True) as entered:
+                        if entered is list_admission.Admission.ADMITTED and not stopping():
+                            operation()
                 except Exception as error:
                     print(f"review-links {name} recovery: {error}", file=sys.stderr)
 
@@ -6609,7 +6690,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Start delivery after the saved reply leaves the handler."""
         def send() -> None:
             try:
-                with reply_tokens.serving(self.store_folder):
+                with list_admission.operation(), reply_tokens.serving(self.store_folder):
                     _ = deliver()
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"review-links New item notices: {error}", file=sys.stderr)
@@ -6698,6 +6779,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if staff.is_owner():
             return nullcontext()
         return staff.supplied_snapshot(staff.authority_snapshot())
+
+    @contextmanager
+    def list_operation(self, *, wait: bool) -> Generator[list_admission.Admission]:
+        """Hold List admission for work of the server. A wait ends when the List is released or the server stops."""
+        while True:
+            with list_admission.operation(wait=False) as entered:
+                if entered is list_admission.Admission.ADMITTED or not wait or self._stopping.is_set():
+                    yield entered
+                    return
+            _ = self._stopping.wait(list_admission.poll_seconds())
+
+    def recovery_thread(self, name: str, operation: Callable[[], object]) -> threading.Thread:
+        """Start work that changes the List. A List stop leaves the work to a later check."""
+        def run() -> None:
+            with self.list_operation(wait=False) as entered:
+                if entered is list_admission.Admission.ADMITTED:
+                    _ = operation()
+
+        thread = threading.Thread(target=run, name=name, daemon=True)
+        thread.start()
+        return thread
 
     def clear_staff_snapshot(self) -> None:
         with self._staff_snapshot_lock:
@@ -7046,8 +7148,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Attach the screenshot to the item that Send bound to its key."""
         if self._stopping.is_set():
             return
-        with self.page_captures.for_attachment(key, image) as claimed:
-            if not claimed:
+        with self.list_operation(wait=True) as entered, self.page_captures.for_attachment(key, image) as claimed:
+            if not claimed or entered is list_admission.Admission.STOPPED:
                 return
             try:
                 attached = self.review_cache.attach_deferred_page_screenshot(target, image)
@@ -7084,7 +7186,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def attach_page_screenshot(self, saved: review_submissions.SavedSubmission, image: bytes) -> None:
         try:
-            _ = self.review_cache.attach_page_screenshot(saved, image)
+            with self.list_operation(wait=True) as entered:
+                if entered is list_admission.Admission.ADMITTED:
+                    _ = self.review_cache.attach_page_screenshot(saved, image)
         except (OSError, ValueError, RuntimeError) as error:
             print(f"review-links screenshot for {saved.id}: {error}", file=sys.stderr)
 
@@ -7249,11 +7353,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     name="Refusal answer index repair", daemon=True)
                 self.refusal_index_recovery.start()
             if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
-                self.image_answer_recovery = threading.Thread(
-                    target=images.recover_answers,
-                    args=(self.root, self.image_answer_retries, self.image_answer_maintenance),
-                    kwargs={"stopping": self._stopping.is_set}, name="Image answer recovery", daemon=True)
-                self.image_answer_recovery.start()
+                self.image_answer_recovery = self.recovery_thread("Image answer recovery", partial(
+                    images.recover_answers, self.root, self.image_answer_retries, self.image_answer_maintenance,
+                    stopping=self._stopping.is_set))
             stamps = loaded_module_stamps()
             for path, stamp in stamps.items():
                 if (stamp is ModuleStampUnavailable.UNREADABLE or stamp[0] >= STARTED_NS
@@ -7278,30 +7380,22 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     with reply_tokens.serving(self.store_folder):
                         change_page.recover_deferred_studio_notices(self.delivery_status, stopping=self._stopping.is_set)
 
-                self.studio_review_recovery = threading.Thread(
-                    target=recover_studio_notices, name="Studio review notice recovery", daemon=True)
-                self.studio_review_recovery.start()
+                self.studio_review_recovery = self.recovery_thread("Studio review notice recovery", recover_studio_notices)
             if (change_review.deferred_verdict_commits(self.delivery_status.root)
                     and (self.verdict_recovery is None or not self.verdict_recovery.is_alive())):
-                self.verdict_recovery = threading.Thread(
-                    target=change_review.retry_verdict_commits, args=(self.delivery_status.root,),
-                    kwargs={"stopping": self._stopping.is_set}, name="Review verdict commit", daemon=True)
-                self.verdict_recovery.start()
+                self.verdict_recovery = self.recovery_thread("Review verdict commit", partial(
+                    change_review.retry_verdict_commits, self.delivery_status.root, stopping=self._stopping.is_set))
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):
                 if retry_faults:
                     self.next_fault_retry = now + settings.number("unrouted_alert_retry_seconds")
-                self.alert_recovery = threading.Thread(
-                    target=self.recover_alerts, args=(retry_faults,), name="Alert recovery", daemon=True)
-                self.alert_recovery.start()
+                self.alert_recovery = self.recovery_thread("Alert recovery", partial(self.recover_alerts, retry_faults))
             with self._item_delivery_lock:
                 studio_notices_pending = bool(self._studio_notice_retries)
             if (studio_notices_pending
                     and (self.studio_notice_recovery is None or not self.studio_notice_recovery.is_alive())):
-                self.studio_notice_recovery = threading.Thread(
-                    target=self.retry_studio_notices, name="Studio notice recovery", daemon=True)
-                self.studio_notice_recovery.start()
+                self.studio_notice_recovery = self.recovery_thread("Studio notice recovery", self.retry_studio_notices)
 
 
 def main(arguments: list[str]) -> int:

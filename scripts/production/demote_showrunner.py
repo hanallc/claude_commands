@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 from uuid import uuid4
 
+from scripts.list_stop.admission import admitted
 from scripts.accounts import accounts
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_reader, herdr, pane_launch
@@ -502,6 +503,7 @@ def _main(argv: list[str]) -> int:
     return apply(request, path, fields, record)
 
 
+@admitted
 def main(argv: list[str]) -> int:
     def run() -> int:
         with staff.operation():
