@@ -255,8 +255,10 @@ Postmaster removes expired files on rotation, fallback, or a status check.
 Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
 Send holds the batch state lock during the release event write.
 The normal write costs one file status check and one append.
-If two senders compete for the journal lock, the second sender writes one fallback file and checks the archive for expired files.
-A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
+Send retries a busy journal lock for up to 100 ms for an ordinary append.
+During rotation, Send tries the journal lock once without waiting.
+A busy message log does not block this journal.
+If rotation or the append fails, Send saves the event under `message/batch-events/*.json` and checks the archive for expired files.
 Send reports the separate file or both write errors. The timing records do not control delivery.
 
 After an unconfirmed Claude relay, Send checks the producer transcript from each saved offset for the corresponding batch receipt.

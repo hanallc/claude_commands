@@ -4921,18 +4921,22 @@ class SendTests(SendFixture):
     def test_busy_log_keeps_both_writers_rows(self) -> None:
         writer = """
 import fcntl, json, sys
+if sys.argv[2] == "producer":
+    state = open(sys.argv[3], "a")
+    fcntl.flock(state, fcntl.LOCK_EX)
 with open(sys.argv[1], "a") as log:
     fcntl.flock(log, fcntl.LOCK_EX)
-    print(json.dumps({"to": sys.argv[2]}), file=log)
+    print(json.dumps({"to": sys.argv[4]}), file=log)
     print("locked", flush=True)
     sys.stdin.read()
 """
         path = self.root / "log.jsonl"
         flock = fcntl.flock
         expected: list[str] = []
-        for recipient in ("message", "release"):
+        for recipient in ("message", "release", "producer"):
             first = f"before {recipient}"
-            with subprocess.Popen([sys.executable, "-I", "-S", "-c", writer, str(path), first],
+            command = [sys.executable, "-I", "-S", "-c", writer, str(path), recipient, str(self.root / ".lock"), first]
+            with subprocess.Popen(command,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
                 assert child.stdout is not None
                 self.assertEqual(child.stdout.readline(), "locked\n")
@@ -4947,6 +4951,10 @@ with open(sys.argv[1], "a") as log:
                 with mock.patch.object(fcntl, "flock", new=release_on_contention):
                     if recipient == "release":
                         send.log_release_wait(recipient, "producer-batch:example", "busy", send.now().timestamp())
+                    elif recipient == "producer":
+                        message = send.Message(recipient, "send.py", "Producer group", "body", "producer-batch:example")
+                        with review_hold.producer_release(), review_hold.pause_lock(self.staff_rows["recipient"].id):
+                            send.log(message, send.Result("kept", "Delivery remains unconfirmed."), send.now())
                     else:
                         message = send.Message(recipient, "fixture", "Preview", "body", None)
                         send.log(message, send.Result("sent", "Delivered."), send.now())
