@@ -1168,7 +1168,12 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertEqual(saved_scope, identity)
             _ = events.write_text("populated 0\n")
 
-        with (isolated_staff_file(self.root / "staff.json", {}),
+        from scripts.message import review_hold, send
+
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+              mock.patch.object(send, "STATE", review_hold.message_state_directory()),
+              mock.patch.object(review_hold, "request_kept_delivery"),
+              isolated_staff_file(self.root / "staff.json", {}),
               mock.patch.object(process_stop, "CGROUP_ROOT", cgroups),
               mock.patch.object(process_stop, "supported", return_value=True),
               mock.patch("scripts.agents.detached_run_process.supervises", return_value=False),
