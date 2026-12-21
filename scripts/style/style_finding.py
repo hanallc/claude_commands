@@ -118,6 +118,7 @@ def _rule_snapshot(catalog: Sequence[rules.Rule], pins: Mapping[str, set[str]]) 
 
 def follow_proofs(repo: Path, database: Path, ids: Sequence[str], catalog: Sequence[rules.Rule],
                   pins: Mapping[str, set[str]], approved: Callable[[Path], bool], *,
+                  recheck: Sequence[Path] = (),
                   outside: Callable[..., dict[str, object]] | None = None,
                   follow: Callable[[Path, Path], dict[str, object]] | None = None) -> FindingReplies:
     """Read every declaration and request approval only for decisions that affect a proof."""
@@ -127,7 +128,7 @@ def follow_proofs(repo: Path, database: Path, ids: Sequence[str], catalog: Seque
         _ = rules_path.write_text(json.dumps(_rule_snapshot(catalog, pins)), encoding="utf-8")
         if outside is not None:
             return _decode(outside("outside_rename", rules=str(rules_path), ids=ids), ids)
-        decisions: dict[str, str] = {}
+        decisions = {str(path): "approved" if approved(path) else "unanswered" for path in dict.fromkeys(recheck)}
         while True:
             _ = approvals_path.write_text(json.dumps({"decisions": decisions}), encoding="utf-8")
             if follow is None:

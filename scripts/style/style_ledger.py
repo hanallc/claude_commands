@@ -4949,7 +4949,10 @@ class Ledger:
                                     text=True, capture_output=True, check=False)
             if result.returncode:
                 raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
-            return style_reader.json_object(cast(object, json.loads(result.stdout)))
+            reply = json_object(cast(object, json.loads(result.stdout)))
+            if reply.get("status") == "changed":
+                raise ChangedBeforeLock(text(reply["message"]))
+            return reply
         except (OSError, style_reader.ReaderError, json.JSONDecodeError) as error:
             raise LedgerError(str(error)) from error
 
@@ -5169,6 +5172,20 @@ class Ledger:
         members = tuple(sorted(set(ids)))
         if not members:
             return
+        if self._ticket_snapshot_available():
+            def share() -> None:
+                result = self._ticket_read("share_checkpoint", ids=members)
+                with self._connection:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if result["revision"] != self.revision():
+                        raise ChangedBeforeLock("workspace tickets changed before sharing the checkpoint")
+                    if result["members"] != list(members):
+                        raise LedgerError("unexpected workspace proof group")
+                    self._ensure_rust_ticket("share-checkpoint", members)
+
+            retry_on_change(share)
+            self._binding_proofs.clear()
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             tickets = tuple(self._ticket(id) for id in members)
@@ -5196,8 +5213,21 @@ class Ledger:
                 )
         self._binding_proofs.clear()
 
+    def _rust_binding_renames(self, ticket: TicketRecord, paths: Sequence[str],
+                              commit: str) -> dict[str, tuple[BindingRename, ...]]:
+        result = self._ticket_read("binding_renames", id=ticket["id"], paths=paths, commit=commit)
+        if result["revision"] != self.revision() or self._ticket(ticket["id"]) != ticket:
+            raise ChangedBeforeLock("ticket changed during the binding proof")
+        groups = style_reader.json_object(result["renames"])
+        return {path: tuple(BindingRename(style_reader.json_integer(row["line"]), style_reader.json_text(row["text"]),
+                                          style_reader.json_text(row["old"]), style_reader.json_text(row["new"]))
+                            for row in map(style_reader.json_object, style_reader.json_list(groups[path])))
+                for path in paths}
+
     def _binding_renames(self, ticket: TicketRecord, path: str, commit: str) -> tuple[BindingRename, ...]:
         """The ticket's own renames plus recorded companions at this exact checkpoint."""
+        if self._ticket_snapshot_available():
+            return self._rust_binding_renames(ticket, (path,), commit)[path]
         membership = "t.id=?"
         parameters: tuple[str, ...] = (path, ticket["id"])
         if ticket["checkpoint"] == commit:
@@ -5215,12 +5245,44 @@ class Ledger:
         return tuple(pair for kind, before, after, line, text in rows
                      if isinstance(pair := binding_rename(kind, before, after, line, text), BindingRename))
 
+    def _rust_release(self, id: str, operation: str, **inputs: object) -> tuple[BulkRefusal, ...]:
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+
+        def release() -> tuple[BulkRefusal, ...]:
+            reply = self._ticket_read(operation, locked=False, id=id, policy=str(policy), **inputs)
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                if reply["revision"] != self.revision():
+                    raise ChangedBeforeLock(f"{id}: the ticket changed before release")
+                ticket = self._ticket(id)
+                self._check_publication_mutation(id)
+                recorded = self.bulk_refusals(id)
+                if reply["recorded"] != [dict(finding_id=row.finding_id, ticket=row.ticket, reason=row.reason, at=row.at)
+                                         for row in recorded]:
+                    raise ChangedBeforeLock(f"{id}: the refusals changed before release")
+                if reply["status"] == "matching":
+                    return recorded
+                edit = style_reader.json_object(reply["edit"])
+                rules = edit["decision_rules"]
+                if rules is not None:
+                    for path, rule in style_reader.json_object(rules).items():
+                        issue = Path(path)
+                        if Issue(issue, frontmatter(issue)).value("style_rule") != rule:
+                            raise ChangedBeforeLock(f"{id}: the decision changed before release")
+                self._rust_ticket_edit(ticket, "refuse", _now(), edit)
+            self._binding_proofs = {key: proof for key, proof in self._binding_proofs.items() if key[0] != id}
+            return self.bulk_refusals(id)
+
+        return retry_on_change(release)
+
     def ticket_refuse(self, id: str, findings: Sequence[str], by: str, reason: str) -> tuple[BulkRefusal, ...]:
         """Release a person's named findings while keeping every contributing decision buildable."""
         if not by.strip() or not reason.strip():
             raise LedgerError("ticket refuse requires a non-empty --by and --reason")
         if not findings:
             raise LedgerError("ticket refuse requires at least one finding")
+        if self._ticket_snapshot_available():
+            return self._rust_release(id, "ticket_refuse", findings=findings, by=by, reason=reason)
         return self.bulk_release(id, dict.fromkeys(findings, reason), keep_decisions=True)
 
     def bulk_release(self, id: str, reasons: Mapping[str, str | OuterBindingBlocked | OuterBindingUnproved], *, keep_decisions: bool = False) -> tuple[BulkRefusal, ...]:
@@ -5236,6 +5298,12 @@ class Ledger:
                     for identity, cause in reasons.items()}
         if any(not reason.strip() for reason in messages.values()):
             raise LedgerError("bulk refusal requires a reason")
+        if self._ticket_snapshot_available() and not keep_decisions:
+            return self._rust_release(id, "bulk_release", entries=[
+                {"identity": identity, "reason": reason,
+                 "disposition": self._rust_disposition(supplied[identity]) if identity in supplied else None}
+                for identity, reason in messages.items()
+            ])
         # Reuse the syntax proof for released renames; a scope block has a structured disposition too.
         blocks: dict[str, OuterBindingBlocked | OuterBindingUnproved] = dict(supplied)
         for identity in messages:
@@ -6833,10 +6901,13 @@ class Ledger:
             selected = cast(list[tuple[str, int, str, str, str, str, Verdict, str, str, str, str]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
             for selected_row in selected:
                 by_path.setdefault(selected_row[0], []).append(selected_row[1:])
+        groups = self._rust_binding_renames(ticket, tuple(renames), checkpoint) if self._ticket_snapshot_available() else None
         for path in ticket["files"]:
             if path not in base.blobs or path not in tip.blobs or base.blobs[path] == tip.blobs[path]:
                 continue
-            pairs = self._binding_renames(ticket, path, checkpoint) if path in renames else ()
+            if path not in renames:
+                continue
+            pairs = groups[path] if groups is not None else self._binding_renames(ticket, path, checkpoint)
             if not pairs:
                 continue
             key = (ticket["id"], path, checkpoint)
@@ -6931,8 +7002,34 @@ class Ledger:
         ).fetchall())
         return tuple(self._held(finding_id) for (finding_id,) in rows)
 
+    def _rust_recheck_merged(self) -> tuple[FindingNotBuilt, ...]:
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        reply = self._ticket_read("recheck_merged", policy=str(policy))
+        effect = json_object(reply["effect"])
+        ids = [text(item["identity"]) for item in map(json_object, json_list(effect["recheck"]))]
+        failures: list[FindingNotBuilt] = []
+        for row in map(json_object, json_list(reply["failures"])):
+            cause = style_finding.applied_check(row["cause"])
+            if isinstance(cause, AppliedInCode):
+                raise LedgerError("the recheck reported an applied finding as a failure")
+            failures.append(FindingNotBuilt(text(row["identity"]), cause))
+        with self._connection:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            current = cast(list[tuple[str]], self._connection.execute(
+                "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
+                + "WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
+            ).fetchall())
+            if reply["revision"] != self.revision() or ids != [identity for identity, in current]:
+                raise ChangedBeforeLock("the merged findings changed before the recheck")
+            if ids:
+                self._write_build_change(_now(), effect)
+        return tuple(failures)
+
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
         """Check the build evidence for filed findings with merged proposal tickets."""
+        if self._ticket_snapshot_available():
+            with self.git_operation("held recheck-merged"):
+                return retry_on_change(self._rust_recheck_merged)
         with self.git_operation("held recheck-merged"), self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             rows = cast(list[tuple[str, str]], self._connection.execute(
@@ -8272,7 +8369,7 @@ class Ledger:
             transaction = self._connection.in_transaction
             before = self._connection.total_changes
             if facts.rust:
-                _ = facts.rust("save-counts", store, [(blob, counts[blob]) for blob in unread])
+                counts.update(cast(dict[str, int], facts.rust("save-counts", store, texts)))
             else:
                 _ = self._connection.executemany(
                     "INSERT OR IGNORE INTO refill_objects (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)",
@@ -8790,7 +8887,7 @@ class Ledger:
         if self._ticket_writer is None:
             return self._unfold_plan()
         reply = self._ticket_read("unfold", locked=locked)
-        if reply["revision"] != {"revision": self.revision()}:
+        if reply["revision"] != self.revision():
             raise LedgerError("the ledger changed during the unfold check")
         counts = tuple(UnfoldedRule(text(row["rule"]), number(row["restored_unfiled"]),
                                    number(row["restored_filed"]), number(row["folds_kept"]),
@@ -8860,7 +8957,7 @@ class Ledger:
             if self._ticket_writer is not None and not self._rule_checkouts:
                 if locked:
                     reply = self._ticket_read("fold", id=finding.finding_id, locked=True)
-                    if reply["revision"] != {"revision": self.revision()}:
+                    if reply["revision"] != self.revision():
                         raise LedgerError("the ledger changed during the fold check")
                 else:
                     # Only this connection sees the new finding. The child reads Git and the catalog only.
@@ -11555,6 +11652,7 @@ class Ledger:
 
     def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
                           approved: Callable[[Path], bool], *, outside: bool = False,
+                          recheck: tuple[Path, ...] = (),
                           changes: dict[str, object] | None = None) -> tuple[dict[str, object], ...]:
         ids = tuple(finding.finding_id for finding in findings)
         pins: dict[str, set[str]] = defaultdict(set)
@@ -11576,7 +11674,7 @@ class Ledger:
 
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
-                                                outside=self._ticket_read if outside else None,
+                                                recheck=recheck, outside=self._ticket_read if outside else None,
                                                 follow=follow if not outside and self._ticket_writer is not None else None)
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
@@ -11590,12 +11688,15 @@ class Ledger:
 
     def _proposal_declarations(self, ids: tuple[str, ...], at: str,
                                approved: Callable[[Path], bool], *,
+                               renamed: tuple[HeldFinding, ...] = (),
                                changes: dict[str, object] | None = None) -> tuple[DeclarationReading, Mapping[str, str]]:
         if not ids:
             return DeclarationReading(at, ()), {}
         revision = self.selection_revision()
         findings = self._requested_findings(ids)
-        rows = self._rust_follow_rows(findings, at, revision, approved, changes=changes)
+        # Check the same proposals again under the lock. Rust can request any additional decisions.
+        recheck = tuple(item.state.proposal for item in renamed if isinstance(item.state, Filed)) if changes is not None else ()
+        rows = self._rust_follow_rows(findings, at, revision, approved, changes=changes, recheck=recheck)
         try:
             outcomes = tuple(_rust_declaration_outcome(finding, row) for finding, row in zip(findings, rows, strict=True))
             if self._follow_outcomes_only:
@@ -11665,7 +11766,9 @@ class Ledger:
                 anchors: Mapping[str, str]
                 changes: dict[str, object] = {}
                 if tip is None or ticket_read:
-                    current, anchors = self._proposal_declarations(changed_ids, at, approved, changes=changes)
+                    current, anchors = self._proposal_declarations(
+                        changed_ids, at, approved, changes=changes,
+                        renamed=tuple(item.finding for item in renames) if ticket_read else ())
                 else:
                     current = self._declaration_reading(changed_ids, tip, approved)
                     anchors = {}
@@ -11726,12 +11829,49 @@ class Ledger:
         with self.on_demand_tip_facts():
             return retry_on_change(attempt)
 
+    def _rust_build(self, operation: str, inputs: dict[str, object]) -> dict[str, object]:
+        """Commit the checked effects together. A blocked rename keeps its evidence on refusal."""
+        if operation in ("mark_built", "mark_built_at_merge"):
+            inputs["policy"] = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
+
+        def attempt() -> dict[str, object]:
+            reply = self._ticket_read("build", decision={operation: inputs})
+            effects = [json_object(item) for item in json_list(reply["effects"])]
+            ids: list[str] = []
+            for effect in effects:
+                row = json_object(next(iter(effect.values())))
+                if "unbuilt" in effect:
+                    ids.extend(map(text, json_list(row["identities"])))
+                else:
+                    ids.append(text(row["identity"]))
+            def rows() -> tuple[HeldFindingRow, ...]:
+                return self._held_rows("WHERE h.finding_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+
+            findings = rows() if ids else ()
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                if (reply["revision"] != self.revision()
+                        or (ids and (len(findings) != len(ids) or rows() != findings))):
+                    raise ChangedBeforeLock("the findings changed before the build update")
+                now = _now()
+                for effect in effects:
+                    self._write_build_change(now, effect)
+            if "refusal" in reply:
+                raise LedgerError(text(reply["refusal"]))
+            return reply
+
+        return retry_on_change(attempt)
+
     def mark_built(self, finding_id: str) -> None:
         """Mark a filed finding built after a person checked that its change is in the code.
 
         The finding needs a merged build ticket, and a rename must be applied at that ticket's checkpoint.
         The git check runs before the write lock; if the finding or its ticket change before the lock, it starts again.
         """
+
+        if self._ticket_snapshot_available():
+            _ = self._rust_build("mark_built", {"id": finding_id})
+            return
 
         def merged_build_ticket(finding: HeldFinding) -> TicketRecord:
             """The finding's merged build ticket; refuses a finding that is not filed or has none."""
@@ -11778,6 +11918,10 @@ class Ledger:
 
     def mark_unbuilt(self, names: tuple[str, ...], reading: ReadByPerson) -> tuple[str, ...]:
         """Release filed findings from merged proposal tickets after a person finds their changes absent."""
+        if self._ticket_snapshot_available():
+            reply = self._rust_build("mark_unbuilt", {"names": names, "by": reading.by})
+            effect, = json_list(reply["effects"])
+            return tuple(map(text, json_list(json_object(json_object(effect)["unbuilt"])["identities"])))
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             findings = self.named_held(names)
@@ -11813,6 +11957,17 @@ class Ledger:
         The git work runs before the write lock. If the synced tip or a row that decides a finding changes before the
         lock, it starts again.
         """
+        if self._ticket_snapshot_available():
+            reply = self._rust_build("mark_built_at_merge", {
+                "names": names, "merge": merge, "by": reading.by if isinstance(reading, ReadByPerson) else None,
+            })
+            completed: list[BuiltAtMerge] = []
+            for effect in map(json_object, json_list(reply["effects"])):
+                row = json_object(effect["built"])
+                person = text(row["person"])
+                completed.append(BuiltAtMerge(text(row["identity"]), text(reply["commit"]),
+                                              ReadByPerson(person) if person else NotReadByPerson()))
+            return tuple(completed)
         try:
             commit = _git(self.repo, "rev-parse", "--verify", f"{merge}^{{commit}}")
         except CheckCouldNotRun as error:
@@ -12033,6 +12188,11 @@ class Ledger:
         refilings maps each finding to who found the change not in the code: the applied check, or a person.
         A person's reading stays on the row after later changes.
         """
+        if self._ticket_snapshot_available() and refilings:
+            _ = self._rust_build("return_to_filed", {
+                identity: item.by if isinstance(item, ReadByPerson) else None for identity, item in refilings.items()
+            })
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
@@ -12054,6 +12214,9 @@ class Ledger:
 
     def record_person_applied(self, readings: Mapping[str, ReadByPerson]) -> None:
         """Record each person who read the code and found the change of a built finding in it; the findings stay built."""
+        if self._ticket_snapshot_available() and readings:
+            _ = self._rust_build("record_person_applied", {identity: item.by for identity, item in readings.items()})
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
@@ -12195,7 +12358,7 @@ class Ledger:
     def _refresh_sites(self, tip: RepositoryTip) -> None:
         before = self._connection.total_changes
         try:
-            self._refresh_candidate_sites(tip)
+            retry_on_change(lambda: self._refresh_candidate_sites(tip))
         finally:
             self._refill_changes += self._connection.total_changes - before
 
@@ -12227,9 +12390,17 @@ class Ledger:
                 return
         if self._membership_source == style_config.ReaderSource.RUST:
             started = time.monotonic()
-            listed = self._rust_listed_sites(tip, checkout, pins)
+            revision = self.revision() if self._ticket_snapshot_available() else None
+            listed = self._rust_listed_sites(tip, checkout, observation)
             rust_seconds = time.monotonic() - started
             with self._connection:
+                if revision is not None:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if revision != self.revision():
+                        raise ChangedBeforeLock("the listed rules changed during refresh")
+                if listed is None:
+                    self._listed_site_observation = observation
+                    return
                 self._store_listed_sites(tip, definitions, listed)
             self._listed_site_observation = observation
             self._compare_listed_sites(tip, definitions, catalog, listed, rust_seconds)
@@ -12323,8 +12494,26 @@ class Ledger:
             _ = log.write(line)
 
     def _rust_listed_sites(self, tip: RepositoryTip, checkout: Path,
-                           pins: tuple[tuple[str, str], ...]) -> set[ListedSite]:
-        """Take every listing rule's sites from `cargo style sites --all` at the tip that Python resolved."""
+                           observation: ListedSiteObservation) -> set[ListedSite] | None:
+        """Read the sites at the given tip. Keep the previous listing if the inputs match."""
+        pins = observation.pins
+        if self._ticket_snapshot_available():
+            previous = self._listed_site_observation
+            reply = self._ticket_read("candidates", decision={"refresh_candidate_sites": {
+                "checkout": str(checkout), "current": asdict(observation),
+                "previous": asdict(previous) if isinstance(previous, ListedSiteObservation) else None,
+            }})
+            if reply["revision"] != self.revision():
+                raise ChangedBeforeLock("the listed rules changed during refresh")
+            if reply["status"] in ("matching", "legacy", "empty"):
+                return None
+            listing = json_object(reply["listing"])
+            if listing["tip"] != tip.commit or listing["pins"] != [list(pin) for pin in pins]:
+                raise ChangedBeforeLock("the listed rules changed during refresh")
+            sites: set[ListedSite] = set()
+            for rule, _, path, line, source in map(json_list, json_list(listing["sites"])):
+                sites.add(ListedSite(text(rule), text(path), tip.crate(text(path)), number(line), text(source)))
+            return sites
         try:
             listed = style_reader.read_listed_rules(self.repo, self.database, checkout, tip.commit)
         except style_reader.ReaderError as error:
@@ -12360,7 +12549,21 @@ class Ledger:
              for site in ordered],
         )
 
+    def _rust_site_groups(self, rules: Sequence[str], tip: RepositoryTip) -> dict[str, list[ListedSite]]:
+        def read() -> dict[str, list[ListedSite]]:
+            reply = self._ticket_read("candidates", decision={"listed_sites": {"tip": tip.commit, "rules": rules}})
+            if reply["revision"] != self.revision():
+                raise ChangedBeforeLock("the listed sites changed during the read")
+            groups: dict[str, list[ListedSite]] = {rule: [] for rule in rules}
+            for rule, path, crate, line, source in map(json_list, json_list(reply["sites"])):
+                groups[text(rule)].append(ListedSite(text(rule), text(path), text(crate), number(line), text(source)))
+            return groups
+
+        return retry_on_change(read)
+
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
+        if self._ticket_snapshot_available():
+            return tuple(self._rust_site_groups((rule,), tip)[rule])
         rows = cast(list[tuple[str, int, str]], self._connection.execute(
             "SELECT path,line,text FROM listed_sites WHERE rule=? AND tip=? ORDER BY path,line,text",
             (rule, tip.commit),
@@ -13079,6 +13282,9 @@ class Ledger:
                 _ = self._component_rule(rule_id)
             elif not any(rule.rule_id == rule_id for rule in self._catalog):
                 raise LedgerError(f"unknown rule {rule_id}")
+        listed_rules = [item.rule_id for item in self._catalog if item.tier in ("B", "D")
+                        and (rule_id is None or item.rule_id == base_rule(rule_id))]
+        groups = self._rust_site_groups(listed_rules, tip) if listed_rules and self._ticket_snapshot_available() else None
         for definition in self._catalog:
             if rule_id is not None and definition.rule_id != base_rule(rule_id):
                 continue
@@ -13086,7 +13292,10 @@ class Ledger:
                 continue
             files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
                      or _under(path, definition.reach.crate_dir.as_posix())]
-            sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
+            if groups is not None:
+                sites = tuple(groups.get(definition.rule_id, ()))
+            else:
+                sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
             if definition.tier == "B":
                 paths = sorted({site.path for site in sites})
             elif definition.tier == "D":

@@ -419,6 +419,34 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                              "ack-sync", "ack-sync", "wait-sync", "clear-sync"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_candidate_cli(self) -> None:
+        seed, _, _ = self.removed_ticket()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            self._check_writer_rollback(copy, "INSERT ON rule_candidates",
+                                        lambda: copy.record_candidate("1", self.sources[0], 1, "idea"))
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for ticket, site, idea, code in (
+                    ("missing", "src/a.rs:1", "idea", 2), ("1", "../a.rs:1", "idea", 2),
+                    ("1", "/a.rs:1", "idea", 2), ("1", "src/a.rs:0", "idea", 2),
+                    ("1", "src/a.rs:1", " ", 2), ("1", "src/a.rs:1", "two\nlines", 2),
+                    ("1", "./src//a.rs:1", "idea", 0), ("1", "src/a.rs:1", "idea", 0),
+                ):
+                    before = self.ledger_contents(copy)
+                    result = self.cli("candidate", "--ticket", ticket, "--site", site, "--idea", idea, success=not code)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    replies[-1].append((code, result.stdout, result.stderr))
+                    if code:
+                        self.assertEqual(self.ledger_contents(copy), before)
+            self.assertEqual(len(copy.rule_candidates()), 1)
+
+        self.compare_ticket_writers(seed, ("candidate",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_candidates(self) -> None:
         ledger, _, _ = self.removed_ticket()
         idea = "Check the name."
@@ -626,6 +654,24 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise, coverage=True)
         self.assertEqual(results[:2], results[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_refresh(self) -> None:
+        rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
+        seed = self.ledger()
+        sites: list[tuple[style_ledger.ListedSite, ...]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "INSERT ON listed_sites", lambda: copy.set_tip(self.initial_tip))
+            copy.set_tip(self.initial_tip)
+            first = copy.listed_sites(rule)
+            self.assertIn(self.sources[0], {site.path for site in first})
+            self.assertEqual(copy.listed_sites(rule), first)
+            sites.append(first)
+
+        with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
+            self.compare_ticket_writers(seed, ("listed-sites", "listed-sites", "set-tip"), exercise)
+        self.assertEqual(sites[0], sites[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_membership(self) -> None:
@@ -1424,29 +1470,73 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("move-issue",) * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_recheck_cli(self) -> None:
+        seed, _, _, _, checkpoint = self.checkpointed_decision_ticket()
+        self.assertEqual(seed.ticket_merge("1"), ())
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            self._check_writer_rollback(copy, "UPDATE ON held_findings", copy.recheck_merged_findings)
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for commit in (self.initial_tip, checkpoint, checkpoint):
+                    with closing(sqlite3.connect(copy.database)) as db, db:
+                        _ = db.execute("UPDATE tickets SET checkpoint=? WHERE id='1'", (commit,))
+                    result = self.cli("held", "recheck-merged")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            self.assertTrue(replies[-1][0][1])
+            self.assertEqual(replies[-1][1:], [(0, "", "")] * 2)
+
+        self.compare_ticket_writers(seed, ("build-change",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_recheck(self) -> None:
-        ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
+        ledger, _, _, ids, checkpoint = self.checkpointed_decision_ticket()
         self.assertEqual(ledger.ticket_merge("1"), ())
         with closing(sqlite3.connect(ledger.database)) as db, db:
             _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
 
+        outer = "fn label(checkout_info: usize) {"
+        site = "    map(|g| g + 1)"
+        for path in self.sources[:2]:
+            self.write(path, f"{outer}\n{site}\n}}\n")
+        blocked = self.commit("Keep an outer parameter in scope")
+        self.write(PARENT_FILE, "pub enum Outcome { Old }\n")
+        absent = self.commit("Keep the old variant")
+
         def exercise(copy: style_ledger.Ledger) -> None:
-            block = style_ledger.OuterBindingBlocked("conflict", "new", 2, "let new = 1;")
+            block = style_ledger.OuterBindingBlocked("rename blocked by outer binding 'checkout_info' at line 1",
+                                                    "checkout_info", 1, outer)
             copy.record_rename_block(ids[0], block)
             copy.record_gate_rename_refusals("1", [(ids[0], "first"), (ids[1], "second")])
             copy.record_gate_rename_refusals("1", [(ids[1], "changed")])
             with closing(sqlite3.connect(copy.database)) as db:
                 self.assertEqual(db.execute("SELECT * FROM rename_gate_refusals").fetchall(), [("1", ids[1], "changed")])
-            allowed = style_ledger.BuildAdmissionAllowed()
             unchecked = approved_renames.NoAppliedCheck("rename")
             missing = approved_renames.RenameNotApplied(PARENT_FILE)
             for cause in (unchecked, block, missing):
-                with mock.patch.object(copy, "_built_check", return_value=style_ledger.BuiltEntryEvidence(cause, allowed)):
-                    failures = copy.recheck_merged_findings()
-                    self.assertEqual([failure.cause for failure in failures], [cause] * 2)
+                with closing(sqlite3.connect(copy.database)) as db, db:
+                    target = self.initial_tip if cause == unchecked else blocked if cause == block else absent
+                    _ = db.execute("UPDATE tickets SET checkpoint=?,base=? WHERE id='1'", (target, target))
+                    if cause == block:
+                        _ = db.execute("UPDATE held_findings SET ticket='1',line=2,text=?,before='g',after='checkout_info'", (site,))
+                    elif cause == missing:
+                        _ = db.execute("UPDATE held_findings SET path=?,ticket='outside',before='Outcome::Old',after='Outcome::New'",
+                                       (PARENT_FILE,))
+                failures = copy.recheck_merged_findings()
+                self.assertEqual([failure.cause for failure in failures], [cause] * 2)
                 if cause == block:
                     with closing(sqlite3.connect(copy.database)) as db, db:
                         _ = db.execute("UPDATE held_findings SET build_ticket='1'")
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE tickets SET checkpoint=?,base=? WHERE id='1'", (checkpoint, self.initial_tip))
+                for item in ledger.named_held(ids):
+                    _ = db.execute("UPDATE held_findings SET path=?,line=?,text=? WHERE finding_id=?",
+                                   (item.path, item.line, item.text, item.finding_id))
             self.assertEqual(copy.recheck_merged_findings(), ())
 
         self.compare_ticket_writers(ledger, ("build-change",) * 6, exercise)
@@ -1546,6 +1636,44 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
         self.assertEqual(replies[:2], replies[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_build_cli(self) -> None:
+        seed, _, _, ids, checkpoint = self.checkpointed_decision_ticket()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            def command(code: int, action: str, identity: str, *options: str) -> None:
+                before = self.ledger_contents(copy)
+                result = self.cli("held", action, "--id", identity, *options, success=not code)
+                self.assertEqual(result.returncode, code, result.stderr)
+                replies[-1].append((code, result.stdout, result.stderr))
+                if code:
+                    self.assertEqual(self.ledger_contents(copy), before)
+
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                command(2, "built", ids[0])
+                command(2, "unbuilt", ids[1], "--by", "ana")
+                command(2, "built", ids[0], "--commit", checkpoint)
+                command(2, "built", ids[0], "--commit", "absent")
+                command(2, "built", "absent", "--commit", checkpoint)
+                with closing(sqlite3.connect(copy.database)) as db, db:
+                    _ = db.execute("UPDATE tickets SET state='merged' WHERE id='1'")
+                command(2, "built", ids[0], "--commit", self.initial_tip)
+                self._check_writer_rollback(copy, "UPDATE ON held_findings",
+                                            lambda: copy.mark_built_at_merge(ids, checkpoint, style_ledger.NotReadByPerson()))
+                command(0, "built", ids[0], "--commit", checkpoint)
+                command(2, "built", ids[0], "--commit", checkpoint)
+                command(0, "built", ids[0])
+                command(2, "unbuilt", ids[0], "--by", "ana")
+                command(0, "unbuilt", ids[1], "--by", "ana")
+                command(2, "unbuilt", ids[1], "--by", "ana")
+                command(2, "built", ids[1])
+
+        self.compare_ticket_writers(seed, ("build-change",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_build(self) -> None:
@@ -2116,6 +2244,38 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, actions, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_restore_refusals(self) -> None:
+        cli = self.cli
+
+        def compare(*arguments: str, success: bool = True) -> subprocess.CompletedProcess[str]:
+            first = cli(*arguments, success=success)
+            with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                  mock.patch.object(style_config, "reader_protocol", return_value=1)):
+                second = cli(*arguments, success=success)
+            self.assertEqual((first.returncode, first.stdout, first.stderr),
+                             (second.returncode, second.stdout, second.stderr))
+            return first
+
+        with mock.patch.object(self, "cli", side_effect=compare):
+            self.test_restore_checkpoint_refuses_unproved_ticket_or_finding_without_writes()
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_changed_approval(self) -> None:
+        seed = self.ledger()
+        identity = self.renamed_parent(seed)
+        tip = self.commit_tip(seed, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            reading = copy.declaration_reading([identity], lambda _: True)
+            self.assertIsInstance(reading.outcomes[0], style_ledger.DeclarationRenamed)
+            outcome, = copy.follow_declarations([identity], tip, lambda _: False, reading=reading).outcomes
+            self.assertIsInstance(outcome, style_ledger.RenameAwaitingApproval)
+            self.assertFalse(self.built_time(copy, identity))
+            _ = self.follow_approved(copy, [identity])
+
+        self.compare_ticket_writers(seed, ("follow",), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_restore_summary(self) -> None:
         ledger, _, _, _, checkpoint = self.withdrawn_checkpointed_ticket()
         replies: list[style_ledger.StyleLedgerSummary] = []
@@ -2519,6 +2679,39 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             self.assertNotEqual(replies[-1][2][0], 0)
 
         self.compare_ticket_writers(seed, ("widen", "widen"), exercise)
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_bulk(self) -> None:
+        seed, _, ids = self.refusal_ticket(secondary=True)
+        finding, = seed.named_held(ids[:1])
+        foreign = seed.hold(finding.rule, self.sources[2], 1, "other finding", "rename", "old", "new",
+                            finding.rule_blob, "outside")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            replies.append([])
+            self._check_writer_rollback(copy, "UPDATE ON tickets",
+                                        lambda: copy.ticket_refuse("2", ids[:1], "Nate", "blocked"))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "workspace proof requires"):
+                copy.bulk_share_checkpoint(("2",))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket"):
+                copy.bulk_share_checkpoint(("missing",))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "requires a reason"):
+                _ = copy.bulk_release("2", {ids[0]: " "})
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for named, code in ((("unknown",), 2), ((foreign.finding_id,), 2), ((ids[0], ids[2]), 2),
+                                    ((ids[1],), 2), (ids[:1], 0), (ids[:1], 0)):
+                    before = self.ledger_contents(copy)
+                    args = [part for identity in named for part in ("--finding", identity)]
+                    result = self.cli("ticket", "refuse", "--id", "2", *args, "--by", "Nate",
+                                      "--reason", "blocked", success=not code)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    replies[-1].append((code, result.stdout, result.stderr))
+                    if code:
+                        self.assertEqual(self.ledger_contents(copy), before)
+
+        self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
