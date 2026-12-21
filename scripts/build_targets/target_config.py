@@ -11,7 +11,7 @@ from pathlib import Path
 import os
 from typing import Literal
 from scripts.build_targets.execution_transport import (
-    ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport,
+    CargoNextestTransport, ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport, is_box_target,
 )
 
 
@@ -545,6 +545,8 @@ def read_registered_targets(path: Path | None = None, *, selected: str = "", tar
         if selected and name != selected:
             continue
         try:
+            if name == "cargo-aws" and not selected and not target_enabled(configuration, name):
+                continue
             target = _read_target(configuration, name, purpose)
             if not (pinned and isinstance(target, ScalerTarget)):
                 targets.append(target)
@@ -573,7 +575,7 @@ def configured_ssh_target(target: str) -> SshTarget:
     for configured in read_targets(selected=target, purpose=RegistryRead.PLACEMENT):
         if configured.name == target and isinstance(configured, SshTarget):
             require_target_name(target)
-            if target == "hana-gpu" and not configured.settings.is_file():
+            if is_box_target(target) and not configured.settings.is_file():
                 raise ConfigError(f"settings.{target}: settings file does not exist: {configured.settings}")
             return configured
     raise ConfigError(f"unknown SSH target: {target}")
@@ -586,14 +588,16 @@ def read_execution_transport(target: SshTarget, *,
     def transport_kind(value: str) -> str:
         if value == "ssh":
             return value
-        if value == "hana-gpu" and target.platform == "linux" and target.name == "hana-gpu":
+        if value == "hana-gpu" and target.platform == "linux" and is_box_target(target.name):
             return value
         raise ValueError("expected ssh or the Linux hana-gpu target")
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
     transport = settings.value("execution_transport", transport_kind, default="ssh",
-                               recover_invalid=target.name != "hana-gpu")
+                               recover_invalid=not is_box_target(target.name))
     if transport == "hana-gpu":
+        if target.name == "cargo-aws":
+            return CargoNextestTransport(target.settings, target.name)
         return HanaGpuNextestTransport(target.settings, target.name)
     return SshCommandTransport(target.settings)
 

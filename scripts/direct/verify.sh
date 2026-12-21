@@ -2738,7 +2738,7 @@ take_build_args() {
 print_built_binaries() {
     local binary path target=$BUILD_TARGET_DIR copy=0
     # The Hana GPU box ends with its step, so no binary path stays to print.
-    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then return 0; fi
+    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu || "${STEP_ASSIGNED_TARGET:-}" == cargo-aws ]]; then return 0; fi
     # A step in a numbered copy builds in the copy's own target folder.
     if [[ -s "$STEP_COPY_TARGET_FILE" ]]; then target="$(< "$STEP_COPY_TARGET_FILE")" copy=1; fi
     for binary in "${BUILD_BINARIES[@]}"; do
@@ -3314,7 +3314,7 @@ finish_hana_gpu_cost() {
     elif ! cost=$(verify_helper "$BUILD_TARGETS_SCRIPT" hana-gpu-cost "${HANA_GPU_COST_ARGS[@]}"); then
         cost='unknown (the ledger reader failed)'
     fi
-    printf 'verify.sh: hana-gpu cost: %s\n' "$cost" || true
+    printf 'verify.sh: %s cost: %s\n' "${BOX_COST_TARGET:-hana-gpu}" "$cost" || true
 }
 
 cancel_tree_run() {
@@ -3328,7 +3328,7 @@ cancel_tree_run() {
         collect_child "$runner_pid" TERM
         MAC_RUNNER_PID=""
     fi
-    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then stop_assigned_gpu_unit; fi
+    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu || "${STEP_ASSIGNED_TARGET:-}" == cargo-aws ]]; then stop_assigned_gpu_unit; fi
     # Board release also stops a step's separately owned process group.
     if declare -F release_token >/dev/null; then release_token || true; fi
     if [[ -n "${RUN_STEP_PID:-}" ]]; then
@@ -3604,7 +3604,7 @@ forward_mac_runner_signal() {
             wait "$MAC_RUNNER_SUPERVISOR_PID" 2>/dev/null || true
         fi
     fi
-    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then stop_assigned_gpu_unit; fi
+    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu || "${STEP_ASSIGNED_TARGET:-}" == cargo-aws ]]; then stop_assigned_gpu_unit; fi
     if [[ -n "$MAC_RESULT_FILE" ]]; then
         if [[ -d "$MAC_RESULT_FILE" ]]; then
             rmdir "$MAC_RESULT_FILE" 2>/dev/null || true
@@ -3807,9 +3807,11 @@ sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 '
         local runner="$MAC_RUNNER"
-        if [[ "$selected_target" == hana-gpu ]]; then
+        if [[ "$selected_target" == hana-gpu || "$selected_target" == cargo-aws ]]; then
             runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
             if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
+                BOX_COST_TARGET=$selected_target
+                HANA_GPU_COST_ACTIVE=1
                 HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
             fi
             runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
@@ -3850,12 +3852,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 declare -f exec_mac_runner exec_verify_live_python close_verify_exit_stderr
                 printf 'exec %s>&-\nexec_mac_runner\n' "$mac_pipe_fd"
             } > "$mac_worker" || return $?
+            local -a owner_watch=()
+            if [[ "$selected_target" == cargo-aws ]]; then
+                VERIFY_WAIT_OWNER_START=$(verify_wait_owner_start "$$") || return $?
+                owner_watch=(--watch-owner "$$" "$VERIFY_WAIT_OWNER_START")
+            fi
             mac_ready_fd=$mac_pipe_fd
             eval "exec $mac_ready_fd< "'<(
                 if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                 [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                 eval "exec $mac_ready_fd>&1"
-                exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$mac_wait_file" 0 \
+                exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "${owner_watch[@]}" "$mac_wait_file" 0 \
                     "$runner_stdout_fd" "$runner_stderr_fd" "$BASH" "$mac_worker"
             )'
             MAC_RUNNER_SUPERVISOR_PID=$!
@@ -3915,6 +3922,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     fi
     MAC_RESULT_FILE=""
 
+    if [[ "$selected_target" == cargo-aws && "$result_usable" == 0 ]]; then
+        local saved_exit
+        if saved_exit=$(verify_helper "$BUILD_TARGETS_SCRIPT" recover-cargo-result --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"); then
+            case "$saved_exit" in
+                0) result_word=passed result_usable=1 runner_status=0 ;;
+                100|101) result_word=failed result_usable=1 runner_status=$saved_exit ;;
+            esac
+        fi
+    fi
     if [[ "$selected_is_mac" == 1 && "$result_usable" == 0 ]]; then
         local launch
         launch=$(verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" placement-status --launch-only \
@@ -3956,12 +3972,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     if [[ "$selected_is_mac" == 0 ]]; then
         BUILDLOG_MAC="" BUILDLOG_MAC_REASON="" BUILDLOG_MAC_S="" BUILDLOG_MAC_HOLDER=""
     fi
-    if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 &&
+    if [[ ( "$selected_target" == hana-gpu || "$selected_target" == cargo-aws ) && "${HANA_GPU_LOCAL_LINT:-0}" == 0 &&
             ( "$result_word" == passed || "$result_word" == failed ) ]]; then
         HANA_GPU_COST_ARGS+=(--completed)
     fi
     case "$result_word" in
         declined|lost|hana_command_admission_refused)
+            if [[ "$selected_target" == cargo-aws ]]; then finish_hana_gpu_cost; fi
             if [[ "$result_word" == declined && -n "$result_seconds" ]]; then
                 printf '%s\n' "$result_seconds" >> "$BUILDLOG_HOLD_WAIT_FILE"
             fi
@@ -3982,7 +3999,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
             if [[ "${linux_coverage:-0}" == 1 ||
-                    ( "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ) ]]; then
+                    ( ( "$selected_target" == hana-gpu || "$selected_target" == cargo-aws ) && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ) ]]; then
                 printf 'verify.sh: %s failed on %s (exit %s).\n' "$MAC_VERB" "$selected_target" "$runner_status" >&2
             fi
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then return "$runner_status"; fi
@@ -4005,7 +4022,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 if [[ -n "${MAC_LOG_FD:-}" ]]; then eval "exec $MAC_LOG_FD>&-"; MAC_LOG_FD=""; fi
                 rm -f "$MAC_LOG_FILE"
                 MAC_LOG_FILE=""
-                if [[ "$selected_target" == hana-gpu && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
+                if [[ ( "$selected_target" == hana-gpu || "$selected_target" == cargo-aws ) && "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
                     printf 'verify.sh: %s passed on %s.\n' "$MAC_VERB" "$selected_target"
                 fi
                 return 0
@@ -4395,7 +4412,7 @@ release_wait_claim() {
 try_reserved_target() {
     [[ -n "${PLACEMENT_ASSIGNMENT_FILE:-}" && -s "$PLACEMENT_ASSIGNMENT_FILE" ]] || return 2
     [[ "${PLACEMENT_PROVIDER:-local}" != local ]] || return 2
-    if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && ! -f "$MAC_RUNNER" ]]; then
+    if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && "$STEP_ASSIGNED_TARGET" != cargo-aws && ! -f "$MAC_RUNNER" ]]; then
         release_wait_claim || return $?
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" claim-failed --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
             --reason runner >/dev/null || return $?
@@ -5286,7 +5303,7 @@ route_test() {
                 continue
             fi
             (( placement_status == 0 )) || return "$placement_status"
-            if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && "${PLACEMENT_COMMAND[0]:-}" == cargo
+            if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && "$STEP_ASSIGNED_TARGET" != cargo-aws && "${PLACEMENT_COMMAND[0]:-}" == cargo
                     && "${PLACEMENT_COMMAND[1]:-}" == nextest ]]; then
                 require_nextest
             fi
@@ -5338,7 +5355,7 @@ route_test() {
             fi
             local STEP_REMOTE_REPO_ROOT=${DOC_REPO_TOP:-$(git rev-parse --show-toplevel)}
             # Direct doc keeps its own repository as the runner's repo root.
-            if [[ -n "${VERIFY_COPY_SOURCE:-}" && ( "$STEP_ASSIGNED_TARGET" == hana-gpu || -f "$MAC_RUNNER" ) ]]; then
+            if [[ -n "${VERIFY_COPY_SOURCE:-}" && ( "$STEP_ASSIGNED_TARGET" == hana-gpu || "$STEP_ASSIGNED_TARGET" == cargo-aws || -f "$MAC_RUNNER" ) ]]; then
                 if [[ "$PLACEMENT_PROVIDER" == ssh && "$STEP_ASSIGNED_PLATFORM" == linux &&
                         ( "$CMD" != doc || "$VERIFY_COPY_SOURCE" == "${COPIES_STEP_SOURCE:-}" ) ]]; then
                     doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" \
@@ -5349,7 +5366,7 @@ route_test() {
                     STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
                 fi
             fi
-            if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu ]]; then
+            if [[ "$STEP_ASSIGNED_TARGET" != hana-gpu && "$STEP_ASSIGNED_TARGET" != cargo-aws ]]; then
                 local claim_status=0
                 local -a reservation_words=(--assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
                     --repo-root "$STEP_REMOTE_REPO_ROOT" --package "$PKG"
