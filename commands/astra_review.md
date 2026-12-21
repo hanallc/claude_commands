@@ -5,10 +5,12 @@ description: Review a document with gpt-6-astra.
 # astra_review
 
 The review uses Codex `gpt-6-astra` at `xhigh` on the workers account.
-The reviewer has read-only access to the checkout.
+A producer's reviewer can write `review.md` in the run folder and use `send_message`.
+Only producers can add writable checkout paths with `--paths <file>`. List one path per line.
+Include the input document only to permit edits. Other reviewers have read-only access.
 Each finding names the section or file and line that supports it.
 
-**Usage:** `/astra_review [--run-directory <dir> --phase <id>] <document path> [focus text]`
+**Usage:** `/astra_review [--paths <file>] [--run-directory <dir> --phase <id>] <document path> [focus text]`
 
 To read a completed review, use `/astra_review --read <reply path> --run-directory <run folder>`.
 `--read` only reads the saved result.
@@ -23,7 +25,7 @@ Use `/astra_review --retry <run folder>` to continue a fresh job or read its sav
    so and stop.
 2. Run the review as one command, with `dangerouslyDisableSandbox: true` (it
    reads `~/.codex*` and reaches the network):
-   `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py [--run-directory <dir> --phase <id>] "<path>" <focus>`
+   `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py [--paths <file>] [--run-directory <dir> --phase <id>] "<path>" <focus>`
    Producers, showrunners and unit directors in a Herdr pane start a fresh review by default. This includes test callers.
    A fresh review keeps the phase header when the caller supplies a run and phase.
    Other callers use the consultation route by default.

@@ -282,8 +282,8 @@ class StaffSlotBusy(StaffRefused):
 
 
 DOCUMENT_JOB_STAFF_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py show --live` to check the current staff rows."
-ASTRA_REVIEW_HELP = ("A producer starts an Astra designer with astra_review.py: write a brief file, then run "
-                     "`~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py <brief file> <focus words>` in the background.")
+DOCUMENT_ROLE_HELP = ("A producer starts a designer with ~/.claude/scripts/direct/assign.sh --role designer. "
+                      "Use /astra_review for a document review. See ~/.claude/docs/direct/ad_hoc_design_roles.md for options.")
 
 
 class UpkeepRowBusy(StaffSlotBusy):
