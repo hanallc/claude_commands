@@ -6621,10 +6621,7 @@ class Ledger:
             if state.get("owner_staff_id") != ticket["unit"]:
                 raise LedgerError(f"ticket {id}: cannot confirm the phase owner in {run}")
             phases = recorder_state.open_phases(state)
-            if self._ticket_writer is not None:
-                phases = cast(list[dict[str, object]], _decision(self._ticket_writer, "claim-phases", id, phases))
-            else:
-                phases = [phase for phase in phases if phase.get("title") == id]
+            phases = [phase for phase in phases if phase.get("title") == id]
             for phase in phases:
                 phase_id = phase.get("id")
                 if not isinstance(phase_id, str) or not phase_id:
@@ -7251,10 +7248,7 @@ class Ledger:
         """Record the holder worktree while the ticket is assigned."""
         output = _git(self.repo, "for-each-ref", "--format=%(refname)%00%(worktreepath)", branch)
         refs = [(ref, path) for ref, _, path in (line.partition("\0") for line in output.splitlines())]
-        if self._ticket_writer is not None:
-            worktree = cast(str | None, _decision(self._ticket_writer, "claim-branch", branch, refs))
-        else:
-            worktree = next((path for ref, path in refs if ref == branch and path), None)
+        worktree = next((path for ref, path in refs if ref == branch and path), None)
         if worktree:
             self._save_ticket_berth_worktree(ticket["id"], Path(worktree).resolve())
             return
