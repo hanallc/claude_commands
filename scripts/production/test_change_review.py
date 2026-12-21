@@ -2651,7 +2651,7 @@ class ReadyListTests(ProducerFixture):
                             getattr(change_review, "_fast_track_reason_items"))
         with_defaults = cast(Callable[[Visible, str, change_review.CheckpointWorkItem], Visible],
                              getattr(change_review, "_with_work_defaults"))
-        published = {"colon", "range", "descending-range"}
+        published = {"colon", "list", "range", "descending-range"}
         unnamed = change_review.NoWorkListItem.UNNAMED
         first_item = change_review.WorkListItem(first.id)
         for case, reason, several in cases:
@@ -2664,6 +2664,7 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual(change_review.fast_track_work_item(reason), unnamed if several else first_item)
                 message = f"fast-track(new): {reason}\n\nFast-Track: new"
                 default = with_defaults(Visible(f"{case} default", "Read", "Ready"), message, unnamed)
+                self.assertEqual(default.work_item, unnamed)
                 self.assertEqual(default.fallback_items, () if several else (first_item,))
                 self.assertEqual(default.reason_items, references if several else ())
                 if several:
