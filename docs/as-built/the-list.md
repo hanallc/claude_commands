@@ -394,6 +394,14 @@ Any staff session can run the queue commands. The item log names the caller.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
 
+### Readiness
+
+`scripts/production/readiness.py` checks a Queued item from its owner, marks, number and state.
+It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
+It returns `Ready` or `NotReady` with all reasons in order.
+It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
+It raises `ListError` for other states. No production code calls it yet.
+
 ### Marks
 
 Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
