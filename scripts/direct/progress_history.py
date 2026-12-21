@@ -3079,10 +3079,6 @@ class StoppedPassNotice:
     reason: str
 
 
-class NoStoppedPassNotice(Enum):
-    UNRECORDED = "no stopped pass notice was recorded"
-
-
 @dataclass(frozen=True)
 class LegacyResultsForStoppedPass:
     pass_started_at: float
@@ -3183,23 +3179,6 @@ def worker_pass_stopped(run: Path, worker_id: staff.StaffId, instance: str) -> b
     notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
     notice = pass_recorder.object_dict(notices.get(instance))
     return notice is not None and notice.get("worker_id") == worker_id
-
-
-def stopped_run_notice(run: Path, run_id: str) -> StoppedPassNotice | NoStoppedPassNotice:
-    """Read the notice even if another pass now occupies the slot."""
-    if not pass_recorder.state_path(run).is_file():
-        return NoStoppedPassNotice.UNRECORDED
-    state = _read_state(run, resolve_staff=False)
-    notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
-    for value in notices.values():
-        fields = pass_recorder.object_dict(value)
-        if fields is not None and fields.get("run_id") == run_id:
-            return StoppedPassNotice(
-                pass_recorder.string(fields.get("instance_id")), run_id, staff.StaffId(pass_recorder.string(fields.get("worker_id"))),
-                pass_recorder.string(fields.get("worker_name")), staff.StaffId(pass_recorder.string(fields.get("director_id"))),
-                pass_recorder.string(fields.get("phase_id")), pass_recorder.string(fields.get("reason")),
-            )
-    return NoStoppedPassNotice.UNRECORDED
 
 
 class StopDispatchRefused(Enum):

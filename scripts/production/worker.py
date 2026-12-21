@@ -708,7 +708,7 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
             own = [item for item in live if item.get("pane_dispatch_id", instance) == instance]
             if instance and own:
                 can_park = not stopped and all(item.get("pane_dispatch_id") == instance
-                    and not item.get("stop_pass_requested") and not item.get("self_stop") for item in live)
+                    and not item.get("stop_pass_requested") for item in live)
                 return DispatchWaitingForRuns(tuple(sorted(item["run_id"] for item in own)), True, reply, can_park=can_park)
     return reply
 
@@ -2951,7 +2951,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
             for run_id in waiting_runs:
                 path = run / detached_runs.DETACHED_RUNS_DIR / f"{run_id}.json"
                 print(f"{name.value}: parked for detached run {run_id}. Wait for the result. "
-                      + "To cancel this run, use the following command.\n"
+                      + "This command stops only the run. The pass stays open.\n"
                       + "~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop "
                       + f"--reason 'Cancel the parked work' {shlex.quote(str(path))}", file=sys.stderr)
             return ExitCode.UNCERTAIN

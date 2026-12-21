@@ -4511,12 +4511,12 @@ class WorkerCommandTests(unittest.TestCase):
         with patch.object(detached_runs, "_stopped_group_has_ended", return_value=True):
             self.finish_stopped_run(path)
 
-        following = self.run_dir / "next-prompt.md"
-        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
-        result = self.command("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
-                              "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
-        self.assertEqual(result, (0, "submitted\n", ""))
-        self.assertNotEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], park.instance)
+        self.assert_active_pass(row, park.instance)
+
+    def assert_active_pass(self, row: staff.StaffRow, instance: str) -> None:
+        passed = worker_panes.worker_pass(row, self.run_dir)
+        self.assertEqual((passed["status"], passed["instance_id"]), ("active", instance))
+        self.assertNotIsInstance(progress_history.hook_completion(passed), progress_history.HookCompletion)
 
     def worker_ready_to_park(self) -> tuple[staff.StaffRow, str, worker_panes.ParkWaitingPass]:
         self.agent.finish_after = 1
@@ -4564,31 +4564,22 @@ class WorkerCommandTests(unittest.TestCase):
         atomic_file.write_text_atomic(path, json.dumps(stopped))
         with patch.object(detached_runs, "_stopped_group_has_ended", return_value=True):
             self.finish_stopped_run(path)
-        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "canceled")
+        self.assert_active_pass(row, park.instance)
 
-    def test_stop_ends_the_pass_when_the_worker_parks_after_the_run_finishes(self) -> None:
+    def test_stop_keeps_the_pass_when_the_worker_parks_after_the_run_finishes(self) -> None:
         row, pane, park = self.worker_ready_to_park()
         path, record = self.detached_record(row, "stop-during-park")
         record.update(status="running", pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
                       exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
-        lock = worker_panes.worker_lock
-        parked = False
+        deliver = detached_runs._send_result
 
-        @contextmanager
-        def finish_park_before_stop(parent: staff.StaffId, name: staff.WorkerName, *, blocking: bool = False,
-                                    deadline: float = worker_lifecycle.NO_LOCK_DEADLINE,
-                                    ) -> Generator[worker_panes.WorkerLockHold | worker_panes.Kept]:
-            nonlocal parked
-            if not parked and parent == self.fixture.parent.id and name.value == row.name:
-                self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
-                parked = True
-                with lock(parent, name, blocking=True) as hold:
-                    assert isinstance(hold, worker_panes.WorkerLockHold)
-                    self.assertIsInstance(worker_panes.close(parent, name, lock=hold, park=park), worker_panes.Closed)
-                self.assertNotIn(pane, self.fixture.world.locations)
-            with lock(parent, name, blocking=blocking, deadline=deadline) as hold:
-                yield hold
+        def park_before_delivery(saved_path: Path, saved: detached_runs.RunRecord) -> None:
+            self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
+            closed = worker_panes.close(self.fixture.parent.id, staff.WorkerName.parse(row.name), park=park)
+            self.assertIsInstance(closed, worker_panes.Closed)
+            self.assertNotIn(pane, self.fixture.world.locations)
+            deliver(saved_path, saved)
 
         restored: list[tuple[str, staff.StaffRow]] = []
 
@@ -4596,19 +4587,18 @@ class WorkerCommandTests(unittest.TestCase):
             restored.extend((target, self.agent.row(target)) for target in self.fixture.world.foreground
                             if self.agent.row(target).id == identity)
 
-        with (patch.object(worker_panes, "worker_lock", side_effect=finish_park_before_stop),
+        with (patch.object(detached_runs, "_send_result", side_effect=park_before_delivery),
               patch.object(detached_runs, "_stopped_group_has_ended", return_value=True),
               patch.object(review_hold, "request_kept_delivery", side_effect=record_restored_worker) as sender):
             self.finish_stopped_run(path)
         (reopened, resumed), = restored
         self.assertNotEqual(reopened, pane)
         self.assertEqual(resumed.current_session, row.current_session)
-        self.assertTrue(parked)
-        self.assertIs(worker_lifecycle.read_json_object(path)["worker_park_confirmed"], True)
-        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "canceled")
+        self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+        self.assert_active_pass(row, park.instance)
         sender.assert_called_once_with(row.id)
 
-    def test_reap_ends_a_finished_parked_stop_without_another_result(self) -> None:
+    def test_reap_keeps_the_pass_of_a_finished_parked_stop_without_another_result(self) -> None:
         row, _, park = self.worker_ready_to_park()
         path, record = self.detached_record(row, "parked-stop")
         scope: process_stop.RunSliceIdentity = {"unit": "fixture.slice", "path": "/fixture.slice",
@@ -4620,9 +4610,8 @@ class WorkerCommandTests(unittest.TestCase):
         with (patch.object(process_stop, "slice_has_ended", return_value=True),
               patch.object(review_hold, "request_kept_delivery") as sender):
             self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.run_dir), "--worker", row.name]), 0)
-            self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "canceled")
+            self.assert_active_pass(row, park.instance)
             sender.assert_not_called()
-            self.assert_next_assignment(row, park.instance)
 
     def check_stopped_parked_worker(self, *, prior_done: bool, close_pending: bool = False) -> None:
         self.agent.finish_after = 1
@@ -4666,8 +4655,7 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(command[2:], ["stop", "--reason", "Cancel the parked work", str(path)])
             with (patch.object(process_stop, "supported", return_value=True),
                   patch.object(process_stop, "slice_has_ended", return_value=False),
-                  patch.object(process_stop, "stop_slice") as stop_slice,
-                  patch.object(detached_runs, "_stop_caller_is_owner", return_value=False)):
+                  patch.object(process_stop, "stop_slice") as stop_slice):
                 self.assertEqual(detached_runs.main(command[2:]), 0)
             stop_slice.assert_called_once()
             stopped = worker_lifecycle.read_json_object(path)
@@ -4682,19 +4670,8 @@ class WorkerCommandTests(unittest.TestCase):
                 entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
                 self.assertIn("Result: STOPPED (exit 143)", entry["text"])
                 self.assertIn("Stop reason: Cancel the parked work", entry["text"])
-                expected = "completed" if prior_done else "canceled"
-                self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], expected)
-
-        with patch.object(process_stop, "slice_has_ended", return_value=True):
-            self.assert_next_assignment(row, instance)
-
-    def assert_next_assignment(self, row: staff.StaffRow, instance: str) -> None:
-        following = self.run_dir / "next-prompt.md"
-        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
-        result = self.command("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
-                              "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
-        self.assertEqual(result, (0, "submitted\n", ""))
-        self.assertNotEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], instance)
+                self.assert_active_pass(row, instance)
+                self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
 
     def test_waiting_recovery_names_reap_a_live_run_or_a_new_done(self) -> None:
         reply = worker.DispatchSubmitted()

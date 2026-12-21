@@ -768,7 +768,7 @@ The record saves the command's process group as `command_group`.
 2. Read the current run record.
 3. Check whether the slice is populated.
 4. Check that the caller's stop route still applies.
-5. Save the stop reason and pane cancellation if both checks pass.
+5. Save the stop reason if both checks pass.
 6. Send TERM through pidfds to processes that still belong to the run slice.
 7. Give the processes the stop grace to exit. A slice with a registered AWS gate controller adds the longest controller stop limit. The stop prints the full wait.
 8. Write `1` to the slice's `cgroup.kill` if the slice is still populated.
@@ -808,42 +808,31 @@ A build hold records the run as stopped after the same slice stop confirms the e
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
-A director stop cancels the verified owning pass even if the worker parked for the result.
+A stop ends only the detached run, regardless of who requests it.
+The pass stays open. The worker receives the STOPPED result and the reason as its next message.
+The sender restores a parked worker through the usual result route.
+The waiter records the exit status of the leader.
+`finish` checks that the stopped group ended before it delivers the result.
+The folder reader finds pending stops by index and verifies their status in the run record.
+The field `stop_pass_requested` records a committed run stop for compatibility with older supervisors.
+The sender ignores the old `self_stop` and `worker_park_confirmed` fields.
+
+### Separate pass cancellation
+
+A capacity stop or an explicit `worker.py end` can cancel a pass.
 The recorder writes `canceled` to the assignment status file and the pass history.
-The turn hook keeps the staff row even when the assignment requests `end_worker`.
-The default roster hides closed workers. Use `roster.py --all` to see them.
-Parking saves confirmation in each pending run record after the pane closes.
-A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
-A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
-A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
-The stop reads this confirmation under the worker lock.
-The sender restores a confirmed parked pane and requests delivery before it closes the pass.
-The worker can still act on the stop message after the recorder closes the pass.
+The turn hook keeps the staff row for a canceled pass even when the assignment requests `end_worker`.
 If the worker starts a run before it accepts another assignment, the run record saves `after_stop`.
 At finish, the recorder checks the saved stop for the worker ID and the original pass ID.
-If the director canceled that pass, the recorder also sets `after_stop`.
+If the recorder canceled that pass, the recorder also sets `after_stop`.
 An active pass keeps the usual worker delivery route.
 The queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
 The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
 The sender sends the result to the director immediately, even if another pass has started.
 If the director cannot accept the result, the sender retries on the usual schedule.
 The message-owner duty receives neither the result nor a late notice.
-A worker that stops its own command keeps its pass active.
-New worker runs save the recorder pass ID or the reason the lookup failed.
-An unavailable pass ID prevents cancellation of the pass.
-For older runs, the stop checks the fixed worker ID, run folder, and pass start time.
-The waiter records the leader's exit status.
-`finish` checks that a stopped group ended before it delivers the result.
-The run stays pending for completion readers until delivery or the reaper confirms that the group ended.
-The folder reader finds pending stops by index and verifies their status in the run record.
-The stop uses the same command and group checks as the orphan reaper for other runs of the worker.
-The stop keeps the pass active if it cannot confirm ownership or the end of the commands.
-It reports the reason for keeping the pass.
-The stop holds the worker lock, then the admission lock, then the recorder lock.
-The stop checks the shared receipt for DONE before it cancels the pass.
-The recorder saves a verified DONE through normal completion.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
-After the stop or recorder cancellation, the normal close path closes the idle pane if no live run holds it.
+After cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
 A worker result uses the ordinary message path. The sender never repeats an uncertain submission.
@@ -865,8 +854,11 @@ The notice lock prevents duplicate delivery.
 The recorder retains the original prompt and reply path after a replacement pass starts.
 If the Stop event has no DONE marker, the hook uses each unsaved receipt to check the transcript for its DONE marker.
 The hook records an unreadable archived reply in `turn-end-ignored.jsonl` and continues with the current pass.
+
+### Detached run recovery
+
 A run without a pane pass uses the ordinary result delivery.
-A repeated request to stop a pass sends no additional signal or notice.
+A repeated request to stop a finished run sends no additional signal or result.
 If the supervisor dies, the orphan reaper finishes the record and delivers the result.
 The next start, worker restore, or explicit `detached_runs.py reap` invokes this recovery.
 The result carries `Detached run: <run_id>` as its stable marker.

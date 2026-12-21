@@ -690,7 +690,7 @@ def stop_waiting_run(
         if isinstance(detached, DetachedRun):
             supervised = detached
             return detached_runs.stop_command(
-                supervised.path, reason, check=lambda: verify_gate(supervised), stop_pass=False,
+                supervised.path, reason, check=lambda: verify_gate(supervised), verify_waiter=False,
                 signal_group=signal_group, hold_request_id=request_id)
         if not gate_is_current():
             return False
