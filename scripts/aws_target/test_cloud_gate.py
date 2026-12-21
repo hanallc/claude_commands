@@ -3202,6 +3202,45 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('X-Amz-Signature=', saved)
         self.assertNotIn('UserData', saved)
 
+    def test_cargo_box_checks_the_result_and_settles_the_booking(self) -> None:
+        self.current_files_fixture()
+        for attempt in ('passed', 'wrong-tree', 'lost', 'failed-log', 'passed-log'):
+            with self.subTest(attempt=attempt):
+                folder = self.root / attempt
+                (folder / 'cargo').mkdir(parents=True)
+                task = {**self.request, 'task': 'cargo', 'attempt': attempt, 'cargo_commit': 'local',
+                        'cargo_tree': 'tree', 'arguments': ['--workspace'], 'nextest_version': '0.9.143', 'modules': []}
+                cloud_gate.save(folder / 'request.json', task)
+                for source in (folder, folder / 'cargo'):
+                    _ = (source / gate_source.SOURCE_ARCHIVE).write_bytes(b'pack')
+                fake = FakeGateAws()
+                fake.result = {**task, 'verdict': 'pass', 'exit_code': 0, 'passed': 1, 'failed': 0, 'skipped': 0,
+                               'crates': {'one': dict(passed=1, failed=0, skipped=0)}, 'memory_peak_bytes': 1,
+                               'gate_s': 3, 'preparation_s': 1, 'build_s': 1, 'test_s': 1}
+                if attempt.endswith('-log'):
+                    fake.result['log_error'] = 'The log upload failed'
+                    if attempt == 'failed-log':
+                        fake.result.update(verdict='fail', exit_code=100, passed=0, failed=1,
+                                           crates={'one': dict(passed=0, failed=1, skipped=0)})
+                if attempt == 'wrong-tree':
+                    fake.result['cargo_tree'] = 'other'
+                if attempt == 'lost':
+                    fake.has_result = False
+                    fake.state = 'terminated'
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=fake), self.book,
+                    self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+                outcome = worker.execute(folder, task, self.deployment)
+                self.assertEqual(outcome['status'], 'complete' if attempt == 'passed' or attempt.endswith('-log') else 'machine-lost', outcome)
+                if attempt.endswith('-log'):
+                    row = cloud_gate_run.outcome_result(folder, outcome)
+                    self.assertEqual(row['exit_code'], 100 if attempt == 'failed-log' else 0)
+                self.assertTrue(fake.terminated)
+                self.assertTrue(any(gate_source.cargo_key(task) in args for args in fake.commands))
+                self.assertIn(gate_source.cargo_key(task), unpack_boot_script(ledger.text(fake.launches[0], 'UserData'))[1])
+                self.assertIsInstance(next(row.state for row in self.book.read_snapshot().gate_reservations
+                                           if row.attempt == attempt), ledger.GateTerminated)
+                self.assertFalse((folder / 'cargo' / gate_source.SOURCE_ARCHIVE).exists())
+
     def test_current_files_launch_refuses_while_teardown_has_the_lock(self) -> None:
         self.current_files_fixture()
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
@@ -3934,6 +3973,94 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(self.fake.launches, [])
                 booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == folder.name)
                 self.assertIsInstance(booking.state, ledger.GateAbsent)
+
+    def test_cargo_key_refusal_precedes_price_reads(self) -> None:
+        from scripts.aws_target import config, gpu_trial_records, key_refusal
+
+        self.configure_targets('enabled.cargo-aws=on\nlanes.cargo-aws.cargo-liner=4')
+        refusal = key_refusal.KeyRefused('refused', int(self.now), False)
+        key_refusal.write(self.book.directory, refusal)
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'progress', clock=lambda: self.now, pause=self.advance)
+        request = {**self.request, 'task': 'cargo', 'placement_claim': 'a' * 32}
+        self.assertEqual(worker.launch_switch(request), cloud_gate.CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed'))
+        outcome = worker.execute(self.folder, request, self.deployment)
+        self.assertEqual(outcome['reason'], key_refusal.REFUSED_REASON)
+        self.assertEqual(self.fake.commands, [])
+
+        from scripts.mac_test import claim_state, mac_test
+
+        self.configure_targets('enabled.cargo-aws=on\nlanes.cargo-aws.cargo-liner=4\ncap.cargo-aws.cargo-liner=0.30')
+        self.current_files_fixture()
+        for retry in (False, True):
+            with self.subTest(refused='before retry' if retry else 'during upload'):
+                key_refusal.clear(self.book.directory)
+                claim = ('b' if retry else 'a') * 32
+                folder = self.root / claim
+                (folder / 'cargo').mkdir(parents=True)
+                (folder / 'controller.lock').touch()
+                request.update(self.request, attempt=claim, placement_claim=claim, cargo_commit='local', cargo_tree='tree',
+                               arguments=['--workspace'], nextest_version='0.9.143', modules=[])
+                cloud_gate.save(folder / 'request.json', request)
+                for source in (folder, folder / 'cargo'):
+                    _ = (source / gate_source.SOURCE_ARCHIVE).write_bytes(b'pack')
+                fake = FakeGateAws()
+                if retry:
+                    fake.refusals = ['ServiceUnavailable']
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=fake),
+                    self.book, self.settings, folder / 'progress', clock=lambda: self.now, pause=self.advance)
+                upload = worker.upload_all
+                switch = worker.launch_switch
+                calls = -1
+
+                def refuse() -> None:
+                    nonlocal calls
+                    calls = len(fake.commands)
+                    key_refusal.write(self.book.directory, refusal)
+
+                def send(bucket: str, uploads: Sequence[tuple[str, Path]]) -> None:
+                    upload(bucket, uploads)
+                    if not retry:
+                        refuse()
+
+                def check(task: dict[str, object]) -> AwsOn | cloud_gate.CloudDeclined:
+                    permission = switch(task)
+                    if retry and fake.launches:
+                        refuse()
+                    return permission
+
+                with (mock.patch.object(worker, 'upload_all', side_effect=send) as sent,
+                      mock.patch.object(worker, 'launch_switch', side_effect=check)):
+                    outcome = worker.execute(folder, request, self.deployment)
+                    self.assertEqual(outcome['reason'], key_refusal.REFUSED_REASON, outcome)
+                    sent.assert_called_once()
+                launch = cloud_gate.read(folder / 'launch.json')
+                booking = self.book.read_gate_booking(claim)
+                assert booking is not None
+                if retry:
+                    self.assertEqual(len(fake.launches), 1)
+                    self.assertIn('arguments', launch)
+                    self.assertEqual(ledger.mapping(launch['arguments'])['ClientToken'], fake.launches[0]['ClientToken'])
+                    self.assertIsInstance(booking.state, ledger.GateLaunchPending)
+                else:
+                    self.assertEqual(fake.launches, [])
+                    self.assertNotIn('arguments', launch)
+                    self.assertTrue(cloud_gate.cleanup_folder(folder, worker))
+                    self.assertIsInstance(booking.state, ledger.GateAbsent)
+                    with (mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state),
+                          mock.patch.object(config, 'gpu_trial_root', return_value=self.root)):
+                        paths = claim_state.state_paths('cargo-aws')
+                        path = mac_test.claim_path(paths, claim_state.RepositoryScope('cargo-liner', 'cargo-liner'))
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        _ = path.write_text(json.dumps(dict(claim_id=claim, episode='episode', attempt=claim,
+                            submitting_session='', pid=os.getpid(), proc_start='other', what='Cargo test',
+                            worktree=str(self.root), since='2026-12-21T00:00:00+00:00', repo_name='cargo-liner',
+                            repo_key='cargo-liner', slot=1, remote_host='cargo-aws', instance_generation='source',
+                            gpu_region='', gpu_region_pin='', cleanup_pending=True)))
+                        with claim_state.locked(paths.lock):
+                            self.assertEqual(gpu_trial_records.live_gpu_claims(paths), ())
+                        self.assertFalse(path.exists())
+                self.assertEqual(len(fake.commands), calls)
 
     def test_worker_with_earlier_permission_makes_no_aws_call_after_scaler_removal(self) -> None:
         registry = self.root / 'build_targets.conf'
