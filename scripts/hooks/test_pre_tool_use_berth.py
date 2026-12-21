@@ -371,7 +371,7 @@ class ClaudeBerthTests(unittest.TestCase):
             self.assertEqual(phase_reservation.main(args), 0)
         self.assertEqual([key for argv, key, _ in self.calls if argv[0] == "release"], [name])
         self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
-        self.assertEqual((phase.directory / phase_reservation.RELEASED_FILE).read_text().strip(), self.head)
+        self.assertFalse(phase.directory.exists())
         self.assertEqual(json.loads(history.read_text()), [other])
 
     def test_a_reservation_that_berth_released_ends_the_adhoc_record(self) -> None:
@@ -387,7 +387,7 @@ class ClaudeBerthTests(unittest.TestCase):
                 with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
                     self.assertEqual(phase_reservation.main(args), 0)
                 self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
-                self.assertEqual((phase.directory / phase_reservation.RELEASED_FILE).read_text().strip(), self.head)
+                self.assertFalse(phase.directory.exists())
         self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
 
     def test_a_checkpoint_in_another_checkout_keeps_the_invoking_checkouts_adhoc_record(self) -> None:

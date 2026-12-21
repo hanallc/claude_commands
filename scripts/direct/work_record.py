@@ -9,7 +9,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 
 FILE = "work.json"
 _ITEM = re.compile(r"[Ll](\d+)")
@@ -92,7 +92,16 @@ def read(directory: Path) -> WorkRecord | NoWorkRecord | UnreadableWorkRecord:
 
 
 def write(directory: Path, record: WorkRecord) -> None:
-    write_text_atomic(directory / FILE, json.dumps(asdict(record), ensure_ascii=False) + "\n")
+    write_text_atomic(directory / FILE, _text(record))
+
+
+def create(directory: Path, record: WorkRecord) -> bool:
+    """Write the first record of a folder. Return False when the folder already has one."""
+    return create_text_atomic(directory / FILE, _text(record))
+
+
+def _text(record: WorkRecord) -> str:
+    return json.dumps(asdict(record), ensure_ascii=False) + "\n"
 
 
 def write_end(directory: Path, end: str) -> None:
