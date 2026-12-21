@@ -49,6 +49,11 @@ if TYPE_CHECKING:
     from unittest import TestCase
     from unittest.suite import BaseTestSuite
 
+    class _MessageGuard(Protocol):
+        def install(self) -> None: ...
+        def share_report(self) -> None: ...
+        def check_failures(self) -> None: ...
+
     class _CheckoutStartupAttributes(Protocol):
         def __contains__(self, key: Literal["ready"], /) -> bool: ...
         @overload
@@ -308,8 +313,8 @@ def start_process(arguments: list[str]) -> str:
             and "dataclasses" not in sys.modules
             and not any(type(finder).__name__ == DataclassCodeFinder.__name__ for finder in sys.meta_path)):
         sys.meta_path.insert(0, DataclassCodeFinder())
-    if os.environ.get(_TEST_RUN_FOLDER_ENV) or os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
-        _install_message_guard()
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        _message_guard().install()
     _install_unittest_boundary()
     return selected
 
@@ -528,11 +533,10 @@ def _unittest_boundary(module: ModuleType) -> None:
         @wraps(method)
         def run(test: TestCase | BaseTestSuite, /, *args: object, **kwargs: object) -> object:
             check(test, entering=owner is TestCase)
+            guard = _message_guard()
+            guard.share_report()
             if owner is TestCase and isinstance(test, TestCase):
-                from scripts.lib.python_startup.message_guard_test_support import check_failures, share_report
-
-                share_report()
-                test.addCleanup(check_failures)
+                test.addCleanup(guard.check_failures)
             return method(test, *args, **kwargs)
 
         setattr(owner, method.__name__, run)
@@ -596,25 +600,26 @@ def _has_inherited_test_folder() -> bool:
         return False
 
 
-def _install_message_guard() -> None:
+def _message_guard() -> _MessageGuard:
     # A child can select a partial checkout. Load the guard beside this hook.
     from importlib import import_module
+
+    from typing import cast
 
     previous = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        from scripts.lib.python_startup.message_guard_test_support import install
-    except ModuleNotFoundError:
-        guard = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
-        guard.install()
-    else:
-        install()
+        try:
+            module = import_module("scripts.lib.python_startup.message_guard_test_support")
+        except ModuleNotFoundError:
+            module = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
+        return cast("_MessageGuard", module)
     finally:
         sys.dont_write_bytecode = previous
 
 
 def _prepare_test_process() -> None:
-    _install_message_guard()
+    _message_guard().install()
     os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
     os.environ["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
     # Clear the inherited registry pin so tests can select their own configuration.

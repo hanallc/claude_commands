@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context, ContextVar
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -122,6 +122,8 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
 """, str(self.outside)], env=environment, capture_output=True, text=True)
         self.assertIn("Unsafe message write", result.stderr)
         self.assertFalse(self.outside.exists())
+        with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+            check_failures()
 
     def test_old_checkout_runs_a_case_without_a_guard_module(self) -> None:
         from scripts.lib.python_startup.sitecustomize import startup_environment
@@ -143,7 +145,7 @@ unittest.main()
         from scripts.lib.python_startup.sitecustomize import startup_environment
 
         environment = startup_environment(inherit=False)
-        environment.pop("DEVTOOLS_TEST_MESSAGE_REPORT", None)
+        _ = environment.pop("DEVTOOLS_TEST_MESSAGE_REPORT", None)
         environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
         result = subprocess.run([sys.executable, "-c", """import os, subprocess, sys, unittest
 class Example(unittest.TestCase):
@@ -175,12 +177,25 @@ unittest.main()
         self.outside.mkdir()
         target = self.private / "target"
         target.touch()
-        for operation in ("unlink", "rename"):
+        for operation in ("unlink", "rename", "utime", "link"):
             with self.subTest(operation=operation):
                 private = self.private / operation
                 live = self.outside / operation
                 live.symlink_to(target)
                 private.symlink_to(self.outside / "protected")
+                if operation in ("utime", "link"):
+                    def change(link: Path) -> None:
+                        if operation == "utime":
+                            os.utime(link, ns=(0, 0), follow_symlinks=False)
+                        else:
+                            os.link(link, self.private / (link.parent.name + "-copy"), follow_symlinks=False)
+
+                    with protect_fixture(str(self.outside)):
+                        change(private)
+                    with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+                          protect_fixture(str(self.outside))):
+                        change(live)
+                    continue
                 with protect_fixture(str(self.outside)):
                     if operation == "rename":
                         _ = private.rename(self.private / "moved")
@@ -262,21 +277,25 @@ os.close(os.open("relative", os.O_CREAT | os.O_WRONLY, dir_fd=directory))
                 self.assertFalse((self.outside / operation).exists())
 
     def test_direct_release_refuses_a_redirect(self) -> None:
-        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
-              protect_fixture(str(self.outside)),
-              isolated_staff_file(self.private / "staff.json", {}),
-              mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
-            _ = review_hold.release_request(["python", "send.py", "deliver-kept", "fixture"])
-        self.assertFalse(self.outside.exists())
+        for protection in (protect_fixture(str(self.outside)), nullcontext()):
+            with self.subTest(protection=type(protection).__name__):
+                with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+                      protection,
+                      isolated_staff_file(self.private / "staff.json", {}),
+                      mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
+                    _ = review_hold.release_request(["python", "send.py", "deliver-kept", "fixture"])
+                self.assertFalse(self.outside.exists())
 
     def test_failed_notice_refuses_a_redirect(self) -> None:
-        with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
-              protect_fixture(str(self.outside)),
-              isolated_staff_file(self.private / "staff.json", {}),
-              mock.patch.object(send, "STATE", self.outside),
-              mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
-            _ = send.save_failed_message("target", "sender", "body", "reason", "receipt")
-        self.assertFalse(self.outside.exists())
+        for protection in (protect_fixture(str(self.outside)), nullcontext()):
+            with self.subTest(protection=type(protection).__name__):
+                with (self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"),
+                      protection,
+                      isolated_staff_file(self.private / "staff.json", {}),
+                      mock.patch.object(send, "STATE", self.outside),
+                      mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
+                    _ = send.save_failed_message("target", "sender", "body", "reason", "receipt")
+                self.assertFalse(self.outside.exists())
 
     def test_child_inherits_the_private_state(self) -> None:
         environment = dict(os.environ, XDG_STATE_HOME=str(self.outside))

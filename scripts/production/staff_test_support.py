@@ -726,7 +726,7 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
                 _ = contexts.enter_context(mock.patch.object(
                     module, "RECORD_DIR", Path(environment["HERDR_PANE_RECORD_DIR"]),
                 ))
-        _ = contexts.enter_context(isolated_unread_requests())
+        _ = contexts.enter_context(isolated_unread_requests(root))
         _ = contexts.callback(_PRIVATE_STAFF_FILE.reset, _PRIVATE_STAFF_FILE.set(path.resolve()))
         yield
 
@@ -1229,12 +1229,63 @@ class SharedStaffOwner:
 
 
 # A nested fixture replaces the outer guard until its own cleanup.
+_release_inbox = review_hold.release_inbox
+_release_request = review_hold.release_request
+
+
 @contextmanager
-def isolated_unread_requests() -> Generator[None]:
-    """Save requests in the fixture without a detached worker."""
+def guard_message_paths(root: Path) -> Generator[None]:
+    """Check the active fixture before a release or a failed notice writes a file."""
+    from scripts.message import send
+
+    private = root.resolve()
+    failures: list[str] = []
+    writer = send.save_failed_message
+    # A nested fixture replaces the outer bound. Keep any writer that the test supplied.
+    if isinstance(writer, types.FunctionType) and "fixture_writer" in vars(writer):
+        writer = cast(Callable[[str, str, str, str, str], send.Result], vars(writer)["fixture_writer"])
+
+    def check(path: Path) -> None:
+        if not path.resolve().is_relative_to(private):
+            caller = sys._getframe(2)
+            failures.append(f"Unsafe message write {path} outside {private}, caller {caller.f_code.co_filename}:{caller.f_lineno}")
+            raise AssertionError(failures[-1])
+
+    def inbox() -> Path:
+        check(review_hold.message_state_directory() / "releases")
+        directory = _release_inbox()
+        check(directory)
+        return directory
+
+    def request(command: list[str]) -> tuple[Path, str]:
+        path, payload = _release_request(command)
+        check(path)
+        return path, payload
+
+    def notice(target: str, sender: str, body: str, reason: str, receipt: str) -> send.Result:
+        for path in (send.STATE, review_hold.message_state_directory(), review_hold.release_log_directory(), Path.home()):
+            check(path)
+        check(send.STATE / "undelivered-messages")
+        return writer(target, sender, body, reason, receipt)
+
+    setattr(notice, "fixture_writer", writer)
+    try:
+        with (mock.patch.object(review_hold, "release_inbox", inbox),
+              mock.patch.object(review_hold, "release_request", request),
+              mock.patch.object(send, "save_failed_message", notice)):
+            yield
+    finally:
+        if failures:
+            raise AssertionError(failures[0])
+
+
+@contextmanager
+def isolated_unread_requests(root: Path) -> Generator[None]:
+    """Save each unread request in the fixture without a worker."""
     from scripts.message import send
 
     with (mock.patch.object(send, "STATE", review_hold.message_state_directory()),
+          guard_message_paths(root),
           mock.patch.object(review_hold, "request_unread_delivery", save_unread_request)):
         yield
 
@@ -1314,7 +1365,7 @@ class StaffTestCase(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(subprocess, "run", owner_ssh_in_process(ssh, subprocess.run)))
 
     def bind_message_state(self) -> None:
-        _ = self.enterContext(isolated_unread_requests())
+        _ = self.enterContext(isolated_unread_requests(self.root))
 
     @property
     def source_root(self) -> Path:

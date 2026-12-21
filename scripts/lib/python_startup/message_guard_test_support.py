@@ -4,9 +4,11 @@ from __future__ import annotations
 import os
 import pwd
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
+from typing import cast
 
 _MAC = os.uname().sysname == "Darwin"
 _WRITE = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC | os.O_CREAT
@@ -18,6 +20,7 @@ _REPORT = "DEVTOOLS_TEST_MESSAGE_REPORT"
 _report = os.environ.get(_REPORT, "")
 _owner = 0
 _read_offset = 0
+_entry_only = ContextVar("entry_only", default=False)
 _open_directory = ContextVar("open_directory", default=-1)
 _open = os.open
 _readlink = os.readlink
@@ -128,12 +131,27 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
             _check(args[0], _open_directory.get())
     elif event in _DIRECTORY_ARGUMENT:
         index = _DIRECTORY_ARGUMENT[event]
-        _check(args[0], args[index] if index >= 0 else -1, entry=event in ("os.remove", "os.rmdir", "os.mkdir"))
+        _check(args[0], args[index] if index >= 0 else -1, entry=event in ("os.remove", "os.rmdir", "os.mkdir")
+               or (event == "os.utime" and _entry_only.get()))
     elif event in ("os.rename", "os.link"):
-        _check(args[0], args[2], entry=event == "os.rename")
+        _check(args[0], args[2], entry=event == "os.rename" or _entry_only.get())
         _check(args[1], args[3], entry=True)
     elif event == "os.symlink":
         _check(args[1], args[2], entry=True)
+    elif event == "socket.bind":
+        address = args[1]
+        if isinstance(address, (str, bytes)) and address and not os.fsdecode(address).startswith("\0"):
+            _check(address, entry=True)
+    elif event == "sqlite3.connect":
+        database = args[0]
+        if isinstance(database, (str, bytes, os.PathLike)):
+            path = os.fsdecode(cast(str | bytes | os.PathLike[str] | os.PathLike[bytes], database))
+            if path.startswith("file:"):
+                from urllib.parse import unquote, urlsplit
+
+                _check(unquote(urlsplit(path).path))
+            if path and path != ":memory:":
+                _check(path)
 
 
 def check_failures() -> None:
@@ -188,6 +206,55 @@ def _guard_creates() -> None:
             os.supports_dir_fd.add(mknod)
 
 
+def _guard_link_options() -> None:
+    # The audit events omit follow_symlinks.
+    def wrap(operation: Callable[..., None]) -> None:
+        @wraps(operation)
+        def guarded(*args: object, **options: object) -> None:
+            token = _entry_only.set(not options.get("follow_symlinks", True))
+            try:
+                operation(*args, **options)
+            finally:
+                _entry_only.reset(token)
+
+        setattr(os, operation.__name__, guarded)
+        for supported in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks):
+            if operation in supported:
+                supported.add(guarded)
+
+    wrap(os.link)
+    wrap(os.utime)
+
+
+def _guard_test_children() -> None:
+    # A test can replace the environment and keep only its run folder.
+    import subprocess
+    from inspect import signature
+
+    initialize = cast(Callable[..., None], subprocess.Popen.__init__)
+    position = tuple(signature(initialize).parameters).index("env") - 1
+    hook = os.path.dirname(os.path.realpath(__file__))
+
+    @wraps(initialize)
+    def launch(process: object, *args: object, **options: object) -> None:
+        positional = len(args) > position
+        supplied = args[position] if positional else options.get("env")
+        environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
+        if environment.get("DEVTOOLS_TEST_RUN_FOLDER") and not environment.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+            child = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
+            if _report:
+                child[_REPORT] = _report
+            inherited = child.get("PYTHONPATH", "")
+            child["PYTHONPATH"] = hook + (os.pathsep + inherited if inherited else "")
+            if positional:
+                args = (*args[:position], child, *args[position + 1:])
+            else:
+                options["env"] = child
+        initialize(process, *args, **options)
+
+    setattr(subprocess.Popen, "__init__", launch)
+
+
 def install() -> None:
     global _live
     if _live:
@@ -199,6 +266,8 @@ def install() -> None:
     _live = tuple(os.path.realpath(root) + "/" for root in roots)
     sys.addaudithook(_audit)
     _guard_creates()
+    _guard_link_options()
+    _guard_test_children()
     if os.open in os.supports_dir_fd:
         os.open = _open_at
         os.supports_dir_fd.add(_open_at)
