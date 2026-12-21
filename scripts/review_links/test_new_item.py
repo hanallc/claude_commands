@@ -769,8 +769,9 @@ class NewItemTests(ServerFixture):
         HeldConnection.requests = []
         HeldConnection.replies = [HeldReply(202, {"hold": "h1", "reason": "held"}), HeldReply(202, {"pending": True}),
                                   HeldReply(201, {"id": "L5"})]
+        # The fixture replaces exchange, and the reads of the hold go through it.
         with (mock.patch("scripts.review_links.new_item.HTTPConnection", new=HeldConnection),
-              redirect_stderr(io.StringIO()) as shown):
+              mock.patch.object(new_item, "exchange", new=EXCHANGE), redirect_stderr(io.StringIO()) as shown):
             reply = EXCHANGE(ADDRESS, "POST", review_page.NEW_ITEM_PATH, b"{}")
         self.assertEqual(reply, new_item.ServerReply(201, {"id": "L5"}))
         held = f"{send_hold.HOLD_PATH}/h1"
