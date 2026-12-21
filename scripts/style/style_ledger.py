@@ -4399,10 +4399,9 @@ class Ledger:
                     return True
                 if kind == "proposal" and len(decisions) > 1:
                     snapshot = self._tip(self.synced_commit(), facts=TipFacts.ON_DEMAND)
-                    for identity in finding_ids:
-                        held = self._held(identity)
-                        if snapshot.crate(held.path) != crate or self._component_rule(held.rule).family != family:
-                            raise LedgerError(f"{id}: combined decisions must share one family and crate")
+                    families = {rule_id: self._component_rule(rule_id).family for rule_id in rules}
+                    _ = _decision(self._ticket_writer, "add-scope", id, finding_ids, snapshot.crate_dirs,
+                                  families, crate, family)
                 return False
             exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
             if exists:
