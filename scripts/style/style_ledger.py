@@ -2482,14 +2482,8 @@ def _tip_input_blobs(blobs: dict[str, str]) -> dict[str, str]:
             if PurePosixPath(path).name == "Cargo.toml" or path in TIP_CONFIG_PATHS}
 
 
-_VALID_REF_NAMES: set[str] = set()
-
-
 def _check_ref_format(repo: Path, name: str) -> None:
-    """Refuse an invalid ref name. The answer depends only on the name, so keep each valid one."""
-    if name not in _VALID_REF_NAMES:
-        _ = _git(repo, "check-ref-format", name)
-        _VALID_REF_NAMES.add(name)
+    _ = _git(repo, "check-ref-format", name)
 
 
 @lru_cache(maxsize=16)
@@ -4287,6 +4281,8 @@ class Ledger:
         sync = cast(list[tuple[str, str]], self._connection.execute("SELECT tip,style_branch FROM sync WHERE id=1").fetchall())
         if not sync or sync[0] != (tip, style_branch):
             self.set_tip(tip, style_branch)
+        else:
+            _check_ref_format(self.repo, style_branch)
 
     def synced_at(self) -> datetime:
         rows = cast(list[tuple[str]], self._connection.execute("SELECT synced_at FROM sync WHERE id=1").fetchall())
@@ -6310,6 +6306,8 @@ class Ledger:
             if state == target:
                 if target == "assigned" and ticket["branch"] != branch:
                     raise LedgerError(f"{ticket['id']}: assigned to branch {ticket['branch']}")
+                if target == "assigned":
+                    _check_ref_format(self.repo, branch)
                 if target == "checkpointed" and reservation[0]:
                     held = self._ticket_reservation(ticket["id"])
                     if held[0] and held != reservation:
