@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
+import cProfile
 from dataclasses import dataclass
 from functools import wraps
 import inspect
@@ -61,10 +62,60 @@ def site() -> str:
     return "unknown"
 
 
+def git_form(args: object) -> str:
+    words = iter(os.fsdecode(arg) for arg in cast(list[str | bytes | Path], args))
+    _ = next(words)
+    form: list[str] = []
+    command = ""
+    positional = False
+    for word in words:
+        if not positional and word.startswith("-"):
+            option, equals, _value = word.partition("=")
+            form.append(option + ("=<x>" if equals else ""))
+            if word == "--":
+                positional = True
+            elif not command and word in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}:
+                _ = next(words, "")
+                form.append("<x>")
+        elif not command:
+            command = word
+            form.append(command)
+        else:
+            form.append("<x>")
+    return " ".join(form)
+
+
+ProfileRow = tuple[str, int, float, float]
+CostRow = tuple[str, int, float]
+
+
+def rankings(profile: cProfile.Profile) -> dict[str, list[ProfileRow]]:
+    functions: list[ProfileRow] = []
+    scripts: list[ProfileRow] = []
+    for entry in profile.getstats():
+        code = entry.code
+        local = False
+        if isinstance(code, str):
+            name = f"~:0 {code}"
+        else:
+            local = code.co_filename.startswith(SCRIPTS)
+            path = code.co_filename[len(SCRIPTS):] if local else os.path.basename(code.co_filename)
+            name = f"{path}:{code.co_firstlineno} {code.co_name}"
+        row = (name, entry.callcount, entry.inlinetime, entry.totaltime)
+        functions.append(row)
+        if local:
+            scripts.append(row)
+    functions.sort(key=lambda row: row[2], reverse=True)
+    scripts.sort(key=lambda row: row[3], reverse=True)
+    return {rank: [(name, calls, round(own, 6), round(total, 6)) for name, calls, own, total in rows[:30]]
+            for rank, rows in (("tottime", functions), ("cumtime", scripts))}
+
+
 class Launch(NamedTuple):
     phase: str
     program: str
     site: str
+    form: str = ""
 
 
 @dataclass
@@ -89,6 +140,9 @@ class ChildCost:
 
 class ModuleSample(TypedDict):
     tests: int
+    profiles: dict[str, dict[str, list[ProfileRow]]]
+    setup_tests: list[CostRow]
+    git_setup: list[CostRow]
     parts: list[tuple[str, float, float, int]]
     children: list[tuple[str, str, str, int, float, int, int, int]]
     overhead: float
@@ -107,6 +161,9 @@ class Meter:
         self.overhead = 0.0
         self.owner = os.getpid()
         self.wait4 = os.wait4
+        self.profiles = {phase: cProfile.Profile(time.process_time_ns, 1e-9) for phase in ("setUp", "body")}
+        self.setup_cpu = defaultdict[str, float](float)
+        self.setup_calls = Counter[str]()
 
     def charge(self, start: float) -> None:
         elapsed = time.thread_time() - start
@@ -160,7 +217,9 @@ class Meter:
             initialize(process, args, *extra, **kwargs)
             if os.getpid() == self.owner:
                 start = time.thread_time()
-                self.launched[process.pid] = Launch(self.phase, label(args), site())
+                program = label(args)
+                form = git_form(args) if self.phase == "setUp" and program == "git" else ""
+                self.launched[process.pid] = Launch(self.phase, program, site(), form)
                 self.charge(start)
 
         def start_fork() -> int:
@@ -202,8 +261,19 @@ class Meter:
     def wrap(self, method: Callable[..., object], phase: str) -> Callable[..., object]:
         @wraps(method)
         def measured(*args: object, **kwargs: object) -> object:
-            with self.part(phase):
-                return method(*args, **kwargs)
+            profile = self.profiles.get(phase)
+            before = self.own[phase]
+            try:
+                with self.part(phase):
+                    if profile is None:
+                        return method(*args, **kwargs)
+                    return profile.runcall(method, *args, **kwargs)
+            finally:
+                if phase == "setUp":
+                    case = cast(unittest.TestCase, args[0])
+                    key = f"{type(case).__qualname__} {type(case).setUp.__qualname__}"
+                    self.setup_calls[key] += 1
+                    self.setup_cpu[key] += self.own[phase] - before
         return measured
 
     def sample(self, tests: int) -> ModuleSample:
@@ -211,10 +281,19 @@ class Meter:
         self.own["runner"] += cast(float, getattr(sys.modules["__main__"], "startup_cpu_s"))
         child_cpu = defaultdict[str, float](float)
         calls = Counter[str]()
+        git_calls = Counter[str]()
+        git_cpu = defaultdict[str, float](float)
         for launch, cost in self.costs.items():
+            if launch.form:
+                git_calls[launch.form] += cost.calls
+                git_cpu[launch.form] += cost.cpu
             child_cpu[launch.phase] += cost.cpu
             calls[launch.phase] += cost.calls
+        classes = sorted(self.setup_cpu, key=self.setup_cpu.__getitem__, reverse=True)
         return ModuleSample(tests=tests,
+            profiles={phase: rankings(profile) for phase, profile in self.profiles.items()},
+            setup_tests=[(key, self.setup_calls[key], round(self.setup_cpu[key], 6)) for key in classes[:15]],
+            git_setup=[(form, count, round(git_cpu[form], 6)) for form, count in git_calls.most_common(15)],
             parts=[(phase, self.own[phase], child_cpu[phase], calls[phase]) for phase in PARTS],
             children=[(key.phase, key.program, key.site, cost.calls, cost.cpu, cost.split_calls,
                        cost.own_ticks, cost.descendant_ticks) for key, cost in self.costs.items()],
@@ -260,10 +339,10 @@ def start_median(repo: Path, argv: list[str]) -> float:
     return statistics.median(samples)
 
 
-def emit(group: str, rows: list[object]) -> None:
+def emit(group: str, rows: list[object], **labels: str) -> None:
     # Keep each line below the box log's line limit.
     for offset in range(0, max(1, len(rows)), 10):
-        print("LAUNCHER_TOTAL", json.dumps(dict(group=group, part=offset // 10 + 1, rows=rows[offset:offset + 10]),
+        print("LAUNCHER_TOTAL", json.dumps(dict(group=group, **labels, part=offset // 10 + 1, rows=rows[offset:offset + 10]),
                                            separators=(",", ":")), flush=True)
 
 
@@ -288,8 +367,13 @@ def publish(output: str, total: float, repo: Path, python: str) -> None:
         ranked = sorted(totals.items(), key=lambda row: row[1].cpu, reverse=True)
         emit(group, [(*key, cost.calls, round(cost.cpu, 6), cost.split_calls, cost.own_ticks, cost.descendant_ticks)
                      for key, cost in ranked[:40]])
+    for phase, profile in sample["profiles"].items():
+        for rank, rows in profile.items():
+            emit(f"profile_{phase}", list(rows), rank=rank)
+    emit("setup_tests", list(sample["setup_tests"]))
+    emit("git_setup", list(sample["git_setup"]))
     measured = sum(own + child for _, own, child, _ in parts)
-    print("LAUNCHER_TOTAL", json.dumps(dict(group="check", tests=sample["tests"], total_s=total,
+    print("LAUNCHER_TOTAL", json.dumps(dict(group="check", tests=sample["tests"], total_s=total, profile_on=True,
           parts_s=round(measured, 6), diff_s=round(total - measured, 6), overhead_s=round(sample["overhead"], 6),
           residual_s=round(total - measured - sample["overhead"], 6), pending=sample["pending"],
           unmatched_s=round(sample["unmatched"], 6), ticks_per_s=os.sysconf("SC_CLK_TCK"))), flush=True)
