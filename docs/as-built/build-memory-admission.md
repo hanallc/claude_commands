@@ -4,6 +4,11 @@
 
 Build admission keeps CI and session builds within available memory on natedev.
 The target is a normal working day without an earlyoom kill.
+
+The queue counts each Cargo grant or live claim once against the four slots in `lanes.cargo-aws.cargo-liner`.
+Only cargo-liner merge tests can use these slots. The switch `enabled.cargo-aws` defaults to off.
+A full lane, a Spot price above 0.157 USD per hour or a missing verdict lets the next target take the step.
+The queue retains each pending claim until the worker ends and the ledger confirms cleanup.
 On 2026-10-04, 58 earlyoom SIGTERMs failed build steps and CI jobs.
 Two admission systems previously could not see each other.
 CI ran outside steve in a slice whose limit counted page cache.

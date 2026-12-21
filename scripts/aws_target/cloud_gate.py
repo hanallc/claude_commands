@@ -38,7 +38,7 @@ from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_sou
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch,
-    cloud_gate_off_reason, default_gate_types, gate_spot_policy, read_settings, trial_spot_policy)
+    cloud_gate_off_reason, default_gate_types, gate_spot_policy, lane_spot_policy, read_settings, trial_spot_policy)
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, daily_limit_scope
 from scripts.aws_target.gate_pin import saved_pin
 from scripts.aws_target.launch_watch import (NO_CLOUD_CAPACITY_CHOICE as NO_CLOUD_CAPACITY_CHOICE,
@@ -711,6 +711,10 @@ def cleanup_folder(folder: Path, worker: GateWorker) -> bool:
     if complete and paths:
         discard_source_archive(folder)
     return complete
+
+
+def queued_cargo(request: dict[str, object]) -> bool:
+    return request.get('task') == 'cargo' and 'placement_claim' in request
 
 
 def python_gate(request: dict[str, object]) -> bool:
@@ -1714,6 +1718,19 @@ class GateWorker:
 
     def launch_switch(self, request: dict[str, object]) -> AwsOn | CloudDeclined:
         """Read the live switches before a worker sends a launch."""
+        if queued_cargo(request):
+            from scripts.build_targets import target_config
+
+            if isinstance(key_refusal.read(self.book.directory), key_refusal.KeyRefused):
+                return CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed')
+
+            try:
+                lane = target_config.enabled_lane_limit(conf.read('build_targets'), 'cargo-aws', 'cargo-liner')
+                if not target_config.lane_count(lane):
+                    return CloudDeclined('The Cargo lane is closed', 'aws_closed')
+            except conf.Unusable as error:
+                return CloudDeclined(str(error), 'aws_closed')
+            return AwsOn()
         if request.get('task') == 'paired':
             return AwsOn()
         if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord):
@@ -1808,6 +1825,9 @@ class GateWorker:
         paired = request.get('task') == 'paired'
         if self.cpu_trial_type:
             offer_policy = cpu_trial_policy(values, self.cpu_trial_type)
+            offer_policy = replace(offer_policy, cap=min(offer_policy.cap, booking.usd_per_hour))
+        elif queued_cargo(request):
+            offer_policy = lane_spot_policy('cargo-aws.cargo-liner', values)
             offer_policy = replace(offer_policy, cap=min(offer_policy.cap, booking.usd_per_hour))
         else:
             offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
@@ -2164,6 +2184,10 @@ class GateWorker:
                                         record_lifetime_stop(request, 'launch refused')
                                         return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                                     break
+                                if queued_cargo(request) and isinstance(key_refusal.read(self.book.directory), key_refusal.KeyRefused):
+                                    if not earlier_call_may_have_launched:
+                                        save(path, launch_order(offset))
+                                    return CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed')
                                 try:
                                     reply = api.call('run-instances', '--cli-input-json', launch_json)
                                 except subprocess.TimeoutExpired as error:
@@ -2316,7 +2340,8 @@ class GateWorker:
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
                 if parallel:
-                    policy = gate_spot_policy(settings())
+                    policy = (lane_spot_policy('cargo-aws.cargo-liner', settings()) if queued_cargo(request)
+                              else gate_spot_policy(settings()))
                     candidates = tuple(run_cost.deployed_gate_variants(deployment, policy.types).variants)
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         prices = pool.submit(self.live_spot_prices, candidates)
@@ -2400,7 +2425,7 @@ class GateWorker:
         try:
             expires = ledger.instant(request, 'expires')
             step = self._cli_timing.step
-            if isinstance(self.dispatch, gate_dispatch.GateDispatchRecord) and not (folder / 'launch.json').exists():
+            if queued_cargo(request) or (isinstance(self.dispatch, gate_dispatch.GateDispatchRecord) and not (folder / 'launch.json').exists()):
                 with step('launch_switch'):
                     switch = self.launch_switch(request)
                 if isinstance(switch, CloudDeclined):
@@ -2437,7 +2462,8 @@ class GateWorker:
                         with step('charges'):
                             booking.saved_charges(self.settings_path)
                     values = settings()
-                    offer_policy = trial_spot_policy(values) if paired else None
+                    offer_policy = (lane_spot_policy('cargo-aws.cargo-liner', values) if queued_cargo(request)
+                                    else trial_spot_policy(values) if paired else None)
                     offered = ledger.gate_booking(values, attempt, int(self.clock()), expires, policy=offer_policy)
                     with step('reserve_gate'):
                         start.owner = owner
@@ -2647,7 +2673,8 @@ class GateWorker:
                         return log_read.result()
                     return final_log or self.download(bucket, log_key, folder / 'gate.log')
 
-                if guest_error:
+                cargo = request.get('task') == 'cargo'
+                if guest_error or cargo:
                     with suppress(AwsUnavailable, OSError, subprocess.SubprocessError):
                         _ = read_final_log()
                 elif not read_final_log():
@@ -2671,7 +2698,7 @@ class GateWorker:
                 if not guest_error:
                     self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                        gate_s=float(str(result['gate_s'])))
-                    if not final_log:
+                    if not final_log and not cargo:
                         self.publish_log(folder)
                 if limit > 0 and result.get('history_limit_stopped') is True:
                     record_history_limit_stop(request, launch)
@@ -2779,11 +2806,11 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
     if row.get('verdict') == 'error':
         _ = ledger.text(row, 'error')
         return
-    if row.get('log_error'):
-        raise LogUploadFailed('The final log upload failed')
     if request.get('task') == 'cargo':
         gate_box.validate_cargo_result(row, request)
         return
+    if row.get('log_error'):
+        raise LogUploadFailed('The final log upload failed')
     run = gate_box.decode_run(row['gate'])
     if row.get('verdict') != ('pass' if run.passed else 'fail'):
         raise ValueError('The result has no complete verdict and log')
@@ -2876,6 +2903,8 @@ def controller_service_command(module: str, arguments: Sequence[str], unit: str,
     """Use the installed scaler environment for each gate controller."""
     credential = str(admin_secrets.credentials_file())
     configuration = ['--setenv=CONF_DIR=' + os.environ['CONF_DIR']] if 'CONF_DIR' in os.environ else []
+    if 'BUILD_TARGETS_STATE_DIR' in os.environ:
+        configuration.append('--setenv=BUILD_TARGETS_STATE_DIR=' + str(target_config.build_targets_state_root()))
     owner = ['--setenv=' + name + '=' + value for name, value in admission_records.owner_environment().items()]
     cleanup: list[str] = []
     if '--cleanup' not in arguments and '--reconcile' not in arguments:
@@ -3010,6 +3039,10 @@ def gate_worker_request(folder: Path) -> dict[str, object] | None:
 
 def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
     if (request := gate_worker_request(folder)) is not None:
+        if queued_cargo(request):
+            from scripts.aws_target import gpu_trial_records
+
+            gpu_trial_records.retain_cargo_claim(ledger.text(request, 'placement_claim'), folder)
         _ = worker().execute(folder, request, read(folder / 'deployment.json'), outcome_path=folder / 'outcome.json')
     return 0
 

@@ -45,6 +45,7 @@ if __name__ == "__main__":
 
 FEED_IMPORT_STARTED_AT_NS = time.time_ns()
 
+from scripts.build_targets.execution_transport import is_box_target
 from scripts.aws_target import config as aws_config
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code
@@ -781,7 +782,7 @@ class PageOwnerLabels(TypedDict):
 # The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu"}
+AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", "cargo-aws"}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
 
 
@@ -876,7 +877,7 @@ class RunningAwsPrices:
             request = state.placement_requests.get(assignment.episode)
             return (saved, request) if request is not None else None
         claim = step.remote_claim
-        if target == "hana-gpu" and isinstance(claim, placement.ProviderClaimReference):
+        if is_box_target(target) and isinstance(claim, placement.ProviderClaimReference):
             key = state.current_assignments.get(claim.episode, "")
             saved = state.assignments.get(key)
             request = state.placement_requests.get(claim.episode)
@@ -886,7 +887,7 @@ class RunningAwsPrices:
             return None
         if isinstance(run, LiveBuildRun):
             owner = wire.RunIdentity(run.pid, run.start_time)
-        elif target == "hana-gpu":
+        elif is_box_target(target):
             owner = wire.NO_RUN
         else:
             return None
@@ -904,7 +905,7 @@ class RunningAwsPrices:
                     and (isinstance(owner, wire.RunIdentity) or request.identity.verify == step.verify)
                     and (isinstance(saved.permission, placement.PermissionConsumed)
                          and saved.permission.consumed_at == step.started_at
-                         or target == "hana-gpu" and isinstance(saved.permission, placement.PermissionAvailable)
+                         or is_box_target(target) and isinstance(saved.permission, placement.PermissionAvailable)
                          and step.started_at == 0)):
                 matches.append((saved, request))
         return matches[0] if len(matches) == 1 else None
@@ -5701,7 +5702,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             unconfirmed = guest is None and assigned_guest and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
-            hana_gpu = (step.assignment_target or step.assignment_host) == "hana-gpu"
+            hana_gpu = is_box_target(step.assignment_target or step.assignment_host)
             key = f"{placement.GUEST_GATE_REASON_LABEL}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue

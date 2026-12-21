@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -140,6 +141,32 @@ else:
 '''
 
 
+CHILD_CASE = """
+import json, sys
+from pathlib import Path
+from scripts.aws_target.test_cargo_box import run_fixture
+
+source = Path(sys.argv[1])
+report = run_fixture(source, json.load(sys.stdin))
+print((source / 'child').read_text())
+print(json.dumps(report))
+"""
+
+
+def run_fixture(source: Path, task: dict[str, object]) -> dict[str, object]:
+    case = source.parent.name
+    log = source.parent / 'gate.log'
+
+    def memory(roots: set[int]) -> dict[int, float]:
+        if case == 'prepare-memory-output':
+            return dict.fromkeys(roots, 9000. if (source / 'printed').exists() else 0.)
+        return dict.fromkeys(roots, 5120.)
+    with (mock.patch.object(cargo_box, 'process_memory_mib', side_effect=memory)
+          if case in ('memory', 'prepare-memory-output') else nullcontext()):
+        limited = case in ('memory', 'timeout', 'prepare-memory-output', 'prepare-timeout-output')
+        return cargo_box.run(source, task, log, debug=case != 'off', seconds=3 if limited else 30, memory_mib=8192)
+
+
 class CargoBoxTests(unittest.TestCase):
     def test_local_packs(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -228,19 +255,23 @@ class CargoBoxTests(unittest.TestCase):
                 if case == 'exact':
                     task['arguments'] = ['--workspace', '--', '--exact', 'check']
                 task['test_environment'] = {'TEST_API_KEY': 'synthetic-received'} if case == 'hook-secret' else {'CASE': 'yes'}
-                def memory(roots: set[int]) -> dict[int, float]:
-                    if case == 'prepare-memory-output':
-                        return dict.fromkeys(roots, 9000. if (source / 'printed').exists() else 0.)
-                    return dict.fromkeys(roots, 5120.)
-                with (mock.patch.object(cargo_box, 'process_memory_mib', side_effect=memory)
-                      if case in ('memory', 'prepare-memory-output') else nullcontext()):
-                    report = cargo_box.run(source, task, log, debug=case != 'off',
-                                           seconds=3 if case in ('memory', 'timeout', 'prepare-memory-output', 'prepare-timeout-output') else 30, memory_mib=8192)
+                if case in ('orphan', 'timeout', 'prepare-memory-output', 'prepare-timeout-output'):
+                    child = subprocess.run([sys.executable, '-c', CHILD_CASE, str(source)],
+                        cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True,
+                        stdout=subprocess.PIPE, check=True, timeout=60)
+                    pid = int(child.stdout.splitlines()[0])
+                    self.assertGreater(pid, 0)
+                    self.assertFalse(Path(f'/proc/{pid}').exists())
+                    if case == 'timeout':
+                        status = Path(f'/proc/{pid}/stat')
+                        if status.exists():
+                            self.assertEqual(status.read_text().split()[2], 'Z')
+                    report = ledger.mapping(cast(object, json.loads(child.stdout.splitlines()[1])))
+                else:
+                    report = run_fixture(source, task)
                 if case == 'memory':
                     self.assertIn('memory limit', str(report['error']))
                     self.assertGreaterEqual(int(str(report['memory_peak_bytes'])), 10 * 1024**3)
-                if case in ('orphan', 'timeout'):
-                    self.assertFalse(Path('/proc', (source / 'child').read_text()).exists())
                 if case in ('locked', 'frozen', 'allowed', 'off', 'exact'):
                     prefix = [] if case in ('locked', 'frozen') else ['--locked']
                     if case != 'allowed':
@@ -254,7 +285,6 @@ class CargoBoxTests(unittest.TestCase):
                     self.assertIn('memory limit' if case == 'prepare-memory-output' else 'time limit', str(report['error']))
                     self.assertIn('Nix stopped during setup', log.read_text())
                     self.assertIn('Nix detail', log.read_text())
-                    self.assertFalse(Path('/proc', (source / 'child').read_text()).exists())
                     for marker in ('Nix stopped during setup', 'Nix detail'):
                         self.assertEqual(log.read_text().count(marker), 1)
                         self.assertLess(log.read_text().index(marker), log.read_text().index(str(report['error'])))
@@ -307,7 +337,3 @@ class CargoBoxTests(unittest.TestCase):
                     self.assertIsInstance(result, cargo_box.GuestError)
                     if case == 'timeout':
                         self.assertIn('time limit', str(report['error']))
-                        pid = int((source / 'child').read_text())
-                        status = Path(f'/proc/{pid}/stat')
-                        if status.exists():
-                            self.assertEqual(status.read_text().split()[2], 'Z')
