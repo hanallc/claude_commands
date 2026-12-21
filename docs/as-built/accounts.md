@@ -260,6 +260,11 @@ The [trust guide](../accounts.md#trusted-worktrees) describes configured project
 
 ## Role map and launch selection
 
+`named_account_environment` sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` for named Claude accounts.
+This prevents the account question from stopping a move (List 5819).
+In tests with Claude Code 2.1.353, interactive resumes skipped the question and `claude -p` accepted a turn on the new account.
+Both kept the same session ID.
+
 Natedev owns the role map for both machines.
 The map contains the Claude groups `units`, `showrunners`, and `producers`.
 It also contains the Codex `workers` account and an optional timed Claude worker route.
@@ -268,6 +273,20 @@ Codex showrunners, unit directors and producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
 The `producer` row in `[roles]` sets the producer default.
+
+Claude normally resumes on the new account with the same session ID.
+Herdr sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` when it resumes a standalone staff session on the main Claude home.
+This also covers sessions that last ran on a numbered account.
+After a move resumes Claude, the move reads the visible pane once.
+The move uses a fallback only when Claude still shows “This session belongs to another account”.
+It sends Down once per option from the cursor to “Copy to <account> and continue”.
+It sends Enter to confirm.
+Herdr checks the target session and protects unsaved input before it sends the key.
+The move checks the Claude registry for the new session ID without waiting for the copy.
+Later move and resume checks can also detect a manual copy.
+A copy leaves the old transcript on disk.
+The [transcript retention rules](usage-ledger.md#transcript-retention) apply to the old file.
+
 When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
