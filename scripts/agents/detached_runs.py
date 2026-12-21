@@ -2948,15 +2948,13 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
         if timeout is None:
             print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
         try:
-            send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
-                                       resume_details(record))
+            _ = send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
+                                           resume_details(record))
         except (Exception, SystemExit) as error:
             print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
     if timeout is not None:
         raise timeout
-    if retry:
-        return
-    if not wake_after_unlock:
+    if not wake_after_unlock and (not retry or failure):
         _request_result_delivery(path, staff.StaffId(record["staff_id"]))
 
 

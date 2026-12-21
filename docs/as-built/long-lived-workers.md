@@ -720,17 +720,20 @@ On timeout, the finisher and the orphan reaper request delivery after they relea
 The finisher removes the exit file, the signal marker and the Verify pin even on the first worker lock timeout.
 The launcher runs the next attempt from the original repository. It reads the finished record and uses the same queue entry.
 The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETRY` (75).
-If a pane starts or changes, the sender retries for up to two seconds.
+The delivery worker retries a busy worker lock for up to two seconds.
+The sender also retries for up to two seconds if a pane starts or changes.
 It releases the worker lock between attempts.
 If the worker cannot resume, the sender logs the last reason and sends the result to the director immediately.
 If the finisher stops before it requests delivery, the result stays in the queue.
 The next delivery attempt tries to resume the matching parked pass.
 The notice includes the run ID, exit status, log path and reason.
+A lock timeout, a change of owner, a missing dispatch, a different pass, or a missing run record also triggers this notice.
+If the director refuses the notice, the next delivery attempt retries it.
 The worker queue keeps the result. Each delivery attempt checks the same pass and pane ownership before it tries to resume the worker.
 The sender uses one director receipt for the result across retries.
 Worker restore uses the queued result to open the pane.
 It restores the pane and clears the park marker before it requests delivery at unlock.
-A repeated finish can restore a still parked pass for the same queued result. It adds no second queue entry.
+A repeated finish can restore a still parked pass for the same queued result. If this fails, the finisher requests delivery again for the same queue entry.
 A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
 The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
 At the deadline, the sender contacts the director only if the director has not accepted the result.

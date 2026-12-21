@@ -11354,7 +11354,7 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
     review_hold.mark_kept(identity)
 
 
-def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, details: str) -> None:
+def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, details: str) -> bool:
     """Save the first failure before the director send. Keep the worker copy active."""
     owner = staff_queue_key(identity)
     path = queue_path(owner)
@@ -11365,8 +11365,10 @@ def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, det
                 continue
             entry = row.message
             if (entry["key"] != "detached-run:" + run_id or entry["reason"] != RUN_RESULT
-                    or entry["to"] != owner or entry.get("after_stop") or entry.get("result_director_accepted")):
+                    or entry["to"] != owner or entry.get("after_stop")):
                 continue
+            if entry.get("result_director_accepted"):
+                return True
             if "resume_failure" not in entry:
                 status, _, log = details.partition("\n")
                 extra = [line for line in (status, log) if line not in entry["text"]]
@@ -11375,10 +11377,11 @@ def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, det
                 _rewrite_queue(path, rows)
             break
         else:
-            return
+            return False
     member = staff.authority_snapshot().by_id(identity)
     if member is not None:
         _notify_result_director(member, entry)
+    return bool(entry.get("result_director_accepted"))
 
 
 def _notify_result_director(member: staff.StaffRow, entry: QueuedMessage) -> None:
@@ -11473,7 +11476,7 @@ class CanceledRunResult(Result):
 
 class FailedResume(NamedTuple):
     reason: str
-    details: str
+    details: str = ""
 
 
 def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result:
@@ -11489,8 +11492,9 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
     reason = " ".join(result.reason.splitlines())
     run_id = (entry["key"] or "").removeprefix("detached-run:")
     print(f"deliver-kept: {run_id}: {reason}", file=sys.stderr)
-    if not entry.get("result_director_accepted"):
-        report_resume_failure(member.id, run_id, reason, result.details)
+    if not entry.get("result_director_accepted") and not entry.get("resume_failure"):
+        if report_resume_failure(member.id, run_id, reason, result.details):
+            entry["result_director_accepted"] = True
     return Result("retry", reason)
 
 
@@ -11501,31 +11505,34 @@ def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
 
     key = entry["key"] or ""
     run_id = key.removeprefix("detached-run:")
-    retry = Result("retry", "The worker pass does not match the detached result.")
-    if not run_id or run_id == key or Path(run_id).name != run_id or not isinstance(member.parent, staff.ReportsTo):
-        return retry
+    if not run_id or run_id == key or Path(run_id).name != run_id:
+        return FailedResume("invalid detached run ID")
+    if not isinstance(member.parent, staff.ReportsTo):
+        return FailedResume("the worker has no parent")
     with worker_panes.worker_lock(member.parent.id, staff.WorkerName.parse(member.name)) as hold:
-        if isinstance(hold, worker_panes.Kept) or not hold.owns(member):
-            return retry
+        if isinstance(hold, worker_panes.Kept):
+            return FailedResume(worker_panes.PaneTransition("worker lock timed out"))
+        if not hold.owns(member):
+            return FailedResume("the worker lock belongs to another worker")
         current = progress_history.recorded_dispatch_run(member.id)
         if current is progress_history.DispatchRunNotRecorded.MISSING and "result_pass" not in entry:
             return send_kept(entry, receipt)
         if not isinstance(current, progress_history.RecordedDispatchRun):
-            return retry
+            return FailedResume("the worker has no recorded dispatch")
         run = current.directory
         passed = worker_panes.worker_pass(member, run)
         instance = passed.get("instance_id")
         if not instance or ("result_pass" in entry and instance != entry["result_pass"]):
-            return retry
+            return FailedResume("the worker pass does not match the detached result")
         record = detached_runs.matching_finished_result(member, run, passed, run_id)
         if record is None:
-            return retry
+            return FailedResume("no finished run matches the worker pass")
         if passed.get("status") == "canceled":
             return CanceledRunResult("skipped", "The director canceled the worker pass.")
         if progress_history.parked_worker_pass(passed):
             stage = detached_runs.result_submission_pass(passed)
             if not isinstance(stage, detached_runs.ResultSubmissionPass):
-                return retry
+                return FailedResume("the parked pass changed", detached_runs.resume_details(record))
             try:
                 failure = detached_runs.resume_result_worker(member, hold, run, stage)
             except (Exception, SystemExit) as error:
