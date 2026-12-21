@@ -9344,7 +9344,7 @@ class Ledger:
             self._named_files[(commit, name, specs)] = tuple(map(text, json_list(paths)))
 
     def files_naming(self, tip: str, name: str, pathspecs: tuple[str, ...] = ("*.rs",)) -> tuple[str, ...]:
-        """The files at tip that match pathspecs and hold name as a whole word, read once for each ledger."""
+        """Return the files that match the path patterns and contain the whole word."""
         key = (tip, name, pathspecs)
         if self._maintaining_findings:
             domain = self._search_domain(tip, pathspecs)
@@ -9352,6 +9352,9 @@ class Ledger:
             self._finding_objects.add(domain.group)
             if re.fullmatch(r"\w+", name) and pathspecs in (("*.rs",), ("*.rs", "*.md")):
                 return self._indexed_files_naming(domain, tip, name, pathspecs)
+        elif key in self._named_files:
+            # A reservation can supply all the paths in one search.
+            return self._named_files[key]
         if ((self._reader_source == style_config.ReaderSource.RUST or self._ticket_writer is not None)
                 and re.fullmatch(r"\w+", name) and pathspecs in (("*.rs",), ("*.rs", "*.md"))
                 and name.isascii()):
