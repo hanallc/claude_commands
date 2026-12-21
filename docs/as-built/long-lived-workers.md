@@ -733,7 +733,9 @@ The worker queue keeps the result. Each delivery attempt checks the same pass an
 The sender uses one director receipt for the result across retries.
 Worker restore uses the queued result to open the pane.
 It restores the pane and clears the park marker before it requests delivery at unlock.
-A repeated finish asks the sender to deliver the existing active queue entry.
+A repeated finish restores a pass that still waits for this result under the same worker lock.
+After restore, the sender records the delivery request on the queue entry so another finish does not repeat it.
+Otherwise, a repeated finish asks the sender to deliver the existing active queue entry.
 The sender requests delivery immediately. If the release worker already claimed the result, it keeps its retry deadline.
 A repeated finish never submits another result or creates a missing queue entry.
 This also applies when the worker did not park or the run has no dispatch.

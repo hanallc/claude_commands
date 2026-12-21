@@ -422,6 +422,7 @@ KeyedMessage = TypedDict(
         "kept_notice_at": NotRequired[float],
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
+        "resume_requested_delivery": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
         "resume_failure": NotRequired[str],
         "result_details": NotRequired[str],
@@ -469,6 +470,7 @@ UnkeyedMessage = TypedDict(
         "kept_notice_at": NotRequired[float],
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
+        "resume_requested_delivery": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
         "resume_failure": NotRequired[str],
         "result_details": NotRequired[str],
@@ -1741,7 +1743,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
     flags = ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender",
-             "after_stop", "result_escalated", "result_director_accepted")
+             "after_stop", "result_escalated", "result_director_accepted", "resume_requested_delivery")
     if any(field in values and not isinstance(values[field], bool) for field in flags):
         return None
     if "sender_native_id" in values:
@@ -11372,6 +11374,8 @@ def request_queued_run_result(identity: staff.StaffId, run_id: str) -> None:
         if (entry["reason"] != RUN_RESULT or entry["key"] != "detached-run:" + run_id
                 or _saved_mailbox_key(entry) != owner or not active_kept(entry)):
             continue
+        if entry.get("resume_requested_delivery"):
+            return
         if entry.get("kept_receipt"):
             # The release worker owns this attempt. Wake it without bypassing its retry deadline.
             review_hold.start_kept_delivery(identity, timer=True)
@@ -11457,7 +11461,8 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
     path = queue_path(owner)
     if not path.exists():
         return
-    wake = changed = False
+    changed = False
+    wake: set[str] = set()
     with locked():
         rows = _read_queue_rows(path)
         instance, closed = ("", ended) if ended else _result_dispatch(identity)
@@ -11482,7 +11487,8 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             if not resume or ("result_pass" in entry and (closed or not instance or linked != instance)):
                 continue
             # A timer marker does not guarantee a delivery attempt before the deadline.
-            wake = True
+            if "kept_id" in entry:
+                wake.add(entry["kept_id"])
             if not active_kept(entry):
                 entry["result_escalated"] = True
                 entry["kept_notice_at"] = now().timestamp() + conf.read("send").number("session_batch_minutes") * 60
@@ -11494,6 +11500,18 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             _forget_kept_receipts_locked(receipts)
     if wake:
         review_hold.request_kept_delivery(identity)
+        # Record the request only after it succeeds. A later finish can recover an interrupted restore.
+        with locked():
+            rows = _read_queue_rows(path)
+            changed = False
+            for index, row in enumerate(rows):
+                if (isinstance(row, ReadableQueueRow) and row.message.get("kept_id", "") in wake
+                        and not row.message.get("resume_requested_delivery")):
+                    row.message["resume_requested_delivery"] = True
+                    rows[index] = _new_queue_row(row.message)
+                    changed = True
+            if changed:
+                _rewrite_queue(path, rows)
 
 
 class CanceledRunResult(Result):
