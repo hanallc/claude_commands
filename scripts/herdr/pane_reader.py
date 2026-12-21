@@ -1358,7 +1358,12 @@ def _client_home(environment: Mapping[str, str]) -> str:
 def _daemon_client(arguments: list[str]) -> bool:
     if not is_codex_process(arguments) or "--no-daemon" in arguments:
         return False
-    options = iter(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
+    return interactive_codex(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
+
+
+def interactive_codex(arguments: Sequence[str]) -> bool:
+    """Check the Codex subcommand after global options."""
+    options = iter(arguments)
     for argument in options:
         option, _ = codex_option(argument, options)
         if option == "--":

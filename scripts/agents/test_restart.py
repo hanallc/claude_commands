@@ -394,7 +394,7 @@ class IdleRestartTests(RestartTestCase):
         self.check_restart("claude", worker_row=True)
 
     def test_restart_one_waits_for_the_codex_daemon(self) -> None:
-        self.check_restart("codex", daemon_reads=2)
+        self.check_restart("codex", daemon_reads=600)
 
     def test_restart_one_names_the_resume_command_for_a_stopped_role(self) -> None:
         native = staff.native_id(fixture_runtime_id("idle-native"))
@@ -437,7 +437,9 @@ class IdleRestartTests(RestartTestCase):
         terminal = "saved-terminal"
         pid = 8123
         config_variable = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
-        process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(str(native)), "fixture-start",
+        daemon = bool(daemon_reads)
+        proof = codex_daemon.DaemonThread(str(native)) if daemon else pane_reader.EnvironmentThread(str(native))
+        process = pane_reader.NativeAgentProcess(proof, "fixture-start",
                                            {config_variable: str(home)})
         worker_arguments = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--settings", '{"hooks":{}}']
         foreground = herdr.ForegroundLaunch(process, pid, str(Path.home()), [kind, *worker_arguments] if worker_row else [kind])
@@ -526,7 +528,8 @@ class IdleRestartTests(RestartTestCase):
                   patch.object(herdr, "launch_prepared_agent", side_effect=launch) as start,
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 code = shutdown.main(["restart-one", str(row.id), "--why", why])
-        self.assertEqual(errors.getvalue(), "")
+        notice = "Codex keeps the conversation for about 60 s after its session ends.\n" if daemon else ""
+        self.assertEqual(errors.getvalue(), notice)
         self.assertEqual(shutdown_record.read(), [str(unrelated.id)])
         open_tab.assert_not_called()
         if busy or expired:
@@ -542,6 +545,8 @@ class IdleRestartTests(RestartTestCase):
             send_signal.assert_called_once()
             remember.assert_called_once_with(row.id, pane.pane)
             self.assertEqual(output.getvalue(), f"restarted: {row.name} resumed in {pane.pane}. {why}\n")
+            if daemon:
+                self.assertAlmostEqual(clock, 61.0)
 
 
 class ClaudeLaunchTrustTests(RestartTestCase):
@@ -1969,7 +1974,7 @@ class RestartTests(RestartTestCase):
             self.assertEqual(restart.restart(stop_all=True), 0)
         launch.assert_not_called()
         self.assertEqual(shutdown_record.read(), [str(row.id)])
-        self.assertIn(f"agents resume {row.name}", errors.getvalue())
+        self.assertIn("Codex still holds the conversation", errors.getvalue())
 
     def test_unconfirmed_stop_of_exited_codex_launches(self) -> None:
         self.running.clear()

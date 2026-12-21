@@ -43,7 +43,7 @@ from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_d
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
-from scripts.agents import code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
+from scripts.agents import worker_lifecycle, code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, IdleRestartBusy, shutdown_state_root
 from scripts.herdr import pane_launch
 from scripts.direct import phase_reservation
@@ -1221,7 +1221,8 @@ def run_command(action: Callable[[], int], command: BulkCommand) -> int:
 
         output = io.StringIO()
         try:
-            with use_report(report), redirect_stdout(output), redirect_stderr(output):
+            with (use_report(report), worker_lifecycle.show_stop_progress(sys.stderr),
+                  redirect_stdout(output), redirect_stderr(output)):
                 code = action()
         except UnknownAccountName as error:
             report.issues[""] = FollowUp(report.command, _error_reason(error), "Nate selects an available account.", operator=True)
@@ -1585,7 +1586,7 @@ def producer_arguments(name: str, settings: models_registry.LaunchSettings,
                        mode: staff.CodeMode | staff.NoCodeMode = pane_record.NORMAL_CLAUDE_RESUME) -> list[str]:
     """Build arguments for a producer from one launch configuration."""
     if settings.kind == "codex":
-        arguments = member_launch.codex_command(settings=settings).arguments
+        arguments = member_launch.codex_command(settings=settings, operation="start").arguments
     else:
         naming = (code_mode.launch_form(mode, name, remote_control=True) if isinstance(mode, staff.CodeMode)
                   else ["--name", name, "--remote-control", name])
@@ -2739,8 +2740,7 @@ def _after_unconfirmed_stop(row: staff.StaffRow, before: herdr.CodexConversation
         return herdr.UnknownConversation(unknown[0])
     current = herdr.read_conversation(identity, kind)
     if isinstance(current, herdr.LiveConversation) and not current.pids:
-        return herdr.UnknownConversation("The Codex daemon still lists the thread after the process ended. "
-                                         + f"Run agents resume {shlex.quote(row.name)}")
+        return herdr.UnknownConversation(worker_lifecycle.CODEX_HELD)
     return current
 
 
@@ -2819,10 +2819,11 @@ def _restart_one(reference: str, why: str) -> str:
     member = staff.native_id(reference)
     shutdown_settings = conf.read("shutdown")
     record_wait = shutdown_settings.number("restart_record_lock_seconds")
-    deadline = time.monotonic() + (
-        shutdown_settings.number("start_seconds") + shutdown_settings.whole("stop_grace_seconds")
-        + shutdown_settings.whole("kill_grace_seconds") + record_wait
-    )
+    base = time.monotonic() + shutdown_settings.number("start_seconds") + record_wait
+    stop_grace = shutdown_settings.whole("stop_grace_seconds")
+    kill_grace = shutdown_settings.whole("kill_grace_seconds")
+    # Reserve the longest stop until the foreground process proves its identity.
+    deadline = base + worker_lifecycle.stop_budget(stop_grace, kill_grace, daemon_client=True)
     with (operation_deadline.within(deadline), herdr.reboot_lock(), ExitStack() as locks,
           shutdown_record.active_operation(record_lock_seconds=record_wait) as operation):
         record = staff.initial_snapshot()
@@ -2863,6 +2864,9 @@ def _restart_one(reference: str, why: str) -> str:
         foreground = client.foreground_launch(place.pane, live.kind)
         if foreground.pid != pid or foreground.process.current_identity != identity:
             raise OSError("The pane runs another process or conversation")
+        budget = worker_lifecycle.stop_budget(stop_grace, kill_grace,
+            daemon_client=isinstance(foreground.process.identity, codex_daemon.DaemonThread))
+        locks.enter_context(operation_deadline.within(base + budget))
         source = herdr.IdleRestartSource(client, place.pane, terminal, identity, live.kind, pid,
                                          foreground.process.started)
         source.check_idle()
@@ -2889,7 +2893,8 @@ def restart_one(reference: str, why: str) -> RestartOneExit:
     try:
         if not why:
             raise ValueError("Supply a reason with --why")
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        with (worker_lifecycle.show_stop_progress(sys.stderr),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             detail = _restart_one(reference, why)
     except (herdr.IdleRestartBecameBusy, staff.StaffSlotBusy, herdr.RebootLockBusy) as error:
         code, detail = RestartOneExit.BUSY, _error_reason(error)

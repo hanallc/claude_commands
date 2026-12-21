@@ -454,6 +454,11 @@ class NativePaneSessionTests(StaffTestCase):
               patch.object(codex_daemon, "loaded_sessions", return_value=loaded)):
             yield home
 
+    def test_first_read_proves_a_hand_session_before_its_first_prompt(self) -> None:
+        thread = fixture_runtime_id("before-first-prompt")
+        with self.daemon_clients({41: []}, [thread]):
+            self.assertEqual(pane_reader.native_process(41, "codex", "").identity, codex_daemon.DaemonThread(thread))
+
     def test_daemon_claim_is_independent_of_the_wrong_pane_report(self) -> None:
         first, second = fixture_runtime_id("first"), fixture_runtime_id("second")
         with self.daemon_clients({41: ["resume", first], 42: []}, [first, second]):
@@ -470,6 +475,10 @@ class NativePaneSessionTests(StaffTestCase):
                     with self.assertRaises(ValueError) as error:
                         _ = pane_reader.native_process(pid, "codex", first)
                     reason = str(error.exception)
+                    if len(threads) != 2:
+                        self.assertIn("The client and thread counts do not match.", reason)
+                        self.assertIn("-c option", reason)
+                        self.assertIn("codex resume <thread>", reason)
                     self.assertIn("[41, 42]", reason)
                     self.assertIn(str(sorted(threads)), reason)
                     self.assertIn(f"Close the other Codex session of {home}, or wait until it ends, then run the command again.", reason)
@@ -4542,6 +4551,7 @@ class LaunchDestinationTests(StaffTestCase):
                 1_000, agent="clone", client=client)
         self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
         start.assert_called_once()
+        self.assertEqual(cast(list[str], start.call_args.args[0])[-3:], ["--no-daemon", "fork", source])
         publish.assert_not_called()
 
     def test_codex_environment_drops_only_a_claude_session_folder(self) -> None:
@@ -8394,7 +8404,7 @@ class HerdrTests(unittest.TestCase):
                                  json.dumps({"result": process_info}))
             _ = self.herdr.start_agent("worker", "pane-1", "codex", ["-m", "fixture-model"], herdr.OpeningPrompt("opening\nprompt"), 10_000)
         self.assertEqual(self.start_commands(), [
-            ["--session", "fixture", "agent", "start", "worker", "--kind", "codex", "--pane", "pane-1", "--timeout", "10000", "--", "-m", "fixture-model"],
+            ["--session", "fixture", "agent", "start", "worker", "--kind", "codex", "--pane", "pane-1", "--timeout", "10000", "--", "--no-daemon", "-m", "fixture-model"],
             ["--session", "fixture", "agent", "prompt", "pane-1", script_prompt("opening\nprompt")],
         ])
 
@@ -9573,7 +9583,7 @@ class HerdrTests(unittest.TestCase):
 
     def start_responses(self, timeout_ms: int, responses: list[CommandResponse]) -> list[str]:
         arguments = ["--session", "fixture", "agent", "start", "worker", "--kind", "codex",
-                     "--pane", "pane-1", "--timeout", str(timeout_ms), "--", "resume", "conversation"]
+                     "--pane", "pane-1", "--timeout", str(timeout_ms), "--", "--no-daemon", "resume", "conversation"]
         self.responses[" ".join(arguments)] = responses
         _ = self.responses_path.write_text(json.dumps(self.responses))
         return arguments

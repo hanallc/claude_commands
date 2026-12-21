@@ -3130,13 +3130,11 @@ class Herdr(pane_reader.HerdrReader):
                 except (TimeoutError, pane_reader.HerdrLaunchRefused) as error:
                     raise HerdrFailure(f"{name}: Claude did not become ready before the deadline", "agent_not_ready") from error
             elif isinstance(restart_pane, ScopedRestartPane) and kind == "codex":
-                command = member_launch.codex_command(agent_arguments)
-                if "--no-daemon" not in command.arguments:
-                    command.arguments.insert(0, "--no-daemon")
+                command = member_launch.codex_command(agent_arguments, operation="interactive")
                 self._start_in_shell(name, pane, "codex", restart_pane.terminal, command.argv, deadline, restart_pane)
             else:
                 if kind == "codex":
-                    command = member_launch.codex_command(agent_arguments)
+                    command = member_launch.codex_command(agent_arguments, operation="interactive")
                     kind, agent_arguments = command.program, command.arguments
                 while True:
                     if codex_switch_terminal:
@@ -6330,7 +6328,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         prepared = replace(prepared, env=env, unset_environment=frozenset(unset),
                            claude_home=pane_launch.SelectedClaudeAccount.USE_SELECTION)
         if kind == "codex":
-            agent_arguments = member_launch.codex_command(agent_arguments, settings=configured).arguments
+            agent_arguments = member_launch.codex_command(agent_arguments, operation="interactive", settings=configured).arguments
         else:
             agent_arguments = [*configured.arguments(), *member_launch.without_settings("claude", agent_arguments)]
         if isinstance(opening, OpeningPrompt) and isinstance(opening.transcript, SessionTranscript) and kind == "claude":
