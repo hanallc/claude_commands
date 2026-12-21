@@ -14,6 +14,10 @@ _DIRECTORY_ARGUMENT = {"os.mkdir": 2, "os.remove": 1, "os.rmdir": 1, "os.chmod":
                        "os.chown": 3, "os.utime": 3, "os.truncate": -1}
 _live: tuple[str, ...] = ()
 _failures: list[str] = []
+_REPORT = "DEVTOOLS_TEST_MESSAGE_REPORT"
+_report = os.environ.get(_REPORT, "")
+_owner = 0
+_read_offset = 0
 _open_directory = ContextVar("open_directory", default=-1)
 _open = os.open
 _readlink = os.readlink
@@ -31,6 +35,38 @@ def _open_at(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: i
         return _open(path, flags, mode, dir_fd=dir_fd)
     finally:
         _open_directory.reset(token)
+
+
+def share_report() -> None:
+    """Give descendants one private report for this test process."""
+    global _owner, _report
+    if not _report:
+        import atexit
+        import tempfile
+
+        descriptor, _report = tempfile.mkstemp(prefix="message-refusals-")
+        _close(descriptor)
+        _owner = os.getpid()
+
+        def remove_report() -> None:
+            if _owner == os.getpid():
+                try:
+                    os.unlink(_report)
+                except FileNotFoundError:
+                    pass
+
+        atexit.register(remove_report)
+    os.environ[_REPORT] = _report
+
+
+def _record(detail: str) -> None:
+    _failures.append(detail)
+    if _report and _owner != os.getpid():
+        descriptor = _open(_report, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        try:
+            _ = os.write(descriptor, os.fsencode(detail + "\n"))
+        finally:
+            _close(descriptor)
 
 
 def _descriptor_path(descriptor: int) -> str:
@@ -57,7 +93,7 @@ def _resolved(path: str) -> str:
     return os.path.realpath(path)
 
 
-def _check(value: object, directory: object = -1) -> None:
+def _check(value: object, directory: object = -1, *, entry: bool = False) -> None:
     if isinstance(value, int):
         try:
             path = _descriptor_path(value)
@@ -70,14 +106,18 @@ def _check(value: object, directory: object = -1) -> None:
             path = os.path.join(_descriptor_path(directory), path)
     else:
         return
-    resolved = _resolved(path)
+    if entry:
+        parent, name = os.path.split(path.rstrip(os.sep) or os.sep)
+        resolved = os.path.normpath(os.path.join(_resolved(parent or "."), name))
+    else:
+        resolved = _resolved(path)
     if not (resolved + "/").startswith(_live):
         return
     frame = sys._getframe(2)
     while frame.f_back and frame.f_globals.get("__name__", "") in (__name__, "pathlib", "pathlib._local", "pathlib._abc", "io"):
         frame = frame.f_back
     detail = f"Unsafe message write {path} ({resolved}), caller {frame.f_code.co_filename}:{frame.f_lineno}"
-    _failures.append(detail)
+    _record(detail)
     raise AssertionError(detail)
 
 
@@ -88,16 +128,22 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
             _check(args[0], _open_directory.get())
     elif event in _DIRECTORY_ARGUMENT:
         index = _DIRECTORY_ARGUMENT[event]
-        _check(args[0], args[index] if index >= 0 else -1)
+        _check(args[0], args[index] if index >= 0 else -1, entry=event in ("os.remove", "os.rmdir", "os.mkdir"))
     elif event in ("os.rename", "os.link"):
-        _check(args[0], args[2])
-        _check(args[1], args[3])
+        _check(args[0], args[2], entry=event == "os.rename")
+        _check(args[1], args[3], entry=True)
     elif event == "os.symlink":
-        _check(args[1], args[2])
+        _check(args[1], args[2], entry=True)
 
 
 def check_failures() -> None:
     """Report a refused write even if the code under test caught the exception."""
+    global _read_offset
+    if _owner == os.getpid() and os.path.getsize(_report) > _read_offset:
+        with open(_report, "rb") as report:
+            _ = report.seek(_read_offset)
+            _failures.append(os.fsdecode(report.read()).rstrip())
+            _read_offset = report.tell()
     if _failures:
         detail = _failures[0]
         _failures.clear()
@@ -117,6 +163,31 @@ def protect_fixture(path: str) -> Generator[None]:
         check_failures()
 
 
+def _guard_creates() -> None:
+    # Python emits no audit events for mkfifo and mknod.
+    fifo = os.mkfifo
+
+    def mkfifo(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], mode: int = 0o666,
+               *, dir_fd: int | None = None) -> None:
+        _check(os.fspath(path), dir_fd, entry=True)
+        fifo(path, mode, dir_fd=dir_fd)
+
+    os.mkfifo = mkfifo
+    if fifo in os.supports_dir_fd:
+        os.supports_dir_fd.add(mkfifo)
+    if hasattr(os, "mknod"):
+        node = os.mknod
+
+        def mknod(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], mode: int = 0o600, device: int = 0,
+                  *, dir_fd: int | None = None) -> None:
+            _check(os.fspath(path), dir_fd, entry=True)
+            node(path, mode, device, dir_fd=dir_fd)
+
+        os.mknod = mknod
+        if node in os.supports_dir_fd:
+            os.supports_dir_fd.add(mknod)
+
+
 def install() -> None:
     global _live
     if _live:
@@ -127,6 +198,7 @@ def install() -> None:
         roots.append(extra)
     _live = tuple(os.path.realpath(root) + "/" for root in roots)
     sys.addaudithook(_audit)
+    _guard_creates()
     if os.open in os.supports_dir_fd:
         os.open = _open_at
         os.supports_dir_fd.add(_open_at)

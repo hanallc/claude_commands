@@ -149,10 +149,11 @@ runpy.run_path(bootstrap)
 assert foreign not in sys.path, sys.path
 os.environ['PYTHONPATH'] = foreign
 runpy.run_path(bootstrap)
-assert 'PYTHONPATH' not in os.environ, os.environ.get('PYTHONPATH')
+guard_path = sys.modules['_devtools_python_startup'].startup_pythonpath('')
+assert os.environ['PYTHONPATH'] == guard_path, os.environ.get('PYTHONPATH')
 os.environ['PYTHONPATH'] = ''
 runpy.run_path(bootstrap)
-assert 'PYTHONPATH' not in os.environ
+assert os.environ['PYTHONPATH'] == guard_path
 sys.path.insert(1, '.')
 runpy.run_path(bootstrap)
 assert '.' in sys.path, sys.path

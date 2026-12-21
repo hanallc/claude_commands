@@ -332,7 +332,7 @@ class PythonRootTests(unittest.TestCase):
             environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(shim.parents[2]), str(hook))),
                            "STARTUP_RECORDS": str(records), "XDG_CACHE_HOME": str(base / "cache")}
             output = self.run_shim(shim, [str(entry), "payload"], shim.parents[2], environment)
-            self.assertEqual(output, str(hook))
+            self.assertEqual(output.split(os.pathsep), [str(shim.with_name("python_startup")), str(hook)])
             self.assertEqual([json.loads(line) for line in records.read_text().splitlines()],
                              [[str(entry), "payload"], ["-c"]])
 

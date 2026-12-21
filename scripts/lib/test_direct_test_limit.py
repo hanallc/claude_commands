@@ -130,7 +130,8 @@ def guard(event, arguments):
 sys.addaudithook(guard)
 unittest.defaultTestLoader.loadTestsFromTestCase(unittest.TestCase)
 assert len(queries) == int(sys.argv[2] == "direct")
-assert "PYTHONPATH" not in os.environ
+assert os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] == "1"
+assert os.environ["PYTHONPATH"] == sys.modules["_devtools_python_startup"].startup_pythonpath("")
 assert os.environ["TMPDIR"] == sys.argv[1]
 """
 NESTED_FIXTURE = """

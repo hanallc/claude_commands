@@ -110,7 +110,10 @@ def startup_pythonpath(inherited: str) -> str:
     # Older copies skip paths that end in lib/python_startup.
     library = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     other_paths = (entry for entry in inherited_paths(inherited) if not _session_startup(entry))
-    return os.pathsep.join((os.path.join(library, _SESSION_STARTUP), *other_paths))
+    hook = os.path.join(library, _SESSION_STARTUP)
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD") and not os.path.isdir(hook):
+        hook = os.path.dirname(os.path.realpath(__file__))
+    return os.pathsep.join((hook, *other_paths))
 
 
 def startup_environment(base: Mapping[str, str] | None = None, *, inherit: bool = True) -> dict[str, str]:
@@ -156,8 +159,10 @@ def select_checkout(arguments: list[str]) -> str:
             selected = selected or checkout_root(os.getcwd())
         selected = selected or shim_root
         state.__path__ = [selected]
-    paths = inherited_paths(os.environ.get("PYTHONPATH", ""))
-    if paths:
+    inherited = os.environ.get("PYTHONPATH", "")
+    if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
+        os.environ["PYTHONPATH"] = startup_pythonpath(inherited)
+    elif paths := inherited_paths(inherited):
         os.environ["PYTHONPATH"] = os.pathsep.join(paths)
     else:
         _ = os.environ.pop("PYTHONPATH", None)
@@ -524,8 +529,9 @@ def _unittest_boundary(module: ModuleType) -> None:
         def run(test: TestCase | BaseTestSuite, /, *args: object, **kwargs: object) -> object:
             check(test, entering=owner is TestCase)
             if owner is TestCase and isinstance(test, TestCase):
-                from scripts.lib.python_startup.message_guard_test_support import check_failures
+                from scripts.lib.python_startup.message_guard_test_support import check_failures, share_report
 
+                share_report()
                 test.addCleanup(check_failures)
             return method(test, *args, **kwargs)
 
@@ -610,8 +616,7 @@ def _install_message_guard() -> None:
 def _prepare_test_process() -> None:
     _install_message_guard()
     os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
-    if os.environ.get("PYTHONPATH"):
-        os.environ["PYTHONPATH"] = startup_pythonpath(os.environ["PYTHONPATH"])
+    os.environ["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
     # Clear the inherited registry pin so tests can select their own configuration.
     _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True

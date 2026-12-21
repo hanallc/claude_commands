@@ -91,7 +91,8 @@ class UnreadRequestIsolationTests(unittest.TestCase):
     def check_child_write(self, program: str, path: Path) -> None:
         from scripts.lib.python_startup.sitecustomize import startup_environment
 
-        environment = startup_environment()
+        environment = startup_environment(inherit=False)
+        environment["PYTHONPATH"] = str(Path(environment["PYTHONPATH"]).resolve())
         environment.update(HOME=str(self.private), XDG_STATE_HOME=str(self.private / "state"),
                            DEVTOOLS_TEST_MESSAGE_ROOT=str(self.outside))
         result = subprocess.run([sys.executable, "-c", program, str(path)], env=environment,
@@ -100,6 +101,8 @@ class UnreadRequestIsolationTests(unittest.TestCase):
         self.assertIn("Unsafe", result.stderr)
         self.assertIn(str(self.outside), result.stderr)
         self.assertIn("caller", result.stderr)
+        with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+            check_failures()
 
     def test_importing_send_keeps_the_guard_for_a_grandchild(self) -> None:
         self.check_child_write("""import os, sys
@@ -117,7 +120,7 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
                 private = self.private / operation
                 live = self.outside / operation
                 live.symlink_to(target)
-                private.symlink_to(live)
+                private.symlink_to(self.outside / "protected")
                 with protect_fixture(str(self.outside)):
                     if operation == "rename":
                         _ = private.rename(self.private / "moved")

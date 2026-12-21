@@ -654,6 +654,10 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
         raise AssertionError(f"Unsafe private state {state}")
     environment["HOME"] = str(home if home.is_relative_to(root) else root)
     environment["XDG_STATE_HOME"] = str(state)
+    from scripts.lib.python_startup.message_guard_test_support import share_report
+
+    share_report()
+    environment["DEVTOOLS_TEST_MESSAGE_REPORT"] = os.environ["DEVTOOLS_TEST_MESSAGE_REPORT"]
     environment["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
     environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", os.environ.get("PYTHONPATH", "")))
     if "XDG_CONFIG_HOME" not in environment or environment["XDG_CONFIG_HOME"] == os.environ.get("XDG_CONFIG_HOME"):
