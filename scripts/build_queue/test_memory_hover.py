@@ -3992,16 +3992,18 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             + " awsDayDetail(data.days[16], data.price_day), awsDayDetail(data.days[17], data.price_day)]",
             aws_cost_fixture(), walk=True))
         for words in ("Hana check and lint", "integrate", "For one run", "Run time", "Group by", "Download CSV",
-                      "us-east-1", "c7i.8xlarge", "Spot", "9m", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
+                      "us-east-1", "c7i.8xlarge", "Spot", "newest AWS amount (Nov 17)", "~$5.25", "~$1.27"):
             self.assertIn(words, estimate)
+        self.assertIn('test nightly</button></td><td class="num">1</td><td class="num">9m</td>', estimate)
         self.assertIn("<td class=\"num\">~$1.52</td><td class=\"num\">~$0.018</td>", estimate)
         self.assertIn('Hana check and lint</button></td><td class="num">7</td><td class="num">21s</td>'
                       + '<td class="num">~$0.78</td><td class="num">—</td>', estimate)
-        self.assertRegex(estimate, r'Hana machine with no run</td>.*<td class="num">2h 22m</td>.*~\$0\.30</td>')
+        self.assertRegex(estimate, r'Hana machine with no run</td>(?:<td></td>)*<td class="num">2h 22m</td><td class="num">~\$0\.30</td>')
         self.assertRegex(estimate, r'Total</td><td class="num">193</td><td class="num">1d 5h</td>')
         self.assertIn('Unit not recorded</button><span class="aws-dim aws-hint">Run records before this release have no unit.',
                       units)
-        self.assertRegex(units, r'Hana machine with no run</td>.*<td class="num">2h 22m</td>.*~\$0\.30</td>')
+        self.assertIn('Hana machine with no run</td><td class="num">—</td><td class="num">2h 22m</td>'
+                      + '<td class="num">~$0.30</td>', units)
         self.assertRegex(units, r'Costs with no run.*<td class="num">~\$1\.27</td>')
         self.assertIn("Job not recorded", billed)
         self.assertNotIn("Our estimate before the AWS amount", billed)
