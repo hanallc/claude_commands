@@ -6589,6 +6589,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if mode is ServerMode.LIST_FIXTURE:
             self.send_holds = FixtureSendHolds(self, replay)
         else:
+            # Each List operation of this server and of the List tools takes admission from now on.
+            list_admission.prepare()
             self.send_holds = StudioSendHolds(
                 self.root / send_hold.HOLD_FOLDER, replay, record_replay=self.review_attempts.record_hold_replay,
                 tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH,

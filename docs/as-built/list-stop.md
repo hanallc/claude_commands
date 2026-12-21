@@ -9,12 +9,15 @@ The code is in `scripts/list_stop/`. The settings are in `config/list_stop.conf`
 Each operation holds the lock `.list-admission.lock` shared. The stop holds it exclusive.
 The stop first takes `.list-stop.lock`, the gate, so that a new operation waits while the operations in flight end.
 `operation(wait=False)` answers `STOPPED` and does not wait.
+`admission.prepare()` makes the two locks; the page server runs it at its start, and a stop makes them too.
+An operation does not make the locks. Without them no stop ran, so the operation runs without admission.
 A process that holds admission is part of that operation, and so is each process that it started.
 Admission is the outermost lock: take it before the lock of a unit queue or a record.
 A process that waits for admission while it holds another lock can stop the change of the stop.
 
 `@admitted` runs a function as one operation. In a stop it prints one line on stderr and waits for the release.
-A process that cannot write the state folder, such as a read-only sandbox, runs the function without admission.
+An operation opens the locks read only, so a read-only sandbox also waits in a stop.
+Another refusal of the state folder, such as no permission, runs the function without admission.
 The List tools put it on `main`. Long programs, such as the merge, the land queue and shutdown, put it on each List writer
 that they call: the change review writers, `file_blocking`, the proposal writers and the List ownership moves.
 The New item command does not hold admission while it sends to the page server. It follows a held send to its result.

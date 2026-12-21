@@ -91,6 +91,14 @@ def is_stopped() -> bool:
     return record is not None and record.state is not StopState.RELEASED
 
 
+def prepare() -> None:
+    """Make the List folder and its two locks. The page server runs this at its start, before each operation."""
+    root = state_root()
+    root.mkdir(parents=True, exist_ok=True)
+    for name in (GATE_LOCK, ADMISSION_LOCK):
+        (root / name).touch(exist_ok=True)
+
+
 @contextmanager
 def operation(*, wait: bool = True) -> Generator[Admission]:
     """Hold admission for one List operation, from its start to its last effect.
@@ -99,10 +107,14 @@ def operation(*, wait: bool = True) -> Generator[Admission]:
     A process that already holds admission is part of that operation, and so is each process that it started.
     """
     root = state_root()
-    root.mkdir(parents=True, exist_ok=True)
-    pause = poll_seconds()
+    try:
+        descriptor = file_lock.open_lock_descriptor(root / ADMISSION_LOCK, os.O_RDONLY | os.O_CLOEXEC, 0)
+    except FileNotFoundError:
+        # Only prepare() and a stop make the locks. Without them no stop ran, so the operation needs no admission.
+        yield Admission.ADMITTED
+        return
     told = False
-    with file_lock.open_lock_file(root / ADMISSION_LOCK) as stream:
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
         while True:
             if _enter(root, stream.fileno()):
                 break
@@ -114,7 +126,7 @@ def operation(*, wait: bool = True) -> Generator[Admission]:
             if not told:
                 print("The List is stopped. This command waits until the List is released.", file=sys.stderr)
                 told = True
-            time.sleep(pause)
+            time.sleep(poll_seconds())
         with file_lock.recorded(stream.fileno(), root / ADMISSION_LOCK):
             yield Admission.ADMITTED
 
@@ -139,7 +151,7 @@ def admitted[**P, R](function: Callable[P, R]) -> Callable[P, R]:
 
 def _enter(root: Path, admission: int) -> bool:
     """Pass the gate and take admission. The gate stays closed for the full time of a stop."""
-    with (root / GATE_LOCK).open("a", encoding="utf-8") as gate:
+    with (root / GATE_LOCK).open(encoding="utf-8") as gate:
         return _try_lock(gate.fileno(), fcntl.LOCK_SH) and not is_stopped() and _try_lock(admission, fcntl.LOCK_SH)
 
 
