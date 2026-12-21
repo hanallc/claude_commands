@@ -1842,7 +1842,10 @@ class CheckpointRestamps:
     latest: tuple[TicketJudgment, ...]
     removals: frozenset[tuple[int, str, str, str, str]]
     carried: tuple[CarriedVerdict, ...]
-    _at_style_tip: bool = field(default=False, compare=False, repr=False)
+
+
+class _StyleTipRestamps(CheckpointRestamps):
+    """The style branch points to the checkpoint that supplied the verdicts."""
 
 
 @dataclass(frozen=True)
@@ -6575,7 +6578,7 @@ class Ledger:
             actual = _NO_CHECKPOINT_EDITS
             prepared = None
             if (planning and self._ticket_writer is not None
-                    and isinstance(restamps, CheckpointRestamps) and restamps._at_style_tip):
+                    and isinstance(restamps, _StyleTipRestamps)):
                 saved = _decision(self._ticket_writer, "reservation-at-tip", id)
                 if isinstance(saved, str):
                     prepared = self._decode_reservation(saved)
@@ -7191,9 +7194,9 @@ class Ledger:
             result = self._ticket_coverage(checkpoint={"commit": checkpoint, "family": ticket["family"],
                                                        "judgments": inputs, "branch": branch})
             rows = cast(list[tuple[int, str, str]], result["carried"])
-            return CheckpointRestamps(latest, removals, tuple(CarriedVerdict(identity, CellInputScope(scope), digest)
-                                                             for identity, scope, digest in rows),
-                                      _at_style_tip=result["at_style_tip"] is True)
+            proof = _StyleTipRestamps if result["at_style_tip"] is True else CheckpointRestamps
+            return proof(latest, removals, tuple(CarriedVerdict(identity, CellInputScope(scope), digest)
+                                                 for identity, scope, digest in rows))
         self._catalog = self._load_rules()
         tip = self._tip(checkpoint)
         own_commits = set(_git(self.repo, "rev-list", "--first-parent", checkpoint, "^" + ticket["base"]).splitlines())
