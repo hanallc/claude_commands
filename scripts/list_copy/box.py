@@ -1,0 +1,183 @@
+"""A fresh copy of the List stores, and the bwrap box that runs programs on it.
+
+The copy lasts for one `fresh_copy` block. Nothing from it goes back to the real stores.
+The box has no network, no socket of the real system and no real home. Each store shows its copy at the real path,
+so the List programs run in the box without a change. Only the copy folder is writable.
+"""
+from __future__ import annotations
+
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from scripts.list_copy.manifest import CopySettings, Store
+
+CODE = Path(__file__).resolve().parents[2]
+# The parts of the checkout that the List programs read. The box shows them read only at the installed place.
+CODE_PARTS = ("CLAUDE.md", "commands", "config", "scripts", "skills")
+# The production documents are not in the checkout, and the List programs write them. The box gets a writable copy.
+DOCUMENTS = "docs"
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+INSTALLED = HOME / ".claude"
+SYSTEM_FILES = ("/etc/passwd", "/etc/group", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime", "/etc/zoneinfo",
+                "/etc/fonts", f"/etc/profiles/per-user/{HOME.name}")
+# The box folder is outside each real path.
+SEALED = Path("/sealed")
+OUTBOX = SEALED / "work/outbox.jsonl"
+SEND_OUTCOME = SEALED / "work/send-outcome"
+LIBRARY = SEALED / "work/library"
+REPORT = SEALED / "work/report"
+REAL_CODE = SEALED / "code"
+BOX_ADDRESS = "127.0.0.1"
+STAND_INS = Path(__file__).resolve().parent / "stand_ins"
+PROGRAMS = ("claude", "codex", "tailscale")
+REPLACED = ("scripts/message/send.py", "scripts/notify/pushover.py")
+
+
+@dataclass(frozen=True)
+class SealedCopy:
+    """The folder of one copy. `root` mirrors the real paths; `work` holds the outbox and the results."""
+    folder: Path
+    code: Path = CODE
+
+    @property
+    def root(self) -> Path:
+        return self.folder / "root"
+
+    @property
+    def work(self) -> Path:
+        return self.folder / "work"
+
+    def path(self, real: Path) -> Path:
+        """Give the place of a real path in the copy."""
+        return self.root / real.relative_to("/")
+
+    def command(self, arguments: Sequence[str], *, environment: Mapping[str, str] | None = None) -> list[str]:
+        """Give the bwrap command that runs one program on this copy."""
+        binds = ["--ro-bind", "/nix/store", "/nix/store",
+                 "--symlink", os.readlink("/run/current-system"), "/run/current-system"]
+        for name in SYSTEM_FILES:
+            binds.extend(("--ro-bind-try", name, name))
+        for place in self._writable_places():
+            binds.extend(("--bind", str(self.path(place)), str(place)))
+        binds.extend(("--bind", str(self.folder / "tmp"), "/tmp", "--bind", str(self.work), str(SEALED / "work")))
+        for part in CODE_PARTS:
+            if (self.code / part).exists():
+                for place in (INSTALLED, REAL_CODE):
+                    binds.extend(("--ro-bind", str(self.code / part), str(place / part)))
+        binds.extend(("--ro-bind", str(self.code / DOCUMENTS), str(REAL_CODE / DOCUMENTS)))
+        binds.extend(("--ro-bind", str(STAND_INS), str(SEALED / "stand_ins")))
+        for name in REPLACED:
+            binds.extend(("--ro-bind", str(STAND_INS / "sender.py"), str(INSTALLED / name)))
+        for name in PROGRAMS:
+            binds.extend(("--ro-bind", str(STAND_INS / "program.sh"), str(SEALED / "bin" / name)))
+        values = {
+            "HOME": str(HOME), "USER": HOME.name, "LOGNAME": HOME.name, "LANG": "C.UTF-8", "SHELL": "/bin/sh",
+            "PATH": f"{SEALED / 'bin'}:/etc/profiles/per-user/{HOME.name}/bin:/run/current-system/sw/bin",
+            "TMPDIR": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", "CLAUDE_PYTHON": str(Path(sys.executable).resolve()),
+            "SEALED_PYTHON": str(Path(sys.executable).resolve()), **(environment or {}),
+        }
+        variables = [word for name, value in values.items() for word in ("--setenv", name, value)]
+        return ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+                "--hostname", os.uname().nodename, "--dev", "/dev", "--proc", "/proc", *binds,
+                "--symlink", f"{Path(os.path.realpath('/bin/sh'))}", "/bin/sh",
+                "--symlink", f"{Path(os.path.realpath('/usr/bin/env'))}", "/usr/bin/env",
+                "--remount-ro", "/", *variables, "--chdir", str(HOME), "--", *arguments]
+
+    def run(self, arguments: Sequence[str], *, timeout: float, environment: Mapping[str, str] | None = None
+            ) -> subprocess.CompletedProcess[str]:
+        """Run one program in the box and wait for it."""
+        return subprocess.run(self.command(arguments, environment=environment), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout, check=False)
+
+    def _writable_places(self) -> list[Path]:
+        """Give the real paths that the copy holds: the home, then each store outside it."""
+        listed = (self.folder / "outside-home").read_text(encoding="utf-8").splitlines()
+        return [HOME, *map(Path, listed)]
+
+
+def _make_folder(source: Path, target: Path) -> None:
+    """Make one folder with the mode of its source. Some programs refuse a private folder that others can read."""
+    target.mkdir(parents=True, exist_ok=True)
+    target.chmod(stat.S_IMODE(source.stat().st_mode) | stat.S_IRWXU)
+
+
+def copy_store(store: Store, target: Path) -> None:
+    """Copy one store. A file that its writer removes during the copy is not in the copy."""
+    if not store.path.exists():
+        raise FileNotFoundError(f"store {store.name} is missing: {store.path}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if store.path.is_file():
+        _ = shutil.copy2(store.path, target)
+        return
+    for current, folders, files in os.walk(store.path):
+        place = PurePosixPath(Path(current).relative_to(store.path).as_posix())
+        folders[:] = [name for name in folders if not store.leaves_out(place / name)]
+        _make_folder(Path(current), target / place)
+        # A link to a folder is in `folders`, and the walk does not go into it.
+        links = [name for name in folders if (Path(current) / name).is_symlink()]
+        for name in (*files, *links):
+            source = Path(current) / name
+            if store.leaves_out(place / name) or source.is_socket() or source.is_fifo():
+                continue
+            try:
+                _ = shutil.copy2(source, target / place / name, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+
+
+def fetch_library(settings: CopySettings, folder: Path) -> None:
+    """Get the library of the workflow page one time, before the box starts."""
+    folder.mkdir()
+    with urllib.request.urlopen(settings.library_address, timeout=settings.library_timeout) as reply:  # pyright: ignore[reportAny]
+        content = reply.read()  # pyright: ignore[reportAny]
+    if not isinstance(content, bytes) or not content:
+        raise ValueError(f"the library address gave no file: {settings.library_address}")
+    _ = (folder / "file").write_bytes(content)
+    _ = (folder / "address").write_text(settings.library_address, encoding="utf-8")
+
+
+def make_checkouts(copy: SealedCopy, settings: CopySettings) -> None:
+    """Make the checkouts in the box, because Git saves the real path of a worktree."""
+    for checkout in settings.checkouts:
+        main = str(checkout.path)
+        commands = [["git", "init", "--quiet", "--initial-branch=main", main],
+                    ["git", "-C", main, "-c", "user.name=copy", "-c", "user.email=copy@localhost",
+                     "commit", "--quiet", "--allow-empty", "--message", "Empty checkout of the sealed copy"]]
+        commands.extend(["git", "-C", main, "worktree", "add", "--quiet", "-b", branch, str(path)]
+                        for branch, path in checkout.worktrees)
+        for command in commands:
+            result = copy.run(command, timeout=60)
+            if result.returncode:
+                raise RuntimeError(f"{' '.join(command)} failed in the box: {result.stderr.strip()}")
+
+
+@contextmanager
+def fresh_copy(settings: CopySettings, *, code: Path = CODE, parent: Path | None = None,
+               with_library: bool = True) -> Generator[SealedCopy]:
+    """Make a copy from the manifest and remove it at the end of the block."""
+    with tempfile.TemporaryDirectory(prefix="list-copy-", dir=parent) as name:
+        copy = SealedCopy(Path(name), code)
+        for folder in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
+            folder.mkdir(parents=True)
+        _ = shutil.copytree(code / DOCUMENTS, copy.path(INSTALLED / DOCUMENTS), symlinks=True)
+        outside: list[str] = []
+        for store in settings.stores:
+            copy_store(store, copy.path(store.path))
+            if not store.path.is_relative_to(HOME):
+                outside.append(str(store.path))
+        _ = (copy.folder / "outside-home").write_text("\n".join(outside), encoding="utf-8")
+        (copy.work / OUTBOX.name).touch()
+        if with_library:
+            fetch_library(settings, copy.work / LIBRARY.name)
+        make_checkouts(copy, settings)
+        yield copy

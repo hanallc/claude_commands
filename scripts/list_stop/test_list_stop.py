@@ -69,7 +69,7 @@ class ListStopTest(unittest.TestCase):
             f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={folder / 'backups'}\n"
             f"store.list={self.root}\nleave_out.list=*.lock list-stop.json\n"))
         values = {"SHOWRUNNER_STATE_DIR": str(self.root), "CONF_DIR": str(configs)}
-        _ = self.enterContext(patch.dict("os.environ", values))
+        self.enterContext(patch.dict("os.environ", values))
 
     def start(self, code: str, *arguments: str) -> subprocess.Popen[str]:
         process = subprocess.Popen([sys.executable, "-c", code, *arguments], cwd=ROOT, text=True,
