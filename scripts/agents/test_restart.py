@@ -58,7 +58,7 @@ from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_test_support import (
-    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, write_staff_launch_accounts,
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, isolated_unread_requests, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.worktree import worktree_links
@@ -357,6 +357,7 @@ class RestartTestCase(ShutdownTestCase):
             "UNIT_RUN_DIR": str(home / "run"), "PLAN_DELEGATE_BOARD_DIR": "",
             "XDG_STATE_HOME": str(home / "state"), "SHUTDOWN_STATE_DIR": str(home / "shutdown"),
         })))
+        _ = self.enterContext(isolated_unread_requests(home))
         seed_restart_accounts(home)
         _ = self.enterContext(patch.object(pane_reader, "_PLATFORM", "linux"))
         _ = cast(object, self.enterContext(patch.multiple(unit_runs, RUN_ROOT=home / "runs",
@@ -1764,6 +1765,7 @@ class RestartTests(RestartTestCase):
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
         _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
+        _ = self.enterContext(isolated_unread_requests(self.root))
         seed_restart_accounts(self.root)
         settings = config / ".claude.json"
         fields = cast(dict[str, object], json.loads(settings.read_text()))
