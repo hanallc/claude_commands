@@ -2121,6 +2121,13 @@ class SendTests(SendFixture):
         with (mock.patch.object(sessions, "transcript_locations", return_value=[archive, transcript]),
               mock.patch.object(transcripts, "open_transcript", side_effect=AssertionError("archive decode"))):
             self.assertFalse(send.relay_transcript_received(receipt))
+            tag = uuid4().hex
+            group = send.Message("recipient", "send.py", "", f"Reports.\n\nBatch receipt: {tag}", None,
+                                 delivery_id=tag, kept_batch_text=True)
+            receipt = send.relay_body_receipt(group, "recipient", at.isoformat())
+            body = send.agent_text(group, via_relay=True)
+            _ = transcript.write_text(relay_transcript(body, at + timedelta(seconds=2)))
+            self.assertTrue(send.relay_transcript_received(receipt))
 
     def test_busy_notice_lock_gives_the_notice_to_the_reader_without_delaying_delivery(self) -> None:
         self.session("recipient", "Recipient")
@@ -6003,7 +6010,8 @@ class SendTests(SendFixture):
         def group(receipt: str) -> str:
             return ('<cross-session-message from-name="relay/send.py" from-mode="auto">\n1. Writer\n'
                     'Sender native id: unavailable\nShown sender: send.py\nSent: 09:12 +07\n'
-                    '   Sender native id: unavailable\n   First report.\n2. Reader\n   Second report.\n\n'
+                    '   Sender native id: session:one\n   First report.\n2. Reader\n'
+                    '   Sender native id: session:two\n   Second report.\n\n'
                     f'Batch receipt: {receipt}\n</cross-session-message>')
 
         batch, duplicate = group(uuid4().hex), group(uuid4().hex)
@@ -6014,6 +6022,11 @@ class SendTests(SendFixture):
         with (mock.patch.object(sessions, "transcript_locations", side_effect=locations),
               mock.patch.object(review_hold, "start_kept_delivery")):
             _ = send.drain_release_requests(folder)
+            pending = send.queued_text(send.read_queue(mailbox))
+            group_text = "1. Writer\n" + batch.split("Sent: 09:12 +07\n", 1)[1].rsplit("\n", 1)[0]
+            self.assertTrue(pending.endswith(group_text), pending)
+            self.assertEqual([line.strip().removeprefix("Sender native id: ") for line in pending.splitlines()
+                              if line.strip().startswith("Sender native id: session:")], ["session:one", "session:two"])
             _ = send.deliver_kept(member.id)
         self.assertEqual([send.agent_text(message, via_relay=True) for message in self.relayed[2:]],
                          [batch.split("\n", 1)[1].rsplit("\n", 1)[0]])
