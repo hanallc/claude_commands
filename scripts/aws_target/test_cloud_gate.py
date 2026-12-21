@@ -3398,6 +3398,33 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                       + f'The box lifetime is {lifetime} s with 150 s left.'})
         self.assertEqual(self.fake.launches, [])
 
+    def test_pack_lock_wait_retries_when_the_result_margin_falls(self) -> None:
+        self.current_files_fixture()
+        self.configure_gate('result_margin_s=100')
+        self.request['expires'] = int(self.now) + 250
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        waits: list[float] = []
+
+        @contextmanager
+        def wait_for_pack(_path: Path, seconds: float) -> Generator[LockResult]:
+            waits.append(seconds)
+            if len(waits) == 1:
+                self.advance(seconds)
+                self.configure_gate('result_margin_s=60')
+                yield LockResult.BUSY
+            else:
+                yield LockResult.ACQUIRED
+
+        with (mock.patch.object(cloud_gate, 'exclusive_within', side_effect=wait_for_pack),
+              mock.patch.object(gate_record, 'read_time_limit', return_value=gate_record.GateTimeLimit(80, 2.0)),
+              mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured())):
+            outcome = self.pack_worker().execute(self.folder, self.request, self.deployment)
+
+        self.assertEqual(waits, [80, 40])
+        self.assertEqual(sum('put-object' in call and 'source/attempt.pack' in call for call in self.fake.commands), 1)
+        self.assertEqual(len(self.fake.launches), 1)
+        self.assertEqual(outcome['status'], 'complete', outcome)
+
     def pack_worker(self) -> cloud_gate.GateWorker:
         return cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 30, execute=self.fake), self.book,
             self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
