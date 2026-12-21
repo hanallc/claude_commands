@@ -263,11 +263,9 @@ class Operations:
                 _ = self.producer.tool("ask", item.identity, "--kind", "go", "--target", self.member.row.id,
                                        "--what", what, "--why", "The proof needs it.")
                 ask = item.record.asks[-1].ask_id
-                with page.open(page_frame.list_item_fragment(item.keeper, item.record.number)):
-                    card = f'[data-go-card="{ask}"][data-key="{item.key}"]'
-                    page.wait(f"the Go card does not show: {name}", f"""
-                        document.querySelector('[data-go-box]')?.setAttribute('open', '');
-                        return !!document.querySelector('{card}');""")
+                with page.open("#show=needs-me"):
+                    card = f'[data-stops-now] [data-action="list-go/{item.key}/{ask}"]'
+                    page.wait(f"the Go request does not show: {name}", f"return !!document.querySelector('{card}');")
                     page.press(f'{card} form[data-go-box-form="{button}"] button')
                     wait_for("the request is still open",
                              lambda: item.record.asks[-1].state is not list_records.GoState.OPEN)
