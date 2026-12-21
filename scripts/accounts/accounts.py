@@ -3380,9 +3380,9 @@ def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.Clau
     read = cache(account.claude_account)
     default = account_identity(main_config_dir(), read=read)
     home_state = (account.LegacyHomeLogin(account.Account("claude", default.login,
-                  default.label if isinstance(default, agent_accounts.NumberedAccount) else default.login), read)
+                  default.label if isinstance(default, agent_accounts.NumberedAccount) else default.login))
                   if isinstance(default, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin))
-                  else account.ConfigOnlyHome(read))
+                  else account.ConfigOnlyHome())
     named_accounts: list[agent_accounts.CheckedNamedClaudeAccount] = []
     for named in checked_named_accounts(allow_shared_repair=not usage_only):
         identity = account_identity(named.dir, read=read)
@@ -3391,7 +3391,7 @@ def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.Clau
     live_logins: set[str] = set()
     live_directories: dict[Path, None] = {}
     for session in (() if usage_only else sessions.live_sessions()):
-        identity = account.account_of(session["pid"], home_state=home_state)
+        identity = account.account_of(session["pid"], home_state=home_state, read=read)
         setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
         directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
         if identity is not None:
