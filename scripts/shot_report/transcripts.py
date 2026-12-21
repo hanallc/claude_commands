@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Callable, Literal, Protocol, cast, override
+from typing import BinaryIO, Callable, Literal, NamedTuple, Protocol, cast, override
 
 from scripts.lib import conf
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
@@ -675,6 +675,12 @@ def _writer(cache: PersistentScanCache, record: str = "") -> Generator[_RecordWr
         yield _RecordWriter(path, db)
 
 
+class _StoredEvent(NamedTuple):
+    begin: int
+    finish: int
+    event: TranscriptToolEvent
+
+
 @dataclass(frozen=True)
 class EpisodeEvents:
     path: Path
@@ -690,26 +696,29 @@ class EpisodeEvents:
     def windows(self) -> Generator[RecordWindows]:
         """Read SQLite once. Keep only one record's ordered blocks for overlapping splits."""
         with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, dir=str(self.path.parent)) as spool:
-            yield RecordWindows(self.all_events(), spool)
+            yield RecordWindows(self._read("", ()), spool)
 
     def between(self, session: str, start: datetime, end: datetime) -> Iterator[TranscriptToolEvent]:
-        yield from self._read("WHERE session=? AND begin<? AND (finish>? OR pending=1)",
-                              (session, _time_key(end), _time_key(start)))
+        condition = "WHERE session=? AND begin<? AND (finish>? OR pending=1)"
+        for row in self._read(condition, (session, _time_key(end), _time_key(start))):
+            yield row.event
 
     def all_events(self) -> Iterator[TranscriptToolEvent]:
-        yield from self._read("", ())
+        for row in self._read("", ()):
+            yield row.event
 
-    def _read(self, condition: str, params: tuple[object, ...]) -> Iterator[TranscriptToolEvent]:
+    def _read(self, condition: str, params: tuple[object, ...]) -> Iterator[_StoredEvent]:
         path = self.path.with_suffix(".events")
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
-            query = ("SELECT start_text,end_text,session,name,category,failed,tool,pending FROM events "
+            query = ("SELECT begin,finish,start_text,end_text,session,name,category,failed,tool,pending FROM events "
                      + condition + " ORDER BY session,begin,finish,name,tool")
-            rows = cast(Iterable[tuple[str, str, str, str, ParsedToolEventCategory, int, str, int]],
+            rows = cast(Iterable[tuple[int, int, str, str, str, str, ParsedToolEventCategory, int, str, int]],
                         db.execute(query, params))
-            for begin, finish, session, name, category, failed, tool, pending in rows:
-                yield TranscriptToolEvent(datetime.fromisoformat(begin), datetime.fromisoformat(finish),
-                                          session, self.transcript, self.agent, name, category, bool(failed),
-                                          self.host, tool, bool(pending))
+            for begin, finish, start, end, session, name, category, failed, tool, pending in rows:
+                event = TranscriptToolEvent(datetime.fromisoformat(start), datetime.fromisoformat(end),
+                                            session, self.transcript, self.agent, name, category, bool(failed),
+                                            self.host, tool, bool(pending))
+                yield _StoredEvent(begin, finish, event)
         with path.open("rb") as source:
             release_cache_pages(source.fileno())
 
@@ -724,14 +733,14 @@ class _EventBlock:
 class RecordWindows:
     """Index bounded blocks by session. A pending event can affect every later window."""
 
-    def __init__(self, events: Iterator[TranscriptToolEvent], spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
+    def __init__(self, events: Iterator[_StoredEvent], spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
         self.spool: tempfile.SpooledTemporaryFile[bytes] = spool
         self.sessions: dict[str, list[_EventBlock]] = {}
-        for session, group in groupby(events, key=lambda event: event.session_id):
+        for session, group in groupby(events, key=lambda row: row.event.session_id):
             blocks = self.sessions[session] = []
             for batch in batched(group, 512):
-                latest = max(sys.maxsize if event.unfinished else _time_key(event.end) for event in batch)
-                blocks.append(_EventBlock(_time_key(batch[0].start), latest, spool.tell()))
+                latest = max(sys.maxsize if row.event.unfinished else row.finish for row in batch)
+                blocks.append(_EventBlock(batch[0].begin, latest, spool.tell()))
                 pickle.dump(batch, spool, protocol=5)
 
     def between(self, session: str, start: datetime, end: datetime) -> Iterator[TranscriptToolEvent]:
@@ -742,12 +751,12 @@ class RecordWindows:
             if block.latest_end <= lower:
                 continue
             _ = self.spool.seek(block.offset)
-            batch = cast(tuple[TranscriptToolEvent, ...], pickle.load(self.spool))
-            for event in batch:
-                if _time_key(event.start) >= upper:
+            batch = cast(tuple[_StoredEvent, ...], pickle.load(self.spool))
+            for row in batch:
+                if row.begin >= upper:
                     return
-                if event.unfinished or _time_key(event.end) > lower:
-                    yield event
+                if row.event.unfinished or row.finish > lower:
+                    yield row.event
 
 
 def _restore(path: Path) -> CachedTranscriptEvidence:

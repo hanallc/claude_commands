@@ -8,6 +8,7 @@ import os
 import pickle
 import subprocess
 import tempfile
+import time
 import unittest
 from weakref import WeakSet
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -880,21 +881,34 @@ class TranscriptTest(unittest.TestCase):
                         write_episodes(output, split_episodes(result, split, tool_events=windows))
                         self.assertEqual(read_episodes(output), split_episodes(full, split, tool_events=full.tool_events))
 
-            for zone in (timezone.utc, None):
-                with self.subTest(zone=zone):
+            for zone, reader_zone in ((timezone.utc, "UTC"), (None, "UTC"), (None, "America/New_York")):
+                with self.subTest(zone=zone, reader_zone=reader_zone):
                     earlier = START - timedelta(days=2)
-                    _claude_case(path, [("Read", "", "earlier")])
-                    prefix = path.read_text()
+                    replacement = root / path.name
+                    _claude_case(replacement, [("Read", "", "earlier")])
+                    prefix = replacement.read_text().replace('"0"', '"earlier"')
                     for seconds in (0, 5):
                         stamp = START + timedelta(seconds=seconds)
-                        prefix = prefix.replace(stamp.isoformat(), (earlier + timedelta(seconds=seconds)).replace(tzinfo=zone).isoformat())
-                    _ = path.write_text(prefix + "".join(rows))
-                    with transcripts.scan_lock(root):
-                        mixed = scan_calls(path.parent, root / "codex", cache=cache, defer_events=True)
-                    stored = mixed.event_records[str(path)]
-                    with stored.windows() as windows:
-                        self.assertEqual(list(windows.between(path.stem, START, START + timedelta(minutes=2))),
-                                         list(stored.between(path.stem, START, START + timedelta(minutes=2))))
+                        local = (earlier + timedelta(seconds=seconds)).replace(tzinfo=zone)
+                        prefix = prefix.replace(stamp.isoformat(), local.isoformat())
+                    _ = replacement.write_text(prefix + "".join(rows))
+                    _ = replacement.replace(path)
+                    try:
+                        with patch.dict(os.environ, {"TZ": "UTC"}):
+                            time.tzset()
+                            with transcripts.scan_lock(root):
+                                mixed = scan_calls(path.parent, root / "codex", cache=cache, defer_events=True)
+                            stored = mixed.event_records[str(path)]
+                            os.environ["TZ"] = reader_zone
+                            time.tzset()
+                            with stored.windows() as windows:
+                                self.assertEqual(list(windows.between(path.stem, START, START + timedelta(minutes=2))),
+                                                 list(stored.between(path.stem, START, START + timedelta(minutes=2))))
+                                for reader in (stored, windows):
+                                    matches = reader.between(path.stem, earlier, earlier + timedelta(seconds=10))
+                                    self.assertEqual([event.tool_use_id for event in matches], ["earlier"])
+                    finally:
+                        time.tzset()
 
     def test_cache_version_and_damage_trigger_cold_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

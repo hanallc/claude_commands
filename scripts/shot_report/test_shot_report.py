@@ -282,12 +282,15 @@ class ShotReportTest(unittest.TestCase):
             output = state / "episodes.jsonl"
             before = output.read_bytes()
             reads: list[str] = []
-            read = transcripts.EpisodeEvents.all_events
+            read = transcripts.EpisodeEvents.windows
 
             def track(events: transcripts.EpisodeEvents):
                 reads.append(events.transcript)
                 if change == "transcript":
                     output.unlink()
+                elif change == "timing":
+                    with output.open("r+b") as file:
+                        _ = file.write(b"!")
                 return read(events)
 
             publish = os.replace
@@ -320,12 +323,12 @@ class ShotReportTest(unittest.TestCase):
                         output.unlink()
                         reads.clear()
                         with (mock.patch.object(os, "replace", edit_after_publish),
-                              mock.patch.object(transcripts.EpisodeEvents, "all_events", track)):
+                              mock.patch.object(transcripts.EpisodeEvents, "windows", track)):
                             _ = report_module.scan(state, claude, codex, source)
                         self.assertCountEqual(reads, expected)
                         before = output.read_bytes()
                     reads.clear()
-                    with (mock.patch.object(transcripts.EpisodeEvents, "all_events", track),
+                    with (mock.patch.object(transcripts.EpisodeEvents, "windows", track),
                           mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect):
                         _ = report_module.scan(state, claude, codex, source)
                     self.assertCountEqual(reads, expected)
