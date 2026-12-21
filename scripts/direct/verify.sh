@@ -1452,11 +1452,14 @@ verify_helper() {
         --stdin|--require-helper) ;;
         *) set -- --normal "$@" ;;
     esac
+    local verify_helper_stderr=""
     if [[ -n "${VERIFY_HELPER_INPUT:-}" && -n "${VERIFY_HELPER_OUTPUT:-}" ]]; then
         # Plan cleanup has no wait output. The helper can capture its diagnostics.
         if [[ "${3:-}" != end-step-plan ]] &&
                 [[ "$2" == "${BUILDLOG_MEM_ADMIT_SCRIPT:-}" || "$2" == "${BUILDLOG_QUEUE_PLACE_SCRIPT:-}" ]]; then
-            export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/2"
+            # The request write redirects fd 2 while the helper can open this path.
+            exec {verify_helper_stderr}>&2
+            export VERIFY_HELPER_STDERR_PATH="/proc/${BASHPID:-$$}/fd/$verify_helper_stderr"
         fi
     fi
     local verify_helper_input="" verify_helper_mode=$1 verify_helper_status verify_helper_output
@@ -1517,6 +1520,7 @@ verify_helper() {
         printf 'verify.sh: the Python helper could not run %s %s\n' "${1##*/}" "${2:-}" >&2
         return 2
     fi
+    if [[ -n "$verify_helper_stderr" ]]; then exec {verify_helper_stderr}>&-; fi
     if [[ -n "${VERIFY_RESULT_ENVIRONMENT_FD:-}" && ${#verify_helper_forwarded[@]} -gt 0 ]]; then
         exec 73< <(printf '%s\0' "${verify_helper_forwarded[@]}")
         export VERIFY_RESULT_ENVIRONMENT_FD=73

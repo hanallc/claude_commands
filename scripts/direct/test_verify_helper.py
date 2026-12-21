@@ -409,6 +409,38 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
         self.assertEqual(following, helper_expected)
         self.assertEqual(self.program.with_suffix(".py.calls").read_text(), "helper\nhelper\nlocal\nnext\n")
 
+    @unittest.skipUnless(sys.platform == "linux", "The live stderr path uses /proc.")
+    def test_queue_diagnostic_reaches_stderr_during_the_request_write(self) -> None:
+        fifo = self.root / "written"
+        os.mkfifo(fifo)
+        env = self.root / "env"
+        # Finish the request here. Keep the write group open until the helper sends the diagnostic.
+        _ = env.write_text(r'''#!/bin/bash
+set -eu
+exec 3<> "$WRITTEN"
+printf 'VERIFY_HELPER_STDERR_PATH=%s\0\0=verify-request-end 0\0' "$VERIFY_HELPER_STDERR_PATH"
+read -r -t "$GUARD" <&3
+''')
+        env.chmod(0o755)
+        _ = self.program.write_text('''import os, sys
+def main():
+    print("queue diagnostic", file=sys.stderr, flush=True)
+    with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), "w") as written:
+        print("done", file=written)
+    return 0
+''')
+        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + r'''
+set -eu
+VERIFY_START_DIR=$1 PY=$2 BUILDLOG_MEM_ADMIT_SCRIPT=$3
+verify_helper --start
+PATH="$4:$PATH" verify_helper --require-helper "$3" "$WRITTEN"
+'''
+        result = subprocess.run(["bash", "-c", script, "helper-test", DIRECT, sys.executable, self.program, self.root],
+                                env={**verify_test_environment(), "WRITTEN": str(fifo), "GUARD": str(TEST_HANG_GUARD_SECS)},
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "queue diagnostic\n")
+
     def test_failed_or_truncated_environment_leaves_the_helper_ready(self) -> None:
         env = self.root / "env"
         _ = env.write_text(r'''#!/bin/sh
