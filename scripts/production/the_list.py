@@ -10783,9 +10783,35 @@ class OrdinaryQuestion(Enum):
     ASK = "ordinary question"
 
 
+QUESTION_BACK_PREFIX = "question-back/"
+
+
 @dataclass(frozen=True)
 class QuestionBack:
     question_id: str
+
+
+def open_questions_back(item: ListItem) -> tuple[QuestionRequestReceipt, ...]:
+    if not item.agent_questions:
+        return ()
+    opened = open_question_ids(item)
+    return tuple(entry.what for entry in item.log if isinstance(entry.what, QuestionRequestReceipt)
+                 and entry.what.question_id in opened and entry.what.request.request.startswith(QUESTION_BACK_PREFIX))
+
+
+def move_question_back(store: record_store.NumberedRecords, item: ListItem, question_id: str) -> staff.StaffId:
+    """Update the open question and its send intent under the List lock."""
+    owner = ListQuestionRouting(staff.snapshot()).question_back_receiver(store.owner, item).identity
+    questions = tuple(replace(q, recipient=owner) if q.question_id == question_id else q for q in item.questions)
+    conversation = item.conversation
+    if conversation is not None:
+        messages = tuple(replace(message, recipient=owner, intent=replace(message.intent, recipient=owner))
+                         if message.local_question == question_id and message.intent is not None else message
+                         for message in conversation.messages)
+        conversation = replace(conversation, messages=messages)
+        conversation = replace(conversation, turn=conversation.next_turn())
+    _save(store, replace(item, questions=questions, conversation=conversation))
+    return owner
 
 
 class ListQuestionRouting:

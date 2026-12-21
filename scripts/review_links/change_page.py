@@ -1041,23 +1041,44 @@ def _open_list_question(listing: record_store.NumberedRecords,
     return fields, question
 
 
+def _question_back_item(listing: record_store.NumberedRecords, fields: dict[str, str], question_id: str):
+    from scripts.production import list_records, the_list
+
+    if "agent_questions" in fields:
+        item = list_records.load(listing.owner, fields["id"])
+        if any(receipt.question_id == question_id for receipt in the_list.open_questions_back(item)):
+            return item
+    return None
+
+
 @contextmanager
-def _lock_open_question_source(status: DeliveryStatus, record: QuestionAttempt) -> Generator[None, None, None]:
+def _lock_open_question_source(status: DeliveryStatus, delivery: VerifiedQuestionAttempt
+                               ) -> Generator[VerifiedQuestionAttempt, None, None]:
     """Check the saved question before the sender can start."""
+    record = delivery.record
     source = record.source
     if source.row.startswith(IMAGE_QUESTION_ROW_PREFIX) and Path(source.path).name == image_store.RECORD:
         with status.locked():
             image = _read_image_question_source(status, record)
             _ = _verify_open_question(record, tuple(question_record.read(question) for question in image.get("questions", [])))
-            yield
+            yield delivery
         return
-    if not record.source.row.startswith("List item "):
-        yield
+    if not source.row.startswith("List item "):
+        yield delivery
         return
     listing = _list_question_store(record)
     with listing.locked():
-        _ = _open_list_question(listing, record)
-        yield
+        fields, question = _open_list_question(listing, record)
+        if fields.get("owner") != record.recipient_id and not record.earlier_unconfirmed:
+            item = _question_back_item(listing, fields, question.question_id)
+            if item is not None:
+                from scripts.production import the_list
+
+                _require_current_question_attempt(status.path(delivery.saved.page(), source.row), record)
+                owner = the_list.move_question_back(listing, item, question.question_id)
+                delivery = VerifiedQuestionAttempt(replace(record, recipient_id=owner),
+                                                   replace(delivery.saved, recipient=owner, alert_owner=owner))
+        yield delivery
 
 
 def _verify_open_question(record: QuestionAttempt, questions: tuple[question_record.Question, ...]) -> question_record.Question:
@@ -1145,9 +1166,12 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
         source = sending.source
         try:
             with exclusive(question_record.lock_path(Path(source.path), source.question_id)):
-                with status.locked(), _lock_open_question_source(status, job.record):
+                with status.locked(), _lock_open_question_source(status, job.delivery) as current:
+                    if current != job.delivery:
+                        sending = replace(sending, recipient_id=current.saved.recipient)
+                        delivery = question_envelope(current.saved.page(), sending, job)
                     advance_question_attempt(path, job.record, sending)
-                result = _send_result(replace(job.delivery, record=sending))
+                result = _send_result(replace(current, record=sending))
         except StaleQuestionAttempt:
             return DeliveryUnconfirmed()
         except Exception as error:
@@ -1159,7 +1183,7 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
         reason = result.error
         if failed:
             reason = _alert_question_failure(status, delivery, [DeliveryFailure(result.recipient_id, reason)],
-                                             studio=studio, owner=job.delivery.saved.alert_owner)
+                                             studio=studio, owner=current.saved.alert_owner)
         try:
             with status.locked():
                 advance_question_attempt(path, sending, result)
@@ -1303,6 +1327,9 @@ def _unsent_question_source(status: DeliveryStatus, record: QuestionAttempt,
         listing = _list_question_store(record)
         with status.locked(), listing.locked():
             fields, question = _open_list_question(listing, record)
+            # List recovery claims these questions after the server releases the recovery locks.
+            if _question_back_item(listing, fields, question.question_id) is not None:
+                return None
             number = int(fields["number"])
             alert_owner = staff.StaffId(fields["owner"])
             if isinstance(source.keeper, NoSavedListKeeper):

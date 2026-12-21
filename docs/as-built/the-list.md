@@ -428,7 +428,7 @@ Only an open waiting question adds **Waiting on question** to a New, Queued or W
 The mark stays until the last such question ends or the item leaves those states.
 A filed question to nate marks a work item **Needs me**.
 A question in `agent_questions` does not set **Needs me** or change the design.
-**Ask question back** sends a question to the owner and keeps the original question open.
+**Ask question back** keeps the original question open. The owner at the time of each send gets the question.
 **Answer** saves the answer and the message to the current owner together.
 The List accepts an answer to an existing question even after a switch to the old model.
 

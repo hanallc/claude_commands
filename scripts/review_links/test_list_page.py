@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     showrunners, staff, the_list, update_registration,
 )
 from scripts.agents.remote import local_machine
@@ -39,7 +39,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, fuzzy_search, image_store, list_page, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
@@ -198,6 +198,68 @@ class ListPageTests(ListPageFixture):
         self.assertNotIn("Waiting on question", state.get("item_marks", ""))
         list_settings.write_model(folder, list_settings.Model.OLD)
         self.assertNotIn("Question to you", self.render_sequence_detail(saved))
+
+    def test_question_back_uses_the_owner_at_send(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for stop in ("before save", "retry", "startup", "failed", "sent", "claimed", "recipient saved"):
+            with self.subTest(stop=stop), patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+                status = change_page.DeliveryStatus(root)
+                item = self.add("Check the view")
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=True, request="view")
+                detail = self.render_sequence_detail(list_records.load(MORTY.id, item.id))
+                form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+                fields = {match[1]: html.unescape(match[2]) for match in
+                          re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                body = urlencode(dict(fields, action="question", words="Which views are available?"))
+                if stop == "before save":
+                    with patch.object(the_list, "save_message", side_effect=OSError("Stopped")), self.assertRaises(OSError):
+                        _ = list_page.submit(root, body, status)
+                else:
+                    first = list_page.submit(root, body, status)
+                    assert isinstance(first, list_page.ListQuestionDelivery)
+                    delivery = first.delivery
+                    assert isinstance(delivery, change_page.PageQuestionSend)
+                    assert isinstance(delivery.job, change_page.QuestionJob)
+                    if stop in ("retry", "startup"):
+                        _ = delivery.job.release()
+                    elif stop == "failed":
+                        with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "Offline")) as refused,
+                              patch.object(change_page, "send_to_staff")):
+                            self.assertIsInstance(list_page.deliver_with_outcome(first), change_page.FailedDelivery)
+                            self.assertEqual(refused.call_args.args[0], OWNER.id)
+                    elif stop == "sent":
+                        list_page.deliver(first)
+                    else:
+                        self.assertTrue(the_list.move_owner(MORTY.id, item.id, OWNER.id, OTHER.id, source="nate"))
+                        if stop == "recipient saved":
+                            with patch.object(change_page, "advance_question_attempt", side_effect=SystemExit), self.assertRaises(SystemExit):
+                                list_page.deliver(first)
+                        else:
+                            list_page.deliver(first)
+                if stop not in ("claimed", "recipient saved"):
+                    self.assertTrue(the_list.move_owner(MORTY.id, item.id, OWNER.id, OTHER.id, source="nate"))
+                if stop not in ("startup", "claimed"):
+                    list_page.deliver(list_page.submit(root, body, status))
+                if stop in ("startup", "sent"):
+                    change_page.recover_pending(change_page.DeliveryStatus(root))
+                    list_page.recover_pending(root)
+                expected = OWNER if stop == "sent" else OTHER
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], expected.id)
+                saved = list_records.load(MORTY.id, item.id)
+                question, = saved.questions
+                self.assertEqual(question.recipient_id(MORTY.id), expected.id)
+                self.assertIn(f"{expected.name} will answer.", re.sub("<[^>]+>", "", self.render_sequence_detail(saved)))
+                target = list_question_delivery.list_question_target(MORTY.id, saved, expected.id).saved(question)
+                path = status.path(target.page(), target.source.row)
+                attempt = change_page.read_question_attempt(path)
+                self.assertEqual((attempt.recipient_id, attempt.state), (expected.id, delivery_state.QuestionSendState.SENT))
+                if stop == "startup":
+                    args = ["answer", item.id, "--keeper", MORTY.id, "--question", question.question_id, "--text", "Wide."]
+                    with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
+                        self.assertNotEqual(the_list.main(args), 0)
+                    self.answer_studio_question(saved)
 
     def test_found_work_answers_use_the_signed_page_action(self) -> None:
         root = self.root / "reviews"
