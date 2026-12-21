@@ -28,6 +28,16 @@ The `/agents` skill uses the `agents` program.
 The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`, `restart`, and `stop`.
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
+A Codex stop requires the client process to exit and a fresh conversation read to return `StoppedConversation`.
+The read window ends `stop_grace_seconds` + `kill_grace_seconds` after the first signal or at the operation deadline, whichever comes first.
+The stop always checks the conversation once, even if the window has closed.
+The stop accepts a `StoppedConversation` result even if the read ends after the window closes.
+If the daemon still lists the thread at the deadline, the stop returns `StopUnproved` with this message.
+
+> The Codex daemon still lists the thread after the process ended. Run agents resume NAME
+
+Use the session ID for NAME if the session has no staff row.
+
 SESSION is a staff id, a session id, a unique name, or a staff path.
 A staff path is the full path, such as `hana/assembly/fix2`, or a path under a showrunner, such as `assembly/fix2`.
 A unit path stops the unit and its workers.
@@ -879,6 +889,9 @@ Only the same conversation can continue the saved job. The journal records three
 2. At `admitted`, the command uses the saved profile to stop and resume the same conversation.
 3. At `resumed`, the command sends the List notice for a regular producer. It then removes the journal.
 
+After resume, the cast closes the original pane only if the same terminal has an idle shell with no other process.
+The cast keeps the producer pane. A retry uses the source pane and terminal IDs from the journal.
+
 A test cast tells the producer to contact no session. Test producers skip the List notice during creation and cast.
 At `started`, the journal has no staff ID. Retirement removes it only if the conversation ID matches.
 At `admitted` and `resumed`, the journal includes the producer staff ID.
@@ -1384,6 +1397,7 @@ The command reads the active staff row by ID and requires a restart reason.
 It checks that the pane's foreground process belongs to the row's current conversation.
 It checks that the agent is idle before it stops the process.
 It resumes the same conversation in the same pane.
+For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.
 The command prints one result line.
 
