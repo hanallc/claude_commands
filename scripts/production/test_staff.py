@@ -44,7 +44,7 @@ from scripts.herdr import pane_reader, launch_records, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import review_hold, sessions, session_records
+from scripts.message import review_hold, send, sessions, session_records
 from scripts.production.staff_test_support import (
     CHECKOUT, STAFF_SCRIPT, SharedStaffOwner, StaffTestCase, foreign_hostname, isolated_staff_file, previous_main_show,
     previous_main_staff_store,
@@ -58,6 +58,91 @@ MISSING_ID = staff.StaffId("s00000000000")
 
 
 class UnreadRequestIsolationTests(unittest.TestCase):
+    @cached_property
+    def private(self) -> Path:
+        return Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    @cached_property
+    def outside(self) -> Path:
+        return Path(self.enterContext(tempfile.TemporaryDirectory())) / "outside"
+
+    def test_direct_release_refuses_a_redirect(self) -> None:
+        with (self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+              isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
+            _ = review_hold.release_request(["python", "send.py", "deliver-kept", "fixture"])
+        self.assertFalse(self.outside.exists())
+
+    def test_failed_notice_refuses_a_redirect(self) -> None:
+        with (self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"),
+              isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.object(send, "STATE", self.outside),
+              mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
+            _ = send.save_failed_message("target", "sender", "body", "reason", "receipt")
+        self.assertFalse(self.outside.exists())
+
+    def test_child_inherits_the_private_state(self) -> None:
+        environment = dict(os.environ, XDG_STATE_HOME=str(self.outside))
+        with (mock.patch.dict(os.environ, environment),
+              isolated_staff_file(self.private / "staff.json", environment)):
+            for child in (environment, dict(os.environ)):
+                folder = subprocess.check_output(
+                    [sys.executable, "-c", "import os; print(os.environ['XDG_STATE_HOME'])"], env=child, text=True)
+                self.assertTrue(Path(folder.strip()).is_relative_to(self.private))
+
+    def test_director_notice_refuses_a_redirect_before_enqueue(self) -> None:
+        with (self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"),
+              isolated_staff_file(self.private / "staff.json", {})):
+            director = fixture_member("showrunner", name="director")
+            with (mock.patch.object(send, "STATE", self.outside),
+                  mock.patch.object(review_hold, "request_kept_delivery"),
+                  mock.patch.object(send, "locked", side_effect=AssertionError("Reached queue lock"))):
+                _ = send.queue_reader_notice(director, staff.initial_snapshot(), "missing-recipient:director:r",
+                                             "target", "sender", "reason", "body")
+        self.assertFalse(self.outside.exists())
+
+    def test_nested_staff_uses_its_own_inbox(self) -> None:
+        case = StaffTestCase()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        outer = review_hold.release_inbox()
+        with (isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.private / "state")})):
+            self.assertTrue(review_hold.release_inbox().is_relative_to(self.private))
+        self.assertEqual(review_hold.release_inbox(), outer)
+
+    def test_failed_notice_refuses_an_archive_link(self) -> None:
+        archive = self.private / "state/message/undelivered-messages"
+        archive.parent.mkdir(parents=True)
+        self.outside.mkdir()
+        archive.symlink_to(self.outside, target_is_directory=True)
+        with (self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"),
+              isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.object(send, "STATE", archive.parent),
+              mock.patch.object(send, "enqueue"), redirect_stderr(io.StringIO())):
+            _ = send.save_failed_message("target", "sender", "body", "reason", "receipt")
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_guard_reports_a_caught_failure_when_the_body_raises(self) -> None:
+        identity = staff.StaffId("fixture")
+        with (self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+              isolated_staff_file(self.private / "staff.json", {}),
+              mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.outside)})):
+            with self.assertRaises(AssertionError):
+                review_hold.request_unread_delivery(identity, identity)
+            raise ValueError("body failed")
+
+    def test_each_fixture_uses_the_current_notice_writer(self) -> None:
+        case = StaffTestCase()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        for detail in ("first", "second"):
+            with mock.patch.object(send, "save_failed_message", return_value=send.Result("kept", detail)) as writer:
+                case.bind_message_state()
+                result = send.save_failed_message("target", "sender", "body", "reason", "receipt")
+                self.assertEqual(result, send.Result("kept", detail))
+                writer.assert_called_once()
+
     def test_isolated_staff_keeps_requests_private_and_reports_a_late_redirect(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         outside = root / "outside"
