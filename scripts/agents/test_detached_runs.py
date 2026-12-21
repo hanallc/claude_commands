@@ -4521,7 +4521,16 @@ class PaneRunDeliveryTests(unittest.TestCase):
                     record["worker_park_confirmed"] = True
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
-                self.assertTrue(self.record_confirmed_group_stop(path, reason))
+                if family == "claude":
+                    with (patch.object(process_stop, "supported", return_value=True),
+                          patch.object(detached_runs, "_waiter_matches_record", return_value=True),
+                          patch.object(process_start, "process_start", return_value=process_start.Started("private-start")),
+                          patch.object(detached_runs, "_signal_stopped_command") as signal_command):
+                        self.assertFalse(detached_runs.stop_command(path, reason))
+                        signal_command.assert_called_once_with(
+                            detached_runs.CommandGroup(DEAD_PID, "private-start"), signal.SIGTERM)
+                else:
+                    self.assertTrue(self.record_confirmed_group_stop(path, reason))
                 self.assertEqual(finish(path, 143), 0)
                 if parked and not self.inputs:
                     self.fixture.world.add(row, pane, family=family)

@@ -820,7 +820,7 @@ The sender ignores the old `self_stop` and `worker_park_confirmed` fields.
 ### Separate pass cancellation
 
 A capacity stop or an explicit `worker.py end` can cancel a pass.
-The recorder writes `canceled` to the assignment status file and the pass history.
+The recorder writes `error` to the assignment status file and `canceled` to the pass history.
 The turn hook keeps the staff row for a canceled pass even when the assignment requests `end_worker`.
 If the worker starts a run before it accepts another assignment, the run record saves `after_stop`.
 At finish, the recorder checks the saved stop for the worker ID and the original pass ID.
