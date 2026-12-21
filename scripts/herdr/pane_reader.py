@@ -1305,7 +1305,7 @@ def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | Cod
 
 
 _CODEX_NONINTERACTIVE = {"exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server",
-                         "app", "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "help"}
+                         "app", "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help"}
 
 
 def _launch_argument(pid: int, arguments: list[str]) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:

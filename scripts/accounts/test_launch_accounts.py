@@ -230,7 +230,9 @@ class ExecLaunchShellTests(unittest.TestCase):
         _ = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
 
     def launch_arguments(self, tool: str, arguments: list[str]) -> list[str]:
-        return ["--session-id", str(self.launch_id), *arguments] if tool == "claude" else arguments
+        if tool == "claude":
+            return ["--session-id", str(self.launch_id), *arguments]
+        return arguments if arguments[:1] == ["update"] else ["--no-daemon", *arguments]
 
     def run_exec(self, label: str) -> tuple[int, str, str]:
         output, error = io.StringIO(), io.StringIO()
@@ -434,7 +436,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
                 program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
-                self.assertEqual((program, argv), (override, [override, "argument with spaces"]))
+                self.assertEqual((program, argv), (override, [override, "--no-daemon", "argument with spaces"]))
                 self.assertEqual(environment["CODEX_HOME"], str(self.home / ".codex2"))
                 self.assertEqual(environment["IN_NIX_SHELL"], "impure")
 
