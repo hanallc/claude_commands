@@ -2852,16 +2852,27 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
     if (not isinstance(stage, ResultSubmissionPass)
             or result_pass_ownership(record, member, run, passed) is not ResultPassOwnership.CURRENT):
         return "the parked pass changed"
-    worker = import_module("scripts.production.worker")
-    restore = cast(Callable[[staff.StaffRow, staff.StaffId, worker_panes.WorkerLockHold], bool],
-                   worker.restore_parked_worker)
-    clear = cast(Callable[[staff.StaffRow, worker_panes.ParkWaitingPass], bool], worker.clear_result_park)
-    if not restore(member, parent.id, hold):
-        return "the parked pane could not resume"
-    if not clear(member, worker_panes.ParkWaitingPass(run, stage.instance, stage.completion)):
-        return "the parked pass changed"
+    if failure := resume_result_worker(member, hold, run, stage):
+        return failure
     worker_panes.wake_worker_results(hold, member.id)
     return ResultWake.AFTER_UNLOCK
+
+
+def resume_result_worker(member: staff.StaffRow, hold: worker_panes.WorkerLockHold, run: Path,
+                         stage: ResultSubmissionPass) -> str:
+    """Resume the verified pass under the worker lock. Return the failure reason or an empty string."""
+    from scripts.herdr import worker_panes
+
+    worker = import_module("scripts.production.worker")
+    restore = cast(Callable[[staff.StaffRow, staff.StaffId, worker_panes.WorkerLockHold], Literal[True] | str],
+                   worker.restore_parked_worker)
+    clear = cast(Callable[[staff.StaffRow, worker_panes.ParkWaitingPass], bool], worker.clear_result_park)
+    restored = restore(member, hold.parent, hold)
+    if isinstance(restored, str):
+        return restored
+    if not clear(member, worker_panes.ParkWaitingPass(run, stage.instance, stage.completion)):
+        return "the parked pass changed"
+    return ""
 
 
 def result_message(record: CommandRunRecord, result: CommandResult) -> str:
@@ -2892,6 +2903,8 @@ def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
 
 def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
+    failure = ""
+    timeout: WorkerLockTimeout | None = None
     with contextlib.ExitStack() as locks:
         if record.get("pane_dispatch_id") and not record.get("after_stop"):
             try:
@@ -2902,12 +2915,25 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
                     reason = _restore_result_pane(path, record, member, membership, locks, retry=retry)
                     if reason is ResultWake.AFTER_UNLOCK:
                         wake_after_unlock = True
-                    elif reason:
-                        print(f"detached_runs: {path.stem}: {reason}", file=sys.stderr)
-            except WorkerLockTimeout:
-                raise
+                    else:
+                        failure = reason
+            except WorkerLockTimeout as error:
+                timeout = error
+                failure = str(error)
             except (Exception, SystemExit) as error:
-                print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
+                failure = f"cannot restore the parked worker: {error}"
+    if failure:
+        from scripts.message import send
+
+        failure = " ".join(failure.splitlines())
+        print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
+        try:
+            send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
+                                       f"{_exit_words(command_result(record))}\nLog: {record['log']}")
+        except (Exception, SystemExit) as error:
+            print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
+    if timeout is not None:
+        raise timeout
     if retry:
         return
     if not wake_after_unlock:

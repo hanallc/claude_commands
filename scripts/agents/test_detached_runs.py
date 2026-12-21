@@ -4330,6 +4330,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
             for detail in (reason, record["run_id"], "exit 23", record["log"]):
                 self.assertIn(detail, text)
             self.assertEqual(self.inputs, [])
+        with contextlib.redirect_stderr(io.StringIO()):
+            _ = send.deliver_kept(row.id)
+        self.assertEqual(len(self.notices), 1)
         self.fixture.world.add(self.fixture.parent, "w1:p0")
         self.assertEqual(send.deliver_kept(row.id), 0)
         self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))

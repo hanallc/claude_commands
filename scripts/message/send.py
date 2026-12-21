@@ -422,6 +422,7 @@ KeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "resume_failure": NotRequired[str],
         "initial_receipt": NotRequired[RelayTranscriptReceipt],
     },
 )
@@ -466,6 +467,7 @@ UnkeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "resume_failure": NotRequired[str],
         "initial_receipt": NotRequired[RelayTranscriptReceipt],
     },
 )
@@ -1726,7 +1728,8 @@ def _queued_message(value: object) -> QueuedMessage | None:
         return None
     if "shown_sender" in values and not isinstance(values["shown_sender"], str):
         return None
-    if any(field in values and not isinstance(values[field], str) for field in ("stable_recipient", "review_recipient")):
+    if any(field in values and not isinstance(values[field], str)
+           for field in ("stable_recipient", "review_recipient", "resume_failure")):
         return None
     if "claude_recipient" in values and not _valid_queued_mailbox(values["claude_recipient"]):
         return None
@@ -11352,6 +11355,48 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
     review_hold.mark_kept(identity)
 
 
+def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, details: str) -> None:
+    """Save the first failure before the director send. Keep the worker copy active."""
+    owner = staff_queue_key(identity)
+    path = queue_path(owner)
+    with locked():
+        rows = _read_queue_rows(path)
+        for index, row in enumerate(rows):
+            if not isinstance(row, ReadableQueueRow):
+                continue
+            entry = row.message
+            if (entry["key"] != "detached-run:" + run_id or entry["reason"] != RUN_RESULT
+                    or entry["to"] != owner or entry.get("after_stop") or entry.get("result_director_accepted")):
+                continue
+            if "resume_failure" not in entry:
+                entry["resume_failure"] = f"{reason}\nDetached run: {run_id}\nResult: {details}"
+                rows[index] = _new_queue_row(entry)
+                _rewrite_queue(path, rows)
+            break
+        else:
+            return
+    member = staff.authority_snapshot().by_id(identity)
+    if member is not None:
+        _notify_result_director(member, entry)
+
+
+def _notify_result_director(member: staff.StaffRow, entry: QueuedMessage) -> None:
+    """Use one director receipt even if the worker delivery receipt changes."""
+    assert "kept_id" in entry
+    if hand_off_kept(member, entry, kept_attempt_key(entry), 0) is not DirectorHandoff.ACCEPTED:
+        return
+    entry["result_director_accepted"] = True
+    path = queue_path(staff_queue_key(member.id))
+    with locked():
+        rows = _read_queue_rows(path)
+        for index, row in enumerate(rows):
+            if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") == entry["kept_id"]:
+                row.message["result_director_accepted"] = True
+                rows[index] = _new_queue_row(row.message)
+                _rewrite_queue(path, rows)
+                break
+
+
 def resume_run_results(identity: staff.StaffId) -> None:
     """Give a resumed worker one bounded retry period. Keep the director receipt."""
     reconcile_run_results(identity, resume=True)
@@ -11453,6 +11498,13 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
             return retry
         if passed.get("status") == "canceled":
             return CanceledRunResult("skipped", "The director canceled the worker pass.")
+        if entry.get("resume_failure") and progress_history.parked_worker_pass(passed):
+            stage = detached_runs.result_submission_pass(passed)
+            if not isinstance(stage, detached_runs.ResultSubmissionPass):
+                return retry
+            if failure := detached_runs.resume_result_worker(member, hold, run, stage):
+                print(f"deliver-kept: {run_id}: {' '.join(failure.splitlines())}", file=sys.stderr)
+                return Result("retry", failure)
         log = run / detached_runs.DETACHED_RUNS_DIR / (run_id + ".log")
         entry["text"] = entry["text"].replace(f"\nLog: {record['log']}\n", f"\nLog: {log}\n", 1)
         if entry["text"].endswith(f"\nLog: {record['log']}"):
@@ -11848,7 +11900,10 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
     if parent is None or parent.id == row.id:
         return DirectorHandoff.NO_DIRECTOR
     address = staff_queue_key(parent.id)
-    if sends:
+    if failure := entry.get("resume_failure"):
+        receipt = kept_attempt_key(entry)
+        heading = f"The worker {row.name} could not resume. {failure}"
+    elif sends:
         heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
                    f"Check with {row.name} before you act; do not do the work twice.")
     elif entry.get("after_stop"):
@@ -11857,7 +11912,7 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
         heading = f"The run result for {row.name} still awaits worker delivery."
     else:
         heading = f"The session for {row.name} is not live."
-    text = f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
+    text = heading if failure else f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
     options = parse(["--to", address, "--from", "send.py", "--text", text,
                      "--key", "kept-handoff:" + receipt, "--once-per-key"])
     try:
@@ -12068,6 +12123,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             entry["prior_copies"] = copies
             if worker_result:
                 if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
+                    if entry.get("resume_failure") and not entry.get("result_director_accepted"):
+                        _notify_result_director(member, entry)
                     result = send_worker_result(member, entry, receipt)
             else:
                 result = send_kept(entry, receipt)
