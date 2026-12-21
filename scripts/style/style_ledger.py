@@ -11419,7 +11419,8 @@ class Ledger:
             pins[base_rule(rule)].add(pin)
 
         def follow(rules: Path, approvals: Path) -> dict[str, object]:
-            reply = self._ticket_read("follow", locked=changes is not None, ids=ids, tip=at, rules=str(rules),
+            reply = self._ticket_read("follow", locked=changes is not None, revalidate=changes is not None,
+                                      ids=ids, tip=at, rules=str(rules),
                                       approvals=str(approvals), outcomes_only=self._follow_outcomes_only)
             if changes is not None:
                 for key in ("moves", "renames", "removals", "reservations"):
