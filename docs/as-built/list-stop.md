@@ -10,7 +10,21 @@ Each operation holds the lock `.list-admission.lock` shared. The stop holds it e
 The stop first takes `.list-stop.lock`, the gate, so that a new operation waits while the operations in flight end.
 `operation(wait=False)` answers `STOPPED` and does not wait.
 A process that holds admission is part of that operation, and so is each process that it started.
-Take the lock of a unit queue before admission.
+Admission is the outermost lock: take it before the lock of a unit queue or a record.
+A process that waits for admission while it holds another lock can stop the change of the stop.
+
+`@admitted` runs a function as one operation. In a stop it prints one line on stderr and waits for the release.
+A process that cannot write the state folder, such as a read-only sandbox, runs the function without admission.
+The List tools put it on `main`. Long programs, such as the merge, the land queue and shutdown, put it on each List writer
+that they call: the change review writers, `file_blocking`, the proposal writers and the List ownership moves.
+The New item command does not hold admission while it sends to the page server. It follows a held send to its result.
+
+## Held requests
+
+The page server runs each POST that can change the List in `operation(wait=False)`.
+In a stop it saves the POST as a held request, answers 202 with the hold ID, and the page reads the result later.
+A held request stays pending until the release, also after a server restart, and then applies one time.
+Recovery threads of the server take admission, or try again at their next check.
 
 If an operation in flight does not end in `drain_limit_seconds`, the stop ends. The List has no change.
 

@@ -5041,6 +5041,10 @@ A pending answer gives the next read a new request timeout, because the server i
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 Nothing is saved and nothing is sent before the time ends.
 When `undo_seconds` is zero, the server handles the send at once.
+In a List stop (`docs/as-built/list-stop.md`), the server also saves a List POST that has no Undo hold, with no Undo time.
+It answers 202 with the hold ID and the reason "The server saved your action. It applies when the List change ends."
+Each held request stays pending until the release, also after a server restart, and then applies one time.
+A page read that stops at the 300 s limit does not cancel the request. The New item command reads until the result is final.
 New item shows the receipt after the save even when Undo is off.
 The receipt preserves line breaks and fades for three seconds per line.
 A successful Scheduled send keeps the dialog closed and refreshes the List.
