@@ -21,12 +21,12 @@ For a non-unit Claude session, the Python hook passes the original request to `c
 The native hook uses the session ID from that request.
 `scripts/hooks/codex_hooks.py install` registers and trusts the Codex pre-edit hook.
 
-`scripts/hooks/post-tool-use-berth.py` checks a unit worker's Bash commands after they run.
-It uses `git status` to find changed paths.
-It skips paths the same Codex session already checked clear.
-It calls the same check as the pre-edit hook.
-A refusal stops the turn and leaves the path unchecked for the next command.
-If the ledger is unreadable, the next command checks the path again.
+`scripts/hooks/post-tool-use-berth.py` reports a unit worker's Bash commands after they run.
+It gives the payload to `cargo-berth hook post-tool-use`, with the worker's work name as the session.
+cargo-berth compares the worktree with its saved fingerprint, so a command that changed no file claims nothing.
+cargo-berth widens or claims a changed path itself.
+When the response sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
+Any other response goes to the worker as context.
 `scripts/hooks/codex_hooks.py install` registers and trusts it as a Codex `PostToolUse` hook on `Bash`.
 
 Each wrapper checks for `cargo-berth` on PATH.
