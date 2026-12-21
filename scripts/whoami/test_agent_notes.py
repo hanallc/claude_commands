@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 import urllib.request
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from contextvars import ContextVar
@@ -1760,7 +1760,9 @@ class AgentNotesTests(unittest.TestCase):
                       10003: account.Account("claude", "third@example.com", "claude3")}
         reports = [Report("Claude", email=login, quotas=[Quota("Weekly", 20, self.future)])
                    for login in ("main@example.com", "first@example.com", "third@example.com")]
-        def observed_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
+        def observed_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                             read: Callable[[Path], account.Account | None] | None = None) -> account.Account | None:
+            _ = read
             identity = identities.get(pid)
             if (identity is not None and isinstance(home_state, account.LegacyHomeLogin)
                     and identity.login.casefold() == home_state.account.login.casefold()):
@@ -1797,7 +1799,9 @@ class AgentNotesTests(unittest.TestCase):
         def process_directory(pid: int) -> account.ConfiguredClaudeFolder | account.ProcessEnvironmentUnread:
             directory = directories.get(pid)
             return account.ConfiguredClaudeFolder(directory) if directory is not None else account.ProcessEnvironmentUnread("fixture")
-        def process_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
+        def process_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                            read: Callable[[Path], account.Account | None] | None = None) -> account.Account | None:
+            _ = read
             directory = directories.get(pid)
             if directory == Path.home() / ".claude" and isinstance(home_state, account.LegacyHomeLogin):
                 return home_state.account

@@ -6575,6 +6575,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.verdict_recovery: threading.Thread | None = None
         self.alert_recovery: threading.Thread | None = None
         self.next_fault_retry: float = 0.0
+        self.question_resend: threading.Thread | None = None
+        self.next_question_resend: float = 0.0
         self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, tuple[int, int] | ModuleStampUnavailable] = loaded_module_stamps()
@@ -7211,7 +7213,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         # Delivery recovery also writes receipts and closeout files.
         for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
                        self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery, self.verdict_recovery,
-                       self.studio_notice_recovery, *captures):
+                       self.question_resend, self.studio_notice_recovery, *captures):
             if worker is not None:
                 worker.join(max(0, deadline - time.monotonic()))
                 if worker.is_alive():
@@ -7290,6 +7292,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 return
             self._list_projection_thread = threading.Thread(target=rebuild, name="List projection repair", daemon=True)
             self._list_projection_thread.start()
+
+    def resend_questions(self) -> None:
+        with reply_tokens.serving(self.store_folder):
+            change_page.resend_questions(self.delivery_status, stopping=self._stopping.is_set)
 
     def recover_alerts(self, retry_faults: bool) -> None:
         self.delivery_status.recover_deferred_alerts(stopping=self._stopping.is_set)
@@ -7385,6 +7391,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     and (self.verdict_recovery is None or not self.verdict_recovery.is_alive())):
                 self.verdict_recovery = self.recovery_thread("Review verdict commit", partial(
                     change_review.retry_verdict_commits, self.delivery_status.root, stopping=self._stopping.is_set))
+            if (now >= self.next_question_resend and change_page.has_unsent_questions(self.delivery_status)
+                    and (self.question_resend is None or not self.question_resend.is_alive())):
+                self.next_question_resend = now + settings.number("unrouted_alert_retry_seconds")
+                self.question_resend = self.recovery_thread("Question resend", self.resend_questions)
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):

@@ -2373,6 +2373,33 @@ class AccountsTests(unittest.TestCase):
             reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.1-sol", None)))
 
+    def test_claude_hidden_footer_uses_only_the_saved_session_and_process(self) -> None:
+        home = self.home / ".claude1"
+        key = accounts.WorkerModelKey(str(home), "unit-a", "claude", 42, "start")
+        saved = accounts.ObservedSessionModel("claude-opus-5-5", "high")
+        recorder = accounts.WorkerModelRecorder(read_footers=True)
+        upkeep = accounts.SessionModelReader(recorder)
+        with (patch.object(upkeep, "_footer", return_value=()),
+              patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
+              patch.object(recorder, "_claude_transcript_model", return_value=saved) as transcript):
+            self.assertEqual(upkeep.claude(key.identity, home=home, pid=42, started="start"), saved)
+            transcript.assert_called_once()
+        self.assertEqual(recorder.models, {key: saved})
+
+        reader = accounts.SessionModelReader()
+        with (patch.object(reader, "_footer", return_value=()) as footer,
+              patch.object(accounts, "_read_worker_models", return_value=recorder.models),
+              patch.object(accounts.WorkerModelRecorder, "_claude_transcript_model") as transcript):
+            self.assertEqual(reader.claude(key.identity, home=home, pid=42, started="start"), saved)
+            for other in (replace(key, identity="unit-b"), replace(key, pid=43), replace(key, started="later"),
+                          replace(key, started=""), replace(key, home=str(self.home / ".claude2"))):
+                self.assertIsInstance(reader.claude(other.identity, home=Path(other.home), pid=other.pid,
+                                                    started=other.started), accounts.SessionModelUnknown)
+            footer.return_value = ("Sonnet 4.5 max",)
+            self.assertEqual(reader.claude(key.identity, home=home, pid=42, started="start"),
+                             accounts.ObservedSessionModel("claude-sonnet-4-5", "max"))
+            transcript.assert_not_called()
+
     def test_worker_model_reads_claude_turn_settings_from_the_current_launch(self) -> None:
         home = self.home / ".claude1"
         project = home / "projects" / "fixture"
@@ -3909,6 +3936,18 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(accounts.burn(datetime(2026, 10, 9, tzinfo=timezone.utc),
                                        datetime(2026, 10, 10, tzinfo=timezone.utc)), [])
         self.assertEqual(log.read_bytes(), before)
+
+    def test_selection_reads_one_claude_directory_once_for_many_sessions(self) -> None:
+        self.login_directory("claude3", "unit@example.invalid")
+        directory = accounts.account_dir("claude3")
+        owners = [sessions.SessionRecord(pid=pid, sessionId=str(pid), name=str(pid),
+                  messagingSocketPath="/fixture.sock", updatedAt=1, tmux="", formerNames=[]) for pid in range(10001, 10011)]
+        with (patch.object(sessions, "live_sessions", return_value=owners),
+              patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
+              patch.object(account, "claude_account", wraps=account.claude_account) as read):
+            selection = accounts.claude_account_selection()
+        self.assertTrue(selection.is_in_use("unit@example.invalid"))
+        self.assertEqual(read.call_args_list.count(call(directory)), 1)
 
     def test_account_selection_uses_whoami_accounts_in_use_type_and_checked_directories(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)

@@ -39,7 +39,7 @@ from scripts.production.production_doc import Production, ProductionDocument
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
-from scripts.production.checkpoint_run_test_support import use_forked_publisher
+from scripts.production.checkpoint_run_test_support import forked_bump_gate, use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import (
     DELIVERS, MergeCheckpointFixture, STARTED, STUB, TRIAL, configure_test_environment, save_promotion_verdict,
 )
@@ -421,7 +421,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         probe = threading.Thread(target=probe_push_lock)
         probe.start()
         try:
-            with mock.patch.object(checkpoint_gate, "record_lock", side_effect=observe_lock):
+            with forked_bump_gate(), mock.patch.object(checkpoint_gate, "record_lock", side_effect=observe_lock):
                 retried = self.run_checkpoint(checkpoint, "--bump")
         finally:
             probe.join(timeout=TEST_HANG_GUARD_SECS)
@@ -615,7 +615,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.promotions = str(self.promote)
         self.write(self.promote, "src/alpha.txt", "local edit\n")
         self.production_doc()
-        result = self.run_checkpoint(self.checkpoint(), "--bump")
+        with forked_bump_gate():
+            result = self.run_checkpoint(self.checkpoint(), "--bump")
         self.assertEqual(result.process.returncode, 1, result.process.stdout)
         self.assertIn("promote: failed", result.process.stdout)
         tip = self.git("rev-parse", "production", cwd=self.origin)
@@ -642,7 +643,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         def held(claim_id: str, _arguments: list[str]) -> Generator[land_queue.BumpExecution]:
             yield Claim(claim_id, ("example", "production"))
 
-        with (mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
+        with (forked_bump_gate(),
+              mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
               mock.patch.object(land_queue, "pending_bump", return_value={"label": "queue repair"}),
               mock.patch.object(merge_checkpoint, "send_showrunner_message") as notice):
             result = self.run_checkpoint(self.checkpoint(), "--bump", "--bump-claim", "c" * 64)
@@ -676,7 +678,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             yield Claim(claim_id, ("example", "production"))
 
         checkpoint = self.checkpoint()
-        with (mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
+        with (forked_bump_gate(),
+              mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
               mock.patch.object(merge_checkpoint, "send_showrunner_message") as notice,
               mock.patch.object(merge_checkpoint, "promote", side_effect=checkpoint_gate.Stop(
                   "promote", "failed", "cannot read live state", "retry"))):

@@ -298,6 +298,7 @@ class Chrome(Browser):
 
     def dom(self, page: Path | str, marker: str, *, reduced_motion: bool,
             window_size: tuple[int, int] | None, keep_storage: bool = False) -> subprocess.CompletedProcess[str]:
+        """Return the marker element’s outer HTML in stdout."""
         with self.stop_on_error():
             session = self.session
             if window_size is not None:
@@ -319,7 +320,7 @@ class Chrome(Browser):
                 "globalThis.fixtureDOM = new Promise(resolve => {"
                 "const observer = new MutationObserver(() => {"
                 f"const result = document.getElementById({marker_literal});"
-                "if (result) { observer.disconnect(); resolve(document.documentElement.outerHTML); }"
+                "if (result) { observer.disconnect(); resolve(result.outerHTML); }"
                 "});"
                 "observer.observe(document, {childList: true, subtree: true});"
                 "});"

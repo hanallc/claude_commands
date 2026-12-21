@@ -21,7 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event, current_thread
+from threading import Event, Thread, current_thread
 from types import CodeType, ModuleType
 from typing import cast, final, override
 from unittest import mock
@@ -1151,8 +1151,32 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertTrue(state_file.exists())
             self.assertFalse(marker.exists())
             self.assertTrue(phase_reservation.clear(directory, checkpoint[:11], self.first))
-        self.assertFalse(state_file.exists())
-        self.assertEqual(marker.read_text().strip(), checkpoint)
+        self.assertFalse(directory.exists())
+        self.assertEqual(list((self.session / "tmp").iterdir()), [])
+
+    def test_a_claim_that_waits_for_the_release_of_an_edit_gets_a_new_folder(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, phase_reservation.EDIT_WORK_PREFIX + "d87d4f7a")
+        _ = phase_reservation.enroll(directory, directory.name, "board_ready")
+        waits, acquire = Event(), worker_lifecycle.acquire_flock
+
+        def acquire_after_notice(lock: int | worker_lifecycle.LockFileDescriptor) -> None:
+            if current_thread() is claim:
+                waits.set()
+            acquire(lock)
+
+        def enroll_again() -> None:
+            _ = phase_reservation.enroll(directory, directory.name, "unconfigured")
+
+        claim = Thread(target=enroll_again)
+        with mock.patch.object(worker_lifecycle, "acquire_flock", acquire_after_notice):
+            with phase_reservation.phase_lock(directory):
+                claim.start()
+                self.assertTrue(waits.wait(TEST_HANG_GUARD_SECS))
+                phase_reservation._remove_released_edit(directory)  # pyright: ignore[reportPrivateUsage]
+            claim.join(TEST_HANG_GUARD_SECS)
+        self.assertFalse(claim.is_alive())
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.NOT_ENROLLED)
+        self.assertTrue((directory / (phase_reservation.BASELINE_FILE + ".lock")).is_file())
 
     def test_clear_accepts_a_berth_release_that_proves_rewritten_integration_without_phase_history(self) -> None:
         # widget phase 37: Berth proved the work integrated as a rewritten commit while the phase stayed open.

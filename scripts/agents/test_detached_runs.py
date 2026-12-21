@@ -1036,6 +1036,17 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(len({run["run_id"] for run in live}), 5)
         self.assertEqual([run["command"] for run in live], [command] * 5)
 
+    def test_two_starts_with_the_same_random_part_keep_two_records(self) -> None:
+        random = SimpleNamespace(token_hex=MagicMock(side_effect=["0000", "0000", "0001"]))
+        with (patch.object(time, "strftime", return_value="20260101T000000"),
+              patch.object(detached_runs, "secrets", random)):
+            for name in ("first", "second"):
+                popen, _ = self.start([name])
+                popen.assert_called_once()
+        records = [cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                   for path in sorted((self.session / detached_runs.DETACHED_RUNS_DIR).glob("*.json"))]
+        self.assertEqual([record["command"] for record in records], [["first"], ["second"]])
+
     def test_start_deletes_a_finished_run_without_an_open_pass(self) -> None:
         paths = self.seat_runs(3)
         self.update_record(paths[0], status="finished", exit_code=0, finished_at=OLD_END)
@@ -4297,6 +4308,85 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(send.read_queue(queue))
                 self.assertIn(action, detached_runs.prune_finished(path.parent))
                 self.assertFalse(path.exists())
+
+    def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
+        for case in ("changing", "interrupted", "parent-absent", "lost-report"):
+            with self.subTest(case=case):
+                self.check_parked_retry(case)
+
+    def check_parked_retry(self, case: str) -> None:
+        self.inputs.clear()
+        self.notices.clear()
+        row = self.fixture.worker(case, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model", "", "", "", "")
+        self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, dispatch, dispatch, launch=launch))
+        record = self.record(row, case)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        if case == "changing":
+            world = self.fixture.world
+            pane = "w1:p9"
+            world.add(self.fixture.parent, pane, live=False, label="sibling")
+            world.activate(self.fixture.parent.current_session, pane, "claude")
+            world.foreground[pane] = (world.foreground[pane][0], "claude", [])
+            initial = world.foreground[pane]
+            read = world.result
+
+            def change(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+                reply = read(*arguments, deadline=deadline)
+                if arguments == ("pane", "process-info", "--pane", pane) and world.foreground.get(pane) == initial:
+                    _ = world.foreground.pop(pane, None)
+                return reply
+
+            with patch.object(world, "result", side_effect=change):
+                self.assertEqual(finish(path, 23), 0)
+            self.assertFalse(self.notices)
+            self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+            self.assertEqual(len(self.inputs), 1)
+            return
+        if case == "interrupted":
+            with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+            self.assertEqual(send.deliver_kept(row.id), 0)
+            self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+            self.assertEqual(len(self.inputs), 1)
+            self.assertFalse(self.notices)
+            return
+        self.fixture.world.remove_pane("w1:p0")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            if case == "lost-report":
+                with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                    self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+                _ = send.deliver_kept(row.id)
+            else:
+                self.assertEqual(finish(path, 23), 0)
+        reason = "parent pane is unavailable or duplicated"
+        with self.subTest("first failure"):
+            self.assertIn(reason, errors.getvalue())
+            self.assertEqual(len(self.notices), 1)
+            target, text = self.notices[0]
+            self.assertEqual(target, send.staff_queue_key(self.fixture.parent.id))
+            for detail in (reason, record["run_id"], "exit 23", record["log"]):
+                self.assertIn(detail, text)
+            self.assertEqual(text.count("exit 23"), 1)
+            self.assertEqual(text.count(record["log"]), 1)
+            self.assertEqual(self.inputs, [])
+        with contextlib.redirect_stderr(io.StringIO()) as manual:
+            self.assertEqual(worker.restore(self.fixture.parent.id, only=frozenset({row.id})), worker.ExitCode.UNCERTAIN)
+        self.assertEqual(manual.getvalue().count(reason), 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            _ = send.deliver_kept(row.id)
+        self.assertEqual(len(self.notices), 1)
+        self.fixture.world.add(self.fixture.parent, "w1:p0")
+        self.assertEqual(send.deliver_kept(row.id), 0)
+        self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+        (recipient, result), = self.inputs
+        self.assertEqual(recipient, row.id)
+        self.assertIn(record["run_id"], result)
+        self.assertEqual(send.deliver_kept(row.id), 0)
+        self.assertEqual(len(self.notices), 1)
 
     def test_parked_result_follows_only_its_linked_dispatch_after_a_move(self) -> None:
         row = self.fixture.worker("impl", family="codex")

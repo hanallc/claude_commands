@@ -479,11 +479,9 @@ def _unreadable_studio_item(identity: str, error: Exception) -> UnavailableSourc
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
                            requesters: Requesters | None, question_headers_only: bool = False) -> list[ForYouRow]:
-    from scripts.production import the_list
-
     rows: list[ForYouRow] = []
     closed: dict[Path, update_registration.QuestionRecord] = {}
-    now = the_list.now()
+    now = None
     for path in _refusal_question_paths(sources, unavailable):
         try:
             owner = "" if update_registration.list_question_path(path) else path.parent.parent.name
@@ -505,6 +503,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             continue
         if question.status != "open":
             continue
+        from scripts.production import the_list
+
+        if now is None:
+            now = the_list.now()
         key = update_registration.staff_question_source_key(question)
         episode = update_registration.staff_question_exchange_id(question.item)
         href = ""

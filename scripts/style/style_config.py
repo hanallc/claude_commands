@@ -12,7 +12,7 @@ from typing import cast, get_args
 
 from scripts.production import production_doc, session_staff, staff
 from scripts.lib import conf
-from scripts.style import rules
+from scripts.style._rule_family import Family
 
 
 class StyleConfigError(ValueError):
@@ -72,7 +72,7 @@ def reader_minimum_version() -> str:
 @dataclass(frozen=True)
 class StyleUnitAssignment:
     unit: str
-    families: tuple[rules.Family, ...]
+    families: tuple[Family, ...]
     open_tickets: int = 1
 
 
@@ -97,7 +97,7 @@ class StyleRepositoryConfig:
     assignments: tuple[StyleUnitAssignment, ...]
     route: StyleShowrunnerRoute | ParentUnitRoute
 
-    def owner(self, family: rules.Family) -> StyleUnitAssignment:
+    def owner(self, family: Family) -> StyleUnitAssignment:
         """Return the assignment that owns the family."""
         return next(assignment for assignment in self.assignments if family in assignment.families)
 
@@ -133,8 +133,8 @@ def _assignments(lines: list[str]) -> tuple[StyleUnitAssignment, ...]:
     assignments: list[StyleUnitAssignment] = []
     has_retired_rows = False
     units: set[str] = set()
-    owners: dict[rules.Family, str] = {}
-    families = cast(tuple[rules.Family, ...], get_args(rules.Family))
+    owners: dict[Family, str] = {}
+    families = cast(tuple[Family, ...], get_args(Family))
     for row in rows:
         if row == ["Unit", "Families", "Open tickets"] or all(re.fullmatch(r":?-+:?", cell) for cell in row):
             continue
@@ -151,7 +151,7 @@ def _assignments(lines: list[str]) -> tuple[StyleUnitAssignment, ...]:
             raise StyleConfigError(f"{unit}: Open tickets must be a positive integer") from error
         if open_tickets < 1:
             raise StyleConfigError(f"{unit}: Open tickets must be a positive integer")
-        owned: list[rules.Family] = []
+        owned: list[Family] = []
         for value in family_text.split(","):
             value = value.strip().strip("`")
             if value not in families:

@@ -186,7 +186,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
   4. The folder has no `KEEP` file and no `bulk/KEEP` file.
   5. Git work in the folder is saved (the check that the sweep has today).
 - A folder with an unreadable record or an item that the List cannot find stays, and the sweep reports it. A folder with no `work.json` is outside this kind.
-- Add one `RemovalKind`, `ended-work-folder`, with its proof rule, beside `ended-phase-data`. `first-run`, `prove` and `approve` then work for it. It covers all kinds of work.
+- Add one `RemovalKind`, `ended-work-folder`, with its proof rule. It replaces `ended-phase-data`. `first-run`, `prove` and `approve` then work for it. It covers all kinds of work.
 - The sweep finds each work folder in both trees by its `work.json`. The bulk rule of `tmp_sweep.py` uses `unit_runs` and `phase_paths` for both trees. `session_sweep.py` needs no change: it judges only session folders.
 - A run with a worker that has no recorded end keeps all its work folders.
 - A retired run stays one row, so its work folders get no row of their own.
