@@ -8870,7 +8870,18 @@ class Ledger:
         def attempt() -> Withdrawal:
             rust = (self._ticket_snapshot_available() and not self._rule_checkouts
                     and definitions == {rule.rule_id: rule for rule in self._load_rules()})
-            reply = self._ticket_read("withdrawal") if rust else None
+            reply = None
+            if rust and self._ticket_writer is not None:
+                with self._connection:
+                    _ = self._connection.execute("BEGIN")
+                    pins = json_object(_decision(self._ticket_writer, "withdrawal-pins"))
+                    rules = {name: {"blob": rule.blob, "identities": {
+                        pin: rule_catalog.historical_judgment_identity(pin, rule)
+                        for pin in {rule.blob, *map(text, json_list(pins.get(name, [])))}
+                    }} for name, rule in definitions.items()}
+                    reply = json_object(_decision(self._ticket_writer, "withdrawal", rules))
+                if reply.get("status") == "source_proof":
+                    reply = self._ticket_read("withdrawal")
             revision = self.revision() if reply is not None else 0
             if reply is not None and json_object(reply["observed"])["ledger_revision"] != {"revision": revision}:
                 raise ChangedBeforeLock("the ledger changed during withdrawal")
