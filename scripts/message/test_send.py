@@ -6201,6 +6201,38 @@ class SendTests(SendFixture):
             for session in sessions_to_report:
                 self.assertTrue(any(session in row["text"] for row in delivered), session)
 
+    def test_unread_scan_retries_the_partial_last_record_after_timeout(self) -> None:
+        self.session("recipient", "Reader")
+        identity = self.staff_rows["recipient"].id
+        previous = staff.native_id(str(uuid4()))
+        self.session(previous, "Writer")
+        folder = review_hold.release_inbox()
+        request, _ = review_hold.release_request([*review_hold.kept_command(identity), "--unread", previous])
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        text = '<cross-session-message from-name="relay/Writer">\nQuestion\n</cross-session-message>'
+        record = json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text})
+        split = record.index("cross-session")
+        _ = source.write_text("{}\n" + record[:split])
+        read = transcripts.transcript_lines
+
+        def interrupted(path: Path) -> Generator[bytes]:
+            yield from read(path)
+            raise TimeoutError("The scan expired after the partial record.")
+
+        with (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            with mock.patch.object(transcripts, "transcript_lines", interrupted):
+                _ = send.drain_release_requests(folder)
+            with source.open("a") as stream:
+                _ = stream.write(record[split:])
+            _ = send.drain_release_requests(folder)
+            queued = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
+            self.assertEqual([item["summary"] for item in queued], ["Question"])
+            self.assertEqual(send.loads(request.read_text()),
+                             ["deliver-kept", identity, "--unread", previous, "--after-exit"])
+
     def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
         self.session("recipient", "Reader")

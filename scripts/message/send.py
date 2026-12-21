@@ -14685,9 +14685,11 @@ class UnreadScan:
         stream = (transcripts.transcript_lines(source, offset=self.offset) if self.offset
                   else transcripts.transcript_lines(source))
         for line in stream:
-            self.number += 1
-            self.offset += len(line)
             yield line
+            # The writer can still append to an incomplete final record.
+            if line.endswith(b"\n") or transcripts.transcript_fields(line) is not None:
+                self.number += 1
+                self.offset += len(line)
             operation_deadline.check()
 
 
@@ -14741,7 +14743,7 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                     continue
                 row = transcripts.transcript_fields(line)
                 if row is None:
-                    detail = f"{source}:{scan.number}: skipped a damaged transcript record."
+                    detail = f"{source}:{scan.number + 1}: skipped a damaged transcript record."
                     print(detail, file=sys.stderr)
                     if session == previous and possible_peer_enqueue(line):
                         scan.damage.append(detail)
