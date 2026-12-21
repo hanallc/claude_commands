@@ -6857,6 +6857,9 @@ class Ledger:
 
     def filed_build_findings(self, ticket_id: str) -> tuple[HeldFinding, ...]:
         """The filed findings this ticket holds for its build."""
+        if self._ticket_writer is not None:
+            findings = cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-build", ticket_id))
+            return tuple(self._held_from(row) for row in findings)
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT finding_id FROM held_findings WHERE build_ticket=? AND state='filed' ORDER BY finding_id", (ticket_id,),
         ).fetchall())
@@ -6959,12 +6962,11 @@ class Ledger:
         Report holder lookup failures after the merge. Retry only the saved claim IDs.
         A completed merge returns the findings that wait for a person to mark them built.
         """
-        ticket = self._ticket(id)
-        if self._ticket_arrived(ticket, "merged"):
-            # Merge clears the build ticket of a rename that is not applied, so a finding that keeps it has no check.
-            if self._ticket_writer is not None:
-                pending = cast(list[tuple[str, FindingKind]], _decision(self._ticket_writer, "merge-pending", id))
+        if self._ticket_writer is not None:
+            pending = cast(list[tuple[str, FindingKind]] | None, _decision(self._ticket_writer, "merge-pending", id))
+            if pending is not None:
                 return tuple(FindingNotBuilt(identity, NoAppliedCheck(kind)) for identity, kind in pending)
+        elif self._ticket_arrived(self._ticket(id), "merged"):
             return tuple(FindingNotBuilt(finding.finding_id, NoAppliedCheck(finding.kind)) for finding in self.filed_build_findings(id))
         return self._ticket_transition(id, "merged")
 

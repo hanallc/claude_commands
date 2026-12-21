@@ -1716,6 +1716,21 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(ledger, ("restore-checkpoint",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_merge_repeat(self) -> None:
+        ledger, _, _, _, _ = self.checkpointed_decision_ticket()
+        replies: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "UPDATE ON tickets", lambda: copy.ticket_merge("1"))
+            for _ in range(2):
+                self.assertEqual(copy.ticket_merge("1"), ())
+                replies.append(self._held_output(copy))
+                self.assertEqual(replies[-1][0], 0)
+
+        self.compare_ticket_writers(ledger, ("merge", "merge"), exercise)
+        self.assertEqual(replies[:2], replies[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_merge(self) -> None:
         ledger, _, _, ids, _ = self.checkpointed_decision_ticket()
 
