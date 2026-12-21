@@ -281,6 +281,44 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("base", "reservation") + insert + tables + insert * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_split_deadline(self) -> None:
+        seed = self.ledger()
+        style_ledger.record_refill(self.repo, "names", "saved")
+        split = style_ledger.RecordedSplit(3, 2, 1, 0, "2026-12-21T00:00:00+00:00")
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            revision = copy.revision()
+            measured = style_plan.MeasuredSplit(copy.database, split)
+            replies.append([])
+            for expiry in (60.0, 0.0, 0.0):
+                before = self.ledger_contents(copy)
+                clock = iter((0.0, 0.0, 0.0, expiry))
+                deadline = style_ledger.SplitDeadline(60, 1, lambda: next(clock))
+                output, errors = io.StringIO(), io.StringIO()
+                with (mock.patch.object(style_plan, "split_time_limit", return_value=nullcontext(deadline)),
+                      mock.patch.object(style_plan, "bounded_split_measurement", return_value=measured),
+                      mock.patch.object(style_plan.time, "monotonic", return_value=0.0),
+                      redirect_stdout(output), redirect_stderr(errors)):
+                    code = style_plan.main(["split", "--unit", "names", "--repo", str(self.repo)])
+                replies[-1].append((code, output.getvalue(), errors.getvalue()))
+                if expiry:
+                    self.assertEqual(self.ledger_contents(copy), before)
+                    self.assertEqual(replies[-1][-1], (1, "", "split names: time limit of 1 min reached\n"))
+                else:
+                    self.assertEqual(replies[-1][-1], (0, "names: 3/2/1/0 in 0.00 min\n", ""))
+
+            self.assertEqual(copy.revision(), revision)
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT outcome,split_at,ready,changed,structure,other FROM refill_results WHERE unit='names'"
+                ).fetchone(), ("saved", split.measured_at, 3, 2, 1, 0))
+
+        self.compare_ticket_writers(seed, ("tip-done",) + ("split",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_status(self) -> None:
         seed = self.ledger()
         style_ledger.record_refill(self.repo, "names", "saved")
