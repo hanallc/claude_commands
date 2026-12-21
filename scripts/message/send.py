@@ -2197,7 +2197,14 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         kept = [old for old in queues[0][1] if message.key is None
                 or isinstance(old, QueueRowNeedsInspection)
                 or not _matches_queued_key(old.message, message.key, recipient, own_path=True)]
-        _insert_queue_entry(kept, entry)
+        # An identical keyed retry keeps its place in the queue.
+        if (not kept_after_busy and len(kept) + 1 == len(queues[0][1])
+                and any(isinstance(old, ReadableQueueRow)
+                        and old.message == {**entry, "turn_order": old.message["turn_order"]}
+                        for old in queues[0][1])):
+            kept = queues[0][1]
+        else:
+            _insert_queue_entry(kept, entry)
         socket_failure = bounded_socket_fault(reason)
         if (attempted or socket_failure) and kept_after_busy:
             states = read_key_states(require_readable=True)
