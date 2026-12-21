@@ -1022,8 +1022,28 @@ Token wait timestamps read `scripts/lib/user_zone.py` directly and need no `USER
 
 `verify.sh` starts `verify_helper.py` with `coproc` before its first synchronous helper call.
 The helper imports each Python program once and calls its existing `main` on the main thread.
-Each request carries the arguments, environment, working directory, and input text.
-The helper restores this state after each call.
+`verify.sh` holds the lock on descriptor 72 while it writes a request and reads the reply.
+Each field ends with a NUL byte. The fields have this order.
+
+1. An empty field and the form name `verify-request-2`.
+2. The program, working directory, argument count and arguments.
+3. The input text, forwarded entries and an empty field.
+4. The raw output of `command env -0` and an empty field.
+5. The end marker `=verify-request-end`, a space and the exit status of `env` in one field.
+
+The helper reads through the end marker and uses the last form name as the start of the request.
+This discards any partial request from a writer that stopped.
+The helper requires a valid argument count, enough fields, an empty field before the end marker and status zero.
+It ignores other empty fields in the environment.
+For an incomplete request, it returns `fallback` and two empty fields without starting a program. It then accepts the next request.
+
+If the first nonempty field differs from the form name, the helper cannot locate the end of the request.
+It closes the request pipe, returns one `fallback` reply and stops.
+The shell runs this call and later calls in separate processes.
+
+The helper keeps only ASCII names that match `[A-Za-z_][A-Za-z0-9_]*` and excludes `_`.
+The request writer ignores SIGPIPE only during the write and restores the default action before it continues.
+The helper restores its arguments, working directory, environment and streams after each call.
 Between calls the helper waits in `/`, so a call can remove the folder where verify.sh started the helper.
 Each call runs in a copy of the helper's context, so a `ContextVar` value lasts for one call, as in its own process.
 It returns the exit status and captured output to the caller.
