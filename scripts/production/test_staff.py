@@ -3714,6 +3714,15 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(identity), clone)
 
     def test_mac_keeps_the_request_for_its_previous_session_after_a_remote_write(self) -> None:
+        authority = review_hold.release_inbox()
+
+        def forward_to_mac() -> None:
+            for request in authority.glob("*.json"):
+                args = cast(list[str], json.loads(request.read_text()))
+                if args[-1] == "mac":
+                    self.assertEqual(staff.main(["request-unread", args[1], args[3], "--json"]), 0)
+                    request.unlink()
+
         producer = fixture_member("producer", name="planner", doc=staff.LiveDoc("mac", self.root / "plan.md"))
         session = staff.native_id(fixture_runtime_id("planner-successor"))
         with (self.machine("mac"),
@@ -3721,6 +3730,7 @@ class StaffTests(StaffCommandTestCase):
               (review_hold.release_inbox() / "owner").open("a") as lock):
             fcntl.flock(lock, fcntl.LOCK_EX)
             changed = staff.update_current_session(producer.current_session, session)
+            forward_to_mac()
             request, payload = review_hold.release_request(
                 [*review_hold.kept_command(producer.id), "--unread", producer.current_session])
             self.assertEqual(request.read_text(), payload)
@@ -3740,6 +3750,7 @@ class StaffTests(StaffCommandTestCase):
               (review_hold.release_inbox() / "owner").open("a") as lock):
             fcntl.flock(lock, fcntl.LOCK_EX)
             _ = staff.update_current_session(worker.current_session, staff.native_id(fixture_runtime_id("next-worker")))
+            forward_to_mac()
             request, payload = review_hold.release_request(
                 [*review_hold.kept_command(worker.id), "--unread", worker.current_session])
             self.assertEqual(request.read_text(), payload)
@@ -3753,6 +3764,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(moved.current_session, successor)
             self.assertTrue(any(command[0] == "--publication" and command[2] == "transfer-producer"
                                 for command in self.ssh_commands()))
+            forward_to_mac()
             request, payload = review_hold.release_request(
                 [*review_hold.kept_command(producer.id), "--unread", session])
             self.assertEqual(request.read_text(), payload)

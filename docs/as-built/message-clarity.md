@@ -126,7 +126,7 @@ For a legacy owner without a receipt, Staff requests recovery even if the sessio
 Staff checks local transcripts when it cannot identify the previous host.
 If Staff cannot save a request, it sends a notice to the pending reader.
 For a remote transcript, the authority saves a forwarding request before it replies.
-The caller can also start local recovery when it receives the reply.
+Only the authority starts recovery. The caller does not repeat it after a successful reply.
 The release worker forwards the request to the previous host through Staff.
 The authority keeps the request until that host confirms the local request.
 
@@ -139,7 +139,9 @@ The worker then reads the transcript again to recover late messages.
 The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.
 A user record, a queued command attachment, a remove or a popAll in either session confirms the matching message.
 A bare dequeue gives no evidence of receipt.
-The worker sends the file and line of a damaged record to the pending reader and continues.
+The worker recovers intact messages before it reports damage.
+It sends the pending reader the file and line of each damaged enqueue that can contain a previous peer message.
+If the notice fails, the worker keeps the request and retries the notice.
 It keeps each remaining message in the staff mailbox and sends it to the current session.
 The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.

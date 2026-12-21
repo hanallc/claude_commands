@@ -14525,7 +14525,7 @@ def record_unread_failure(warning: Path, owner: str, previous: str, detail: str)
     write_atomic(warning, json.dumps(counts))
 
 
-def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
+def unread_peers(previous: str, current: str, owner: str, damage: list[str]) -> list[Message]:
     """Only evidence for the same message can confirm receipt."""
     pending: dict[str, Message] = {}
     received: set[str] = set()
@@ -14541,7 +14541,9 @@ def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
                 if row is None:
                     detail = f"{source}:{number}: skipped a damaged transcript record."
                     print(detail, file=sys.stderr)
-                    report_unread_failure(owner, previous, detail)
+                    if (session == previous and re.search(rb'"operation"\s*:\s*"enqueue"', line)
+                            and (b"cross-session-message" in line or b'"content"' not in line)):
+                        damage.append(detail)
                     continue
                 match row:
                     case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
@@ -14570,7 +14572,7 @@ class InvalidUnreadRequest(ValueError):
     """The request cannot identify a previous session or a remaining mailbox."""
 
 
-def keep_unread(identity: staff.StaffId, previous: staff.StaffId) -> None:
+def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str]) -> None:
     membership = staff.authority_snapshot()
     if membership.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise staff.StaffUnreadable("The staff authority snapshot is incomplete.")
@@ -14578,7 +14580,7 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId) -> None:
     if member is None:
         raise InvalidUnreadRequest(f"Cannot find the current session for {identity}")
     owner = staff_queue_key(identity)
-    messages = unread_peers(previous, member.current_session, owner)
+    messages = unread_peers(previous, member.current_session, owner, damage)
     if not messages:
         return
     path = queue_path(owner)
@@ -14603,7 +14605,7 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId) -> None:
     review_hold.request_kept_delivery(identity)
 
 
-def recover_unread(identity: staff.StaffId, args: list[str]) -> bool:
+def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str]) -> bool:
     """Read once now and once after all processes for the previous session exit."""
     if len(args) < 4:
         raise InvalidUnreadRequest("Missing previous session.")
@@ -14618,13 +14620,19 @@ def recover_unread(identity: staff.StaffId, args: list[str]) -> bool:
                 raise InvalidUnreadRequest(machine.reason)
             staff.forward_unread(identity, previous, machine.alias)
             return True
+        case ["--damage", str(detail)]:
+            damage.append(detail)
+            return True
+        case ["--after-exit", str(detail)]:
+            damage.append(detail)
+            ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
         case [] | ["--after-exit"]:
             ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
         case _:
             raise InvalidUnreadRequest("Invalid unread message request.")
     if ended or len(args) == 4:
         try:
-            keep_unread(identity, previous)
+            keep_unread(identity, previous, damage)
         except MissingPreviousTranscript as error:
             if ended:
                 if any(next(transcripts.codex_rollouts(home / folder, previous), None)
@@ -14667,28 +14675,39 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 return
             if args[0] == "deliver-kept" and args[2:3] == ["--unread"]:
                 warning = request.with_suffix(".warning")
+                identity = staff.StaffId(key.value)
+                owner = staff_queue_key(identity)
+                damage: list[str] = []
                 try:
-                    finished = recover_unread(staff.StaffId(key.value), args)
+                    finished = recover_unread(identity, args, damage)
                     warning.unlink(missing_ok=True)
                     current = request.stat()
                     if (current.st_mtime_ns, current.st_ino) != info:
                         return
-                    if finished:
-                        request.unlink()
-                        return
-                    if len(args) == 4:
-                        write_atomic(request, json.dumps([*args, "--after-exit"]))
+                    if damage:
+                        detail = "\n".join(dict.fromkeys(damage))
+                        try:
+                            report_unread_failure(owner, args[3], detail)
+                        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as failure:
+                            # Retry the notice without delivering the intact messages again.
+                            stage = "--damage" if finished else "--after-exit"
+                            write_atomic(request, json.dumps([*args[:4], stage, detail]))
+                            report_release_error(request.name, str(failure))
+                        else:
+                            damage.clear()
+                    if not damage:
+                        if finished:
+                            request.unlink()
+                            return
+                        if len(args) != 5:
+                            write_atomic(request, json.dumps([*args[:4], "--after-exit"]))
                 except InvalidUnreadRequest as error:
                     warning.unlink(missing_ok=True)
                     unreadable_release_request(request, info, OSError(str(error)), deferred, interval)
                     return
                 except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
                     detail = " ".join(str(error).split()) or type(error).__name__
-                    owner = staff_queue_key(staff.StaffId(key.value))
-                    try:
-                        record_unread_failure(warning, owner, args[3], detail)
-                    except OSError as failure:
-                        report_unread_failure(owner, args[3], f"{detail}. Cannot record the failure. {failure}")
+                    record_unread_failure(warning, owner, args[3], detail)
                 saved = request.stat()
                 deferred[request] = DeferredRelease((saved.st_mtime_ns, saved.st_ino), time.monotonic() + interval)
                 return
@@ -14708,7 +14727,9 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 defer(request, json.dumps(args))
                 log_busy_reservations(key, "The recipient reached its release time limit.")
         except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as error:
-            if failed is not None and isinstance(error, OSError):
+            if args[0] == "deliver-kept" and args[2:3] == ["--unread"]:
+                deferred[request] = DeferredRelease(info, time.monotonic() + interval)
+            elif failed is not None and isinstance(error, OSError):
                 failed[request] = info
             report_release_error(request.name, f"release request: {request}: {error}")
 
