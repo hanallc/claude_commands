@@ -76,6 +76,8 @@ class VerifyTokenReservationTests(VerifyTokenWaitFixture):
         hold.parent.mkdir(exist_ok=True)
         clock = self.root / "waiter-clock"
         _ = clock.write_text("1000\n")
+        waiting = self.root / "board-retry"
+        self.write_wait_sleep('if [ "$1" = 3 ] && [ -n "${TEST_TOKEN_RETRY:-}" ]; then : > "$TEST_TOKEN_RETRY"; fi\n')
         environment = {**self.environment, "UNIT_RUN_DIR": str(board), "UNIT_TEAM_ROLE": "impl",
                        "BUILD_TARGETS_POLL_S": "0.5"}
         original_probe = self.admission.server.host_probe
@@ -106,9 +108,10 @@ class VerifyTokenReservationTests(VerifyTokenWaitFixture):
             held = set(self.admission.server.reservations)
             with output.open("wb") as stream:
                 waiter = self.enterContext(launch(["bash", str(VERIFY), "check", "sample", "--no-cache"], cwd=self.root,
-                                          env={**environment, "UNIT_TOKEN_CLOCK_FILE": str(clock)},
+                                          env={**environment, "UNIT_TOKEN_CLOCK_FILE": str(clock),
+                                               "TEST_TOKEN_RETRY": str(waiting)},
                                           stdout=stream, stderr=subprocess.STDOUT))
-            self.wait_for_output(output, "waiting for the cargo token since", waiter)
+            self.wait_for_running(waiting, waiter)
             _ = clock.write_text("1020\n")
             publish_local(placement.TemporaryExclusion("blocked"))
             _ = hold.write_text("private hold")
@@ -153,7 +156,9 @@ class VerifyTokenReservationTests(VerifyTokenWaitFixture):
         shell = self.root / "local-attempt.sh"
         _ = shell.write_text('''set -T
 probe_local_attempt() {
-    if [[ "$BASH_COMMAND" == 'sleep "$pause"' ]]; then : > "$TEST_WAITING"; fi
+    if [[ "$0" == */verify_token_worker.sh && "$BASH_COMMAND" == 'sleep "$pause"' ]]; then
+        : > "$TEST_WAITING"
+    fi
 }
 trap probe_local_attempt DEBUG
 ''')
@@ -170,6 +175,8 @@ trap probe_local_attempt DEBUG
         while (left := self.live_owned_processes(call)) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertEqual(left, [], output.read_text(errors="replace"))
+        self.assertEqual(list((board / "token_waiters").iterdir()), [])
+        self.assertEqual((board / "locks/cargo.d/holder_pid").read_text(), str(peer.pid))
         self.assertFalse((self.root / "cargo-calls").exists())
 
     def test_a_memory_waiter_holds_no_token_and_takes_it_after_the_grant(self) -> None:

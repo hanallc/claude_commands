@@ -60,7 +60,7 @@ class WaitingWhyTests(unittest.TestCase):
             production = update_registration.question_scope(source.record.owner, identities.record)
             _ = update_registration.followup(production, source.record.item['text'], reason, identities=identities)
         elif kind == review_items.ReviewType.INVESTIGATION:
-            _ = investigation.file(self.fixture.unit.id, 'Find the cause', 'What caused this?', waiting_why=reason)
+            _ = investigation.write_record(self.fixture.unit.id, 'Find the cause', 'What caused this?', waiting_why=reason)
         elif kind == review_items.ReviewType.PROPOSAL:
             _ = proposal_issue.record_review(self.proposal, 'Question: Which change?', review_events.ReviewMark.WAITING,
                                               date(2026, 11, 17), waiting_why=reason)
@@ -105,7 +105,7 @@ class WaitingWhyTests(unittest.TestCase):
             return
         with self.assertRaisesRegex(ValueError, 'Waiting items need'):
             if kind == review_items.ReviewType.INVESTIGATION:
-                _ = investigation.file(self.fixture.unit.id, 'Find the cause', 'What caused this?')
+                _ = investigation.write_record(self.fixture.unit.id, 'Find the cause', 'What caused this?')
             elif kind == review_items.ReviewType.PROPOSAL:
                 _ = proposal_issue.record_review(self.proposal, 'Question: Which change?', review_events.ReviewMark.WAITING,
                                                   date(2026, 11, 17))

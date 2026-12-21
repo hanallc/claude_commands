@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 from typing import final
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PRODUCER, PIN_ENVIRONMENT, machine_pin
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 
 
@@ -23,20 +24,26 @@ class VerifyMacLocalArgumentsTests(VerifyMacOffloadFixture):
             ("test", "sample", "--filter", "alpha", "--local", reason),
         )
 
-        for arguments in cases:
+        conversions = [machine_pin((*arguments, "--no-cache")) for arguments in cases]
+        for arguments, (command, permission) in zip(cases, conversions, strict=True):
             with self.subTest(arguments=arguments):
-                self.clear_observations()
-                result = self.verify(*arguments, "--no-cache")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.runner_events(), [])
-                local = self.local_runs()
-                self.assertEqual(len(local), 1)
-                self.assertNotIn("--local", local[0]["args"])
-                self.assertNotIn(reason, local[0]["args"])
-                record = self.last_call()
-                self.assertEqual(record["command"], "test sample --filter alpha")
-                self.assertEqual(record["mac_reason"], "local_flag")
-                self.assertEqual(record["local_reason"], reason)
+                self.assertEqual(command, ("test", "sample", "--filter", "alpha", "--no-cache"))
+                self.assertEqual(permission, {PIN_ENVIRONMENT: f"natedev\t{FIXTURE_PRODUCER}\t{reason}"})
+
+        self.clear_observations()
+        command, permission = conversions[0]
+        result = self.verify(*command, extra=permission)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.runner_events(), [])
+        local = self.local_runs()
+        self.assertEqual(len(local), 1)
+        self.assertNotIn("--local", local[0]["args"])
+        self.assertNotIn(reason, local[0]["args"])
+        record = self.last_call()
+        self.assertEqual(record["command"], "test sample --filter alpha")
+        self.assertEqual(record["mac_reason"], "local_flag")
+        # List 2602: the reason comes from the producer's run pin.
+        self.assertEqual(record["local_reason"], f"producer {FIXTURE_PRODUCER}: {reason}")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import tempfile
 from typing import NamedTuple, cast
 import unittest
 
-from scripts.lib import conf, config_form_exceptions_test_support as exceptions
+from scripts.lib import conf, config_form_exceptions_test_support as exceptions, models_registry
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -188,24 +188,13 @@ class _SourceFile(NamedTuple):
         return Violation(self.path, number, rule, self.lines[number - 1])
 
 
-def _source_files(root: Path, files: Sequence[Path], suffixes: set[str]) -> Iterator[_SourceFile]:
-    for path in files:
-        if (path.name.startswith("test_") or path.name.endswith(("_test_support.py", "_fixture.py"))
-                or {"fixtures", "tests", "testdata", "test_data"}.intersection(path.parts)):
-            continue
-        if path.suffix and path.suffix not in suffixes:
-            continue
-        source = root / path
-        if not path.suffix and not source.is_file():
-            continue
-        text = source.read_text(encoding="utf-8")
-        lines = text.split("\n")
-        if not path.suffix:
-            shebang = lines[0] if lines and lines[0].startswith("#!") else ""
-            if not ((".py" in suffixes and re.search(r"\bpython[\d.]*\b", shebang))
-                    or (_SHELL_SUFFIXES.intersection(suffixes) and re.search(r"\b(?:ba|z)?sh\b", shebang))):
-                continue
-        yield _SourceFile(path, text, lines)
+def scans_config_code(root: Path, path: Path) -> bool:
+    if (path.name.startswith("test_") or path.name.endswith(("_test_support.py", "_fixture.py"))
+            or {"fixtures", "tests", "testdata", "test_data"}.intersection(path.parts)):
+        return False
+    if path.suffix:
+        return path.suffix == ".py" or path.suffix in _SHELL_SUFFIXES
+    return (root / path).is_file()
 
 
 def _python_source(source: _SourceFile) -> bool:
@@ -819,18 +808,19 @@ def check_tunable_literals(root: Path, files: Sequence[Path]) -> list[_LiteralDe
     return _scan_code(root, files).literals
 
 
-class _CodeScan(NamedTuple):
+class CodeScan(NamedTuple):
     readers: list[_ReaderRead]
     variables: list[_VariableRead]
     literals: list[_LiteralDefinition]
 
 
-def _scan_python(source: _SourceFile, scan: _CodeScan, known_filenames: set[str],
-                 *, readers: bool, variables: bool) -> None:
+def _scan_python(source: _SourceFile, scan: CodeScan, known_filenames: set[str],
+                 tree: ast.Module | None, *, readers: bool, variables: bool) -> None:
     literals = _has_literal_hint(source.text)
     if not (readers or variables or literals):
         return
-    tree = ast.parse(source.text, filename=str(source.path))
+    if tree is None:
+        tree = ast.parse(source.text, filename=str(source.path))
     if readers or variables:
         imports: dict[str, str] = {}
         scope = _python_scope(tree.body, imports)
@@ -847,37 +837,68 @@ def _scan_python(source: _SourceFile, scan: _CodeScan, known_filenames: set[str]
         scan.literals.extend(_literal_definitions(source, tree, bindings))
 
 
-def _scan_code(root: Path, files: Sequence[Path]) -> _CodeScan:
+class ConfigHints(NamedTuple):
+    known_filenames: set[str]
+    config_hint: re.Pattern[str]
+
+
+def config_hints(root: Path) -> ConfigHints:
     known_filenames = _config_filenames(root)
     filenames = "|".join(map(re.escape, sorted(known_filenames)))
     filename_hint = rf"""['"/](?:{filenames})(?![\w.-])""" if filenames else ""
     config_hint = re.compile("|".join(filter(None, (_CONFIG_PATH_HINT, _PYTHON_CONFIG_HINT, filename_hint))))
-    scan = _CodeScan([], [], [])
-    for source in _source_files(root, files, _SHELL_SUFFIXES | {".py"}):
-        if _python_source(source):
-            readers = (source.path not in _MODEL_READERS and bool(_RAW_PYTHON_HINT.search(source.text))
-                       and bool(config_hint.search(source.text)))
-            _scan_python(
-                source, scan, known_filenames,
-                readers=readers,
-                variables=bool(_CONFIG_VARIABLE_HINT.search(source.text) and _ENVIRONMENT_HINT.search(source.text)),
-            )
-        else:
-            readers = source.path not in _MODEL_READERS and bool(config_hint.search(source.text))
-            variables = "_CONFIG" in source.text
-            if readers or variables:
-                lines = list(_shell_lines(source))
-                if readers:
-                    scan.readers.extend(_reader_violations(source, _shell_reader_lines(lines, known_filenames)))
-                if variables:
-                    reads = ((line.number, match[1]) for line in lines
-                             for match in _SHELL_VARIABLE.finditer(line.expansions))
-                    scan.variables.extend(_config_variable_reads(source, reads))
+    return ConfigHints(known_filenames, config_hint)
+
+
+def config_shebang(line: str) -> bool:
+    return line.startswith("#!") and bool(re.search(r"\b(?:python[\d.]*|(?:ba|z)?sh)\b", line))
+
+
+def config_findings(path: Path, text: str, hints: ConfigHints, tree: ast.Module | None = None) -> CodeScan:
+    scan = CodeScan([], [], [])
+    source = _SourceFile(path, text, text.split("\n"))
+    if not path.suffix and not config_shebang(source.lines[0]):
+        return scan
+    known_filenames, config_hint = hints
+    if _python_source(source):
+        readers = (source.path not in _MODEL_READERS and bool(_RAW_PYTHON_HINT.search(source.text))
+                   and bool(config_hint.search(source.text)))
+        _scan_python(
+            source, scan, known_filenames, tree,
+            readers=readers,
+            variables=bool(_CONFIG_VARIABLE_HINT.search(source.text) and _ENVIRONMENT_HINT.search(source.text)),
+        )
+    else:
+        readers = source.path not in _MODEL_READERS and bool(config_hint.search(source.text))
+        variables = "_CONFIG" in source.text
+        if readers or variables:
+            lines = list(_shell_lines(source))
+            if readers:
+                scan.readers.extend(_reader_violations(source, _shell_reader_lines(lines, known_filenames)))
+            if variables:
+                reads = ((line.number, match[1]) for line in lines
+                         for match in _SHELL_VARIABLE.finditer(line.expansions))
+                scan.variables.extend(_config_variable_reads(source, reads))
     return scan
 
 
-def _code_problems(root: Path, files: Sequence[Path]) -> Iterator[str]:
-    readers, variables, literals = _scan_code(root, files)
+def combine_scans(scans: Iterator[CodeScan]) -> CodeScan:
+    combined = CodeScan([], [], [])
+    for scan in scans:
+        combined.readers.extend(scan.readers)
+        combined.variables.extend(scan.variables)
+        combined.literals.extend(scan.literals)
+    return combined
+
+
+def _scan_code(root: Path, files: Sequence[Path]) -> CodeScan:
+    hints = config_hints(root)
+    return combine_scans(config_findings(path, (root / path).read_text(encoding="utf-8"), hints)
+                         for path in files if scans_config_code(root, path))
+
+
+def code_problems(scan: CodeScan) -> Iterator[str]:
+    readers, variables, literals = scan
     yield from _reader_problems(readers, exceptions.READER_EXCEPTIONS)
 
     variable_names = {entry.name for entry in exceptions.VARIABLE_EXCEPTIONS}
@@ -903,7 +924,7 @@ class _TrackedFormFiles(NamedTuple):
     code: list[Path]
 
 
-def _tracked_form_files(root: Path) -> _TrackedFormFiles:
+def tracked_form_files(root: Path) -> _TrackedFormFiles:
     tracked = subprocess.run(
         ["git", "ls-files", "-z", "config/", "scripts/"], cwd=root, check=True, capture_output=True,
         text=True, timeout=TEST_HANG_GUARD_SECS,
@@ -915,10 +936,43 @@ def _tracked_form_files(root: Path) -> _TrackedFormFiles:
     )
 
 
+_NO_EXCLUDED_FILES: frozenset[Path] = frozenset()
+
 class ConfigFormTests(unittest.TestCase):
     def test_repository_form(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        files, code_files = _tracked_form_files(root)
+        files = tracked_form_files(root).config
+        role_files = frozenset((Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)))
+        self.assert_config_form(root, [path for path in files if path not in role_files], excluded=role_files)
+
+    def test_capacity_pause_settings_require_positive_whole_values(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        path = root / "config/cloud_gate.conf"
+        source = path.read_text(encoding="utf-8")
+        settings = conf.read(path)
+        with tempfile.TemporaryDirectory() as folder:
+            candidate = Path(folder) / path.name
+            for key, expected in (("capacity_pause.initial_seconds", 30), ("capacity_pause.maximum_seconds", 1800)):
+                self.assertEqual(settings.value(key, conf.positive_whole, recover_invalid=False), expected)
+                for invalid in ("0", "1.5", "86401"):
+                    with self.subTest(key=key, value=invalid):
+                        changed = source.replace(f"{key}={expected}", f"{key}={invalid}")
+                        _ = candidate.write_text(changed, encoding="utf-8")
+                        with self.assertRaisesRegex(conf.Unusable, re.escape(key)):
+                            _ = conf.read(candidate).value(key, conf.positive_whole, recover_invalid=False)
+
+    def test_role_settings_form(self) -> None:
+        settings = Path(__file__).with_name("fixtures") / "role_migration" / "migrated"
+        files = [Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)]
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            (fixture / "config").mkdir()
+            for path in files:
+                _ = (fixture / path).write_bytes((settings / f"{path.name}.fixture").read_bytes())
+            self.assert_config_form(fixture, files, check_inventory=False)
+
+    def assert_config_form(self, root: Path, files: Sequence[Path], *, check_inventory: bool = True,
+                           excluded: frozenset[Path] = _NO_EXCLUDED_FILES) -> None:
         # Collect violations before applying exceptions. This also finds stale exceptions.
         format_violations = check_format(root, files)
         suffix_violations = [violation for violation in format_violations
@@ -942,14 +996,14 @@ class ConfigFormTests(unittest.TestCase):
                 matches = [violation for violation in violations if violation.path == path]
                 if matches:
                     covered.update(matches)
-                else:
+                elif check_inventory and path not in excluded:
                     problems.append(f"{path}: {rule}: stale file exception")
 
         for suffix in exceptions.DATA_SUFFIXES:
             matches = [violation for violation in suffix_violations if violation.path.suffix == suffix]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{suffix}: format: stale data suffix exception")
 
         for entry in exceptions.KEY_FORM_KEYS:
@@ -959,12 +1013,21 @@ class ConfigFormTests(unittest.TestCase):
                        and row.key == entry.key]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory and path not in excluded:
                 problems.append(f"{entry.path}: key form: stale key exception for {entry.key}")
+
+        for pattern in exceptions.KEY_FORM_PATTERNS:
+            path = Path(pattern.path)
+            matches = [violation for violation in key_violations
+                       if violation.path == path and (row := _key_row(violation.line)) is not None
+                       and re.fullmatch(pattern.pattern, row.key)]
+            if matches:
+                covered.update(matches)
+            elif check_inventory and path not in excluded:
+                problems.append(f"{pattern.path}: key form: stale key pattern exception")
 
         problems.extend(violation.diagnostic() for _, violations, _ in all_violations
                         for violation in violations if violation not in covered)
-        problems.extend(_code_problems(root, code_files))
         if problems:
             self.fail("\n".join(problems))
 
@@ -986,10 +1049,10 @@ class ConfigFormTests(unittest.TestCase):
                 Violation(Path("config/x.lock"), 0, "untracked runtime file", "x.lock"),
             ]
             with self.subTest(ignored=False):
-                self.assertEqual(check_format(root, _tracked_form_files(root).config), expected)
+                self.assertEqual(check_format(root, tracked_form_files(root).config), expected)
             _ = (root / ".gitignore").write_text("/config/x.json\n/config/x.lock\n", encoding="utf-8")
             with self.subTest(ignored=True):
-                self.assertEqual(check_format(root, _tracked_form_files(root).config), expected)
+                self.assertEqual(check_format(root, tracked_form_files(root).config), expected)
 
     def test_planted_violations(self) -> None:
         large_number_row = f"amount={'9' * 310}"

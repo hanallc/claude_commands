@@ -25,20 +25,26 @@ from unittest.mock import patch
 from scripts.lib import conf
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
-                                             short_socket_directory)
+from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import console
+from scripts.review_links import console, page_frame
 
 
 def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
                       ) -> tuple[ManagedProcess[bytes], ShortSocketDirectory]:
-    """Start Chrome on its debugging pipe with its sockets in a short private folder."""
-    sockets = short_socket_directory(BROWSER_PREFIX)
+    """Start Chrome with a private folder that stays until the process stops."""
+    # The browser can stay open after the current fixture removes its configuration and temporary folders.
+    settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
+    system_root = Path(settings.text("roots.system")).expanduser()
+    sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
+    socket_folder = Path(sockets.name)
     try:
         process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                         env={**environment, **browser_socket_variables(sockets.name)})
+                         env={**environment, **browser_socket_variables(sockets.name),
+                              "XDG_CONFIG_HOME": str(socket_folder / "config"),
+                              # A stalled session bus can block Chrome before it replies to DevTools.
+                              "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket_folder / 'absent-bus'}"})
     except BaseException:
         sockets.cleanup()
         raise
@@ -75,15 +81,26 @@ class Browser:
         self.process: ManagedProcess[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
-        # The process stops before its socket folder goes.
-        if sockets is not None:
-            _ = self.resources.callback(sockets.cleanup)
-        _ = self.resources.callback(process.stop, STOP_WAIT_SECONDS)
+        self._sockets: ShortSocketDirectory | None = sockets
 
     def close(self) -> None:
-        if not self.closed:
-            self.closed = True
+        if self.closed:
+            return
+        try:
             self.resources.close()
+        finally:
+            try:
+                self.process.stop(STOP_WAIT_SECONDS)
+            except KeyboardInterrupt:
+                self.process.close()
+                self._finish_close()
+                raise
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        if self._sockets is not None:
+            self._sockets.cleanup()
+        self.closed = True
 
     @contextmanager
     def stop_on_error(self) -> Generator[None]:
@@ -104,7 +121,7 @@ class _ChromeCommandError(RuntimeError):
 
 
 class Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
+    """Share the Chrome process and isolate each test."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
@@ -116,6 +133,7 @@ class Chrome(Browser):
         self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
+        self.page_scripts: set[str] = set()
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
@@ -129,7 +147,9 @@ class Chrome(Browser):
             writer = process.stdin
             assert writer is not None
             os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
+            # The first answer also waits for the Chrome start, which a cold machine can hold past one command deadline.
+            self.context: str = cast(str, self.command("Target.createBrowserContext", {},
+                                                       timeout=TEST_HANG_GUARD_SECS)["browserContextId"])
             self.target: str
             self.session: str
             self.open_fixture_tab()
@@ -168,8 +188,8 @@ class Chrome(Browser):
                     self.close_tab(opened["targetId"])
             if not self.blank:
                 self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
+            if self.session_storage_written or self.page_scripts:
+                # The new tab has no session storage or page scripts.
                 old_target = self.target
                 self.open_fixture_tab()
                 self.close_tab(old_target)
@@ -184,9 +204,18 @@ class Chrome(Browser):
             self.origins.clear()
             self.loaded.clear()
             self.session_storage_written = False
+            self.page_scripts.clear()
 
     def stall_text(self) -> str:
-        return chrome_stall_text(self.process, self.last_method, self.last_started)
+        message = chrome_stall_text(self.process, self.last_method, self.last_started)
+        try:
+            with (self.root / "chrome.log").open("rb") as log:
+                size = log.seek(0, os.SEEK_END)
+                _ = log.seek(max(0, size - 8192))
+                stderr = log.read(8192).decode(errors="replace").rstrip()
+        except OSError as error:
+            stderr = str(error)
+        return message + "\nChrome stderr:\n" + (stderr or "(empty)")
 
     def read(self, deadline: float) -> dict[str, object]:
         reader = self.process.stdout
@@ -237,7 +266,7 @@ class Chrome(Browser):
         while data:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([], [writer], [], remaining)[1] or time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Chrome did not accept the command")
+                raise TimeoutError(f"Chrome did not accept the command. {self.stall_text()}")
             try:
                 written = os.write(writer.fileno(), data)
             except BlockingIOError:
@@ -248,7 +277,12 @@ class Chrome(Browser):
             if reply.get("id") == self.sequence:
                 if "error" in reply:
                     raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
+                result = cast(dict[str, object], reply["result"])
+                if method == "Page.addScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.add(cast(str, result["identifier"]))
+                elif method == "Page.removeScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.discard(cast(str, parameters["identifier"]))
+                return result
 
     def navigate(self, destination: str) -> None:
         self.blank = False
@@ -264,6 +298,7 @@ class Chrome(Browser):
 
     def dom(self, page: Path | str, marker: str, *, reduced_motion: bool,
             window_size: tuple[int, int] | None, keep_storage: bool = False) -> subprocess.CompletedProcess[str]:
+        """Return the marker element’s outer HTML in stdout."""
         with self.stop_on_error():
             session = self.session
             if window_size is not None:
@@ -285,7 +320,7 @@ class Chrome(Browser):
                 "globalThis.fixtureDOM = new Promise(resolve => {"
                 "const observer = new MutationObserver(() => {"
                 f"const result = document.getElementById({marker_literal});"
-                "if (result) { observer.disconnect(); resolve(document.documentElement.outerHTML); }"
+                "if (result) { observer.disconnect(); resolve(result.outerHTML); }"
                 "});"
                 "observer.observe(document, {childList: true, subtree: true});"
                 "});"
@@ -304,6 +339,19 @@ class Chrome(Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
+def firefox_test_environment(profile: Path, environment: Mapping[str, str]) -> dict[str, str]:
+    """Keep the Firefox startup lock inside this browser's profile."""
+    temporary = profile / "tmp"
+    temporary.mkdir()
+    return {**environment, "TMPDIR": str(temporary)}
+
+
+def firefox_start_failure(process: ManagedProcess[bytes], log: str) -> str:
+    status = process.poll()
+    state = "still running" if status is None else f"exited with status {status}"
+    return f"Firefox did not report a Marionette port (pid {process.pid}, {state}).\n{log}"
+
+
 def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float) -> int:
     """Wait for Firefox to write its Marionette port in the profile under root, and return the port.
 
@@ -313,7 +361,7 @@ def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float)
     port_file = root / "firefox" / "MarionetteActivePort"
     while not (text := port_file.read_text() if port_file.exists() else ""):
         if process.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
+            raise RuntimeError(firefox_start_failure(process, (root / "firefox.log").read_text(errors="replace")))
         time.sleep(0.02)
     return int(text)
 
@@ -330,12 +378,14 @@ class Firefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log)
+                stdout=log, stderr=log, env=firefox_test_environment(profile, os.environ))
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + (30 if timeout is None else timeout)))
+            startup_timeout = TEST_HANG_GUARD_SECS if timeout is None else timeout
+            deadline = time.monotonic() + startup_timeout
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
             self.connection: socket.socket = self.resources.enter_context(
-                socket.create_connection(address, timeout=45 if timeout is None else timeout))
+                socket.create_connection(address, timeout=startup_timeout))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
@@ -345,6 +395,7 @@ class Firefox(Browser):
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": capabilities}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45 if timeout is None else timeout)
 
     def read(self) -> object:
         size = bytearray()
@@ -451,21 +502,25 @@ class MarionetteFirefox(Browser):
         profile.mkdir()
         _ = (profile / "user.js").write_text(
             FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
+        self.log: Path = root / "firefox.log"
+        with self.log.open("wb") as log:
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=shared_browser_environment())
+                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()))
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + 30))
-            self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
+            self.connection: socket.socket = self.resources.enter_context(
+                socket.create_connection(address, timeout=TEST_HANG_GUARD_SECS))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45)
 
     def read(self) -> object:
         size = bytearray()
@@ -787,6 +842,28 @@ function fixtureUndo(){
 }
 """
 
+def source_retry_results(markup: str) -> list[list[str]]:
+    probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ try{
+  const button=document.querySelector('[data-retry-review-read]');
+  const notice=document.querySelector('[data-review-source-notices]') || button.parentElement;
+  let rejectRead;
+  window.fetch=()=>new Promise((resolve,reject)=>{rejectRead=reject;});
+  button.click();
+  if(!notice.hidden) failures.push('Retry must hide the old failure at the press.');
+  await until(()=>rejectRead,'Retry did not request the source.');
+  rejectRead(new Error('Offline.'));
+  await until(()=>!button.disabled,'Retry stayed disabled.');
+  if(notice.hidden || !notice.textContent.includes('Source unavailable.') || button.hidden)
+   failures.push('A failed read must restore the reason and Retry.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+    return firefox_probe_results(markup.replace('</body>', probe+'</body>').encode())
+
+
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),
@@ -822,6 +899,10 @@ def status_configuration() -> Generator[None]:
             yield
 
 
+PROBE_SAVE_NOTICE = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
+"""The notice that a probe page receives for a failed save report (List 587)."""
+
+
 def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
@@ -845,6 +926,13 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                # A failed save sends its fault report here; the probe sees the receiver's notice.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                return
             if self.path == "/accounts" and post_page is not None:
                 status, body = post_page(payload)
                 self.send_response(status)
@@ -895,6 +983,7 @@ const nativeFetch=fetch, nativeTimeout=setTimeout, intervals=new Map();
 let timerId=0, wall=Date.now(), perf=0, statusVisibility='visible', mode='good', reads=0, measureFails=false, saveFails=false;
 const pending=[], errors=[];
 const original=MARKUP, savedReading=READING, expectedPeriod=PERIOD, failedPage=FAILED_PAGE;
+const detailEnd=DETAIL_END, marked=original.endsWith(detailEnd);
 if(original.includes('<title>Builds</title>')) mode='retained';
 if(original.includes('<title>Disks</title>')) measureFails=true;
 Date.now=()=>wall;
@@ -908,13 +997,15 @@ addEventListener('unhandledrejection',event=>errors.push(String(event.reason)));
 const payload=()=>({...savedReading,read_at:wall/1000,measured_at:wall/1000,render_seconds:.42});
 function response(status=200){
  const doc=new DOMParser().parseFromString(mode==='cached' ? failedPage : original,'text/html');
+ doc.querySelector('meta[data-studio-detail-complete]')?.remove();
  const facts=doc.querySelector('[data-page-status]');
  facts.dataset.readAt=wall/1000;facts.dataset.renderSeconds=.42;
  const root=doc.querySelector('[data-accounts],[data-review-content],[data-images],[data-investigations],[data-list],[data-review]');
  if(root) root.dataset.loaded='true';
  const aws=doc.querySelector('#aws-prices-data');
  if(aws) aws.textContent=JSON.stringify({...JSON.parse(aws.textContent),read_at:wall/1000,render_seconds:.42});
- return {ok:status===200,status,text:async()=>doc.documentElement.outerHTML,json:async()=>payload(),
+ const end=marked ? (mode==='cut' ? detailEnd.slice(0,-1) : detailEnd) : '';
+ return {ok:status===200,status,text:async()=>doc.documentElement.outerHTML+end,json:async()=>payload(),
   headers:{get:()=>null}};
 }
 window.fetch=async(url,options={})=>{
@@ -936,7 +1027,8 @@ window.fetch=async(url,options={})=>{
  return response();
 };
 </script>'''
-    setup = (setup.replace('MARKUP', json.dumps(markup).replace('</', '<\\/'))
+    setup = (setup.replace('DETAIL_END', json.dumps(page_frame.STUDIO_DETAIL_END))
+             .replace('MARKUP', json.dumps(markup).replace('</', '<\\/'))
              .replace('READING', json.dumps(reading).replace('</', '<\\/'))
              .replace('PERIOD', str(period_seconds * 1000))
              .replace('FAILED_PAGE', json.dumps(failed_markup).replace('</', '<\\/')))
@@ -998,7 +1090,7 @@ window.fetch=async(url,options={})=>{
   // A wide page uses the pane width; a text page keeps the 1124 px column.
   check(mainBox.width===(main.classList.contains('page-wide')?width:Math.min(width,1124)) &&
    Math.abs(mainBox.left-(width-mainBox.right))<1,'the page uses the shared centered column');
-  check(main.classList.contains('page-wide')===(document.title==='Builds'),'only the Builds page is wide');
+  check(main.classList.contains('page-wide')===['Builds','Alerts'].includes(document.title),'Builds and Alerts use the pane width');
   check(titleBox.x===mainBox.x+32 && headingBox.y===32,'the title starts at the shared column edge');
   const searchField=main.querySelector('[data-review] #list-search');
   const search=searchField?.getBoundingClientRect();
@@ -1061,6 +1153,10 @@ window.fetch=async(url,options={})=>{
   checkReviewSticky();
   checkMeasure();
   check(reads===count,'the age clock does not read');
+  if(marked && root && !root.matches('[data-review]')){
+   mode='cut';await read();
+   check(state()==='Failed' && root.isConnected,'a cut HTML read keeps the current page');
+  }
   mode='failed';await read();
   check(state()==='Failed' && !part('age').hidden && part('reason').textContent==='HTTP 502',
    'a real failed read retains the shown data time');

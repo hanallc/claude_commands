@@ -155,15 +155,17 @@ class TipTests(unittest.TestCase):
         return copy
 
     def test_copy_use_skips_a_free_build_copy_without_a_prepared_source(self) -> None:
+        _ = self.push("disk", self.first)
+        tip = tips.Tip.read(self.rows()["example-disk-r1"])
         spec = build_folders.BuildFolderSpec(kind="copy", parent=build_folders.build_root(), suffix_length=0,
                                              repository="sample", unit="example", number=1,
                                              copy_checkout=build_folders.CopyCheckout(self.checkout, self.first))
         with build_folders.copy_build_folder(spec) as path:
-            self.assertIn(f"numbered copy {path} holds the commit", tips.copy_use(self.first))
+            self.assertIn(f"numbered copy {path} holds the commit", tips.copy_use(self.checkout, tip))
         fields = build_folders.folder_lease_fields(path)
         self.assertIs(fields["ready"], False)
         self.assertIs(fields["released"], True)
-        self.assertEqual(tips.copy_use(self.first), "")
+        self.assertEqual(tips.copy_use(self.checkout, tip), "")
 
     def test_free_copy_sidecars_without_a_folder_do_not_keep_a_tip(self) -> None:
         copy = self.write_copy_sidecars("sample")
@@ -177,8 +179,27 @@ class TipTests(unittest.TestCase):
         self.assertTrue(copy.with_suffix(".lock").is_file())
         self.assertTrue(build_folders.lease_path(copy).is_file())
 
-    def test_held_copy_with_an_unreadable_lease_keeps_a_tip(self) -> None:
+    def test_an_unreadable_lease_in_another_repository_allows_tip_deletion(self) -> None:
         copy = self.write_copy_sidecars("other")
+        _ = self.push("disk", self.first)
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = self.push("disk", self.second)
+        self.assertNotIn("example-disk-r1", self.branches())
+        self.assertEqual(self.rows()["example-disk-r1"]["state"], "deleted")
+
+    def test_a_held_copy_of_the_same_commit_in_another_repository_allows_tip_deletion(self) -> None:
+        _ = self.push("disk", self.first)
+        _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.root / "other.git"))
+        with build_copies.take_copy(self.checkout, self.first, showrunner="tools", unit="example",
+                                    work="test", purpose="tip use") as copy:
+            self.assertEqual(copy.path.parent.parent.name, "other")
+            _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.origin))
+            _ = self.push("disk", self.second)
+        self.assertNotIn("example-disk-r1", self.branches())
+
+    def test_held_copy_with_an_unreadable_lease_keeps_a_tip(self) -> None:
+        copy = self.write_copy_sidecars("sample")
         copy.mkdir()
         _ = self.push("disk", self.first)
 
@@ -435,6 +456,38 @@ class TipTests(unittest.TestCase):
                          (0, "example-phase-name-r1\n", ""))
         row = self.rows()["example-phase-name-r1"]
         self.assertEqual((row["kind"], row["use_id"]), ("batch", "join-example"))
+
+    def test_landed_deletes_tips_on_main_and_keeps_a_held_copy_tip(self) -> None:
+        third = commit_repository(self.checkout, "third", allow_empty=True)
+        _ = self.push("disk", self.first)
+        _ = self.push("audit", self.second)
+        _ = self.push("late", third)
+        with build_copies.take_copy(self.checkout, self.second, showrunner="tools", unit="example",
+                                    work="test", purpose="tip use") as copy:
+            status, output, error = self.command("landed")
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("branch: deleted — origin/example-disk-r1\n", output)
+        self.assertIn(f"numbered copy {copy.path} holds the commit", output)
+        self.assertEqual(self.branches(), {"example-audit-r1": self.second, "example-late-r1": third,
+                                           "main": self.second})
+        states = {branch: row["state"] for branch, row in self.rows().items()}
+        self.assertEqual(states, {"example-disk-r1": "deleted", "example-audit-r1": "waits for its use to end",
+                                  "example-late-r1": "pushed"})
+
+    def test_landed_ends_a_waiting_tip_while_a_queue_step_of_its_unit_waits(self) -> None:
+        reading = head_reading()
+        view = replace(reading.view, waiting=(replace(reading.view.waiting[0], unit="example"),))
+        with mock.patch.object(admission_client, "view", return_value=replace(reading, view=view)):
+            _ = self.push("disk", self.first)
+            output = self.push("disk", self.second)
+            self.assertIn("a waiting queue run has no recorded commit", output)
+            self.assertEqual(self.rows()["example-disk-r1"]["state"], "waits for its use to end")
+
+            status, output, error = self.command("landed")
+
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(self.branches(), {"main": self.second})
+        self.assertEqual({row["state"] for row in self.rows().values()}, {"deleted"})
 
     def test_live_checkpoint_and_unknown_queue_commit_keep_tips(self) -> None:
         _ = self.push("disk", self.first)

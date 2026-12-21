@@ -15,15 +15,16 @@ import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from functools import cached_property
 from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple, TypedDict, cast, override
+from typing import Literal, NamedTuple, TypedDict, cast, override
 
 
 from scripts.lib.atomic_file import write_bytes_atomic
 
 from scripts.lib import conf as tunables
-from scripts.lib.showrunner_state import state_root
+from scripts.lib.showrunner_state import Showrunner as Showrunner, state_root
 from scripts.message import session_send
 
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
@@ -36,32 +37,17 @@ PARENT_FILE = "parent"
 from scripts.lib.user_zone import user_zone_name  # noqa: E402
 from scripts.message.sessions import SessionRecord, messaging_socket_exists  # noqa: E402
 from scripts.lib.session_paths import sessions_directory as sessions_directory
-from scripts.production import staff  # noqa: E402
+from scripts.production import duty_alert, staff  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
 RULES = "Read the Nested showrunners rules in ~/.claude/commands/showrunner/produce.md."
 
 
-class Showrunner(TypedDict):
-    """A staff showrunner with its timer and current session data."""
-
-    # The current staff name. Empty while the session is not running.
-    session: str
-    # Where a message reaches it now. Empty while it is not running.
-    socket: str
-    # The production name comes from the showrunner staff row.
-    name: str
-    # The user's zone setting. A production doc's own User zone line is no longer read.
-    zone: str
-    # The production doc. The staff rows whose parent is this showrunner are its units.
-    doc: str
-
-
 class ShowrunnerSettings(TypedDict):
     threshold_percent: float
     stall_minutes: float
-    faults_to: str
-    always: list[str]
+    faults_to: staff.Duty
+    always: staff.Duty
 
 
 @dataclass(frozen=True)
@@ -151,13 +137,8 @@ def showrunner_rows(record: staff.StaffSnapshot) -> list[staff.StaffRow]:
 
 
 def owner_for(reference: str, record: staff.StaffSnapshot | None = None) -> staff.StaffRow:
-    """Resolve a staff id or production label through the staff file."""
-    record = record if record is not None else staff.snapshot()
-    found = next((row for row in showrunner_rows(record)
-                  if row.id == reference or row.name == reference), None)
-    if found is None:
-        raise ValueError(f"{reference}: no showrunner staff row")
-    return found
+    """Find the showrunner row for a staff ID or production name."""
+    return staff.showrunner_owner(reference, record)
 
 
 def timer_name(reference: str, record: staff.StaffSnapshot | None = None) -> str:
@@ -168,9 +149,8 @@ def timer_name(reference: str, record: staff.StaffSnapshot | None = None) -> str
 def owner_for_timer(instance: Path, record: staff.StaffSnapshot | None = None) -> staff.StaffRow:
     """Read the owner identified by the timer folder's staff id."""
     record = record if record is not None else staff.snapshot()
-    owner = next((row for row in showrunner_rows(record)
-                  if row.id == instance.name.removeprefix("showrunner-")), None)
-    if owner is None:
+    owner = record.by_id(staff.StaffId(instance.name.removeprefix("showrunner-")))
+    if owner is None or owner.kind not in ("showrunner", "test_showrunner"):
         raise ValueError(f"{instance}: no showrunner staff row")
     return owner
 
@@ -192,7 +172,8 @@ def load_settings_from(source: Path | str) -> ShowrunnerSettings:
     return ShowrunnerSettings(
         threshold_percent=settings.number("threshold_percent"),
         stall_minutes=settings.number("stall_minutes"),
-        faults_to=settings.text("faults_to"), always=settings.values("always")["always"].split())
+        faults_to=duty_alert.parse("faults_to", settings.text("faults_to")),
+        always=duty_alert.parse("always", settings.text("always")))
 
 
 def socket_for(target: str, *, deadline: float = math.inf) -> str | None:
@@ -303,6 +284,16 @@ def _registered(timer: TimerRegistration, *,
     owner = membership.by_id(staff.StaffId(timer.target[8:]))
     if owner is None:
         raise ValueError(f"{timer.target}: no showrunner staff row")
+    reach = staff.resolve_owner(membership, owner.id)
+    doc = str(owner.doc.path) if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else ""
+    if isinstance(reach, (staff.OwnerFenced, staff.OwnerUnproved)):
+        raise OSError(reach.reason)
+    if isinstance(reach, staff.OwnerStopped):
+        return Showrunner(session="", socket="", name=timer.name, zone=timer.zone, doc=doc)
+    address = f"staff:{owner.id}" if isinstance(reach, staff.StaffOwner) else ""
+    if isinstance(reach, staff.StaffOwner) and (
+            reach.family == "codex" or staff.worktree_host(reach.host) != staff.worktree_host(remote.local_machine())):
+        return Showrunner(session="", socket="", address=address, name=timer.name, zone=timer.zone, doc=doc)
     current = owner.current_session
     target = "session:" + current
     if isinstance(known_sessions, DiscoverSessions):
@@ -314,8 +305,10 @@ def _registered(timer: TimerRegistration, *,
         live = record is not None and messaging_socket_exists(record)
         socket = record["messagingSocketPath"] if record is not None and live else ""
         name = owner.name if live else ""
-    doc = str(owner.doc.path) if isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else ""
-    return Showrunner(session=name, socket=socket or "", name=timer.name, zone=timer.zone, doc=doc)
+    result = Showrunner(session=name, socket=socket or "", name=timer.name, zone=timer.zone, doc=doc)
+    if address or socket:
+        result["address"] = address or target
+    return result
 
 
 def registered_showrunners(
@@ -323,13 +316,14 @@ def registered_showrunners(
     known_sessions: Mapping[str, SessionRecord] | DiscoverSessions = DISCOVER_SESSIONS,
     deadline: float = math.inf,
     membership: staff.StaffSnapshot | DiscoverMembership = DISCOVER_MEMBERSHIP,
+    kind: Literal["showrunner", "test_showrunner"] = "showrunner",
 ) -> ShowrunnerDiscovery:
     """Read staff showrunners' timers and resolve their current sessions."""
     found: list[Showrunner] = []
     failures: list[ShowrunnerLookupFailure] = []
     membership = staff.initial_snapshot() if isinstance(membership, DiscoverMembership) else membership
     timers: list[TimerRegistration] = []
-    for owner in sorted(showrunner_rows(membership), key=lambda row: row.id):
+    for owner in sorted(membership.find(kind=kind), key=lambda row: row.id):
         instance = (state_dir or NOTIFIER_STATE_DIR) / f"showrunner-{owner.id}"
         if not instance.is_dir():
             continue
@@ -356,7 +350,7 @@ def production_of(session_id: str, state_dir: Path | None = None, *,
     """Read the current session's production document from staff."""
     del state_dir
     owner = (staff.snapshot() if record is None else record).by_current_session(session_id)
-    if (owner is not None and owner.kind == "showrunner"
+    if (owner is not None and owner.kind in ("showrunner", "test_showrunner")
             and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc))
             and owner.doc.machine == remote.local_machine()):
         return owner.doc.path
@@ -441,11 +435,6 @@ def adopt_session_state(staff_id: str, record: staff.StaffSnapshot | None = None
     return copy_session_state(staff_id, scratch.path) if isinstance(scratch, TimerScratchFound) else []
 
 
-def current_name(production_name: str) -> str:
-    """The name now of the production's showrunner. Empty while it is not running or has no update timer."""
-    return _name_in(production_name, require_complete(registered_showrunners()))
-
-
 def require_complete(runners: list[Showrunner]) -> list[Showrunner]:
     """Require a complete inventory before an absence or safety decision."""
     if isinstance(runners, ShowrunnerDiscovery) and runners.lookup_failures:
@@ -453,19 +442,39 @@ def require_complete(runners: list[Showrunner]) -> list[Showrunner]:
     return runners
 
 
-def _name_in(production_name: str, runners: list[Showrunner]) -> str:
+def _current_runners(production_name: str, *, deadline: float = math.inf) -> ShowrunnerDiscovery:
+    """Use the test timer only when no live showrunner owns the name."""
+    record = staff.initial_snapshot()
+    owner = next((row for row in record.find(kind="test_showrunner") if row.name == production_name), None)
+    if owner is not None and not any(row.name == production_name for row in record.find(kind="showrunner")):
+        try:
+            timer = timer_for(owner, record)
+        except (KeyError, ValueError, UnicodeError) as error:
+            _report_source_failure(ShowrunnerLookupFailure(owner.name, str(error)))
+            return ShowrunnerDiscovery()
+        if isinstance(timer, TimerRegistration):
+            return ShowrunnerDiscovery([_registered(timer, deadline=deadline, membership=record)])
+        return ShowrunnerDiscovery()
+    return registered_showrunners(deadline=deadline, membership=record)
+
+
+def current_name(production_name: str, *, discovery: ShowrunnerDiscovery | None = None) -> str:
+    """Return the current session name or an empty string when the showrunner does not run."""
+    runners = discovery if discovery is not None else require_complete(_current_runners(production_name))
     return next((runner["session"] for runner in runners if runner["name"] == production_name), "")
 
 
-def current_address(production_name: str, *, deadline: float = math.inf) -> str:
-    """Where `SendMessage` reaches the production's showrunner now: its session on this machine.
-    Empty while it is not running or has no update timer."""
-    return _address_in(production_name, require_complete(registered_showrunners(deadline=deadline)))
+def current_address(production_name: str, *, deadline: float = math.inf, discovery: ShowrunnerDiscovery | None = None) -> str:
+    """Return the current message address or an empty string when the showrunner does not run."""
+    runners = discovery if discovery is not None else require_complete(_current_runners(production_name, deadline=deadline))
+    return _address_in(production_name, runners)
 
 
 def _address_in(production_name: str, runners: list[Showrunner]) -> str:
-    socket = next((runner["socket"] for runner in runners if runner["name"] == production_name), "")
-    return f"uds:{socket}" if socket else ""
+    for runner in runners:
+        if runner["name"] == production_name:
+            return runner.get("address", "")
+    return ""
 
 
 def named(showrunner: str) -> Showrunner:
@@ -501,7 +510,7 @@ def timer_names(state_dir: Path | None = None) -> set[str]:
 def own_name() -> str:
     """The production this session runs as showrunner. Empty when it runs none."""
     row = staff.snapshot().by_current_session(staff.runtime_id())
-    return row.name if row is not None and row.kind == "showrunner" else ""
+    return row.name if row is not None and row.kind in ("showrunner", "test_showrunner") else ""
 
 
 def name_refusal(production_name: str, name: str) -> str:
@@ -523,22 +532,59 @@ class NoticeDelivery:
 
 
 def send_to_address(address: str, key: str, text: str, *, recipient: str,
-                    sender: str = "showrunners") -> NoticeDelivery:
+                    sender: str = "showrunners", delivery_id: str = "") -> NoticeDelivery:
     """Send to a known session address with the same report as production notices."""
+    identity = ("--delivery-id", delivery_id) if delivery_id else ()
     sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
-                           "--text", text, send_script=SEND), capture_output=True, text=True, check=False)
+                           "--text", text, *identity, send_script=SEND, urgent=False),
+                          capture_output=True, text=True, check=False, env=session_send.notice_environment())
     if sent.returncode != 0:
         return NoticeDelivery((f"could not tell {recipient}: {sent.stderr.strip() or f'send.py exited {sent.returncode}'}",),
                               failed=(recipient,))
     return NoticeDelivery((f"told {recipient}",))
 
 
-def deliver(production_name: str, key: str, text: str, *, sender: str = "showrunners") -> NoticeDelivery:
+def deliver(production_name: str, key: str, text: str, *, sender: str = "showrunners",
+            delivery_id: str = "") -> NoticeDelivery:
     """Resolve a production's current address and report whether its notice failed."""
-    address = current_address(production_name)
+    return _deliver_to_address(current_address(production_name), production_name, key, text,
+                               sender=sender, delivery_id=delivery_id)
+
+
+def _deliver_to_address(address: str, production_name: str, key: str, text: str, *, sender: str,
+                        delivery_id: str = "") -> NoticeDelivery:
     if not address:
         return NoticeDelivery((f"{production_name} is not running: tell it when it starts",))
+    if delivery_id:
+        return send_to_address(address, key, text, recipient=production_name, sender=sender, delivery_id=delivery_id)
     return send_to_address(address, key, text, recipient=production_name, sender=sender)
+
+
+class NoticeBatch:
+    """Reuse owner addresses and defer unavailable owners for one pass."""
+
+    def __init__(self) -> None:
+        self._addresses: dict[str, str] = {}
+        self._unavailable: set[str] = set()
+
+    @cached_property
+    def _runners(self) -> ShowrunnerDiscovery:
+        return registered_showrunners()
+
+    def tell(self, production_name: str, key: str, text: str, *, sender: str = "showrunners") -> str | None:
+        if production_name in self._unavailable:
+            return None
+        try:
+            if production_name not in self._addresses:
+                self._addresses[production_name] = _address_in(production_name, require_complete(self._runners))
+            address = self._addresses[production_name]
+            delivery = _deliver_to_address(address, production_name, key, text, sender=sender)
+        except (OSError, subprocess.SubprocessError):
+            self._unavailable.add(production_name)
+            raise
+        if not address or delivery.failed:
+            self._unavailable.add(production_name)
+        return delivery.lines[0]
 
 
 def tell(production_name: str, key: str, text: str, *, sender: str = "showrunners") -> str:
@@ -591,24 +637,28 @@ def main(argv: list[str]) -> int:
                 print(row.doc.path)
                 return 0
             return 1
-        if action in ("list", "name", "address", "tree"):
+        if action in ("name", "address"):
+            production_name = cast(str, args.production_name)
+            # The CLI prints a healthy result even when another lookup fails.
+            runners = _current_runners(production_name)
+            found = (current_name(production_name, discovery=runners) if action == "name"
+                     else current_address(production_name, discovery=runners))
+            if not found:
+                if any(failure.production == production_name for failure in runners.lookup_failures):
+                    return runners.exit_code
+                raise ValueError(f"the showrunner of {production_name} is not running")
+            print(found)
+            return runners.exit_code
+        if action in ("list", "tree"):
             runners = registered_showrunners()
             if action == "list":
                 for runner in runners:
                     print(f"{runner['name']}\t{runner['session'] or '<not running>'}\t{runner['zone']}"
                           + f"\t{runner['doc']}")
-            elif action == "tree":
+            else:
                 lines = cast(Callable[[list[Showrunner]], list[str]], import_module('scripts.production.showrunner_tree').tree_lines)(runners)
                 for line in lines:
                     print(line)
-            else:
-                production_name = cast(str, args.production_name)
-                found = _name_in(production_name, runners) if action == "name" else _address_in(production_name, runners)
-                if not found and any(failure.production == production_name for failure in runners.lookup_failures):
-                    return runners.exit_code
-                if not found:
-                    raise ValueError(f"the showrunner of {production_name} is not running")
-                print(found)
             return runners.exit_code
         elif action in ("parent", "children", "root"):
             return cast(Callable[[str, str], int], import_module('scripts.production.showrunner_tree').main)(

@@ -16,14 +16,15 @@ from threading import Lock
 from typing import cast
 from unicodedata import category
 
-from scripts.astra import astra_review, astra_roles, astra_work
+from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history, recorder_state
-from scripts.lib import conf, file_lock, unit_runs, urgency
+from scripts.lib import conf, file_lock, process_start, transcripts, unit_runs, urgency
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.production import behavior_check, behavior_request, staff, update_registration, worker
 from scripts.production.production_doc import Refusal
 from scripts.review_links import reply_proofs, review_events
+from scripts.production.development_roles import base_kind
 
 
 @dataclass(frozen=True)
@@ -350,6 +351,62 @@ def prepare_review(change: behavior_check.GitRange, part: ReviewPart, folder: Pa
         test_file=test_file, diff_file=diff_file, state_root=state_root(), repo=change.repo)
 
 
+def prepare_review_evidence(change: behavior_check.GitRange, part: ReviewPart, folder: Path,
+                            prompt: str) -> astra_review.PreparedReviewEvidence:
+    """Save the evidence that the fresh reviewer can read and cite."""
+    targets = sorted({test.test.split("::", 1)[0] for test in part.tests})
+    messages = change.git("log", "--format=%h %aI %s%n%b", change.commit, "--", *targets).decode("utf-8", errors="replace")
+    words = re.compile(r"[a-z0-9]{3,}")
+    terms = sorted({match.group() for test in part.tests
+                    for match in words.finditer(test.test.rsplit("::", 1)[-1].casefold())
+                    if match.group() != "test"})
+    pattern = re.compile(r"\b(?:" + "|".join(terms) + r")\b", re.IGNORECASE)
+    root = state_root()
+    decisions = [*root.glob("*/list/L*.md"), *root.glob("**/questions/**/question-*.md")]
+    criteria = Path.home() / ".claude/docs/decision_criteria.md"
+    decision_text = f"Source {criteria}\n{criteria.read_text(encoding='utf-8')}\n" if criteria.is_file() else ""
+    if terms:
+        decision_text += review_source_quotes(sorted(set(decisions)), pattern)
+    sources = transcripts.distinct_files(path for directory in transcripts.config_dirs()
+        for path in transcripts.transcript_paths(directory / "projects")) if terms else []
+    modified: dict[Path, int] = {}
+    for path in sources:
+        try:
+            modified[path] = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+    sources = sorted(modified, key=modified.__getitem__, reverse=True)
+    limit = conf.read_or_repository("production").value("review_part_bytes", conf.positive_whole)
+    transcript_text = review_source_quotes(sources, pattern, limit=limit)
+    files = (("commit-messages.txt", messages), ("decision-records.txt", decision_text),
+             ("user-transcripts.txt", transcript_text))
+    documents = tuple(folder / name for name, _ in files)
+    for path, (_, text) in zip(documents, files, strict=True):
+        write_text_atomic(path, text, new_file_mode=0o600)
+    introduction = prompt.split("\nRun each shell command", 1)[0]
+    findings = prompt.split("\nCheck that Nate wrote", 1)[1]
+    evidence = "\n".join(f"Read {path}." for path in documents)
+    prompt = f"{introduction}\n{evidence}\nCite the original source path and date from the evidence.\n\nCheck that Nate wrote{findings}"
+    return astra_review.PreparedReviewEvidence(prompt, documents)
+
+
+def review_source_quotes(paths: Iterable[Path], pattern: re.Pattern[str], *, limit: int | None = None) -> str:
+    quotes: list[str] = []
+    for path in paths:
+        for words in behavior_request.source_words(path):
+            if not pattern.search(words.text):
+                continue
+            quote = f"Source {path}\nDate {words.time.isoformat()}\n{words.text}\n\n"
+            if limit is not None:
+                encoded = quote.encode()
+                if len(encoded) >= limit:
+                    quotes.append(encoded[:limit].decode(errors="ignore"))
+                    return "".join(quotes)
+                limit -= len(encoded)
+            quotes.append(quote)
+    return "".join(quotes)
+
+
 class ReviewNeedsDispatch:
     """The prior review never started or ended without a usable reply."""
 
@@ -367,10 +424,34 @@ def save_reply(folder: Path, text: str) -> Path:
     return saved
 
 
+def reviewer_running(folder: Path) -> bool:
+    """Check the managed reviewer before starting another dispatch."""
+    try:
+        saved = (folder / "reviewer-process").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return False
+    pid, _, start = saved.partition(" ")
+    if not pid.isdecimal() or int(pid) <= 0 or not start:
+        raise ValueError(f"Invalid reviewer process record in {folder}.")
+    observed = process_start.process_start(int(pid))
+    if isinstance(observed, process_start.Unreadable):
+        raise OSError(f"Cannot check reviewer PID {pid}. {observed.reason}")
+    return observed == process_start.Started(start)
+
+
 def recover_reply(folder: Path) -> Path | ReviewPending | ReviewNeedsDispatch:
     saved = folder / "completed-reply.txt"
     if saved.is_file():
         return saved
+    if (folder / astra_work.JOB_FILE).is_file():
+        job = astra_work.read_document_job(folder)
+        if isinstance(job.outcome, astra_work.JobStillRunning):
+            if isinstance(job.launch, astra_work.JobLaunchNotStarted):
+                return ReviewNeedsDispatch()
+            return ReviewPending(folder)
+        if job.outcome.status == "completed":
+            return save_reply(folder, job.outcome.reply)
+        raise behavior_check.BehaviorCheckError(job.outcome.reply)
     reply = folder / "review.md"
     try:
         state = recorder_state.read_state(pass_record.state_path(folder))
@@ -381,11 +462,10 @@ def recover_reply(folder: Path) -> Path | ReviewPending | ReviewNeedsDispatch:
     completed = progress_history.read_completed_reply(folder, reply)
     if isinstance(completed, progress_history.ValidatedDispatchReply):
         return save_reply(folder, completed.text)
-    for item in pass_record.pass_slots(state).values():
-        if item.get("status") != "active":
-            continue
-        if astra_roles.reviewer_process_running(pass_record.dispatch_delivery(item).actions.held_role):
+    if any(item.get("status") == "active" for item in pass_record.pass_slots(state).values()):
+        if reviewer_running(folder):
             return ReviewPending(folder)
+        # The reviewer can finish between the first reply read and the process check.
         completed = progress_history.read_completed_reply(folder, reply)
         if isinstance(completed, progress_history.ValidatedDispatchReply):
             return save_reply(folder, completed.text)
@@ -404,6 +484,10 @@ def reviewer_reply(change: behavior_check.GitRange, key: str, part: ReviewPart,
         prior = recover_reply(folder)
         if isinstance(prior, ReviewPending):
             return prior
+        if isinstance(prior, ReviewNeedsDispatch) and (folder / astra_work.JOB_FILE).is_file():
+            _ = astra_review.retry_review(folder)
+            retry = recover_reply(folder)
+            return ReviewPending(folder) if isinstance(retry, ReviewNeedsDispatch) else retry
         if isinstance(prior, Path):
             try:
                 if ((folder / "review-key").read_text(encoding="ascii").strip() == key
@@ -420,7 +504,8 @@ def reviewer_reply(change: behavior_check.GitRange, key: str, part: ReviewPart,
     log = folder / "codex.log"
     write_text_atomic(pointer, str(folder) + "\n", new_file_mode=0o600)
     result = astra_review.run_review(reply, prompt, log, cwd=change.repo, dispatch_lock=lock,
-                                    staff_open_lock=staff_open_lock)
+                                    staff_open_lock=staff_open_lock,
+                                    prepare_evidence=lambda: prepare_review_evidence(change, part, folder, prompt))
     if result is worker.DispatchSubmission.SUBMITTED:
         return ReviewPending(folder)
     if result != 0:
@@ -481,12 +566,12 @@ def asking_staff(reference: str, identities: update_registration.QuestionStaff) 
     snapshot = identities.record
     session = staff.caller_identity()
     row = snapshot.by_current_session(session) if session else None
-    if row is not None and row.kind == "worker":
+    if row is not None and base_kind(row.kind) == "worker":
         row = snapshot.parent_of(row)
     if row is not None:
-        if row.kind in ("producer", "showrunner"):
+        if base_kind(row.kind) in ("producer", "showrunner"):
             return update_registration.question_scope(row, snapshot), ""
-        if row.kind == "unit" and (showrunner := snapshot.parent_of(row)) is not None:
+        if base_kind(row.kind) == "unit" and (showrunner := snapshot.parent_of(row)) is not None:
             return update_registration.question_scope(showrunner, snapshot), row.id
     raise behavior_check.BehaviorCheckError("Pass --production to name the owner of the Review question.")
 

@@ -8,16 +8,91 @@ except FileNotFoundError:
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 import json
 import os
+import subprocess
 import sys
+import time
 from typing import cast
 
-from scripts.agents import pane_record
-from scripts.herdr import pane_launch
-from scripts.message import review_hold, sessions
+from scripts.agents import pane_record, remote
+from scripts.herdr import herdr_types, pane_launch, pane_reader
+from scripts.message import sessions
 from scripts.production import staff
+
+
+def rebind_copy(row: staff.StaffRow, *, entries: Mapping[str, pane_record.PaneLaunch] | None = None,
+                reports: Mapping[str, str | None] | None = None) -> staff.StaffRow:
+    """Follow a Claude copy only in the same staffed pane and process."""
+    from scripts.herdr import herdr
+
+    host = herdr.shared_session()
+    if entries is None:
+        try:
+            entries = pane_record.read_strict(host)
+        except (OSError, ValueError):
+            return row
+    entry = max((item for item in entries.values() if item.get("staff_id") == row.id),
+                key=lambda item: item["written_at"], default=None)
+    if entry is None or entry.get("ended"):
+        return row
+    pid = entry.get("pid")
+    started = entry.get("proc_start")
+    if not pid or not started:
+        return row
+    try:
+        raw = pane_reader.decode_object((sessions.sessions_dir() / f"{pid}.json").read_text(), "Claude registry")
+    except (OSError, UnicodeError, herdr_types.HerdrFailure):
+        return row
+    session = sessions.parse_session(raw)
+    if (isinstance(session, sessions.UnreadableSessionRecord) or session["pid"] != pid
+            or session.get("procStart") != started):
+        return row
+    pane = entry["pane_id"]
+    current = session["sessionId"] == row.current_session
+    former: set[str] = set()
+    if current:
+        if reports is not None and reports.get(pane) in (None, row.current_session):
+            return row
+    else:
+        # Only the raw registry keeps the former session IDs that prove a staff change.
+        history = raw.get("formerNames")
+        if not isinstance(history, list):
+            return row
+        former = {value for item in cast(list[object], history) if isinstance(item, dict)
+                  and isinstance(value := cast(dict[str, object], item).get("sessionId"), str) and value}
+        if row.current_session not in former:
+            return row
+    info = pane_reader.session_socket_request(host, "pane.process_info", pane_id=pane)
+    owner = pane_reader.foreground_pane_owner(pane_reader.json_object(info.get("process_info"), "Claude pane"))
+    if (not isinstance(owner, pane_reader.ProvedClaudeForeground) or owner.pid != pid
+            or sessions.process_start(pid) != started or staff.runtime_id(pid) != session["sessionId"]):
+        return row
+    native = staff.native_id(session["sessionId"])
+    changed = row
+    if not current:
+        start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
+        changed = staff.update_current_session(row.current_session, native, expected_owner=row, owner_start=start)
+    try:
+        client = herdr.Herdr(host)
+        if reports is None:
+            reports = {item["pane_id"]: item["session_id"] for item in client.panes()}
+        reported = reports.get(pane)
+        if reported == native or (current and not reported) or (not current and reported and reported not in former):
+            return changed
+        _ = client.run("pane", "report-agent-session", pane, "--source", "herdr:claude",
+                       "--agent", "claude", "--agent-session-id", native,
+                       "--seq", str(time.time_ns()), "--session-start-source", "resume")
+        herdr.forget_pane_evidence(client.session, pane)
+        verified = client.pane_row(pane)
+        if isinstance(verified, pane_reader.NoPane) or verified["session_id"] != native:
+            raise herdr_types.HerdrFailure(f"{pane} did not report the current session ID")
+        _ = client.retitle_row(row.id)
+    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure, staff.StaffRefused) as error:
+        print(f"{row.name}: Herdr copy repair failed: {' '.join(str(error).splitlines())}", file=sys.stderr)
+    return changed
 
 
 @dataclass(frozen=True)
@@ -135,21 +210,25 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
+        from scripts.message import review_hold
+
         owner = record.by_current_session(proof.old_id)
-        if owner is not None and proof.old_id != proof.new_id:
-            try:
-                _ = review_hold.import_legacy_review(review_hold.BatchRecipientKey(str(owner.id)),
-                    str(proof.old_id), release_now=owner.kind != "producer")
-            except (OSError, ValueError) as error:
-                # The old hold stays on disk for the global sweep; the identity update must still run.
-                print(f"staff identity: legacy review import: {error}", file=sys.stderr)
+        recorded = (owner is None or proof.old_id == proof.new_id
+                    or review_hold.remember_legacy_hold_owner(owner.id, proof.old_id))
         try:
-            _ = staff.update_current_session(proof.old_id, proof.new_id)
+            if owner is not None and isinstance(owner.ownership, staff.RecordedOwnership):
+                start = staff.NativeOwnerStart("claude", remote.local_machine(), datetime.now(timezone.utc))
+                current_owner = staff.update_current_session(proof.old_id, proof.new_id,
+                                                             expected_owner=owner, owner_start=start)
+            else:
+                current_owner = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:
             current = staff.initial_snapshot()
             if current.by_current_session(proof.old_id) is None and current.by_current_session(proof.new_id) is None:
                 return ClearIdentityResult.UNSTAFFED
             raise
+        if not recorded:
+            review_hold.release_after_unrecorded_clear(current_owner, proof.old_id)
     return ClearIdentityResult.STAFFED
 
 

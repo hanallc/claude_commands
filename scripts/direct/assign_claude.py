@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import NoReturn, TypedDict, cast
 
 from scripts.agents import worker_lifecycle
-from scripts.direct import claude_worker, phase_reservation, worker_state
+from scripts.direct import claude_worker, phase_reservation, recorder_state, worker_state
 from scripts.lib import agent_program, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import session_staff, staff, worker_admission
@@ -229,8 +229,9 @@ def _run(launch: ClaudeLaunch) -> int:
     else:
         board_log = launch.run / "board.log"
         try:
-            prefix = launch.run.name if f"worker={launch.run.name}-" in board_log.read_text() else ""
-        except OSError:
+            run_id = recorder_state.run_id(launch.run)
+            prefix = run_id if f"worker={run_id}-" in board_log.read_text() else ""
+        except (OSError, ValueError):
             prefix = ""
         name = child(["bash", str(SCRIPTS / "worker_name.sh"), str(launch.cwd), launch.slot, launch.role, prefix],
                      capture=True).stdout.strip()
@@ -258,6 +259,11 @@ def _run(launch: ClaudeLaunch) -> int:
         return 1
     if launch.phase:
         launch = replace(launch, cwd=phase_reservation.claimed_launch_directory(directory, launch.cwd))
+        key = phase_reservation.phase_berth_session(launch.run, staff.caller_identity(), launch.phase)
+        if key:
+            env[phase_reservation.SESSION_ENVIRONMENT] = key
+        else:
+            _ = env.pop(phase_reservation.SESSION_ENVIRONMENT, None)
     env["UNIT_RUN_DIR"] = str(launch.run)
     env["UNIT_PASS_OWNER"] = "launcher"
     build_folders = str(SCRIPTS / "../lib/build_folders.py")
@@ -277,7 +283,9 @@ def _run(launch: ClaudeLaunch) -> int:
     prepared: claude_worker.PreparedClaudeLaunch | claude_worker.NotDelivered | claude_worker.ClaudeLaunchPreparation
     prepared = claude_worker.ClaudeLaunchPreparation.AT_START
     if isinstance(worker, NewClaudeWorker):
-        prepared = claude_worker.prepare_launch(turn)
+        member = (slot.row if isinstance(slot, worker_admission.ExistingWorkerSlot)
+                  and slot.row.kind == "test_worker" else None)
+        prepared = claude_worker.prepare_launch(turn, member=member)
         if isinstance(prepared, claude_worker.PreparedClaudeLaunch):
             launch = replace(launch, model=prepared.model)
             env.clear()

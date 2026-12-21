@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
+import json
 import os
 import shlex
 import shutil
 import signal
 import socket
 from dataclasses import replace
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from types import FrameType
+from typing import NoReturn
 import subprocess
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -21,6 +23,7 @@ from tempfile import TemporaryDirectory
 import tarfile
 import time
 import unittest
+import uuid
 from unittest.mock import patch
 
 from scripts.agents import remote
@@ -31,11 +34,11 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message import send
-from scripts.message.relay_identity import publish_relay_identity
-from scripts.production import log_backup, record_store, staff, tidy_wrapped
+from scripts.message.session_records import process_start
+from scripts.production import log_backup, record_store, session_staff, staff, tidy_wrapped, unit_lookup
 from scripts.production.production_doc import Production, production_backup_checkout, production_backup_root, read_production
 from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, LEGACY_COPIES
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.update_registration import QuestionStaff
 
 
@@ -58,8 +61,10 @@ class LogBackupTests(unittest.TestCase):
                 backup_root = production_backup_root()
                 migrated = backup_root / owner.id / LEGACY_COPIES
 
-                def no_mirror(identity: staff.StaffId) -> log_backup.BackupMirror:
-                    raise AssertionError(f"{identity}: no Git history to publish")
+                def no_history(identities: object) -> NoReturn:
+                    raise AssertionError(f"{identities}: no Git history to publish")
+
+                no_mirror = log_backup.MacPeer(no_history, no_history, no_history)
 
                 cases = (("before migration", "running", 0, 1),
                          ("migration conflict", "running", 0, 2),
@@ -142,14 +147,21 @@ class LogBackupTests(unittest.TestCase):
             mirror.mkdir()
             _ = log_backup.git(mirror, "init", "--bare", "--initial-branch=main")
 
-            def measure(repack: bool) -> str:
-                if repack:
-                    _ = log_backup.git(mirror, "gc", "--no-prune")
+            def collect() -> None:
+                _ = log_backup.git(mirror, "gc", "--no-prune")
+
+            def measure(identities: Sequence[staff.StaffId]) -> str:
+                self.assertEqual(identities, [owner.id])
                 return log_backup.command("du", "-sk", str(mirror))
 
-            def destination(identity: staff.StaffId) -> log_backup.BackupMirror:
+            def all_ready(identities: Sequence[staff.StaffId]) -> log_backup.MirrorSetup:
+                return log_backup.MirrorSetup(frozenset(identities), {})
+
+            def bare_mirror(identity: staff.StaffId) -> log_backup.BackupMirror:
                 self.assertEqual(identity, owner.id)
-                return log_backup.BackupMirror(str(mirror), measure, lambda: None)
+                return log_backup.BackupMirror(str(mirror), collect)
+
+            destination = log_backup.MacPeer(bare_mirror, all_ready, measure)
 
             with isolated_staff_file(root / "staff.json", {}), patch.dict(os.environ, {"HOME": str(root)}):
                 owner = fixture_member("showrunner", name="backup-owner",
@@ -174,7 +186,8 @@ class LogBackupTests(unittest.TestCase):
                         repository.unlink()
                     displaced = mirror.with_name("unavailable.git")
                     _ = mirror.rename(displaced)
-                    self.assertEqual(log_backup.backup_all(backup_root, state, live, destination, 1), 1)
+                    # A Mac mirror failure alone keeps the local backup and sends no alert.
+                    self.assertEqual(log_backup.backup_all(backup_root, state, live, destination, 1), 0)
                     first = log_backup.git(repository, "rev-parse", "HEAD")
                     mirror = displaced.rename(mirror)
                     for item in (document, log):
@@ -309,27 +322,143 @@ class MirrorSetupTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "log_backup-status=1"):
                 _ = log_backup.on_peer("mac", "test -d /no/such/folder && du -sk /")
 
-    def test_publish_prepares_the_mirror_before_the_push(self) -> None:
-        events: list[str] = []
+    def test_the_first_mac_connect_failure_skips_the_other_mac_pushes(self) -> None:
+        pushes: list[str] = []
 
-        def git(_repository: Path, *arguments: str) -> str:
+        def git(repository: Path, *arguments: str) -> str:
             if arguments[:1] == ("log",):
                 return "tip"
             if arguments[:1] == ("rev-list",):
                 return "1"
             if "push" in arguments:
-                events.append("push")
+                pushes.append(repository.name)
+                raise OSError("ssh: connect to host mac port 22: Connection timed out")
             return ""
 
         with TemporaryDirectory() as folder:
-            repository = Path(folder)
-            (repository / ".git").mkdir()
-            mirror = log_backup.BackupMirror("mac:backup.git", lambda _repack: "1\tmirror",
-                                             lambda: events.append("prepare"))
+            root = Path(folder)
+            identities = [str(uuid.UUID(int=index)) for index in range(1, 4)]
+            for identity in identities:
+                (root / identity).mkdir()
+            mirror = log_backup.BackupMirror("mac:backup.git", lambda: None)
+            peer = log_backup.MacPeer(lambda _identity: mirror, lambda ready: log_backup.MirrorSetup(frozenset(ready), {}),
+                                      lambda _identities: "1\tmirror")
+            errors = io.StringIO()
+
+            def checkout(identity: staff.StaffId) -> Path:
+                return root / identity / "backup"
+
+            with (patch.object(log_backup, "production_backup_root", return_value=root),
+                  patch.object(log_backup, "production_backup_checkout", side_effect=checkout),
+                  patch.object(log_backup, "_backup_lock", return_value=nullcontext()),
+                  patch.object(log_backup, "_copy_legacy_logs"),
+                  patch.object(log_backup, "_check_backup_checkout"),
+                  patch.object(log_backup, "git", side_effect=git),
+                  patch.object(log_backup, "command", return_value="1\tlocal"),
+                  redirect_stderr(errors), redirect_stdout(io.StringIO())):
+                for identity in identities:
+                    (root / identity / "backup" / ".git").mkdir(parents=True)
+                result = log_backup.backup_all(root, root / "state", staff.StaffSnapshot(()), peer, 1000)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(errors.getvalue().count("Mac mirror skipped"), 2)
+
+    def test_one_mac_setup_call_and_one_size_call_cover_all_pushes(self) -> None:
+        events: list[str] = []
+
+        def git(repository: Path, *arguments: str) -> str:
+            if arguments[:1] == ("log",):
+                return "tip"
+            if arguments[:1] == ("rev-list",):
+                return "1"
+            if "push" in arguments:
+                events.append(f"push {repository.name}")
+            return ""
+
+        def prepare(identities: Sequence[staff.StaffId]) -> log_backup.MirrorSetup:
+            events.append(f"prepare {len(identities)}")
+            return log_backup.MirrorSetup(frozenset(identities), {})
+
+        def measure(identities: Sequence[staff.StaffId]) -> str:
+            events.append(f"measure {len(identities)}")
+            return "\n".join(f"1\t{identity}" for identity in identities)
+
+        with TemporaryDirectory() as folder:
+            published = [(staff.StaffId(f"id{index}"), Path(folder) / f"repository{index}") for index in range(2)]
+            peer = log_backup.MacPeer(lambda _identity: log_backup.BackupMirror("mac:backup.git", lambda: None),
+                                      prepare, measure)
             with (patch.object(log_backup, "_check_backup_checkout"), patch.object(log_backup, "git", side_effect=git),
-                  patch.object(log_backup, "command", return_value="1\tlocal"), patch("builtins.print")):
-                log_backup.publish(repository, mirror, 1000)
-        self.assertEqual(events, ["prepare", "push"])
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(log_backup.publish_all_mac(published, peer, 1000), 0)
+        self.assertEqual(events, ["prepare 2", "push repository0", "push repository1", "measure 2"])
+        self.assertEqual(output.getvalue(), "mac: 1\tid0\nmac: 1\tid1\n")
+
+    def test_a_failed_setup_stops_only_its_own_push(self) -> None:
+        pushes: list[str] = []
+        measured: list[Sequence[staff.StaffId]] = []
+
+        def git(repository: Path, *arguments: str) -> str:
+            if arguments[:1] == ("log",):
+                return "tip"
+            if arguments[:1] == ("rev-list",):
+                return "1"
+            if "push" in arguments:
+                pushes.append(repository.name)
+            return ""
+
+        with TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = PurePosixPath("state/backups")
+            identities = [staff.StaffId(str(uuid.UUID(int=index))) for index in range(1, 4)]
+            (home / root).mkdir(parents=True)
+            # The symbolic link check refuses the second setup; the other two still run.
+            (home / root / identities[1]).symlink_to(home, target_is_directory=True)
+
+            def prepare(chosen: Sequence[staff.StaffId]) -> log_backup.MirrorSetup:
+                script = "\n".join(log_backup.isolated_setup(log_backup.mirror_setup(shlex.quote(folder), root, identity),
+                                                             identity) for identity in chosen)
+                ran = subprocess.run(("sh", "-c", script), capture_output=True, text=True, check=True)
+                return log_backup.read_mirror_setup(ran.stdout)
+
+            def measure(chosen: Sequence[staff.StaffId]) -> str:
+                measured.append(chosen)
+                return ""
+
+            peer = log_backup.MacPeer(lambda _identity: log_backup.BackupMirror("mac:backup.git", lambda: None),
+                                      prepare, measure)
+            published = [(identity, home / identity) for identity in identities]
+            with (patch.object(log_backup, "_check_backup_checkout"), patch.object(log_backup, "git", side_effect=git),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(log_backup.publish_all_mac(published, peer, 1000), 0)
+        self.assertEqual(pushes, [identities[0], identities[2]])
+        self.assertEqual(measured, [[identities[0], identities[2]]])
+        self.assertIn(f"{identities[1]}: Mac mirror: setup: log_backup: ", errors.getvalue())
+        self.assertIn("is a symbolic link", errors.getvalue())
+
+    def test_the_mac_steps_share_one_connection_that_closes_at_the_end(self) -> None:
+        commands: list[tuple[str, ...]] = []
+
+        def run(arguments: tuple[str, ...], env: object = None) -> subprocess.CompletedProcess[str]:
+            del env
+            commands.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0, f"\n{log_backup.PEER_STATUS}0\n", "")
+
+        with patch.object(log_backup, "limited", side_effect=run), patch.object(log_backup, "step_timeout", return_value=600):
+            with log_backup.shared_connection("mac") as ssh:
+                peer = log_backup.mac_peer("mac", ssh)
+                identity = staff.StaffId(str(uuid.UUID(int=1)))
+                _ = peer.prepare([identity])
+                _ = peer.measure([identity])
+                mirror = peer.mirror(identity)
+                path = next(option for option in ssh if option.startswith("ControlPath="))
+                self.assertTrue(Path(path.removeprefix("ControlPath=")).parent.is_dir())
+        self.assertEqual(mirror.ssh, ssh)
+        self.assertIn("ControlMaster=auto", ssh)
+        self.assertIn("ControlPersist=600", ssh)
+        self.assertTrue(all(command[:len(ssh)] == ssh for command in commands[:2]))
+        self.assertEqual(commands[-1][-3:], ("-O", "exit", "mac"))
+        self.assertIn(path, commands[-1])
+        self.assertFalse(Path(path.removeprefix("ControlPath=")).parent.exists())
 
     def test_a_late_hourly_run_alerts_once_and_finishes(self) -> None:
         finished: list[int] = []
@@ -388,11 +517,13 @@ class MirrorSetupTests(unittest.TestCase):
         self.assertEqual(reached, ["after TERM"])
 
     def test_the_failure_alert_follows_the_config_and_a_config_fault_keeps_the_failure(self) -> None:
-        with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS)
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}),
+              staff.supplied_snapshot(staff.StaffSnapshot((holder,)))):
             _ = write_config_fixture(conf.path("production_backup"),
-                                     "failure_alert_recipient=fixture-runner\nfailure_alert_repeat_minutes=7\n")
+                                     "failure_alert_recipient=backup-alerts\nfailure_alert_repeat_minutes=7\n")
             arguments = log_backup.failure_alert()
-        self.assertEqual(arguments[arguments.index("--to") + 1], "fixture-runner")
+        self.assertEqual(arguments[arguments.index("--to") + 1], f"staff:{holder.id}")
         self.assertEqual(arguments[arguments.index("--repeat-minutes") + 1], "7")
         with (patch.object(log_backup, "run", return_value=1),
               patch.object(conf, "read", side_effect=ValueError("no production_backup.conf")),
@@ -402,6 +533,11 @@ class MirrorSetupTests(unittest.TestCase):
         self.assertIn("no production_backup.conf", errors.getvalue())
 
     def test_failed_hourly_run_alerts_the_configured_session(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS)
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((holder,))))
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": folder}))
+        _ = write_config_fixture(Path(folder) / "production_backup.conf", "failure_alert_recipient=backup-alerts\n")
         sent: list[tuple[str, ...]] = []
 
         def send(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
@@ -417,9 +553,12 @@ class MirrorSetupTests(unittest.TestCase):
                 self.assertEqual(len(sent), alerts)
                 if alerts:
                     self.assertEqual(sent[0][2:], log_backup.failure_alert())
+                    self.assertEqual(sent[0][3], f"staff:{holder.id}")
                     self.assertTrue(sent[0][1].endswith("scripts/message/send.py"))
 
     def test_hourly_failures_share_the_alert_repeat_window(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.BACKUP_ALERTS)
+        _ = self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((holder,))))
         with short_socket_directory() as folder, socket.socket(socket.AF_UNIX) as listener:
             root = Path(folder)
             socket_path = root / "cc-socks" / f"{os.getpid()}.sock"
@@ -428,16 +567,26 @@ class MirrorSetupTests(unittest.TestCase):
             recipient = f"uds:{socket_path}"
             state = root / "state"
             message_state = state / "message"
-            publish_relay_identity(os.getpid(), "backup-fixture", message_state / "relay_senders")
             sessions = root / "sessions"
             sessions.mkdir()
+            conversation = fixture_runtime_id("backup-fixture")
+            started = process_start(os.getpid())
+            assert started
+            owner = unit_lookup.ProvedLiveUnit(
+                unit_lookup.LiveClaude("backup-fixture", conversation, str(socket_path), os.getpid()),
+                session_staff.ProvedProcessGeneration(os.getpid(), started))
+            _ = (sessions / f"{os.getpid()}.json").write_text(json.dumps({
+                "pid": os.getpid(), "sessionId": conversation, "name": "backup-fixture",
+                "messagingSocketPath": str(socket_path), "procStart": started,
+                "updatedAt": 1, "formerNames": [],
+            }))
             staff_file = root / "staff.json"
             _ = staff_file.write_text('{"schema": 2, "rows": []}\n', encoding="utf-8")
             environment = {"HOME": str(root), "XDG_STATE_HOME": str(state), "CONF_DIR": str(root / "conf"),
                            "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFY_STATE_DIR": str(state / "notify"),
                            "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "", "CODEX_HOME": str(root / "codex")}
             _ = write_config_fixture(root / "conf/production_backup.conf",
-                                     f"failure_alert_recipient={recipient}\nfailure_alert_repeat_minutes=1440\n")
+                                     "failure_alert_recipient=backup-alerts\nfailure_alert_repeat_minutes=1440\n")
             write_session_retries_fixture(root / "conf")
             for name in ("codex_daemon", "machines", "send", "send_repeat_guard", "user_zone"):
                 _ = write_config_fixture(root / f"conf/{name}.conf")
@@ -445,8 +594,8 @@ class MirrorSetupTests(unittest.TestCase):
 
             def send_alert(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
                 self.assertEqual(Path(arguments[1]).resolve(), Path(send.__file__).resolve())
-                options = send.parse([*arguments[2:], "--here"])
-                self.assertEqual(options.to, recipient)
+                self.assertEqual(arguments[2:4], ("--to", f"staff:{holder.id}"))
+                options = send.parse(["--to", recipient, *arguments[4:], "--here"])
                 result = send.send(options)
                 self.assertIn(result.outcome, ("sent", "skipped"), result.detail)
                 outcomes.append(result.outcome)
@@ -454,6 +603,7 @@ class MirrorSetupTests(unittest.TestCase):
 
             start = datetime(2026, 1, 1, tzinfo=UTC)
             with (patch.dict(os.environ, environment), isolated_staff_file(staff_file, environment),
+                  patch.object(unit_lookup, "checked_conversation", return_value=owner),
                   patch.object(send, "STATE", message_state), patch.object(send, "SESSIONS", sessions),
                   patch.object(send, "relay", return_value=send.Result("sent", "fixture recipient")) as delivered,
                   patch.object(log_backup, "production_backup_root", side_effect=OSError("fixture backup failure")),

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# prepare_session.sh — Create a unique unit session directory.
+# prepare_session.sh — Print the run folder of this director and store its pointer.
 #
 # Usage: prepare_session.sh
 #
-# Creates a unique run folder in the director's session folder, <session root>/<name>/run/,
-# or under /tmp/claude/unit/ before the session root exists (unit_runs.new_run_root).
+# prepare_run.py continues the open run, or uses <session root>/<name>/unit.
+# A run requires the director's session folder at <session root>/<name>.
 # Stores the run pointer in the director's staff row.
 # end_session.sh clears the run pointer when the run ends.
 
@@ -16,9 +16,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/remove_workers.py" || true
 
-SESSION_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-# The unit uses this session folder after preparation exits.
-SESSION_DIR="$("${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/build_folders.py" stable --unit-root --name "${SESSION_ID}")"
+# The unit uses this folder after preparation exits.
+SESSION_DIR="$("${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/prepare_run.py")"
 
 DIRECTOR_SESSION_ID="${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}"
 if [[ -n "${DIRECTOR_SESSION_ID}" ]]; then

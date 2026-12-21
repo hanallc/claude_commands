@@ -16,9 +16,12 @@ from unittest.mock import patch
 from uuid import UUID
 
 from scripts.accounts.home_test_support import scratch_account_home
-from scripts.accounts import accounts, nix_env_fake as fixtures
+from scripts.accounts import accounts, nix_env_fake as fixtures, role_map
+from scripts.agents import member_launch
 from scripts.lib import models_registry, session_folder
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.probe_session import PROBE_ENV
+from scripts.production import staff
 
 
 # These are account decisions with a separate, explicit contract.
@@ -40,9 +43,8 @@ def names(node: ast.AST) -> set[str]:
     return {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
 
 
-def starts_claude(node: ast.AST) -> bool:
-    parents = {child: parent for parent in ast.walk(node) for child in ast.iter_child_nodes(parent)}
-    for child in ast.walk(node):
+def starts_claude(nodes: list[ast.AST], parents: dict[ast.AST, ast.AST]) -> bool:
+    for child in nodes:
         if isinstance(child, ast.Call) and called(child) == "start_agent" and any(
                 key.arg == "kind" and isinstance(key.value, ast.Constant) and key.value.value == "claude"
                 for key in child.keywords):
@@ -72,25 +74,36 @@ def launch_account_violations(source: str, path: str) -> list[str]:
         node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     functions["<module>"] = ast.Module(body=[node for node in tree.body
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[])
-    calls = {name: [node for node in ast.walk(body) if isinstance(node, ast.Call)] for name, body in functions.items()}
-    launchers = {name for name, body in functions.items() if starts_claude(body)
-                 and (path, name) not in EXCEPTIONS}
+    calls: dict[str, list[ast.Call]] = {}
+    callees: dict[str, set[str]] = {}
+    launchers: set[str] = set()
+    for name, body in functions.items():
+        # Include nested functions in each enclosing scan. Only vectors need their parent.
+        children: list[ast.AST] = [body]
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in children:
+            for child in ast.iter_child_nodes(parent):
+                children.append(child)
+                if isinstance(child, (ast.List, ast.Tuple)):
+                    parents[child] = parent
+        calls[name] = [child for child in children if isinstance(child, ast.Call)]
+        callees[name] = {called(call) for call in calls[name]}
+        if starts_claude(children, parents) and (path, name) not in EXCEPTIONS:
+            launchers.add(name)
     # Account selection can live in a helper that returns to a launcher, or in
     # a caller that passes its selection down. Audit both sides of that edge.
     connected = set(launchers)
     while True:
-        expanded = connected | {name for name, nodes in calls.items()
-                                if any(called(node) in connected for node in nodes)}
-        expanded |= {called(node) for name in connected for node in calls.get(name, [])
-                     if called(node) in functions and (path, called(node)) not in EXCEPTIONS}
+        expanded = connected | {name for name, targets in callees.items() if targets & connected}
+        expanded |= {target for name in connected for target in callees[name]
+                     if target in functions and (path, target) not in EXCEPTIONS}
         if expanded == connected:
             break
         connected = expanded
-    resolver_helpers = {name for name, nodes in calls.items()
-                        if any(called(node) in {"account_for_group_launch", "account_for_unscoped_launch"} for node in nodes)}
+    resolvers = {"account_for_group_launch", "account_for_unscoped_launch"}
+    resolver_helpers = {name for name, targets in callees.items() if targets & resolvers}
     while True:
-        expanded = resolver_helpers | {name for name, nodes in calls.items()
-                                       if any(called(node) in resolver_helpers for node in nodes)}
+        expanded = resolver_helpers | {name for name, targets in callees.items() if targets & resolver_helpers}
         if expanded == resolver_helpers:
             break
         resolver_helpers = expanded
@@ -200,6 +213,7 @@ class ExecLaunchShellTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.object(accounts, "import_module", side_effect=fixtures.imports_with_nix_loader(self.loader))))
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {"PATH": os.defpath,
             "KEEP": "base", "UNSET_BY_SHELL": "old", "AGENT_NOTES_DIR": str(self.home / "notes"),
+            session_folder.ROOT_ENV: str(self.root / "session"),
             "SHUTDOWN_STATE_DIR": str(self.home / "shutdown"),
             "NOTIFIER_SESSIONS_DIR": str(self.home / "sessions")}, clear=True)))
         _ = self.enterContext(patch.object(Path, "cwd", return_value=self.folder))
@@ -223,6 +237,77 @@ class ExecLaunchShellTests(unittest.TestCase):
         with redirect_stdout(output), redirect_stderr(error):
             code = accounts.main(["exec", label, "--", "argument with spaces"])
         return code, output.getvalue(), error.getvalue()
+
+    def test_background_launch_uses_the_admitted_kind_without_reading_local_staff(self) -> None:
+        groups = checked_groups_file(role_map.groups_file())
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        configuration = models_registry.LaunchModelConfiguration(self.root / "models.conf", "", ())
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("claude", "opus", "high"),
+                                                  "worker.implement.model", "opus", configuration.revision, settings)
+        cases: tuple[tuple[member_launch.WorkerStaffKind, str, str, str], ...] = (
+            ("worker", "i1716-fixture-live-worker", "", "claude2"),
+            ("test_worker", "fixture-test-worker", ',"test":{"claude":"claude3"}', "claude3"),
+            ("test_worker", "fixture-test-worker", "", ""),
+        )
+        for kind, name, route, expected in cases:
+            _ = groups.write_text('{"showrunners":"claude2"' + route + '}')
+            argv = accounts.prepared_worker_exec_command(staff.KnownWorkerRole("impl"), "claude", ["--bg", "--name", name], kind=kind)
+            with (self.subTest(kind=kind, name=name, route=route),
+                  patch.dict(os.environ, {"STAFF_ID": str(self.launch_id)}),
+                  patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture staff is unreadable")) as read,
+                  patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(models_registry, "current_launch_snapshot", return_value=configuration),
+                  patch.object(models_registry, "resolve_profile", return_value=profile),
+                  patch.object(models_registry, "claude_model", return_value="fixture-opus"),
+                  patch.object(accounts, "_launch_program", return_value="claude"),
+                  patch.object(accounts, "prepare_claude_launch",
+                               return_value=accounts.PreparedAccount({}, frozenset())) as prepare,
+                  patch.object(os, "execvpe", side_effect=OSError("fixture stops before exec")) as execute,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(accounts.main([*argv[2:4], *argv[5:]]), 2)
+                self.assertIn("requires the role, worker kind", errors.getvalue())
+                self.assertEqual(accounts.main(argv[2:]), 2)
+                read.assert_not_called()
+                if expected:
+                    prepare.assert_called_once_with(expected, resume=False)
+                    execute.assert_called_once()
+                else:
+                    self.assertIn("missing claude test account", errors.getvalue())
+                    execute.assert_not_called()
+
+    def test_background_worker_without_a_role_resolves_its_account(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        groups = checked_groups_file(role_map.groups_file())
+        groups.parent.mkdir(parents=True, exist_ok=True)
+        _ = groups.write_text('{"showrunners":"claude2","test":{"claude":"claude3"}}')
+        test_home, live_home = str(self.home / ".claude3"), str(self.home / ".claude2")
+        unit = staff.StaffRow(identity, "unit", "fixture-live-unit", staff.STAFF_ROOT, current_session=identity)
+        configuration = member_launch.ConfiguredLaunch(accounts.numbered_account_label("claude2", "claude"),
+            member_launch.ModelId("fixture-opus"), member_launch.Effort("high"))
+        cases: tuple[tuple[member_launch.WorkerStaffKind, str], ...] = (
+            ("test_worker", test_home),
+            ("worker", live_home),
+        )
+        for kind, expected in cases:
+            prepared = accounts.PreparedAccount({"CLAUDE_CONFIG_DIR": expected}, frozenset())
+            with (self.subTest(kind=kind),
+                  patch.dict(os.environ, {"STAFF_ID": identity, "CLAUDE_CONFIG_DIR": str(self.home / ".claude4")}),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit,))) as read,
+                  patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(member_launch, "configured_launch", return_value=configuration) as resolve,
+                  patch.object(accounts, "_launch_program", return_value="claude"),
+                  patch.object(accounts, "prepare_claude_launch", return_value=prepared),
+                  patch.object(os, "execvpe", side_effect=OSError("fixture stops before exec")) as execute,
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(accounts.main(["exec-prepared-worker", "", kind, "claude", "--bg", "--name", "fixture-worker"]), 2)
+            self.assertEqual(execute.call_args.args[2]["CLAUDE_CONFIG_DIR"], expected)
+            if kind == "worker":
+                resolve.assert_called_once_with(identity, worker_family="claude")
+                self.assertIn("fixture-opus", cast(list[str], execute.call_args.args[1]))
+            else:
+                read.assert_not_called()
+                resolve.assert_not_called()
 
     def test_every_label_loads_the_launch_folder_before_exec_on_both_platforms(self) -> None:
         envrc = self.folder.parent / ".envrc"
@@ -262,9 +347,9 @@ class ExecLaunchShellTests(unittest.TestCase):
                     resolved_environment = environment.copy()
                     if tool == "claude":
                         temporary = Path(resolved_environment.pop("TMPDIR"))
-                        folder = resolved_environment.pop(session_folder.FOLDER_ENV)
-                        self.assertEqual(temporary, session_root / folder)
-                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), temporary)
+                        folder = session_root / resolved_environment.pop(session_folder.FOLDER_ENV)
+                        self.assertEqual(temporary, session_folder.temp_folder(folder))
+                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), folder)
                     resolve.assert_called_once_with(tool, environment=resolved_environment, override="")
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)

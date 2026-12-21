@@ -53,6 +53,10 @@ class StopUnproved(StopFailed):
     """The read cannot prove absence or identify one process to signal."""
 
 
+class IdleRestartBusy(StopFailed):
+    """The session has input or work that prevents an idle restart."""
+
+
 class ClaudeStartState(StrEnum):
     STARTED = "started"
     ALREADY_RUNNING = "already running"
@@ -69,7 +73,6 @@ class ClaudeUp:
     pane_id: str
     account: str
     elapsed_seconds: float = field(default=0.0, compare=False)
-    trust_copied_from: str = field(default="", compare=False)
     start_state: ClaudeStartState = field(default=ClaudeStartState.STARTED, compare=False)
     pid: int | UnknownProcessId = field(default_factory=UnknownProcessId, compare=False)
 
@@ -109,8 +112,7 @@ def claude_up_line(result: ClaudeUp) -> str:
     if result.start_state is ClaudeStartState.ALREADY_RUNNING:
         return f"{result.session_id}: unchanged; {agent}runs on {result.account}{placement}"
     return (f"{result.session_id}: {agent + 'is ' if agent else ''}up on {result.account}{placement} "
-            + f"({result.elapsed_seconds:.1f} s)"
-            + (f"; copied folder trust from {result.trust_copied_from}" if result.trust_copied_from else ""))
+            + f"({result.elapsed_seconds:.1f} s)")
 
 
 StopResult = Stopped | NotRunning | StopFailed | SessionNotFound

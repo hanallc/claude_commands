@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,23 +17,30 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.lib import checkout_safety
+from scripts.lib import build_folders_test_support
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
 
 MAKE_WORKTREE = Path(__file__).with_name("make_worktree.sh").resolve()
+WORKTREES = Path(__file__).with_name("worktrees.py").resolve()
 
 
 class MakeWorktreeTests(unittest.TestCase):
     def test_only_finished_worktrees_for_the_unit_prevent_creation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="finished-worktrees-"))).resolve()
         home = root / "fixture home"
-        source = home / "rust/origin"
-        origin = root / "origin.git"
+        source = home / ".claude"
+        origin = root / "claude.git"
         workspace = root / "work trees"
         config = root / "config"
         config.mkdir()
-        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n")
+        settings = config / "build_folders.conf"
+        _ = write_config_fixture(settings, f"roots.workspace={workspace}\n"
+                                 + build_folders_test_support.worktree_build_root_settings(root / "build"))
+        _ = settings.write_text("\n".join(line for line in settings.read_text().splitlines()
+                                          if not line.startswith("repo_word.claude_commands=")) + "\n")
         _ = (config / "copies.conf").write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
         staff_path = root / "staff.json"
         environment = {
@@ -64,29 +72,36 @@ class MakeWorktreeTests(unittest.TestCase):
         def add_tree(path: Path) -> None:
             _ = git(source, "worktree", "add", "--detach", str(path), base)
 
-        home_checkout = workspace / "origin/home/held"
-        runner_id, unit_id = str(uuid4()), str(uuid4())
+        home_checkout = workspace / "claude/home/held"
+        caller = root / "caller"
+        caller.mkdir()
+        runner_id, unit_id, finished_id, caller_id = (str(uuid4()) for _ in range(4))
         _ = staff_path.write_text(json.dumps({"schema": 2, "rows": [
             {"id": runner_id, "current_session": runner_id, "kind": "showrunner", "name": "fixture",
              "parent": None, "doc": {"machine": local_machine(), "path": str(source / "tracked.txt"),
                                      "state": "live"}},
             {"id": unit_id, "current_session": unit_id, "kind": "unit", "name": "home", "parent": runner_id,
              "worktree": {"machine": local_machine(), "path": str(home_checkout), "state": "present"}},
+            {"id": finished_id, "current_session": finished_id, "kind": "unit", "name": "finished", "parent": runner_id,
+             "worktree": {"machine": local_machine(), "path": str(source), "state": "present"}},
+            {"id": caller_id, "current_session": caller_id, "kind": "unit", "name": "caller", "parent": runner_id,
+             "worktree": {"machine": local_machine(), "path": str(caller), "state": "present"}},
         ]}))
 
         with patch.dict(os.environ, environment, clear=True):
             snapshot = worktrees.staff_record()
             for unit in ("finished", "unlanded", "changed", "untracked", "occupied", "unreadable",
                          "linux-thread", "linux-foreign-process", "linux-permission-denied", "mac-omitted-pid",
-                         "other-unit", "other-record", "other-unreadable-record", "home", "retry"):
+                         "other-unit", "other-record", "other-unreadable-record", "home", "retry", "merge-gate",
+                         "lock-held"):
                 with self.subTest(unit=unit):
-                    unit_folder = workspace / "origin" / unit
+                    unit_folder = workspace / "claude" / unit
                     held = unit_folder / "held"
                     if unit in ("other-unit", "other-unreadable-record"):
-                        held = workspace / "origin/another" / unit
+                        held = workspace / "claude/another" / unit
                     add_tree(held)
                     recorded = root / "legacy checkout"
-                    directories = finished_worktrees.ProcessDirectoriesRead((root,))
+                    directories = checkout_safety.ProcessDirectoriesRead((root,))
                     destination = unit_folder / "new"
                     expected: tuple[Path, ...] = ()
                     match unit:
@@ -103,9 +118,9 @@ class MakeWorktreeTests(unittest.TestCase):
                         case "untracked":
                             _ = (held / "untracked.txt").write_text("keep\n")
                         case "occupied":
-                            directories = finished_worktrees.ProcessDirectoriesRead((held / "subdirectory",))
+                            directories = checkout_safety.ProcessDirectoriesRead((held / "subdirectory",))
                         case "unreadable":
-                            directories = finished_worktrees.ProcessDirectoriesUnreadable()
+                            directories = checkout_safety.ProcessDirectoriesUnreadable()
                         case "linux-thread" | "linux-foreign-process" | "linux-permission-denied":
                             proc = root / f"{unit}-proc"
                             normal = proc / "10"
@@ -122,7 +137,7 @@ class MakeWorktreeTests(unittest.TestCase):
                                 thread = process / "task/21"
                                 thread.mkdir()
                                 (thread / "cwd").symlink_to(held)
-                                directories = finished_worktrees.linux_process_directories(proc)
+                                directories = checkout_safety.linux_process_directories(proc)
                             elif unit == "linux-foreign-process":
                                 foreign = proc / "30"
                                 foreign_thread = foreign / "task/30"
@@ -137,7 +152,7 @@ class MakeWorktreeTests(unittest.TestCase):
                                     return reading
 
                                 with patch.object(Path, "stat", new=process_owner):
-                                    directories = finished_worktrees.linux_process_directories(proc)
+                                    directories = checkout_safety.linux_process_directories(proc)
                                 expected = (held,)
                             else:
                                 process = proc / "40"
@@ -153,13 +168,13 @@ class MakeWorktreeTests(unittest.TestCase):
                                     return readlink(path)
 
                                 with patch.object(Path, "readlink", new=read_cwd):
-                                    directories = finished_worktrees.linux_process_directories(proc)
+                                    directories = checkout_safety.linux_process_directories(proc)
                                 expected = (held,)
                         case "mac-omitted-pid":
                             process_tools = self.mac_process_environment(
                                 root / "omitted-pid-tools", root, environment, omit_pid=True)
                             with patch.dict(os.environ, process_tools):
-                                directories = finished_worktrees.mac_process_directories()
+                                directories = checkout_safety.mac_process_directories()
                             expected = (held,)
                         case "other-unreadable-record":
                             worktree_records.record_file(held).mkdir(parents=True)
@@ -169,6 +184,12 @@ class MakeWorktreeTests(unittest.TestCase):
                             worktrees.write_record(replace(record, layout=layout))
                         case "retry":
                             destination = held
+                        case "merge-gate":
+                            git_dir = Path(git(held, "rev-parse", "--absolute-git-dir"))
+                            _ = (git_dir / worktrees.CHECKPOINT_GATE_OWNER).write_text(f"{source}\nmerge\n")
+                        case "lock-held":
+                            lock = self.enterContext(held.with_name(held.name + ".lock").open("w"))
+                            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                         case "home" | "other-unit":
                             pass
                     self.assertCountEqual(finished_worktrees.finished_worktrees(
@@ -179,6 +200,25 @@ class MakeWorktreeTests(unittest.TestCase):
                         self.check_refusal(source, unit, environment, expected)
                         self.assertEqual(git(source, "worktree", "list", "--porcelain"), registration)
                         self.assertEqual(git(source, "for-each-ref"), refs)
+                        # The caller session's row decides the unit.
+                        as_caller = {**environment, "CODEX_THREAD_ID": caller_id}
+                        for entry in ("cli", "shell"):
+                            with self.subTest(entry=entry):
+                                if entry == "cli":
+                                    result = subprocess.run(
+                                        [sys.executable, str(WORKTREES), "make", "claude", unit, "new"],
+                                        cwd=caller, env=as_caller, text=True, capture_output=True,
+                                        check=False, timeout=15)
+                                else:
+                                    result = self.shell_make(caller, unit, as_caller)
+                                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                                self.assertEqual(result.stdout, "")
+                                self.assertEqual(result.stderr.splitlines(), [
+                                    "make: unit 'finished' differs from the caller's current name 'caller'",
+                                ])
+                                self.assertFalse(destination.exists())
+                                self.assertEqual(git(source, "worktree", "list", "--porcelain"), registration)
+                                self.assertEqual(git(source, "for-each-ref"), refs)
 
     def mac_process_environment(self, tools: Path, cwd: Path, environment: dict[str, str], *,
                                 omit_pid: bool = False) -> dict[str, str]:
@@ -193,9 +233,8 @@ class MakeWorktreeTests(unittest.TestCase):
             entry.chmod(0o755)
         return {**environment, "PATH": str(tools) + os.pathsep + environment["PATH"]}
 
-    def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
-                      paths: tuple[Path, ...]) -> None:
-        command = ["bash", str(MAKE_WORKTREE), "origin", unit, "new"]
+    def shell_make(self, caller: Path, unit: str, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        command = ["bash", str(MAKE_WORKTREE), "claude", unit, "new"]
         if platform.system() == "Linux":
             # Use a process table that the fixture user can read.
             bubblewrap = shutil.which("bwrap")
@@ -204,28 +243,26 @@ class MakeWorktreeTests(unittest.TestCase):
             command = [bubblewrap, "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc",
                        "--dev-bind", "/dev/null", "/dev/null", "--", *command]
         elif platform.system() == "Darwin":
-            environment = self.mac_process_environment(source.parent / "process-tools", source, environment)
-        result = subprocess.run(command, cwd=source, env=environment, text=True,
-                                capture_output=True, check=False, timeout=15)
+            environment = self.mac_process_environment(caller.parent / "process-tools", caller, environment)
+        return subprocess.run(command, cwd=caller, env=environment, text=True,
+                              capture_output=True, check=False, timeout=15)
+
+    def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
+                      paths: tuple[Path, ...]) -> None:
+        result = self.shell_make(source, unit, environment)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
-        heading, *lines = result.stderr.splitlines()
-        path_lines = lines[:len(paths)]
-        steps = lines[len(paths):len(paths) + 3]
-        commands = lines[len(paths) + 3:]
-        self.assertEqual(heading, f"{unit} has finished worktrees.")
-        self.assertCountEqual(path_lines, [str(path) for path in paths])
-        self.assertEqual(steps, ["1. Get the showrunner's yes for each exact path.",
-                                 "2. Write each record in ~/.local/state/removal-lists/by-hand.log as " +
-                                 "~/.claude/docs/as-built/removal-by-hand.md specifies.",
-                                 "3. Run one removal command per path."])
-        self.assertCountEqual(commands, [f"git -C '{source}' worktree remove '{path}'" for path in paths])
+        heading, *commands = result.stderr.splitlines()
+        self.assertEqual(heading, f"{unit} has an idle worktree. Finish it before you make a new one:")
+        self.assertCountEqual(commands, [
+            f"~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish {shlex.quote(str(path))}"
+            for path in paths])
 
 
 class ExitingThreadScanTests(unittest.TestCase):
     """A thread with no cwd is skipped only when a second read of its stat proves it is in exit."""
 
-    def scan(self, stat: str | None, *, error: int = errno.ENOENT) -> object:
+    def scan(self, stat: str | None, *, error: int = errno.ENOENT, process_stat: str | None = None) -> object:
         with tempfile.TemporaryDirectory() as directory:
             proc = Path(directory)
             normal = proc / "10/task/10"
@@ -235,6 +272,8 @@ class ExitingThreadScanTests(unittest.TestCase):
             exiting.mkdir(parents=True)
             if stat is not None:
                 _ = (exiting / "stat").write_text(stat)
+            if process_stat is not None:
+                _ = (proc / "50/stat").write_text(process_stat)
             readlink = Path.readlink
 
             def read_cwd(path: Path) -> Path:
@@ -243,7 +282,7 @@ class ExitingThreadScanTests(unittest.TestCase):
                 return readlink(path)
 
             with patch.object(Path, "readlink", new=read_cwd):
-                return finished_worktrees.linux_process_directories(proc)
+                return checkout_safety.linux_process_directories(proc)
 
     @staticmethod
     def stat(state: str, flags: int) -> str:
@@ -251,16 +290,27 @@ class ExitingThreadScanTests(unittest.TestCase):
 
     def test_a_proved_exit_skips_the_thread(self) -> None:
         for name, stat in (("gone", None), ("zombie", self.stat("Z", 0)), ("dead", self.stat("X", 0)),
-                           ("exiting flag", self.stat("R", finished_worktrees.PF_EXITING | 0x400040))):
+                           ("exiting flag", self.stat("R", checkout_safety.PF_EXITING | 0x400040))):
             with self.subTest(name):
                 reading = self.scan(stat)
-                self.assertIsInstance(reading, finished_worktrees.ProcessDirectoriesRead)
-                assert isinstance(reading, finished_worktrees.ProcessDirectoriesRead)
+                self.assertIsInstance(reading, checkout_safety.ProcessDirectoriesRead)
+                assert isinstance(reading, checkout_safety.ProcessDirectoriesRead)
                 self.assertEqual(len(reading.paths), 1)
+
+    def test_a_process_in_exit_skips_its_last_exiting_thread(self) -> None:
+        # The 17:15 HKT sweep of Dec 14 kept a worktree: the process stat still showed state R with the exit flag.
+        exiting = self.stat("R", checkout_safety.PF_EXITING | 0x400040)
+        reading = self.scan(exiting, process_stat=exiting)
+        self.assertIsInstance(reading, checkout_safety.ProcessDirectoriesRead)
+
+    def test_a_live_process_stat_keeps_the_scan_unreadable(self) -> None:
+        live = self.stat("S", 0x400040)
+        exiting = self.stat("R", checkout_safety.PF_EXITING | 0x400040)
+        self.assertIsInstance(self.scan(exiting, process_stat=live), checkout_safety.ProcessDirectoriesUnreadable)
 
     def test_no_proof_keeps_the_scan_unreadable(self) -> None:
         for name, stat, error in (("live state", self.stat("R", 0x400040), errno.ENOENT),
                                   ("unreadable stat", "51 (exiting) R", errno.ENOENT),
-                                  ("other error", self.stat("R", finished_worktrees.PF_EXITING), errno.EIO)):
+                                  ("other error", self.stat("R", checkout_safety.PF_EXITING), errno.EIO)):
             with self.subTest(name):
-                self.assertIsInstance(self.scan(stat, error=error), finished_worktrees.ProcessDirectoriesUnreadable)
+                self.assertIsInstance(self.scan(stat, error=error), checkout_safety.ProcessDirectoriesUnreadable)

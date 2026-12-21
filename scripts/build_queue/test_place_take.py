@@ -6,11 +6,13 @@ import json
 from typing import cast
 import unittest
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
 from scripts.build_queue import admission_wire as status_wire, placement, execution_identity, queue_snapshot
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, NotVerifyCall, StepJob, VerifyCall
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
+from scripts.build_targets.exempt_test_support import EXEMPT_LINE, EXEMPT_NAME, exempt_staff
 from scripts.build_queue.placement_test_support import (PlacementFixture, adopt_assignment, assignment_for,
     consume_permission, placement_request, publish_candidate)
 from scripts.mac_test.claim_state import WholeMacScope
@@ -22,13 +24,16 @@ REPLACED = wire.Refused(status_wire.REPLACED_REASON)
 WITHDRAWN = wire.Refused(status_wire.WITHDRAWN_REASON)
 
 
-def place_rules(fixture: AdmissionFixture, *, max_times: int = 1, minutes: int = 30, exempt: str = "") -> None:
+def place_rules(fixture: AdmissionFixture, *, max_times: int = 1, minutes: int = 30, exempt: bool = False) -> None:
     """Write this test's own rule values into the private admission configuration."""
     path = fixture.root / "build_admission.conf"
     lines = [f"# whole: 0..\nreplace_after_fail.max_times={max_times}",
              f"# whole: 1..\nreplace_after_fail.time_limit_minutes={minutes}"]
+    registry = fixture.root / "build_targets.conf"
+    lanes = "\nlanes.natedev.other=99\n"
     if exempt:
-        lines += ["# whole: 1..\nmax_runs.natedev.fixture=9", f"max_runs.exempt_unit={exempt}"]
+        lanes += f"lanes.natedev.fixture=9\n{EXEMPT_LINE}"
+    _ = registry.write_text(registry.read_text() + lanes)
     _ = path.write_text(path.read_text() + "\n".join(lines) + "\n")
     fixture.restart()
 
@@ -150,10 +155,10 @@ class WaitingRunTests(unittest.TestCase):
 
     def test_another_unit_another_repository_or_the_exempt_unit_replaces_no_run(self) -> None:
         cases = {"another unit": ("other", "fixture", UNIT), "another repository": (UNIT, "other", UNIT),
-                 "exempt unit": ("natemerge", "fixture", "natemerge")}
+                 "exempt unit": (EXEMPT_NAME, "fixture", EXEMPT_NAME)}
         for name, (unit, repository, first_unit) in cases.items():
-            with self.subTest(name), AdmissionFixture() as fixture:
-                place_rules(fixture, exempt="natemerge")
+            with self.subTest(name), exempt_staff(), AdmissionFixture() as fixture:
+                place_rules(fixture, exempt=True)
                 old_run = fixture.run_owner()
                 old = unit_request(fixture, old_run, unit=first_unit)
                 wait_in_line(fixture, old)
@@ -471,7 +476,7 @@ class FailedFirstStepTests(unittest.TestCase):
                 del place["unit_place"]
             _ = path.write_text(json.dumps(saved))
             self.assertEqual(service.state_check(fixture.state_dir), 0)
-            state = service.read_state(fixture.state_dir)
+            state = admission_state.read_state(fixture.state_dir)
             self.assertFalse(state.held_places)
             self.assertTrue(all(isinstance(place.unit_place, status_wire.OutsideUnitRules)
                                 for place in state.run_places.values()))
@@ -488,7 +493,7 @@ class FailedFirstStepTests(unittest.TestCase):
                 del place["unit_place"]["tests_started"], place["unit_place"]["failed_step"]
             _ = path.write_text(json.dumps(saved))
             self.assertEqual(service.state_check(fixture.state_dir), 0)
-            line = service.read_state(fixture.state_dir).run_places[records.run_owner(run.pid, run.start_time)].unit_place
+            line = admission_state.read_state(fixture.state_dir).run_places[records.run_owner(run.pid, run.start_time)].unit_place
             assert isinstance(line, status_wire.UnitPlace)
             self.assertEqual((line.tests_started, line.failed_step), (False, ""))
 
@@ -509,7 +514,7 @@ class FailedFirstStepTests(unittest.TestCase):
             kept = held(fixture)
             fixture.restart()
             self.assertEqual(held(fixture), kept)
-            self.assertEqual(service.read_state(fixture.state_dir).held_places, kept)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).held_places, kept)
             new_run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, new_run))
             self.assertEqual(run_since(fixture, new_run), request.since)
@@ -543,7 +548,7 @@ class FailedFirstStepTests(unittest.TestCase):
             kill = wire.KeptPlaceEndRequest("kill-1", records.kept_id(kept), "nate", "Kill on the Builds page")
             self.assertEqual(fixture.server.handle_request(kill), [wire.Ok()])
             self.assertFalse(held(fixture))
-            self.assertEqual(service.read_state(fixture.state_dir).held_places, ())
+            self.assertEqual(admission_state.read_state(fixture.state_dir).held_places, ())
             with (fixture.state_dir / "queue_times.jsonl").open("rb") as stream:
                 ended = [row for row in gate.queue_times_backward(stream) if row.get("kind") == "held_place_ended"]
             self.assertEqual([(row["unit"], row["killed_by"], row["words"]) for row in ended],
@@ -758,6 +763,17 @@ class JobKeyTests(unittest.TestCase):
             wait_in_line(fixture, unit_request(fixture, test_run, job="test-all"))
             self.assertEqual(run_since(fixture, test_run), request.since)
             self.assertFalse(held(fixture))
+
+    def test_a_pre_merge_test_and_a_test_run_take_each_other_held_place(self) -> None:
+        for old_job, new_job in (("test-all", "pre-merge-test"), ("pre-merge-test", "test-affected")):
+            with self.subTest(old=old_job, new=new_job), AdmissionFixture() as fixture:
+                place_rules(fixture)
+                _, request = failed_run(fixture, job=old_job)
+                fixture.clock.advance(60)
+                run = fixture.run_owner()
+                wait_in_line(fixture, unit_request(fixture, run, job=new_job))
+                self.assertEqual(run_since(fixture, run), request.since)
+                self.assertFalse(held(fixture))
 
     def test_the_job_name_reads_the_step_job_then_the_verify_call(self) -> None:
         cases = {(StepJob("test-all"), NotVerifyCall()): "test-all",

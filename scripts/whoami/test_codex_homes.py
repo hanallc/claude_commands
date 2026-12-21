@@ -25,6 +25,7 @@ from scripts.whoami import agent_accounts
 from scripts.whoami import note_file
 from scripts.whoami import usage_store
 from scripts.whoami import whoami
+from scripts.accounts.refusal_watch import refusal_zone
 from scripts.whoami.agent_accounts import (
     CheckedNamedClaudeAccount,
     ClaudeAccountsInUse,
@@ -116,7 +117,7 @@ class CodexHomesTests(unittest.TestCase):
 
         with (patch.object(agent_accounts, "claude_on_disk", return_value=Report("Claude")),
               patch.object(agent_accounts, "codex_live", side_effect=read_home) as reads):
-            reports = asyncio.run(agent_accounts.live_reports(self.legacy_selection(), default))
+            reports = asyncio.run(agent_accounts.live_reports(self.legacy_selection(), agent_accounts.codex_homes(default)))
         usage_store.save(reports, now)
         _ = reads.assert_awaited_once_with(default)
         held = usage_store.load()[usage_store.key("Codex", good.email or "")]
@@ -157,19 +158,6 @@ class CodexHomesTests(unittest.TestCase):
         self.assertEqual(accounts.main(["set-role", "workers", label]), 0)
         return home
 
-    def test_legacy_codex_note_alone_keeps_login_resolution(self) -> None:
-        home = self.select_workers("codex2")
-        numbered = self.home / "codex2.md"
-        legacy = self.home / "codex 2.md"
-        _ = numbered.rename(legacy)
-        _ = legacy.write_text("---\nlogin: selected@example.invalid\n---\n")
-        identity = agent_accounts.codex_account(home)
-        self.assertIsInstance(identity, agent_accounts.KnownCodexAccount)
-        assert isinstance(identity, agent_accounts.KnownCodexAccount)
-        self.assertEqual(identity.label, "codex2")
-        self.assertEqual(agent_accounts.codex_account_home("codex2").home, home)
-        self.assertFalse(numbered.exists(), "readers must not migrate files")
-
     def legacy_selection(self) -> ClaudeAccountsInUse:
         return ClaudeAccountsInUse(UnreadableIdentity(Path.home() / ".claude", "fixture identity unavailable"), False, (), frozenset())
 
@@ -179,16 +167,17 @@ class CodexHomesTests(unittest.TestCase):
     def test_shared_user_zone_uses_production_or_the_users_zone_setting(self) -> None:
         runner = showrunners.Showrunner(session="fixture", socket="", name="fixture", zone="Asia/Tokyo", doc="")
         with patch.object(showrunners, "registered_showrunners", return_value=[runner]):
-            self.assertEqual(agent_accounts.user_zone(), ZoneInfo("Asia/Tokyo"))
+            self.assertEqual(refusal_zone(), ZoneInfo("Asia/Tokyo"))
         with patch.dict(os.environ, {"USER_ZONE": "Europe/Paris"}):
             with patch.object(showrunners, "registered_showrunners", return_value=[]):
-                self.assertEqual(agent_accounts.user_zone(), ZoneInfo("Europe/Paris"))
+                self.assertEqual(refusal_zone(), ZoneInfo("Europe/Paris"))
             with patch.object(showrunners, "registered_showrunners", side_effect=OSError("records unreadable")):
-                self.assertEqual(agent_accounts.user_zone(), ZoneInfo("Europe/Paris"))
+                self.assertEqual(refusal_zone(), ZoneInfo("Europe/Paris"))
 
     def test_shared_user_zone_uses_the_setting_when_production_cannot_import(self) -> None:
-        with patch.dict("sys.modules", {"scripts.production": None}), patch.dict(os.environ, {"USER_ZONE": "Europe/Paris"}):
-            self.assertEqual(agent_accounts.user_zone(), ZoneInfo("Europe/Paris"))
+        with (patch.object(showrunners, "registered_showrunners", side_effect=ImportError("production unavailable")),
+              patch.dict(os.environ, {"USER_ZONE": "Europe/Paris"})):
+            self.assertEqual(refusal_zone(), ZoneInfo("Europe/Paris"))
 
     def test_discovery_includes_default_even_when_no_codex_home_exists(self) -> None:
         self.assertEqual(agent_accounts.codex_homes(self.home / ".codex"), [self.home / ".codex"])
@@ -288,7 +277,7 @@ class CodexHomesTests(unittest.TestCase):
                 patch.object(agent_accounts, "claude_live", return_value=Report("Claude")) as claude,
                 patch.object(agent_accounts, "codex_live", side_effect=self.live_fixture) as codex,
             ):
-                reports = asyncio.run(agent_accounts.live_reports(selection, self.home / ".codex"))
+                reports = asyncio.run(agent_accounts.live_reports(selection, agent_accounts.codex_homes(self.home / ".codex")))
             self.assertEqual([report.source for report in reports if report.tool == "Codex"],
                 [CodexHomeSource(home) for home in homes])
             self.assertCountEqual(codex.await_args_list, [call(home) for home in homes])
@@ -391,8 +380,8 @@ class CodexHomesTests(unittest.TestCase):
         selected = self.select_workers("codex2")
         reports = [Report("Codex", email="selected@example.invalid", source=CodexHomeSource(selected)),
             Report("Codex", problem="Not logged in", source=CodexHomeSource(self.home / ".codex"))]
-        async def read(_selection: ClaudeAccountsInUse, home: Path) -> list[Report]:
-            self.assertEqual(home, selected)
+        async def read(_selection: ClaudeAccountsInUse, homes: list[Path]) -> list[Report]:
+            self.assertEqual(homes, agent_accounts.codex_homes(selected))
             _ = self.select_workers("codex3")
             return reports
         output = io.StringIO()

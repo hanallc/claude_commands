@@ -74,7 +74,10 @@ These categories are already decided and never reach the user:
   whether to update it. When a memory is stale, wrong, or contradicted by what
   I just verified, fix it in the moment as part of the work that surfaced it.
   Do not report the rot as a finding, and do not hand back a sweep I could run
-  myself — if I can check it, check it.
+  myself — if I can check it, check it. In a production, only producers write
+  memory notes. A showrunner puts the note in the List item or sends it to its
+  producer. A unit director or a worker sends the note to its showrunner.
+  Nate, 2026-12-20 (List 5689).
 
 - **A recommendation is a decision already made.** If I have done the analysis
   and arrived at a clear answer, presenting it as a choice asks the user to

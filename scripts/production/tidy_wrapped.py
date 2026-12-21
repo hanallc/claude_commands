@@ -21,6 +21,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scripts.production import list_destination
 from scripts.lib import atomic_file  # noqa: E402
 from scripts.production import investigation, log_backup, record_store, showrunners, staff, unit_lookup  # noqa: E402
 from scripts.build_queue import admission_records  # noqa: E402
@@ -195,12 +196,14 @@ class ReviewRecordMove:
             raise hint.error
         original = self.source
         browser_token_digest = ""
+        draft_delivery_replay = review_submissions.DraftDeliveryReplay.LEGACY_RECEIPT
         if isinstance(hint, review_submissions.NativeSubmissionDestination):
             if (hint.address != address or hint.id != self.identity
                     or hint.payload_hash != self.submission.request_digest):
                 raise TidyRefused(f"{self.identity}: the Review receipt disagrees with {self.source}")
             original = hint.original_path
             browser_token_digest = hint.browser_token_digest
+            draft_delivery_replay = hint.draft_delivery_replay
         elif (isinstance(hint, review_submissions.PendingFiling)
               and hint.payload_hash != self.submission.request_digest):
             raise TidyRefused(f"{self.identity}: the pending Review request disagrees with {self.source}")
@@ -208,7 +211,7 @@ class ReviewRecordMove:
             self.identity, self.kind, recipient, request_id, self.submission.request_digest,
             self.target, original, self.owner, self.source, self.source_owner,
             review_submissions.MoveContentDigests(self.source_digest, sha256(self.note.content).hexdigest()),
-            browser_token_digest=browser_token_digest,
+            browser_token_digest=browser_token_digest, draft_delivery_replay=draft_delivery_replay,
             has_capture_intent=isinstance(self.submission.capture_intent, new_item_dialog.DeferredCaptureIntent))
 
     def apply(self, numbers: record_store.LockedRecordNumbers, later: Path, journal: Path,
@@ -298,7 +301,7 @@ def recover_review_moves(root: Path) -> None:
                            else investigation.investigation_numbers())
                 with numbers as locked:
                     plan.apply(locked, later, journal, move, run)
-        except (TidyRefused, OSError, ValueError, investigation.InvestigationError, questions.RegistrationFailure) as error:
+        except (TidyRefused, OSError, ValueError, list_destination.InvestigationError, questions.RegistrationFailure) as error:
             print(f"Review move {journal}: {error}", file=sys.stderr)
 
 
@@ -396,7 +399,7 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
                      if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
         try:
             keep_open_review_items(row, tuple(sorted(units)), document, identities)
-        except (investigation.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
+        except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
             raise TidyRefused(str(error)) from error
     if document is not None and can_hold_questions(document):
         try:

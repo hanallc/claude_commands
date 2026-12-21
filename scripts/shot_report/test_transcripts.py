@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pickle
 import subprocess
 import tempfile
 import unittest
-from concurrent.futures import ProcessPoolExecutor
+from weakref import WeakSet
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from threading import Event
 from contextlib import AbstractContextManager, redirect_stderr
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -20,10 +23,10 @@ from unittest.mock import patch
 
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.shot_report import transcripts
+from scripts.shot_report import episodes as episode_module, transcripts
 
 from scripts.shot_report.episodes import (
-    EpisodeTimeline, NoObservablePath, NoneCited, OneCitedShot, SeveralCitedShots,
+    AttributedEpisodeGap, EpisodeTimeline, GapCategory, NoObservablePath, NoneCited, OneCitedShot, SeveralCitedShots,
     TimelineUnavailable, read_episodes, split_episodes, write_episodes,
 )
 from scripts.shot_report.transcripts import (
@@ -32,8 +35,21 @@ from scripts.shot_report.transcripts import (
     ProjectAttribution, RememberedScript, SelectedCaptureTarget, SuccessfulCapture, ToolCall, TranscriptScan, TranscriptToolEvent,
     parsed_tool_event_category, scan_calls,
 )
-from scripts.shot_report.transcripts import _classify, _claude_encoded, _parse_lines, _remember  # pyright: ignore[reportPrivateUsage]
-from scripts.shot_report.transcripts import CachedScanEvidence
+from scripts.shot_report.transcripts import _classify, _claude_encoded, _parse_lines, _remember, _shell_classification  # pyright: ignore[reportPrivateUsage]
+from scripts.shot_report.transcripts import CachedScanEvidence, ScanIndex, _restore, _writer  # pyright: ignore[reportPrivateUsage]
+
+
+def _legacy_cache(cache: PersistentScanCache) -> CachedScanEvidence:
+    index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
+    directory = cache.path.with_name(cache.path.name + ".records")
+    files = {name: replace(_restore(directory / item.record), device=item.device, inode=item.inode,
+                           observed_size=item.observed_size, modified_ns=item.modified_ns, cursor=item.cursor)
+             for name, item in index.files.items()}
+    for name, entry in files.items():
+        events = transcripts.EpisodeEvents(directory / index.files[name].record, name.removesuffix(".zst"),
+                                          entry.agent, entry.source_host)
+        entry.evidence.tool_events.extend(events.all_events())
+    return CachedScanEvidence(7, index.roots, files, index.timings, index.scratchpad_roots)
 
 
 def setUpModule() -> None:
@@ -136,6 +152,24 @@ def _claude_part(seconds: int, session: str, row_type: str, part: dict[str, obje
 def _codex_part(seconds: int, part: dict[str, object]) -> dict[str, object]:
     return {"timestamp": (START + timedelta(seconds=seconds)).isoformat(),
             "type": "response_item", "payload": part}
+
+
+def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
+    step = timedelta(microseconds=1_000)
+    cache = PersistentScanCache(root / "stress.pickle")
+    with _writer(cache) as writer:
+        for number in range(count):
+            begin = START + (number + 1) * step
+            read = number % 2 == 0
+            writer.add(TranscriptToolEvent(
+                begin, begin + step, "session", "test.jsonl", "Claude", "Read" if read else "Bash",
+                "file_reads_searches_and_edits" if read else "other_tool_calls", False, tool_use_id=str(number),
+            ))
+        writer.flush()
+        events = transcripts.EpisodeEvents(writer.path, "test.jsonl", "Claude", "local")
+    shot = ToolCall(START, START + (count + 1) * step, "session", "test.jsonl", "Claude",
+                    "studio", "shot", "mcp_brp", tool_use_id="shot")
+    write_episodes(output, split_episodes([shot], 300, tool_events=events))
 
 
 class TranscriptTest(unittest.TestCase):
@@ -456,7 +490,7 @@ class TranscriptTest(unittest.TestCase):
                     cache = PersistentScanCache(root / ("scan-cache-mac.pickle" if host == "mac" else "scan-cache.pickle"))
                     first = scan_calls(root / "claude", root / "codex", cache=cache, source_host=host)
                     self.assertEqual([call.cited_image_paths for call in first], [("/tmp/front.png",)])
-                    before = cast(CachedScanEvidence, pickle.loads(cache.path.read_bytes()))
+                    before = _legacy_cache(cache)
                     self.assertEqual(before.format_version, 7)
                     archive = compressed_copy(path)
                     for _ in range(2):
@@ -467,7 +501,7 @@ class TranscriptTest(unittest.TestCase):
                         self.assertEqual(actual.tool_events, first.tool_events)
                         self.assertEqual(actual.bytes_read, 0)
                         self.assertEqual([episode.kept_shot for episode in split_episodes(actual, 300)], [OneCitedShot(0)])
-                    after = cast(CachedScanEvidence, pickle.loads(cache.path.read_bytes()))
+                    after = _legacy_cache(cache)
                     self.assertEqual(after.format_version, 7)
                     self.assertNotIn(str(path), after.files)
                     entry = after.files[str(archive)]
@@ -644,6 +678,196 @@ class TranscriptTest(unittest.TestCase):
             self.assertNotIn(payload[:100].encode(), cache.path.read_bytes())
             self.assertEqual(scan_calls(root / "claude", root / "codex", cache=cache).bytes_read, 0)
 
+    def test_truncated_record_rebuilds_only_once(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            _claude_case(path, [("Bash", "python3 hana_shot.py shot", "saved /tmp/front.png")])
+            cache = PersistentScanCache(root / "scan.pickle")
+            expected = scan_calls(path.parent, root / "codex", cache=cache)
+            for damage in ("truncate", "delete", "events"):
+                index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
+                record = root / "scan.pickle.records" / index.files[str(path)].record
+                if damage == "delete":
+                    record.unlink()
+                else:
+                    if damage == "events":
+                        record = record.with_suffix(".events")
+                    _ = record.write_bytes(b"partial")
+                repaired = scan_calls(path.parent, root / "codex", cache=cache)
+                again = scan_calls(path.parent, root / "codex", cache=cache)
+                self.assertEqual((repaired.bytes_read, again.bytes_read), (path.stat().st_size, 0))
+                self.assertEqual(repaired.tool_events, expected.tool_events)
+                self.assertEqual(again, expected)
+
+    def test_second_scan_waits_for_store_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as pool:
+            root = Path(directory)
+            cache = PersistentScanCache(root / "scan.pickle")
+            attempted = Event()
+            lock = fcntl.flock
+
+            def observe(fd: int, operation: int) -> None:
+                attempted.set()
+                lock(fd, operation)
+
+            with transcripts.scan_lock(root), patch.object(fcntl, "flock", observe):
+                second = pool.submit(scan_calls, root / "claude", root / "codex", cache=cache)
+                self.assertTrue(attempted.wait(timeout=5))
+                self.assertFalse(second.done())
+            self.assertEqual(second.result(timeout=5), [])
+
+    def test_migration_discards_remembered_html_before_append(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            _claude_tools(path, [
+                ("Write", {"file_path": "page.html", "content": "grim /tmp/front.png"}, False),
+                ("Bash", {"command": "bash page.html"}, False),
+            ], "/fictional/studio")
+            rows = path.read_text().splitlines(keepends=True)
+            _ = path.write_text("".join(rows[:2]))
+            cache = PersistentScanCache(root / "scan.pickle")
+            _ = scan_calls(path.parent, root / "codex", cache=cache)
+            old = _legacy_cache(cache)
+            scripts = old.files[str(path)].progress.remembered_scripts
+            scripts["/fictional/studio/page.html"] = RememberedScript("grim /tmp/front.png")
+            _ = cache.path.write_bytes(pickle.dumps(old))
+            with path.open("a") as target:
+                _ = target.write("".join(rows[2:]))
+            result = scan_calls(path.parent, root / "codex", cache=cache)
+            self.assertEqual(result, scan_calls(path.parent, root / "codex"))
+            self.assertEqual(result, [])
+            self.assertFalse(_legacy_cache(cache).files[str(path)].progress.remembered_scripts)
+
+    def test_migration_drops_pending_html_use_before_result(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            cwd = "/fictional/studio"
+            _claude_tools(path, [
+                ("Write", {"file_path": "page.html", "content": "grim /tmp/front.png"}, False),
+                ("Bash", {"command": "bash page.html"}, False),
+            ], cwd)
+            rows = path.read_text().splitlines(keepends=True)
+            _ = path.write_text("".join(rows[:3]))
+            cache = PersistentScanCache(root / "scan.pickle")
+            _ = scan_calls(path.parent, root / "codex", cache=cache)
+            old = _legacy_cache(cache)
+            progress = old.files[str(path)].progress
+            assert isinstance(progress, transcripts.ClaudeTranscriptProgress)
+            script = cwd + "/page.html"
+            progress.remembered_scripts[script] = RememberedScript("grim /tmp/front.png")
+            progress.pending_uses["1"] = transcripts.ClaudeToolUseAwaitingResult(
+                START + timedelta(seconds=30), path.stem, "studio", "last_path", "shot", "grim",
+                "bash page.html", script, 1, (script,), cwd,
+            )
+            _ = cache.path.write_bytes(pickle.dumps(old))
+            migrated = scan_calls(path.parent, root / "codex", cache=cache)
+            self.assertEqual(migrated.bytes_read, 0)
+            self.assertFalse(_legacy_cache(cache).files[str(path)].progress.pending_uses)
+            with path.open("a") as target:
+                _ = target.write(rows[3])
+            result = scan_calls(path.parent, root / "codex", cache=cache)
+            fresh = scan_calls(path.parent, root / "codex")
+            self.assertEqual(result, fresh)
+            self.assertEqual(result, [])
+            self.assertEqual(result.tool_events, fresh.tool_events)
+            self.assertEqual(result.bytes_read, len(rows[3].encode()))
+
+    def test_migration_rechecks_pending_wrapper_with_and_without_a_real_shot(self) -> None:
+        for extra in ("", "grim /tmp/real.png\n"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "claude" / "session.jsonl"
+                _claude_tools(path, [
+                    ("Write", {"file_path": "page.html", "content": "grim /tmp/front.png"}, False),
+                    ("Write", {"file_path": "wrapper.sh", "content": extra + "bash page.html"}, False),
+                    ("Bash", {"command": "bash wrapper.sh"}, False),
+                ], "/fictional/studio")
+                rows = path.read_text().splitlines(keepends=True)
+                _ = path.write_text("".join(rows[:-1]))
+                cache = PersistentScanCache(root / "scan.pickle")
+                with patch.object(transcripts, "NON_SCRIPT_SUFFIXES", transcripts.NON_SCRIPT_SUFFIXES - {".html"}):
+                    _ = scan_calls(path.parent, root / "codex", cache=cache)
+                legacy = _legacy_cache(cache)
+                use = legacy.files[str(path)].progress.pending_uses["2"]
+                self.assertTrue(use.script_path.endswith("wrapper.sh"))
+                self.assertIn("/fictional/studio/page.html", use.script_paths)
+                _ = cache.path.write_bytes(pickle.dumps(legacy))
+                migrated = scan_calls(path.parent, root / "codex", cache=cache)
+                self.assertEqual(migrated.bytes_read, 0)
+                with path.open("a") as output:
+                    _ = output.write(rows[-1])
+                actual = scan_calls(path.parent, root / "codex", cache=cache)
+                expected = scan_calls(path.parent, root / "codex")
+                self.assertEqual(actual, expected)
+                self.assertEqual(len(actual), int(bool(extra)))
+                self.assertEqual(actual.tool_events, expected.tool_events)
+
+    def test_compression_before_migration_reparses_completed_html_call(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            _claude_tools(path, [
+                ("Write", {"file_path": "page.html", "content": "grim /tmp/front.png"}, False),
+                ("Bash", {"command": "bash page.html"}, False),
+            ], "/fictional/studio")
+            cache = PersistentScanCache(root / "scan.pickle")
+            with patch.object(transcripts, "NON_SCRIPT_SUFFIXES", transcripts.NON_SCRIPT_SUFFIXES - {".html"}):
+                before = scan_calls(path.parent, root / "codex", cache=cache)
+            self.assertEqual(len(before), 1)
+            _ = cache.path.write_bytes(pickle.dumps(_legacy_cache(cache)))
+            archive = compressed_copy(path)
+            actual = scan_calls(path.parent, root / "codex", cache=cache)
+            fresh = scan_calls(path.parent, root / "codex")
+            self.assertEqual(actual.bytes_read, archive.stat().st_size)
+            self.assertEqual(actual, fresh)
+            self.assertEqual(actual, [])
+            self.assertEqual(actual.tool_events, fresh.tool_events)
+            self.assertEqual(scan_calls(path.parent, root / "codex", cache=cache).bytes_read, 0)
+
+    def test_stream_alternating_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            count = 300_000
+            output = root / "episodes.jsonl"
+            live: WeakSet[AttributedEpisodeGap] = WeakSet()
+
+            def track(start: datetime, end: datetime, category: GapCategory) -> AttributedEpisodeGap:
+                gap = AttributedEpisodeGap(start, end, category)
+                live.add(gap)
+                # Allow the writer and iterator to hold the previous and next gaps.
+                self.assertLessEqual(len(live), 2, "The report retained completed gaps")
+                return gap
+
+            with patch.object(episode_module, "AttributedEpisodeGap", track):
+                write_alternating_gaps(root, count, output)
+            with output.open("rb") as source:
+                # The category follows the opening brace of each gap.
+                self.assertEqual(sum(chunk.count(b"{") for chunk in iter(lambda: source.read(65536), b"")),
+                                 count + 2)
+
+    def test_append_does_not_read_previous_event_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            _claude_case(path, [("Bash", "grim /tmp/front.png", "done"), ("Bash", "grim /tmp/back.png", "done")])
+            rows = path.read_text().splitlines(keepends=True)
+            _ = path.write_text("".join(rows[:2]))
+            cache = PersistentScanCache(root / "scan.pickle")
+            _ = scan_calls(path.parent, root / "codex", cache=cache)
+            with path.open("a") as target:
+                _ = target.write("".join(rows[2:]))
+            with transcripts.scan_lock(root), patch.object(transcripts.EpisodeEvents, "_read", side_effect=AssertionError):
+                result = scan_calls(path.parent, root / "codex", cache=cache, defer_events=True)
+            self.assertEqual(len(result), 2)
+            self.assertEqual(result.bytes_read, len("".join(rows[2:]).encode()))
+            full = scan_calls(path.parent, root / "codex")
+            output = root / "episodes.jsonl"
+            write_episodes(output, split_episodes(result, 300, tool_events=result.event_records[str(path)]))
+            self.assertEqual(read_episodes(output), split_episodes(full, 300, tool_events=full.tool_events))
+
     def test_cache_version_and_damage_trigger_cold_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -651,7 +875,7 @@ class TranscriptTest(unittest.TestCase):
             _claude_case(transcript, [("Bash", "python3 hana_shot.py shot", "saved /tmp/view.png")])
             cache = PersistentScanCache(root / "scan.pickle")
             self.assertEqual(len(scan_calls(root / "claude", root / "codex", cache=cache)), 1)
-            state = cast(CachedScanEvidence, pickle.loads(cache.path.read_bytes()))
+            state = _legacy_cache(cache)
             state.format_version -= 1
             _ = cache.path.write_bytes(pickle.dumps(state))
             rebuilt = scan_calls(root / "claude", root / "codex", cache=cache)
@@ -700,7 +924,7 @@ class TranscriptTest(unittest.TestCase):
                 ("Claude", "studio", "last_path"), ("Codex", "studio", "last_path"),
             ])
             self.assertGreater(first.bytes_read, 0)
-            state = cast(CachedScanEvidence, pickle.loads(cache.path.read_bytes()))
+            state = _legacy_cache(cache)
             _ = cast(dict[str, object], vars(state)).pop("scratchpad_roots", None)
             _ = cache.path.write_bytes(pickle.dumps(state))
 
@@ -708,6 +932,11 @@ class TranscriptTest(unittest.TestCase):
 
             self.assertEqual(reused, first)
             self.assertEqual(reused.bytes_read, 0)
+            self.assertIsInstance(cast(object, pickle.loads(cache.path.read_bytes())), ScanIndex)
+            with patch.object(transcripts, "_migrate", side_effect=AssertionError):
+                again = scan_calls(root / "claude", root / "codex", cache=cache)
+            self.assertEqual(again.tool_events, first.tool_events)
+            self.assertEqual(again.bytes_read, 0)
 
     def test_previous_cache_version_reparses_hana_source_searches(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -717,7 +946,7 @@ class TranscriptTest(unittest.TestCase):
             cache = PersistentScanCache(root / "scan.pickle")
             self.assertEqual(scan_calls(root / "claude", root / "codex", cache=cache).bytes_read,
                              transcript.stat().st_size)
-            state = cast(CachedScanEvidence, pickle.loads(cache.path.read_bytes()))
+            state = _legacy_cache(cache)
             state.format_version = 6
             for saved_transcript in state.files.values():
                 saved_transcript.evidence.tool_events[:] = [
@@ -1234,6 +1463,21 @@ class TranscriptTest(unittest.TestCase):
                 ], "/fictional/studio")
             calls = scan_calls(root / "claude", root / "codex")
         self.assertEqual([(call.session_id, call.kind) for call in calls], [("after", "shot")])
+
+    def test_html_skips_shell_parsing_and_keeps_citations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            document = '<!doctype html><img src="/tmp/front.png"><div title="hana/' + "a " * 500_000 + '">'
+            _claude_tools(root / "claude/session.jsonl", [
+                ("Bash", {"command": "python3 hana_shot.py shot --output /tmp/front.png"}, False),
+                ("Write", {"file_path": "page.HTML", "content": document}, False),
+            ], "/fictional/studio")
+            path = root / "claude/session.jsonl"
+            _ = path.write_text(path.read_text().replace('"done"', '"saved /tmp/front.png"', 1))
+            with patch.object(transcripts, "_shell_classification", wraps=_shell_classification) as classify:
+                calls = scan_calls(root / "claude", root / "codex")
+            self.assertFalse(any(call.args[0] == document for call in classify.call_args_list))
+            self.assertEqual([call.cited_image_paths for call in calls], [("/tmp/front.png",)])
 
     def test_claude_write_then_later_relative_python_run_counts(self) -> None:
         calls = self._script_calls("write-run")

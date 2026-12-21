@@ -60,7 +60,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Use the target branch from validate_and_push.sh --to, or use the current branch name.
 BRANCH="${PUSH_TARGET_BRANCH:-$(git branch --show-current)}"
 PRODUCTION_INTEGRATION_PUSH="${PRODUCTION_INTEGRATION_PUSH:-}"
-if [ -n "$PRODUCTION_INTEGRATION_PUSH" ]; then
+if [ -n "$PRODUCTION_INTEGRATION_PUSH" ] || [ "$BRANCH" = refs/heads/main ]; then
   BRANCH="${BRANCH#refs/heads/}"
 fi
 DEFAULT_BRANCH="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
@@ -105,7 +105,12 @@ publish_branch() {
     "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/land_main.py" \
       --checkout "$PWD" --commit "$SHA" --branch "$BRANCH" || PUSH_STATUS=$?
   elif [ "$PUSHED" = true ]; then
-    git push origin "${SHA}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
+    if [ "$BRANCH" = main ]; then
+      "${SCRIPT_DIR}/../lib/py" "${SCRIPT_DIR}/../lib/land_main.py" \
+        --checkout "$PWD" --push-ref "${SHA}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
+    else
+      git push origin "${SHA}:refs/heads/${BRANCH}" || PUSH_STATUS=$?
+    fi
   fi
   if [ "$PUSH_STATUS" -ne 0 ]; then
     if [ -n "${CI_VALIDATED_BASE:-}" ]; then

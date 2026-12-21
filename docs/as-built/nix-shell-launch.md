@@ -31,10 +31,11 @@ Forged links still require explicit approval.
 
 Standing copies under the configured copies root (`build_folders.conf` `roots.copies`: `/tmp/claude/copies` on natedev
 and on the Mac) at `<pair>/<copy>` also qualify.
-Task clones from `copies.py clone` qualify with the same proof. A clone is its task folder, `<scratch root>/<task>`.
+Task clones from `copies.py clone` qualify with the same proof. The clone is a direct child of `roots.build`.
 The `.envrc` must be a regular file at the checkout root.
 `copy_record.record_path` finds a standing copy's record inside the copy.
-For a task clone, it finds the parent's record and requires `test_hana_clone: true`.
+For a task clone, it reads the record inside the clone and requires `test_hana_clone: true`.
+In the build root, `clone_path` must also match the folder path. Older scratch and session clones still qualify.
 `copies.py clone` records the checkout HEAD as `source_commit` after its Git reset.
 `registered_copy` requires a readable `copy_record.Registered` record.
 Its `source_path` must resolve to a directory under a trusted root.
@@ -54,7 +55,8 @@ Older clones without `source_commit` do not qualify. Copies and clones outside t
 Importing it does not reach scratch or herdr.
 The helper imports it only when it checks a copy.
 
-A direct child of the scratch root without `.envrc` passes Linux source trust when its readable registered record has `generated_source: true`.
+Linux accepts a source without `.envrc` in a direct child of the scratch root or a verified build clone.
+The readable task record must contain `generated_source: true`.
 
 This rule checks only `.envrc`. Files it loads, including `flake.nix`, are not
 checked and may differ from the source commit.

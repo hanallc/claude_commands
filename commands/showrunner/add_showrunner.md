@@ -1,5 +1,5 @@
 ---
-description: Start a child production showrunner.
+description: Start a child showrunner or a root showrunner from a test producer session.
 argument-hint: "<showrunner name> [--doc <path>] [resume <session id> <dir> [account <label>|config-dir <dir>]] [check]"
 ---
 
@@ -9,9 +9,9 @@ argument-hint: "<showrunner name> [--doc <path>] [resume <session id> <dir> [acc
 id> <dir>` to bring back a lower showrunner whose session ended, or `check` to
 see whether it would start.
 
-Run this in the showrunner session of a running production. It starts the
-showrunner of the production the doc describes, and that production then
-reports to yours. Start a lower showrunner only this way, never in your own
+From a test producer session, use this command to start a new root showrunner on the test route.
+From a showrunner session, use this command to start a child showrunner.
+The child production reports to yours. Start a lower showrunner only this way, never in your own
 pane and never as a unit. User, 2026-10-12: "top level (L1) showrunners should
 make sure to use tmux to start lower level showrunners / showrunners should
 still be grouped in the same accounts".
@@ -27,7 +27,7 @@ Run, with the sandbox off:
 Pass `--doc <path>` only when the showrunner has no staff row yet.
 A resume or a rerun reads the doc from the existing row.
 
-Omit both flags to use `showrunner` in `[production.claude]` in `config/models.conf`.
+Omit both flags to use the showrunner profile in `[roles]` in `config/models.conf`.
 Pass both flags to override the default.
 Show the command output.
 Stop if the command exits with a nonzero status.
@@ -61,7 +61,7 @@ It refuses, and starts nothing, when:
 - a herdr session with that name is already live;
 - the production is your own, or one you report to, directly or through
   others;
-- this session runs no production;
+- the session belongs to neither a showrunner nor a test producer;
 - herdr or the session records cannot be read;
 - Claude is not trusted, on the selected account, in the folder the session
   starts in: the doc's checkout, or the folder `resume` names. A trusted

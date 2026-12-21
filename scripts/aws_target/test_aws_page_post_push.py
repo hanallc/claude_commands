@@ -66,7 +66,7 @@ class AwsPagePostPushTests(unittest.TestCase):
         first = self.git("rev-parse", "HEAD")
         result = self.run_hook(first)
         self.assertEqual((result.returncode, self.publishes(), self.record()),
-                         (0, ["scripts/aws_target/aws_page.py publish"], first))
+                         (0, ["scripts/aws_target/aws_page.py publish --notice-route=live"], first))
         _ = self.write("docs/notes.md", "more notes\n")
         unrelated = self.commit("notes")
         self.assertEqual((self.run_hook(unrelated).returncode, len(self.publishes()), self.record()), (0, 1, unrelated))
