@@ -64,7 +64,7 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1478,7 +1478,7 @@ def holds_ticket_claim(phase_dir: Path, ticket: str, reservation: str) -> bool:
 
 def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *,
           ticket_claim: tuple[str, str] | None = None, dropped_claim: tuple[str, str] | None = None,
-          checkout_claim: str = "", require_finished: bool = False) -> bool:
+          checkout_claim: str = "", require_finished: bool = False, abandoned_claim: str = "") -> bool:
     """Delete the phase's state; True when deleted, False when there was none.
 
     A state that owns no reservation clears at once. The pending release state clears only with
@@ -1490,7 +1490,8 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
     For ad hoc edit work, which has no phase history, Berth confirms the release at `released` or a later tip.
     Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim.
     Pass `dropped_claim` after Berth confirms release for a dropped ticket. Its phase can still have an active record.
-    For checkout removal, verify the active claim ID and the Berth release under the phase lock."""
+    For checkout removal, verify the active claim ID and the Berth release under the phase lock.
+    Pass abandoned_claim only after Berth confirms abandonment. Do not mark its checkpoint as integrated."""
     if not (phase_dir / STATE_FILE).is_file() and not (run_directory(phase_dir) / STATE_FILE).is_file():
         return False
     with phase_lock(phase_dir):
@@ -1519,7 +1520,12 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
             released = _string(pending.get("checkpoint_commit"))
         if not kind:
             return False
-        if kind == PENDING:
+        if abandoned_claim:
+            claim = _recorded(state) if kind == ACTIVE else _string(_object(state.get(PENDING_FIELD)).get("reservation_id"))
+            if kind not in HOLDS_RESERVATION or claim != abandoned_claim:
+                return False
+            released = ""
+        elif kind == PENDING:
             commit = _string(_object(state.get(PENDING_FIELD)).get("checkpoint_commit"))
             if not released or (released != commit and commit_id(repo, released) != commit):
                 raise StateRefused(f"the pending release names checkpoint {commit}; pass --released {commit} after its release")
@@ -2173,7 +2179,74 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     return reservation
 
 
-def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) -> None:
+def _pending_integration(data: dict[str, object]) -> bool:
+    """Require observed pending paths. A target without a worktree can also give an outstanding result."""
+    paths = data.get("pending_paths")
+    return (data.get("status") in ("checkpointed", "outstanding", "resnapshotted")
+            and isinstance(paths, list) and paths != []
+            and all(isinstance(path, str) and path.strip() for path in cast(list[object], paths)))
+
+
+def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
+    """Return True only when Berth confirms abandonment."""
+    options: list[str] = []
+    while True:
+        try:
+            result = subprocess.run(["cargo-berth", "release", *options, reservation, "--json"], cwd=checkout,
+                                    capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                                    timeout=CHECK_TIMEOUT_SECONDS)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise StateRefused(f"reservation {reservation}: {error}") from error
+        try:
+            reply = _object(cast(object, json.loads(result.stdout)))
+        except ValueError:
+            reply = {}
+        status = _string(reply.get("status"))
+        payload = _object(reply.get("payload"))
+        data = _object(payload.get("data"))
+        if (result.returncode == 0 and reply.get("verb") == "release" and reply.get("reservations") == [reservation]
+                and payload.get("kind") == "release" and data.get("reservation_id") == reservation):
+            disposition = _object(data.get("disposition"))
+            if status == "integrated":
+                return False
+            if status == "released" and data.get("status") in ("released", "already_settled"):
+                if disposition.get("kind") == "abandoned":
+                    return True
+                if disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
+                    return False
+            if status == "outstanding" and discard and not options and _pending_integration(data):
+                options = ["--abandon", "--why", discard]
+                continue
+        detail = _string(reply.get("message")) or result.stderr.strip() or status or "Berth did not confirm release"
+        raise StateRefused(f"reservation {reservation}: {detail}")
+
+
+def release_before_removal(checkout: Path, repository: Path, snapshot: staff.StaffSnapshot, *,
+                           discard: str = "") -> list[str]:
+    """Release the checkout's holds while Berth can still inspect its files."""
+    checkout = checkout.resolve()
+    released: list[str] = []
+    abandoned: set[str] = set()
+    board = berth_board.read_board(checkout if checkout.is_dir() else repository)
+    if isinstance(board, berth_board.BoardUnavailable):
+        raise StateRefused(f"board unavailable ({board.reason})")
+    for row in board.reservations():
+        if row.lifecycle not in (ACTIVE, "outstanding") or row.holder_worktree_root.resolve() != checkout:
+            continue
+        if _release_holder(checkout, row.reservation_id, discard):
+            abandoned.add(row.reservation_id)
+        released.append(row.reservation_id)
+    for owner in snapshot.rows:
+        if not isinstance(owner.run, staff.OpenRun):
+            continue
+        if (not isinstance(owner.worktree, staff.WorktreeUnfilled) and owner.worktree.path == checkout
+                or any(phase_worktree_override(directory) == checkout for directory in _handoff_phases(owner.run.path, {}))):
+            release_checkout(owner, checkout, repository, abandoned=abandoned, confirm_removal=True)
+    return released
+
+
+def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path, *,
+                     abandoned: Collection[str] = (), confirm_removal: bool = False) -> None:
     """Confirm phase releases before the checkout removal notice."""
     if not isinstance(owner.run, staff.OpenRun):
         return
@@ -2185,21 +2258,44 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) ->
         if root is None or (root != checkout and root.exists()):
             continue
         _, state = _read_located_phase_state(directory)
-        phase = _state_phase(state)
+        claim = _recorded(state) or _string(_object(state.get(PENDING_FIELD)).get("reservation_id"))
         checkpoint = _string(_object(state.get(PENDING_FIELD)).get("checkpoint_commit"))
+        if root == checkout and _recorded(state):
+            checkpoint = _recorded_checkpoint(directory, include_finished=True)
+        was_abandoned = claim in abandoned
+        if root == checkout and confirm_removal and claim and checkpoint and not was_abandoned:
+            # A previous attempt can abandon a claim before another release fails.
+            board = _reservation_board_data(repository, claim)
+            lifecycle_data = _object(board.get("lifecycle"))
+            if board.get("reservation_id") != claim or lifecycle_data.get("status") not in RELEASED_LIFECYCLES:
+                raise StateRefused(f"{directory}: cannot confirm release of reservation {claim}")
+            was_abandoned = _object(lifecycle_data.get("disposition")).get("kind") == "abandoned"
+        if root == checkout and was_abandoned:
+            if not clear(directory, repo=repository, abandoned_claim=claim):
+                raise StateRefused(f"{directory}: reservation {claim} changed during abandonment")
+            continue
+        phase = _state_phase(state)
         if reservation := _recorded(state):
             if root != checkout:
                 # A missing checkout must not block removal of another checkout.
                 with suppress(StateRefused):
                     _ = clear(directory, repo=repository, checkout_claim=reservation, require_finished=True)
                 continue
-            checkpoint = _recorded_checkpoint(directory, include_finished=True)
+            # The active board omits releases from a partial attempt. Check each ID under the phase lock.
+            if not checkpoint and confirm_removal:
+                if not clear(directory, repo=repository, checkout_claim=reservation):
+                    raise StateRefused(f"{directory}: cannot confirm release of reservation {reservation}")
+                continue
             if not checkpoint or (not checkout.is_dir() and _finished_checkpoints(directory, phase) is not None):
                 _ = clear(directory, checkpoint, repository, checkout_claim=reservation, require_finished=True)
                 continue
         if root == checkout and checkpoint:
             _ = release_bound_checkpoint(owner, phase, checkpoint, checkpoint, work=CheckpointWork(run, phase),
                                          checkout=checkout, repository=repository)
+            if confirm_removal and claim:
+                _, remaining = _read_located_phase_state(directory)
+                if remaining.get("kind") in HOLDS_RESERVATION:
+                    raise StateRefused(f"{directory}: the phase still holds a reservation")
 
 
 def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str, merged: str, *,
