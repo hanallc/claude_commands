@@ -11365,6 +11365,21 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
     review_hold.mark_kept(identity)
 
 
+def request_queued_run_result(identity: staff.StaffId, run_id: str) -> None:
+    """A repeated finish can wake an existing result but cannot submit another copy."""
+    owner = staff_queue_key(identity)
+    for entry in read_queue(queue_path(owner)):
+        if (entry["reason"] != RUN_RESULT or entry["key"] != "detached-run:" + run_id
+                or _saved_mailbox_key(entry) != owner or not active_kept(entry)):
+            continue
+        if entry.get("kept_receipt"):
+            # The release worker owns this attempt. Wake it without bypassing its retry deadline.
+            review_hold.start_kept_delivery(identity, timer=True)
+        else:
+            review_hold.request_kept_delivery(identity)
+        return
+
+
 def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, details: str) -> bool:
     """Save the first failure before the director send. Keep the worker copy active."""
     owner = staff_queue_key(identity)
