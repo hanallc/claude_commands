@@ -39,7 +39,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import file_lock, session_folder
+from scripts.lib import file_lock, folder_publication, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
 from scripts.message import review_hold, send
@@ -1080,6 +1080,26 @@ class SendTests(SendFixture):
                 start.assert_called_once_with("session:recipient")
             send.release_kept(staff.StaffId("session:recipient"), {}, ready=True)
             self.assertEqual(self.relayed.pop().text, reason)
+
+    def test_held_session_folder_does_not_obscure_the_relay_result(self) -> None:
+        self.session("recipient", "Recipient")
+        key = folder_publication.PublicationKey(self.root, (session_folder.HOLDS,))
+        held = folder_publication.PublicationNameHeld(key)
+        args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", "body", "--review-delivery"]
+        for result, code, line in ((send.Result("sent", "Accepted"), 0, "SENT: Accepted"),
+                                   (send.Result("failed", "Rejected"), 3, "FAILED: Rejected")):
+            with (self.subTest(line=line), redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors,
+                  mock.patch.object(send, "relay", REAL_RELAY),
+                  mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                  mock.patch.object(session_folder, "configured_root", return_value=self.root),
+                  mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
+                  mock.patch.object(send, "_bound_relay", return_value=result)):
+                self.assertEqual(send.main(args), code, output.getvalue() + errors.getvalue())
+                publication.assert_called_once()
+                self.assertIn(line, output.getvalue())
+                self.assertNotIn(str(held), errors.getvalue() + output.getvalue())
 
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"})))
