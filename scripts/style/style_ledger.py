@@ -11908,6 +11908,11 @@ class Ledger:
                 raise
             except LedgerError:
                 continue
+            if self._ticket_writer is not None:
+                paths = tuple(path for path in ticket["files"] if path not in yielded)
+                accepted = self._record_inputs(self._ticket_writer, definition, tip, paths)
+                cells.extend(ProposalCell(rule, path) for path in accepted)
+                continue
             for path in (path for path in ticket["files"] if path not in yielded):
                 try:
                     self._check_cell_path(definition, path, tip)
@@ -11957,6 +11962,20 @@ class Ledger:
             raise LedgerError(f"path must be relative to the repository: {path}")
         return str(candidate)
 
+    def _record_inputs(self, writer: style_reader.TicketWriter, definition: Rule, tip: RepositoryTip,
+                       paths: tuple[str, ...], verdict: str = "", declared: str = "",
+                       reads: tuple[str, ...] | None = None) -> list[str]:
+        listed = definition.tier == "B" or (definition.tier == "D" and definition.candidates is not None)
+        if listed:
+            self._refresh_sites(self._synced_tip())
+        reach = definition.reach.crate_dir.as_posix() if isinstance(definition.reach, MemberReach) else "."
+        return cast(list[str], _decision(writer, "record-inputs", {
+            "rule": definition.rule_id, "scope": definition.input_scope, "tier": definition.tier,
+            "reach": reach, "paths": paths, "commit": tip.commit, "crates": tip.crate_dirs,
+            "rust": tip.rust_files, "files": tuple(tip.blobs) if reads is not None or definition.tier == "B" else (),
+            "listed": listed, "declared": declared, "verdict": verdict, "reads": reads,
+        }))
+
     def _check_cell_path(self, definition: Rule, path: str, tip: RepositoryTip) -> None:
         """Refuse a cell that record does not take at the tip.
 
@@ -11987,12 +12006,14 @@ class Ledger:
             raise LedgerError(f"{rule}: {path} is not an included Rust file")
 
     @contextmanager
-    def _record_write(self, ticket: str, rule: str, path: str, rule_blob: str) -> Generator[int]:
+    def _record_write(self, ticket: str, rule: str, path: str, rule_blob: str, revision: int | None) -> Generator[int]:
         """Publish any verdict only while its ticket, pin and generation remain valid."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             _ = self._check_pin(ticket, rule, rule_blob)
             if self._ticket_writer is not None:
+                if self.selection_revision() != revision:
+                    raise ChangedBeforeLock("the ledger changed during record")
                 _ = _decision(self._ticket_writer, "record-lock", ticket, rule, path)
             else:
                 if self._connection.execute(
@@ -12005,8 +12026,11 @@ class Ledger:
                 _ = self._connection.execute(
                     f"INSERT INTO rule_generations VALUES ({base_rule_sql(':rule')},:blob,0) ON CONFLICT(rule) DO NOTHING",
                     {"rule": rule, "blob": rule_blob})
-            generation = cast(tuple[int], self._connection.execute(
-                f"SELECT generation FROM rule_generations WHERE rule={base_rule_sql(':rule')}", {"rule": rule}).fetchone())[0]
+            if self._ticket_writer is not None:
+                generation = style_reader.json_integer(_decision(self._ticket_writer, "record-generation", base_rule(rule)))
+            else:
+                generation = cast(tuple[int], self._connection.execute(
+                    f"SELECT generation FROM rule_generations WHERE rule={base_rule_sql(':rule')}", {"rule": rule}).fetchone())[0]
             yield generation
 
     def record(
@@ -12024,6 +12048,7 @@ class Ledger:
         definition = self._component_rule(rule)
         rule_blob = self._check_pin(ticket, rule, rule_blob)
         path = self._path(path)
+        revision = self.selection_revision() if self._ticket_writer is not None else None
         if ticket and self._ticket_writer is not None:
             _ = _decision(self._ticket_writer, "record-cell", ticket, rule, path)
         elif ticket and self._connection.execute("SELECT 1 FROM tickets WHERE id=?", (ticket,)).fetchone():
@@ -12031,37 +12056,45 @@ class Ledger:
             if owned and [rule, path] not in owned:
                 raise LedgerError(f"{ticket}: {rule} {path} is outside ticket cells")
         tip = self._tip(commit)
-        self._check_cell_path(definition, path, tip)
-        scope = _cell_scope(definition, path, tip)
-        if definition.tier == "B" and not path.endswith(".rs"):
-            scope = CellInputScope.FILE
-        file_scope_allowed = scope in (CellInputScope.CRATE, CellInputScope.MODULE) and path in tip.rust_files
-        read_files: ReadFiles | NoReadFiles = NO_READ_FILES
-        if not isinstance(reads, NoReadFiles):
-            if input_scope != DeclaredInputScope.RULE:
-                raise LedgerError("--reads requires --input-scope rule")
-            if verdict not in SCOPED_VERDICTS:
-                raise LedgerError(f"{verdict}: --reads requires clean, exception or held")
-            if not file_scope_allowed:
-                raise LedgerError(f"{rule}: {path}: --reads requires a crate or module cell of an included Rust file")
-            read_files = ReadFiles(tuple(sorted({self._path(name) for name in reads})))
-        if isinstance(input_scope, UndeclaredInputScope):
-            if file_scope_allowed and verdict in SCOPED_VERDICTS:
-                raise LedgerError(
-                    f"{rule}: {path}: say --input-scope file (the verdict rests on this file alone; "
-                    + "it stays current when other files change) or --input-scope rule "
-                    + "(the verdict rests on the rule's crate or module scope)")
-            input_scope = DeclaredInputScope.RULE
-        elif input_scope == DeclaredInputScope.FILE:
-            if scope == CellInputScope.FILE:
+        if self._ticket_writer is not None:
+            names = None if isinstance(reads, NoReadFiles) else tuple(sorted({self._path(name) for name in reads}))
+            declared = "" if isinstance(input_scope, UndeclaredInputScope) else input_scope.value
+            selected = self._record_inputs(self._ticket_writer, definition, tip, (path,), verdict, declared, names)
+            scope = CellInputScope(selected[0])
+            input_scope = DeclaredInputScope(selected[1])
+            read_files: ReadFiles | NoReadFiles = NO_READ_FILES if names is None else ReadFiles(names)
+        else:
+            self._check_cell_path(definition, path, tip)
+            scope = _cell_scope(definition, path, tip)
+            if definition.tier == "B" and not path.endswith(".rs"):
+                scope = CellInputScope.FILE
+            file_scope_allowed = scope in (CellInputScope.CRATE, CellInputScope.MODULE) and path in tip.rust_files
+            read_files = NO_READ_FILES
+            if not isinstance(reads, NoReadFiles):
+                if input_scope != DeclaredInputScope.RULE:
+                    raise LedgerError("--reads requires --input-scope rule")
+                if verdict not in SCOPED_VERDICTS:
+                    raise LedgerError(f"{verdict}: --reads requires clean, exception or held")
+                if not file_scope_allowed:
+                    raise LedgerError(f"{rule}: {path}: --reads requires a crate or module cell of an included Rust file")
+                read_files = ReadFiles(tuple(sorted({self._path(name) for name in reads})))
+            if isinstance(input_scope, UndeclaredInputScope):
+                if file_scope_allowed and verdict in SCOPED_VERDICTS:
+                    raise LedgerError(
+                        f"{rule}: {path}: say --input-scope file (the verdict rests on this file alone; "
+                        + "it stays current when other files change) or --input-scope rule "
+                        + "(the verdict rests on the rule's crate or module scope)")
                 input_scope = DeclaredInputScope.RULE
-            elif not file_scope_allowed:
-                raise LedgerError(f"{rule}: {path}: file input scope requires an included Rust file, not a manifest or crate cell")
-            else:
-                scope = _comparison_scope(input_scope, scope)
+            elif input_scope == DeclaredInputScope.FILE:
+                if scope == CellInputScope.FILE:
+                    input_scope = DeclaredInputScope.RULE
+                elif not file_scope_allowed:
+                    raise LedgerError(f"{rule}: {path}: file input scope requires an included Rust file, not a manifest or crate cell")
+                else:
+                    scope = _comparison_scope(input_scope, scope)
         fingerprint = (_read_fingerprint(tip, path, read_files) if isinstance(read_files, ReadFiles)
                        else self._fingerprint(tip, scope, path))
-        with self._record_write(ticket, rule, path, rule_blob) as generation:
+        with self._record_write(ticket, rule, path, rule_blob, revision) as generation:
             if verdict in ("clean", "held"):
                 if verdict == "clean":
                     contradictions = self._same_input_open_findings(rule, path, tip, rule_blob)
@@ -12175,6 +12208,7 @@ class Ledger:
         definition = self._component_rule(rule)
         rule_blob = self._check_pin(ticket_id, rule, rule_blob)
         path = self._path(path)
+        revision = self.selection_revision() if self._ticket_writer is not None else None
         if self._ticket_writer is not None:
             base = style_reader.json_text(_decision(self._ticket_writer, "record-removed", ticket_id, rule, path))
         else:
@@ -12185,18 +12219,17 @@ class Ledger:
             if not base:
                 raise LedgerError(f"{ticket_id}: no start commit, so its own commits are not known")
         commit = _git(self.repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
-        if not self._is_ancestor(base, commit):
-            raise LedgerError(f"{ticket_id}: {commit[:7]} is not under the ticket's start {base[:7]}")
-        at_start = self._file_at(base, path)
-        if isinstance(at_start, Folder):
-            raise LedgerError(f"{path}: not a file at the ticket's start {base[:7]}")
-        if not isinstance(self._file_at(commit, path), MissingFile):
-            raise LedgerError(f"{path}: still in the tree at {commit[:7]}")
-        # The newest first-parent delete, then its parents: more than one parent is a merge.
         if self._ticket_writer is not None:
             deleting = style_reader.json_text(self._history(self._ticket_writer, {"deleted": {
-                "ticket": ticket_id, "base": base, "end": commit, "path": path, "absent": isinstance(at_start, MissingFile)}}))
+                "ticket": ticket_id, "base": base, "end": commit, "path": path}}))
         else:
+            if not self._is_ancestor(base, commit):
+                raise LedgerError(f"{ticket_id}: {commit[:7]} is not under the ticket's start {base[:7]}")
+            at_start = self._file_at(base, path)
+            if isinstance(at_start, Folder):
+                raise LedgerError(f"{path}: not a file at the ticket's start {base[:7]}")
+            if not isinstance(self._file_at(commit, path), MissingFile):
+                raise LedgerError(f"{path}: still in the tree at {commit[:7]}")
             removing = _git(self.repo, "log", "--first-parent", "--diff-merges=first-parent", "--diff-filter=D", "--no-renames",
                             "--no-patch", "--format=%H %P", "-n", "1", commit, "^" + base, "--", path).split()
             if removing:
@@ -12212,7 +12245,7 @@ class Ledger:
             else:
                 raise LedgerError(f"{path}: no commit of {ticket_id}'s own deletes it")
         scope = _cell_scope(definition, path, self._tip(deleting))
-        with self._record_write(ticket_id, rule, path, rule_blob) as generation:
+        with self._record_write(ticket_id, rule, path, rule_blob, revision) as generation:
             # A removed row has no inputs. No tip matches its empty fingerprint.
             self._save_judgment(rule, rule_blob, scope, "", path, deleting, "removed", detail, ticket_id, worker,
                                 DeclaredInputScope.RULE, json.dumps(None), generation)

@@ -963,6 +963,31 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_record_reads(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        path, other = self.sources[:2]
+        pin = self.blob(rule)
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            def record() -> None:
+                copy.record(rule, path, base, pin, "clean", ticket="1", worker="judge",
+                            input_scope=style_ledger.DeclaredInputScope.RULE, reads=(other, other))
+
+            self._check_writer_rollback(copy, "INSERT ON judgments", record)
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    result = self.cli("record", "--rule", rule, "--path", path, "--commit", base, "--rule-blob", pin,
+                                      "--ticket", "1", "--worker", "judge", "--verdict", "clean",
+                                      "--input-scope", "rule", "--reads", other, other)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+            self.assertEqual(self.cell_rows(copy, path), [(base, "clean")])
+
+        self.compare_ticket_writers(seed, ("generation", "record") * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_record(self) -> None:
         ledger, rule, _ = self.removed_ticket()
         kept, removed = self.sources[:2]
