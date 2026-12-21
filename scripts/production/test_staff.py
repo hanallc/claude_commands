@@ -19,7 +19,7 @@ import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
-from contextvars import Context
+from contextvars import Context, ContextVar
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from multiprocessing.connection import Connection
@@ -206,40 +206,184 @@ class StaffKindTests(StaffTestCase):
         self.assertEqual(checks, ["admission", "process"])
         self.assertEqual(self.staff_file.read_bytes(), before)
 
-    def test_peer_exit_during_owner_publication_fences_the_generation(self) -> None:
+    def assert_staff_unlocked(self) -> None:
+        with self.staff_file.with_name(self.staff_file.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def peer_unit(self) -> staff.StaffRow:
         runner = fixture_member("test_showrunner", name="peer-parent")
         with mock.patch.object(staff, "_remote", return_value="unmanaged"):
-            unit = fixture_member("test_unit", name="peer-unit", parent=runner.id,
+            return fixture_member("test_unit", name="peer-unit", parent=runner.id,
                                   worktree=staff.PresentWorktree("mac", self.root / "peer"))
-        process = staff.UnitProcess(199101, 123)
-        with (mock.patch.object(staff, "_remote", side_effect=[True, staff.StaffRefused("generation changed")]),
-              self.assertRaisesRegex(staff.StaffRefused, "generation changed")):
-            _ = staff.publish_owner(unit, unit.id, "codex", "mac", started_at=datetime.now(timezone.utc),
-                                    unit_process=process)
-        self.assertIsInstance(staff.resolve_owner(staff.snapshot(), unit.id), staff.OwnerFenced)
 
-    def test_committed_unit_publication_replays_after_process_exit(self) -> None:
-        runner = fixture_member("test_showrunner", name="replay-parent")
-        with mock.patch.object(staff, "_remote", return_value="unmanaged"):
-            unit = fixture_member("test_unit", name="replay-unit", parent=runner.id,
-                                  worktree=staff.PresentWorktree("mac", self.root / "replay"))
+    def test_interrupted_peer_publication_retries_before_saving_once(self) -> None:
+        unit = self.peer_unit()
         started = datetime.now(timezone.utc)
         process = staff.UnitProcess(199101, 123)
+        before = self.staff_file.read_bytes()
+        checks: list[staff.StaffRow | None] = []
+
+        def peer(arguments: list[str], *, machine: str) -> bool:
+            self.assert_staff_unlocked()
+            self.assertEqual(arguments, ["unit-process-proof", machine, process.encode()])
+            checks.append(staff.local_snapshot().by_id(unit.id))
+            if len(checks) == 1:
+                raise InterruptedError()
+            return len(checks) > 2
+
+        def publish() -> staff.StaffRow:
+            return staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
+
+        with mock.patch.object(staff, "_remote", side_effect=peer):
+            with self.assertRaises(InterruptedError):
+                _ = publish()
+            self.assertEqual(self.staff_file.read_bytes(), before)
+            with self.assertRaisesRegex(staff.StaffRefused, "generation changed"):
+                _ = publish()
+            self.assertEqual(self.staff_file.read_bytes(), before)
+            saved = publish()
+        self.assertEqual(checks, [unit, unit, unit])
+        self.assertEqual(saved.ownership, staff.RecordedOwnership(1, "codex", "mac"))
+        self.assertEqual(len(saved.owner_receipts), 1)
+        self.assertEqual(staff.local_snapshot().by_id(unit.id), saved)
+
+    def test_committed_unit_publication_requires_a_live_process_on_replay(self) -> None:
+        unit = self.peer_unit()
+        started = datetime.now(timezone.utc)
+        process = staff.UnitProcess(199101, 123)
+
+        def publish() -> staff.StaffRow:
+            return staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
+
         with mock.patch.object(staff, "_remote", return_value=True):
-            saved = staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
+            saved = publish()
         with mock.patch.object(staff, "_remote", return_value=False) as peer:
-            replay = staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
-            self.assertEqual(replay, saved)
-            updated = staff.set_code_mode(unit.id)
-            self.assertNotEqual(saved, updated)
-            replay = staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
-            self.assertEqual(replay, updated)
-            self.assertEqual(staff.by_id(unit.id), updated)
-            peer.assert_not_called()
+            with self.assertRaises(staff.StaffRefused):
+                _ = publish()
+            peer.assert_called_once()
+            self.assertEqual(staff.local_snapshot().by_id(unit.id), saved)
+        updated = staff.set_code_mode(unit.id)
+        self.assertNotEqual(saved, updated)
+        with mock.patch.object(staff, "_remote", return_value=True) as peer:
+            self.assertEqual(publish(), updated)
+            peer.assert_called_once()
             with self.assertRaises(staff.StaffRefused):
                 _ = staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started,
                                         unit_process=replace(process, generation=124))
-            peer.assert_called_once()
+
+    def test_peer_replay_refuses_an_owner_change_during_the_check(self) -> None:
+        unit = self.peer_unit()
+        started = datetime.now(timezone.utc)
+        process = staff.UnitProcess(199101, 123)
+
+        def publish() -> staff.StaffRow:
+            return staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
+
+        with mock.patch.object(staff, "_remote", return_value=True):
+            saved = publish()
+
+        def change_owner(_arguments: list[str], *, machine: str) -> bool:
+            self.assert_staff_unlocked()
+            _ = staff.publish_owner(saved, staff.native_id(fixture_runtime_id("replacement")), "codex", machine,
+                                    started_at=started)
+            return True
+
+        with (mock.patch.object(staff, "_remote", side_effect=change_owner),
+              self.assertRaisesRegex(staff.StaffRefused, "owner changed")):
+            _ = publish()
+
+    def test_peer_locations_check_once_after_the_remote_location_check(self) -> None:
+        runner = fixture_member("test_showrunner", name="peer-parent")
+        process = staff.UnitProcess(199101, 123)
+        for admission in (True, False):
+            with self.subTest(admission=admission):
+                name = "peer-admit" if admission else "peer-move"
+                location = staff.PresentWorktree("mac", self.root / name)
+                identity = staff.native_id(fixture_runtime_id(name))
+                if not admission:
+                    _ = fixture_member("test_unit", name=name, parent=runner.id, runtime_id=identity)
+                before = self.staff_file.read_bytes()
+                calls: list[str] = []
+
+                def publish() -> staff.StaffRow:
+                    if admission:
+                        return staff.ensure("test_unit", name=name, parent=staff.ReportsTo(runner.id),
+                                            worktree=location, runtime_id=identity, unit_process=process)
+                    return staff.set_worktree(identity, location, expected=staff.WORKTREE_UNFILLED, unit_process=process)
+
+                def peer(arguments: list[str], *, machine: str) -> object:
+                    self.assert_staff_unlocked()
+                    self.assertEqual(machine, "mac")
+                    calls.append(arguments[0])
+                    if arguments[0] == "publication-unmanaged":
+                        return "unmanaged"
+                    self.assertEqual(self.staff_file.read_bytes(), before)
+                    if calls.count("unit-process-proof") == 1:
+                        raise InterruptedError()
+                    return calls.count("unit-process-proof") > 2
+
+                with mock.patch.object(staff, "_remote", side_effect=peer):
+                    with self.assertRaises(InterruptedError):
+                        _ = publish()
+                    self.assertEqual(self.staff_file.read_bytes(), before)
+                    with self.assertRaises(staff.StaffRefused):
+                        _ = publish()
+                    self.assertEqual(self.staff_file.read_bytes(), before)
+                    saved = publish()
+                self.assertEqual(calls, ["publication-unmanaged", "unit-process-proof"] * 3)
+                self.assertEqual(saved.worktree, location)
+                self.assertEqual(staff.local_snapshot().by_id(identity), saved)
+                with (mock.patch.object(staff, "_remote", side_effect=["unmanaged", False]),
+                      self.assertRaises(staff.StaffRefused)):
+                    _ = publish()
+
+    def test_peer_reservation_precedes_process_check_outside_staff_lock(self) -> None:
+        runner = fixture_member("test_showrunner", name="peer-parent")
+        unit = fixture_member("test_unit", name="peer-unit", parent=runner.id)
+        location = staff.PresentWorktree("mac", self.root / "peer")
+        request = staff.PeerStaffPublication(uuid4(), "mac", (location.path,), self.root, location.path)
+        calls: list[str] = []
+
+        def peer(arguments: list[str], *, machine: str) -> object:
+            self.assert_staff_unlocked()
+            self.assertEqual(machine, request.machine)
+            calls.append(arguments[0])
+            return str(request.operation) if arguments[0] == "publication-proof" else True
+
+        with (mock.patch.object(staff, "_peer_staff_publication", ContextVar[staff.PeerStaffPublication]("peer", default=request)),
+              mock.patch.object(staff, "_remote", side_effect=peer)):
+            saved = staff.set_worktree(unit.id, location, expected=unit.worktree,
+                                       unit_process=staff.UnitProcess(199101, 123))
+        self.assertEqual(calls, ["publication-proof", "unit-process-proof"])
+        self.assertEqual(saved.worktree, location)
+
+    def test_peer_locations_refuse_an_owner_change_during_the_check(self) -> None:
+        runner = fixture_member("test_showrunner", name="peer-parent")
+        process = staff.UnitProcess(199101, 123)
+        for admission in (True, False):
+            with self.subTest(admission=admission):
+                name = "peer-admit" if admission else "peer-move"
+                unit = fixture_member("test_unit", name=name, parent=runner.id)
+                location = staff.PresentWorktree("mac", self.root / name)
+                replacement = staff.native_id(fixture_runtime_id(name + "-replacement"))
+
+                def peer(arguments: list[str], *, machine: str) -> object:
+                    self.assertEqual(machine, "mac")
+                    if arguments[0] == "publication-unmanaged":
+                        return "unmanaged"
+                    self.assert_staff_unlocked()
+                    if staff.local_snapshot().by_id(unit.id) == unit:
+                        _ = staff.update_current_session(unit.current_session, replacement)
+                    return True
+
+                with (mock.patch.object(staff, "_remote", side_effect=peer),
+                      self.assertRaisesRegex(staff.StaffRefused, "owner changed")):
+                    if admission:
+                        _ = staff.ensure("test_unit", name=name, parent=unit.parent, runtime_id=unit.current_session,
+                                         worktree=location, unit_process=process)
+                    else:
+                        _ = staff.set_worktree(unit.id, location, expected=unit.worktree, unit_process=process)
+                self.assertEqual(staff.local_snapshot().by_id(unit.id), replace(unit, current_session=replacement))
 
     def test_unit_owner_publication_rechecks_after_admission(self) -> None:
         runner = fixture_member("test_showrunner", name="pending-process-owner")

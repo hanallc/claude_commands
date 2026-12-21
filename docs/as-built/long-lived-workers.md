@@ -573,7 +573,7 @@ A full restore reaps once per held run folder.
 A limited restore reaps once per selected worker in each held run folder.
 It preserves excluded workers and workers with unknown pane evidence.
 It prints each reaped run id.
-Restore reopens only workers with active dispatches.
+Restore reopens workers with active dispatches, and the unit's own workers in the restart record.
 It reads each worker's dispatch record and transcript once to select the resume step.
 An accepted dispatch gets a continuation prompt only when the worker is idle.
 Restore holds the dispatch lock across the record read, receipt read, and prompt delivery.
@@ -809,6 +809,9 @@ A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
 A director stop cancels the verified owning pass even if the worker parked for the result.
+The recorder writes `canceled` to the assignment status file and the pass history.
+The turn hook keeps the staff row even when the assignment requests `end_worker`.
+The default roster hides closed workers. Use `roster.py --all` to see them.
 Parking saves confirmation in each pending run record after the pane closes.
 A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
 A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
@@ -1031,11 +1034,21 @@ An account move resumes an open or stopped worker in its same pane and closes no
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
 The helper starts in `/` so the retirement check sees no helper in the unit worktree.
 The pane shell keeps its working directory.
-The helper waits for the worker lock, so a move or restart that starts the next agent in the pane keeps it.
+The helper waits for the worker lock for up to `upkeep_row_wait_seconds` in `config/shutdown.conf`, so a stop, move or restart that starts the next agent in the pane keeps it.
+If the lock stays held, it logs a `kept:` outcome, and the next upkeep sweep checks the pane again.
 It keeps the pane for an account move claim, a planned restart, a live detached run, or unfinished test work outside no-worker mode.
 Otherwise it closes the pane. The pass record stays, and a later restore resumes the worker in a new pane.
 For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
-Restore reopens only workers with active dispatches.
+Each outcome line goes to `pane_end.log` in the launch record folder.
+Herdr upkeep applies the same check to each launched pane that shows no agent, so a missed close is corrected on the next upkeep run.
+The sweep also closes, at its shell, an ended probe pane and a pane with no launch record whose label is the `agent_name` of a staff owner and a worker; a failed start leaves that label.
+Any other pane with no launch record stays open.
+An agent start that opens a pane writes a start record, with the agent name and the start deadline, before the agent starts.
+A start in an existing pane writes no start record and removes an old one.
+After that deadline, the sweep closes, at its shell, a pane with a start record and no launch record.
+The sweep also closes, at its shell, an ended pane whose launch record names a staff row that is gone.
+Restore reopens workers with active dispatches, and the unit's own workers in the restart record.
+When no restart is active, a unit's restore resumes those workers and removes their restart entries.
 Idle workers stay closed until their next assign.
 Account moves preserve closed idle workers.
 After restore, the command lists completed passes in open phases, newest first.

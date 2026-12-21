@@ -29,7 +29,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -777,7 +777,8 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
 @contextmanager
 def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path, *,
                    member: Member | FolderOwner = FolderOwner.LOOK_UP_SESSION,
-                   deadline: float = math.inf) -> Generator[ClaudeLaunchEnvironment]:
+                   deadline: float = math.inf,
+                   on_publication_held: Callable[[str], None] | None = None) -> Generator[ClaudeLaunchEnvironment]:
     """Hold the folder across exec. Pass its descriptor to a subprocess when needed."""
     if FOLDER_ENV in environment:
         fallback = {key: value for key, value in environment.items() if key not in ("TMPDIR", FOLDER_ENV)}
@@ -789,7 +790,10 @@ def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
         if root.exists():
             prepared = _prepare_launch(root, launch, environment, cwd, member, deadline)
     except (OSError, ValueError) as error:
-        print(f"session folder: {error}", file=sys.stderr)
+        if isinstance(error, folder_publication.PublicationNameHeld) and on_publication_held is not None:
+            on_publication_held(str(error))
+        else:
+            print(f"session folder: {error}", file=sys.stderr)
     try:
         yield prepared
     finally:

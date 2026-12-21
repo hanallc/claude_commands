@@ -1674,21 +1674,47 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
 
     def test_pending_file_and_resume_keep_a_refusal_id_after_a_session_move(self) -> None:
+        project = self.path.parent
+        self.path = project / UNIT.current_session / "subagents" / "agent-helper.jsonl"
+        self.path.parent.mkdir(parents=True)
+        self.call("reset", "git reset --hard", NOW - 2 * MINUTE)
         self.call("move", "mv old new", NOW - MINUTE)
         self.scan()
+        self.write_scan_config(command_chars=4000)
+        response = "refused_actions file " + self.identity("move") + " --why " + "x" * 2100
+        self.call("response", response, NOW, reason="Original reason.")
+        self.scan()
+        self.assertEqual(len(self.alerts), 4)
+        self.run_command("resumed", self.identity("reset"))
+        self.alerts.clear()
         _ = staff.record_path().write_text(json.dumps({
             "schema": 2, "rows": [OWNER.to_json(), UNIT.to_json(), PRODUCER.to_json()],
         }))
         latest = staff.StaffId(fixture_runtime_id("new-account-session"))
         _ = staff.update_current_session(UNIT.current_session, latest)
         self.members = staff.snapshot()
+        inherited = project / latest / "subagents" / self.path.name
+        inherited.parent.mkdir(parents=True)
+        self.write_scan_config(command_chars=2000)
+        _ = inherited.write_bytes(self.path.read_bytes().replace(b"Original reason.", b"Updated reason."))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
+            self.scan()
             self.assertIn(self.identity("move"), self.pending())
+            self.assertEqual(self.pending(), f"{self.identity('move')} mv old new\n")
+            self.assertEqual(self.alerts, [])
+            state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+            denials = state["refusals"][self.identity("move")].get("denials", {})
+            self.assertEqual({key: event["reason"] for key, event in denials.items()},
+                             {self.identity("response"): "Updated reason."})
             self.file("move")
             opened, = self.questions()
             self.assertEqual(opened.item.get("permission_refusals"), [self.identity("move")])
             self.run_command("resumed", self.identity("move"))
             self.assertEqual(self.pending(), "")
+            self.path = inherited
+            self.call("new", "mv next archive", NOW)
+            self.scan()
+            self.assertEqual(self.pending(), f"{self.identity('new', session=latest)} mv next archive\n")
         closed, = self.questions()
         self.assertEqual(closed.status, "closed")
         self.assertEqual(closed.item.get("closed_by"), UNIT.name)
