@@ -254,13 +254,17 @@ from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.message import review_hold, send
+from scripts.production import staff
 
 if sys.argv[1] == "launch-command":
     with Path(sys.argv[2]).with_suffix(".log").open("ab", buffering=0) as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
 
-def queue(identity, run_id, text, *, after_stop):
+def queue(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
+          result_details: str = "",
+          result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
+    del identity, run_id, result_details, result_pass
     if after_stop:
         raise AssertionError("This run started before cancellation.")
     Path(sys.argv[2]).with_suffix(".result").write_text(text)
