@@ -3605,6 +3605,20 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
         self.assertEqual(len(self.sent), 1)
 
+    def test_unfinished_admission_keeps_the_result_when_the_once_write_fails(self) -> None:
+        path = self.record(["true"])
+        queue = send.queue_path(send.staff_queue_key(self.worker_id))
+        with patch.object(send, "record_once_locked", side_effect=OSError("disk full")), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
+        first, = send.read_queue(queue)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "running")
+        with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
+        repeated, = send.read_queue(queue)
+        self.assertEqual(repeated["kept_id"], first["kept_id"])
+        self.assertEqual(send.deliver_kept(self.worker_id), 0)
+        self.assertEqual(len(self.sent), 1)
+
     def test_queue_write_precedes_finish_and_a_write_failure_leaves_the_run_pending(self) -> None:
         path = self.record(["true"])
         queue = send.queue_run_result
@@ -4338,7 +4352,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         record = self.record(row, case)
         record["pid"] = DEAD_PID
         if case not in ("unlinked", "early-outage", "partial-staff", "notice-write",
-                     "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
+                     "worker-back", "director-back", "duty-failed", "duty-saved"):
             dispatch, _ = self.begin_pane_pass(row)
             record["pane_dispatch_id"] = dispatch
             if case != "active":
@@ -4387,6 +4401,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 with (patch.object(send, "now", return_value=expiry),
                       patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept)):
                     if case == "old-park":
+                        _ = queued.pop("director_id", None)
+                        _ = queued.pop("result_origin", None)
+                        queued["result_director_accepted"] = True
                         _ = queued.pop("kept_after_busy")
                         _ = queued.pop("kept_notice_at")
                         write_text_atomic(queue, json.dumps(queued) + "\n")

@@ -1873,7 +1873,7 @@ class SendTests(SendFixture):
                 self.assertIn(body, send.pending("staff:owner"))
                 self.relayed.clear()
                 send.deliver_kept(identity)
-                self.assertTrue(any(m.to == "staff:director" and body in m.text for m in self.relayed))
+                self.assertTrue(any(m.to == f"uds:{self.root / 'director.sock'}" and body in m.text for m in self.relayed))
 
     def check_uncertain_results(self, count: int, *, attempted: bool) -> None:
         director = self.result_mailboxes()
@@ -1893,7 +1893,7 @@ class SendTests(SendFixture):
         for _ in bodies:
             send.deliver_kept(director)
         for body in bodies:
-            self.assertTrue(any(m.to == "staff:director" and body in m.text for m in self.relayed))
+            self.assertTrue(any(m.to == f"uds:{self.root / 'director.sock'}" and body in m.text for m in self.relayed))
 
     def test_older_handoff_cannot_block_later_results(self) -> None:
         self.check_uncertain_results(2, attempted=True)
@@ -1916,7 +1916,7 @@ class SendTests(SendFixture):
             self.assertNotIn("to", legacy)
             self.assertNotIn("receipt_message", legacy)
             send.deliver_kept(worker.id)
-        self.assertTrue(any(m.to == "staff:director" and body in m.text for m in self.relayed))
+        self.assertTrue(any(m.to == f"uds:{self.root / 'director.sock'}" and body in m.text for m in self.relayed))
 
     def test_failed_director_handoff_keeps_the_original_and_logs_kept(self) -> None:
         self.session("director", "Director")
