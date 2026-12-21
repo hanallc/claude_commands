@@ -927,11 +927,10 @@ def clone(source: Path, task: str = "", word: str = "hana", now: float | None = 
     precheck_copy_owner(checked_owner(owner) if owner else owner)
     moment = time.time() if now is None else now
     task = scratch.task_or_default(task, moment, scratch_settings=scratch_settings)
-    destination = scratch.target(task, word, scratch_settings=scratch_settings)
-    if owner:
-        destination = scratch.free_name(destination.parent, clone_owner_prefix(checked_owner(owner)) + destination.name)
-    spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=destination.parent,
-                                        suffix_length=0, suffix=destination.name, owner=owner)
+    prefix = clone_owner_prefix(checked_owner(owner)) if owner else ""
+    spec = scratch.task_spec(copy_record.build_root(), scratch.task_slug(task, word), word, scratch_settings,
+                             prefix=prefix, owner=owner)
+    destination = build_folders.build_folder_path(spec)
     with ExitStack() as allocation:
         try:
             _ = allocation.enter_context(build_folders.hold_path_changes((destination,)))
@@ -940,8 +939,7 @@ def clone(source: Path, task: str = "", word: str = "hana", now: float | None = 
         except build_folders.BuildFolderClaimHeld as error:
             raise CopyError(str(error)) from error
         scratch.write_record(path, task, moment, scratch_settings=scratch_settings)
-        if scratch.in_session_folder(path):
-            _ = scratch.hold(path, task, "task clone in the session folder", scratch_settings=scratch_settings)
+        _ = scratch.hold(path, task, "task clone", scratch_settings=scratch_settings)
         register_scratch_clone(path, CloneSource.UNAPPROVED, owner=owner, repository=repository, session=session,
                                scratch_settings=scratch_settings)
         try:
@@ -3024,11 +3022,12 @@ def owner_clone_paths(owner: str, *, include_removals: bool = False) -> Iterator
     """List only paths with the selected owner's clone name prefix."""
     from scripts.build_queue.admission_records import OWNER, checked_owner
     from scripts.production.staff import RoleCopyOwner, copy_owner
-    from scripts.lib import session_folder
+    from scripts.lib import scratch, session_folder
     from scripts.mac_test import floor_claims
 
     selected = copy_owner(checked_owner(owner))
-    directories = [copy_record.root()]
+    build = copy_record.build_root()
+    directories = [copy_record.root(), build]
     if (root := session_folder.session_root()) is not None:
         sessions = [directory for directory in root.iterdir() if directory.is_dir() and not directory.is_symlink()]
         directories.extend((*sessions, *map(session_folder.temp_folder, sessions)))
@@ -3040,6 +3039,9 @@ def owner_clone_paths(owner: str, *, include_removals: bool = False) -> Iterator
             paths.update(path.with_name(path.name[1:-len(suffix)])
                          for path in directory.glob("." + pattern + suffix))
         for path in paths:
+            if directory == build and not (copy_record.is_build_clone(path)
+                                           or include_removals and scratch.pending_build_clone(path)):
+                continue
             saved, _, _ = path.name.removeprefix("clone-").partition(".")
             if OWNER.fullmatch(saved) and copy_owner(saved) == selected:
                 yield path
@@ -4129,6 +4131,10 @@ def _mirror_lease_parent(tree: Path, parent: build_folders.AuthorizedRemovalPare
 
     location = parent.canonical(tree)
     digest = hashlib.sha256(os.fsencode(location)).hexdigest()
+    if parent.path == copy_record.build_root():
+        # The user can write in the build root. Its parent can be /.
+        yield parent, ".copy-parent-lease-" + digest
+        return
     outer_lock = parent.path.parent / (".copy-parent-lease-" + digest)
     authority = (parent.enclosing_parent() if parent.path != parent.root
                  else build_folders.authorized_removal_parent(outer_lock, root=outer_lock.parent))
@@ -4238,8 +4244,11 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
             return 0
         enclosing, outer_name = opened.enter_context(_mirror_lease_parent(tree, parent))
         in_scratch = parent.path == copy_record.root().resolve()
-        if clone_scope is not None and not (in_scratch or scratch.in_session_folder(parent.canonical(tree))):
-            raise CopyError(f"{tree}: the clone is outside the scratch and session folders")
+        location = parent.canonical(tree)
+        in_build = (copy_record.is_build_clone(location)
+                    or parent.path == copy_record.build_root() and scratch.pending_build_clone(location))
+        if clone_scope is not None and not (in_scratch or in_build or scratch.in_session_folder(parent.canonical(tree))):
+            raise CopyError(f"{tree}: the clone is outside the scratch and session folders and has no valid build record")
         mode = MirrorRemovalMode.CHECK if args.check else MirrorRemovalMode.REMOVE
         if mode is MirrorRemovalMode.REMOVE:
             try:
@@ -4324,7 +4333,7 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
             if parent.contains(authority.name):
                 pending = _read_checked_mirror_record(parent, authority.name)
                 recover_mirror_stage(tree, pending, parent)
-            task_clone = False
+            task_clone = in_build
             if parent.contains(tree.name):
                 info = parent.check_entry(tree.name)
                 if owner_source is None or not os.path.samestat(info, owner_source):
@@ -4339,14 +4348,14 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
                 clone_path = (args.host == "localhost" and OWNER.fullmatch(args.owner) is not None
                               and (tree.name.startswith(clone_owner_prefix(args.owner))
                                    or tree.name.startswith(clone_owner_prefix(marker_owner)))
-                              and (in_scratch or session_folder))
+                              and (in_scratch or session_folder or in_build))
                 task_clone = (isinstance(task, copy_record.Registered)
                               and task.fields.get("test_hana_clone") is True
-                              and (in_scratch or session_folder and task.fields.get("clone_path") == str(location)))
+                              and (in_scratch or (session_folder or in_build) and task.fields.get("clone_path") == str(location)))
                 if clone_scope is not None and not clone_path:
                     raise CopyError(f"{tree}: clone path differs from the marker")
                 if clone_path:
-                    if clone_scope is not None and isinstance(task, copy_record.NotRegistered):
+                    if clone_scope is not None and not in_build and isinstance(task, copy_record.NotRegistered):
                         task_clone = True
                     elif (not task_clone or not isinstance(task, copy_record.Registered)
                             or (task.fields.get("clone_path"), task.fields.get("clone_repository"),
@@ -4381,17 +4390,15 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
                                               reserved_stage=parent.canonical(stage))
                     else:
                         _remove_mirror_tree(tree, raw, parent, expected=info, reserved_stage=stage)
-                if task_clone:
-                    _release_mirror_clone(tree, parent)
                 if freed and not parent.contains(tree.name):
                     record_mirror_removal(tree, freed)
             if parent.contains(scratch.removal_mark(tree).name) or parent.contains(scratch.cargo_removal_mark(tree).name):
                 scratch.remove_marked(parent.canonical(tree), removal_parent=parent,
                                       reserved_stage=parent.canonical(stage))
-            if clone_scope is not None:
-                if not task_clone:
-                    _release_mirror_clone(tree, parent)
+            if task_clone or clone_scope is not None:
+                _release_mirror_clone(tree, parent)
                 _ = scratch.release(tree)
+            if clone_scope is not None:
                 print(f"removed {tree}")
             parent.unlink(authority.name)
     return 0
