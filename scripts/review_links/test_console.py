@@ -484,7 +484,7 @@ window.fetch=(url,options)=>{
                 self.assertRegex(settings[f"page.{page}.owner"], r"^[a-f0-9-]{36}$")
         self.assertEqual(settings["owner.default"], settings["page.review.owner"])
 
-    def test_repository_config_puts_jack_panel_after_placement_disk(self) -> None:
+    def test_repository_config_shows_the_jack_panel_and_placement_disk_tabs_in_label_order(self) -> None:
         path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
         settings = conf.read(path).values()
         pages = [key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")]
@@ -497,11 +497,11 @@ window.fetch=(url,options)=>{
         poc_pages = console.read_pages()
         jack = console.ConsolePage("jack_panel", "Jack panel", "plug", "Jack panel",
                                    console.AvailablePage("/console/jack-panel.html"))
-        self.assertEqual(poc_pages[-1], jack)
+        self.assertEqual(poc_pages[0], jack)
         source = console.render(poc_pages, console.UnavailablePage()).decode()
         markup = ConsoleMarkup()
         markup.feed(source)
-        self.assertEqual(markup.pages, ["placement_disk", "jack_panel", "settings"])
+        self.assertEqual(markup.pages, ["jack_panel", "placement_disk", "settings"])
         self.assertIn('data-page="jack_panel" data-url="/console/jack-panel.html"', source)
         self.assertIn('class="lucide lucide-plug"', source)
 
