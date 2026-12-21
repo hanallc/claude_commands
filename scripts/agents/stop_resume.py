@@ -6604,6 +6604,15 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             else:
                 if message is moves.MoveResumeMessage.UNCONFIRMED:
                     print(f"{identity}: resume message unconfirmed. Run {attempt.resume_command}", file=sys.stderr)
+        director = deferred_workers.get(session)
+        if isinstance(outcome, ClaudeUp) and director is not None:
+            from scripts.agents import restart
+
+            locked.lock.close()
+            try:
+                restart.restore_profile_move_workers(director.id)
+            except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                outcome = ResumePending(identity, target, str(error))
         turn = attempt.turn
         observed_turn = isinstance(outcome, ClaudeUp) and turn is not None
         if isinstance(outcome, ClaudeUp) and turn is not None:
@@ -6612,19 +6621,10 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                 outcome = MoveTurnPending(identity, target, failure)
         if isinstance(outcome, ClaudeUp):
             batch.results[session] = outcome
-            director = deferred_workers.get(session)
-            if director is not None:
-                from scripts.agents import restart
-
-                locked.lock.close()
-                try:
-                    restart.restore_profile_move_workers(director.id)
-                except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-                    outcome = ResumePending(identity, target, str(error))
-            if isinstance(outcome, ClaudeUp) and isinstance(attempt.claim, moves.MemberMoveClaim) and attempt.claim.authority_generation:
+            if isinstance(attempt.claim, moves.MemberMoveClaim) and attempt.claim.authority_generation:
                 locked.lock.close()
             try:
-                if isinstance(outcome, ClaudeUp) and not attempt.finish_group_admission():
+                if not attempt.finish_group_admission():
                     outcome = ResumePending(identity, target, "move completion unconfirmed")
             except (OSError, ValueError, subprocess.SubprocessError):
                 outcome = ResumePending(identity, target, "move completion unconfirmed")

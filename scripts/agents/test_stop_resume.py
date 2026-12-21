@@ -11364,6 +11364,46 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(failure, "Claude did not answer the resume message.")
         self.assertEqual(clock.elapsed, 15.5)
 
+    def test_move_restores_deferred_workers_before_a_director_answer_times_out(self) -> None:
+        identity = staff.StaffId(str(uuid4()))
+        director = staff.StaffRow(identity, "test_showrunner", "i1716-fixture-move", staff.STAFF_ROOT,
+                                  current_session=identity)
+        child = staff.StaffRow(staff.StaffId(str(uuid4())), "test_worker", "impl", staff.ReportsTo(identity),
+                               current_session=staff.StaffId(str(uuid4())))
+        record = staff.StaffSnapshot((director, child))
+        events: list[str] = []
+
+        def resume(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            move = stop_resume._move_resume.get()  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(move, stop_resume.MoveResume) and move.attempt is not None
+            move.attempt.turn = stop_resume.MoveTurn(herdr.TranscriptCursor(
+                herdr.SessionTranscript(self.root, session), datetime.now(timezone.utc)),
+                sessions.LiveSessionProcess(900, "generation"), 0.0)
+            return self.up(session, target)
+
+        def timeout(*_args: object) -> str:
+            events.append("wait")
+            return "Claude did not answer the resume message."
+
+        with (staff.supplied_snapshot(record),
+              patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(stop_resume, "_read_move_source", return_value=stop_resume.StoppedMoveSource()),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
+              patch.object(stop_resume, "_group_admission_preflight", return_value=({}, {}, set())),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(stop_resume, "_resume_move", side_effect=resume),
+              patch.object(restart, "restore_profile_move_workers", side_effect=events.append) as restore,
+              patch.object(stop_resume.MoveTurn, "observe", side_effect=timeout),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3")))):
+            result, = stop_resume.move_sessions([identity], "claude3", why="fixture", cause="auto",
+                staff_members=(identity,), source_accounts={identity: "claude2"})
+        self.assertIsInstance(result, stop_resume.MoveTurnPending)
+        restore.assert_called_once_with(director.id)
+        self.assertEqual(events, [director.id, "wait"])
+        self.assertEqual(saved_move_progress().moved_count, 0)
+
     def test_missing_answer_keeps_the_request_and_alerts(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT, proof="no turn", detached=True)
 
