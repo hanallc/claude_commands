@@ -60,7 +60,10 @@ The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
 An After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
-The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+The List saves the owner message with the start and then sends it (Lists 1114 and 5881).
+The message names the completed items.
+A failed send keeps the item Working and the message pending.
+At server start, Studio retries each pending message with its original key to prevent duplicates.
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
 The scheduled run does the next step of the item, and the message names the start time.
 `the_list.save_start_delay` sets the delay.
