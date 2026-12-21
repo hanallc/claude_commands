@@ -8644,13 +8644,6 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
-    def _has_other_place(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> bool:
-        """Tell whether a candidate other than this destination is not excluded for good."""
-        current = self._current_fixed_eligibility(request)
-        return any(candidate.destination != destination
-                   and not isinstance(current.get(candidate.destination.target, candidate.eligibility), placement.FixedExclusion)
-                   for candidate in request.constraints.candidates)
-
     def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
                           ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
         """Check the current lane and the switch for new work."""
@@ -8687,9 +8680,9 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
-                    if (destination.provider == "local" and request.identity.gate_targets is None
-                            and self._has_other_place(request, destination)):
-                        # A closed local lane keeps ordinary steps out of its line (List 2760).
+                    if destination.provider == "local" and request.identity.gate_targets is None:
+                        # A closed local lane keeps ordinary steps out of its line (List 2760). A step with no other
+                        # place then has only fixed exclusions, so it ends at once (List 2754).
                         return placement.FixedExclusion(
                             f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)
@@ -12317,7 +12310,7 @@ done
             self._schedule_pass()
 
     def _refuse_missing_lanes(self, configuration: gate.UsableAdmissionConfiguration) -> None:
-        """End waits for lanes that the registry does not name."""
+        """End waits for lanes that the registry does not name, and natedev-only waits for a natedev lane of 0."""
         limits = configuration.config.policy.repository_runs
         cloud_lane = configuration.cloud_gate_lane
         refused = False
@@ -12332,6 +12325,12 @@ done
                 missing = cloud_lane
             elif gate.can_use_natedev(waiting.row) and limits.missing_local_lane(repository_name):
                 missing = target_config.MissingLane(target_config.lane_key("natedev", repository_name))
+            elif gate.natedev_only(waiting.row) and limits.closed_local_lane(repository_name):
+                # A step with no other place never starts in a lane of 0, so it ends at once (List 2754).
+                self._end_admission_wait(waiting, wire.Refused(
+                    f"the {target_config.lane_repository_name(repository_name)} lane on natedev is 0"))
+                refused = True
+                continue
             else:
                 continue
             self._end_admission_wait(waiting, wire.Refused(missing.reason(local=not cloud)))

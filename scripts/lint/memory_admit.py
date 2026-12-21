@@ -37,7 +37,7 @@ from scripts.lint.build_shape import (BuildShape, recorded_build_shape)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.build_targets import target_config
-from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, MacOnly, PinnedTarget
+from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LocalRequired, MacOnly, PinnedTarget
 from scripts.build_hold.override_guard import require_shared_state_write
 from scripts.lib import conf
 from scripts.lib.proc_text import read_proc_text as _read_proc_text
@@ -2407,6 +2407,12 @@ CONTINUATION_MAY_PASS = False
 def can_use_natedev(row: Waiter) -> bool:
     route = records.waiter_route(row)
     return not isinstance(route, MacOnly) and (not isinstance(route, PinnedTarget) or route.target == "natedev")
+
+
+def natedev_only(row: Waiter) -> bool:
+    """The step can start only on natedev: its route is local or pins natedev."""
+    route = records.waiter_route(row)
+    return isinstance(route, LocalRequired) or isinstance(route, PinnedTarget) and route.target == "natedev"
 
 
 def gpu_claim_reserve(inputs: QueueInputs) -> int:
