@@ -2759,10 +2759,14 @@ class BuildFolderTests(unittest.TestCase):
             script.chmod(0o700)
         module = repo / "scripts/lib/build_folders.py"
         _ = module.write_text("origin = __file__\n")
+        timed = module.with_name("timed.py")
+        _ = timed.write_text("")
         commit = commit_repository(repo, "Add Verify scripts")
         compiled = module.parent / "__pycache__" / f"build_folders.{sys.implementation.cache_tag}.pyc"
         _ = py_compile.compile(str(module), cfile=str(compiled), doraise=True,
                                invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        _ = py_compile.compile(str(timed), cfile=str(compiled).replace("build_folders", "timed"), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
         original = compiled.read_bytes()
         root = self.root / "session"
         parent = root / "run"
@@ -2790,6 +2794,7 @@ class BuildFolderTests(unittest.TestCase):
             self.assertEqual(pin.name, name)
             linked = pin / compiled.relative_to(repo)
             self.assertEqual(linked.readlink(), compiled)
+            self.assertEqual(list(linked.parent.iterdir()), [linked])
             child = subprocess.run(
                 [sys.executable, "-ISBv", "-c",
                  "import sys; sys.path.insert(0, sys.argv[1]); import build_folders; print(build_folders.origin)",

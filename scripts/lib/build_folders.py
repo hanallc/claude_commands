@@ -7851,14 +7851,18 @@ def run_build(owner: str, name: str, command: Sequence[str], *, showrunner: str 
                                  publication=command_publication_hold((path,)))
 
 
+def _is_checked_hash_bytecode(path: str) -> bool:
+    with open(path, "rb") as compiled:
+        return compiled.read(8)[4:] == b"\x03\x00\x00\x00"
+
+
 def _link_verify_bytecode(repository: Path, directory: int) -> None:
-    """Reuse the gate cache. Timestamp checks cannot validate the new extraction times."""
+    """Reuse the gate cache. Only a source hash proves that a compiled file matches the copied source."""
     suffix = f".{sys.implementation.cache_tag}.pyc"
     root = repository.absolute()
     with suppress(OSError):
-        with (root / "scripts/lib/__pycache__" / ("build_folders" + suffix)).open("rb") as probe:
-            if probe.read(8)[4:] != b"\x03\x00\x00\x00":
-                return
+        if not _is_checked_hash_bytecode(f"{root}/scripts/lib/__pycache__/build_folders{suffix}"):
+            return
         for folder, _, files, parent in os.fwalk("scripts", dir_fd=directory):
             sources = set(files)
             with suppress(OSError), os.scandir(root / folder / "__pycache__") as entries, ExitStack() as opened:
@@ -7871,7 +7875,8 @@ def _link_verify_bytecode(repository: Path, directory: int) -> None:
                         cache = os.open("__pycache__", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                         _ = opened.callback(os.close, cache)
                     with suppress(OSError):
-                        os.symlink(entry.path, entry.name, dir_fd=cache)
+                        if _is_checked_hash_bytecode(entry.path):
+                            os.symlink(entry.path, entry.name, dir_fd=cache)
 
 
 def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: str) -> tuple[str, str] | None:
