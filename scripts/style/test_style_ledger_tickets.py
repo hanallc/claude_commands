@@ -2242,6 +2242,31 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         self.compare_ticket_writers(seed, ("tip-done",), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_pipeline_gate(self) -> None:
+        seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
+        replies: list[list[tuple[int, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE ticket_reservations SET plan=(SELECT plan FROM ticket_reservations WHERE ticket='1001') WHERE ticket='1002'")
+            before = self.ledger_contents(copy)
+            replies.append([])
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                for _ in range(2):
+                    output = io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(output):
+                        code = style_plan.gate(self.repo, "1002")
+                    replies[-1].append((code, output.getvalue()))
+                    self.assertEqual(code, 1, output.getvalue())
+                    self.assertIn("overlap:", output.getvalue())
+            self.assertEqual(self.ledger_contents(copy), before)
+            copy.tip_done(self.initial_tip)
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pipeline(self) -> None:
         seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
         replies: list[str] = []

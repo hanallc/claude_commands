@@ -5739,34 +5739,50 @@ class Ledger:
             raise GitReadFailed(command, result.returncode, result.stderr.strip())
         return cast(object, json.loads(result.stdout))
 
-    def _check_ticket_pipelines(self, unit: str = "") -> None:
+    def _pipeline_snapshot(self, pair: dict[str, object]) -> None:
+        """Capture local work only for a branch that the unit has checked out."""
+        from scripts.agents import remote
+
+        if "git" in pair:
+            raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], pair["git"])),
+                                cast(int, pair["status"]), str(pair["stderr"]))
+        if "failure" in pair:
+            raise LedgerError(str(pair["failure"]))
+        for work in cast(list[dict[str, object]], pair["tickets"]):
+            if not work["assigned"]:
+                continue
+            location = self.unit_row(text(work["unit"])).worktree
+            tree = (location.path if isinstance(location, staff.PresentWorktree)
+                    and location.machine == remote.local_machine() else self.repo)
+            if tree.is_dir() and _git(tree, "rev-parse", "--symbolic-full-name", "HEAD") == work["branch"]:
+                plan = self._decode_reservation(json_object(work["plan"]))
+                paths = self._reserve_references(plan, frozenset(cast(list[str], pair["commits"]))).paths
+                work["end"] = style_footprint.worktree_commit(tree, style_footprint.TicketSourcePaths(tuple(sorted(paths))))
+
+    def _check_ticket_pipelines(self, unit: str = "", *, resume: str = "") -> None:
         """Check each peer pair with an open ticket under the caller's write lock."""
         if self._ticket_writer is not None:
-            rows = cast(list[tuple[str, str, list[str], list[str]]],
-                        _decision(self._ticket_writer, "pipeline-pairs", unit))
-            if not rows:
-                return
+            rows = cast(list[dict[str, object]], _decision(self._ticket_writer, "pipeline-pairs", str(self.repo), unit, resume))
             batch: list[dict[str, object]] = []
-            refs: list[dict[str, str]] = []
 
             def check_prepared() -> None:
-                failure = cast(tuple[int, str] | list[object], self._pipeline_history(pairs=batch))
-                for index, live in enumerate(refs):
-                    left, right, _, _ = rows[index]
-                    if failure and failure[0] == index:
-                        raise LedgerError(f"{right}: waiting for merge: {left}; footprint check: {failure[1]}")
-                    if any(_git(self.repo, "rev-parse", "--verify", f"{branch}^{{commit}}") != commit
-                           for branch, commit in live.items()):
-                        raise LedgerError(f"{right}: waiting for merge: {left}; footprint check: branch moved during footprint check")
+                if not batch:
+                    return
+                failure = cast(list[object], self._pipeline_history(pairs=batch))
+                if failure:
+                    pair = batch[cast(int, failure[0])]
+                    raise LedgerError(f"{pair['right']}: waiting for merge: {pair['left']}; footprint check: {failure[1]}")
 
-            for prior, current, older, newer in rows:
+            for pair in rows:
                 try:
-                    self._check_ticket_pair(self._ticket(prior), self._ticket(current), batch, refs, (older, newer))
-                except (GitReadFailed, LedgerError):
-                    # An earlier pair can fail before this preparation error.
-                    if batch:
-                        check_prepared()
+                    self._pipeline_snapshot(pair)
+                except GitReadFailed:
+                    check_prepared()
                     raise
+                except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                    check_prepared()
+                    raise LedgerError(f"{pair['right']}: waiting for merge: {pair['left']}; footprint check: {error}") from error
+                batch.append(pair)
             check_prepared()
             return
         pairs = cast(list[tuple[str, str]], self._connection.execute(
@@ -5784,10 +5800,11 @@ class Ledger:
         """Revalidate a resumed ticket before publishing work; footprint writes cannot race this reading."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            ticket = self._ticket(id)
             if self._ticket_writer is not None:
-                _ = _decision(self._ticket_writer, "pipeline-resume", id)
-            elif ticket["state"] in FINAL_TICKET_STATES:
+                self._check_ticket_pipelines(resume=id)
+                return
+            ticket = self._ticket(id)
+            if ticket["state"] in FINAL_TICKET_STATES:
                 raise LedgerError(f"{id}: cannot resume or gate from {ticket['state']}")
             if ticket["state"] != "queued":
                 _ = self.open_ticket_reservation(ticket)
@@ -5917,9 +5934,7 @@ class Ledger:
             raise LedgerError("unreadable changed paths")
         return frozenset(os.fsdecode(path) for path in paths.split(b"\0") if path)
 
-    def _check_ticket_pair(self, predecessor: TicketRecord, successor: TicketRecord,
-                           batch: list[dict[str, object]] | None = None, refs: list[dict[str, str]] | None = None,
-                           peers: tuple[list[str], list[str]] | None = None) -> None:
+    def _check_ticket_pair(self, predecessor: TicketRecord, successor: TicketRecord) -> None:
         """Reprove disjointness from fresh rows and resolved tips; any uncertainty refuses the transaction."""
         try:
             style_branch, style_tip = self._style_branch_tip()
@@ -5951,14 +5966,6 @@ class Ledger:
             crates = tuple(sorted({crate for commit in trees for crate in self._tip(commit).crate_dirs}, key=len, reverse=True))
             prior, current = (self._reserve_references(self.open_ticket_reservation(ticket), trees)
                               for ticket in (predecessor, successor))
-            if batch is not None and refs is not None and peers is not None:
-                batch.append({"style": style_tip, "crates": crates, "tickets": [
-                    {"base": ticket["base"], "end": end, "peers": imported,
-                     "paths": sorted(plan.paths), "roots": sorted(plan.crate_roots)}
-                    for ticket, end, imported, plan in zip((predecessor, successor), ends, peers, (prior, current), strict=True)
-                ]})
-                refs.append(live)
-                return
             # The branch check below refuses the pair if the style tip moved after this read.
             waiting = prior.paths | self._ticket_changed_paths(predecessor, ends[0], style_tip)
             selected = current.paths | self._ticket_changed_paths(successor, ends[1], style_tip)
@@ -6291,17 +6298,18 @@ class Ledger:
         return tuple(id for id, checkpoint in peers if (id in older if checkpoint == ticket["checkpoint"]
                      else self._is_ancestor(checkpoint, ticket["checkpoint"])))
 
-    def _assignment_predecessors(self, ticket: TicketRecord) -> tuple[TicketRecord, ...]:
+    def _assignment_predecessors(self, ticket: TicketRecord) -> tuple[Mapping[str, str], ...]:
         """Return open peers for ordinary tickets; bulk tickets share their showrunner."""
         if self._ticket_writer is not None:
             unit = self.unit_row(ticket["unit"])
-            ids = cast(list[str], _decision(self._ticket_writer, "pipeline-active", ticket["id"],
-                                            str(unit.id), unit.kind == "showrunner"))
-            return tuple(self._ticket(identity) for identity in ids)
+            return tuple(cast(list[dict[str, str]], _decision(self._ticket_writer, "pipeline-active", ticket["id"],
+                                                               str(unit.id), unit.kind == "showrunner")))
         if (isinstance(self.ticket_batch_owner(ticket["id"]), BatchOwner)
                 and self.unit_row(ticket["unit"]).kind == "showrunner"):
             return ()
-        return self.ticket_open(ticket["unit"])
+        return tuple({"id": peer["id"], "state": peer["state"], "branch": peer["branch"],
+                      "base": peer["base"], "checkpoint": peer["checkpoint"]}
+                     for peer in self.ticket_open(ticket["unit"]))
 
     def _ticket_transition(self, id: str, target: TicketState, commit: str = "", branch: str = "",
                            reservation: tuple[str, str] = ("", ""), *,
