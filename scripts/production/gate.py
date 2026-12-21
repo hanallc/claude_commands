@@ -2718,7 +2718,7 @@ def run_suites(repo: Path, type_dirs: Sequence[str] = (),
     if (isinstance(suite_location, GateBoxParent) and isinstance(machine, WholeMachine)
             and isinstance(selected, SelectedModules) and selected.paths):
         modules = tuple(path.removeprefix("scripts/") for path in selected.paths)
-        if SCAN_MODULES.issuperset(modules):
+        if SCAN_MODULES.issuperset(modules) or set(modules) == {"agents/test_stop_resume.py"}:
             measure_cases(repo, suite_location, modules)
     with unwind_gate_on_sigterm() if source != "checkpoint" else nullcontext():
         return _run_suites(repo, type_dirs, module_time_limit_s, max_running_jobs, source=source, full=full,
