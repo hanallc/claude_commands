@@ -499,10 +499,10 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .wrow.trial-wait { row-gap: 0; }
 .wrow.trial-wait > .wait-note { grid-column: 1 / -1; width: max-content; max-width: 100%; }
 .walk.beside .wrow.trial-wait > .wait-note { max-width: min(100%, calc(var(--table-left) - var(--gap))); }
-/* When the queue shows reorder handles, every waiting row keeps the handle space, so a fixed row lines up with the others. */
-#walk:has(.queue-grip) .wrow:is(.wait, .held) .row-label { padding-inline-start: 30px; }
-.queue-grip { position: absolute; inset-inline-start: 0; top: 4px; width: 28px; height: 34px;
-  display: grid; place-items: center; border: 0; border-radius: 5px; background: transparent;
+/* The handle is beside the place number, so every memory bar starts right after the unit names (List 5826).
+   Its negative margins keep the height of the text line. */
+.queue-grip { width: 28px; height: 34px; margin-block: calc((var(--row-line) - 34px) / 2); padding: 0; vertical-align: top;
+  display: inline-grid; place-items: center; border: 0; border-radius: 5px; background: transparent;
   color: var(--ink-3); cursor: grab; touch-action: none; }
 .queue-grip:hover, .queue-grip:focus-visible { color: var(--ink); }
 .queue-grip svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
@@ -2542,7 +2542,9 @@ function mergeGroupFields(group, readAt) {
     ...(description ? [{...field('', sentence(description), 'long', !tests.length), wide: true}] : [])];
   if (tests.length) {
     const lines = tests.map(t => t.label + (t.current ? ' (this row)' : '') + ' ' + t.state);
-    rows.push({...field('Search for the change that fails', lines.join('\n'), 'merge-tree'), tests});
+    // The heading shows only after a test fails, because the search starts then (List 5827).
+    const heading = tests.some(test => test.state.startsWith('failed')) ? 'Search for the change that fails' : '';
+    rows.push({...field(heading, lines.join('\n'), 'merge-tree'), tests});
     if (!group.hold) rows.push({...field('', 'No action is needed from you.', 'long', true), wide: true});
   }
   return rows;
@@ -2746,7 +2748,7 @@ function tipRowsHtml(rows, withCIServices = false) {
 }
 function tipCellsHtml(rows) {
   return rows.map(row => {
-    if (row.kind === 'merge-tree') return `<dd class="merge-tree"><strong>${esc(row.label)}</strong>${mergeTreeHtml(row.tests)}</dd>`;
+    if (row.kind === 'merge-tree') return `<dd class="merge-tree">${row.label ? `<strong>${esc(row.label)}</strong>` : ''}${mergeTreeHtml(row.tests)}</dd>`;
     if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending, row.machineKinds);
     const classes=[row.kind === 'field' ? '' : row.kind, row.valueIsPath ? 'path' : '',
       row.group ? 'group' : '', row.wide ? 'wide' : ''].filter(Boolean).join(' ');
@@ -4811,7 +4813,7 @@ $("walk").addEventListener("pointerdown", event => {
   const button = event.target.closest(".queue-grip");
   if (event.button !== 0 || !button || queueDrag || !beginQueueDrag(button.dataset.moveId, event.pointerId)) return;
   event.preventDefault();
-  queueDrag.rowHeight = button.closest(".wrow").getBoundingClientRect().height;
+  queueDrag.rowHeight = button.closest("tr").getBoundingClientRect().height;
   queueDrag.point = {clientX:event.clientX, clientY:event.clientY};
   button.focus({preventScroll:true});
   $("walk").setPointerCapture(event.pointerId);
@@ -5291,8 +5293,7 @@ function renderWalk(d) {
     if (!canMove || !row.move || row.move.movable === false) return "";
     return `<button type="button" class="queue-grip" data-move-id="${esc(row.move.row_id)}"
       aria-label="Move ${esc(row.name)}" aria-pressed="${row.move.row_id === lifted}"
-      title="Drag to move. Press Space, then an arrow key. Press Enter to drop.">
-      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>`;
+      title="Drag to move. Press Space, then an arrow key. Press Enter to drop."><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>`;
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="step">Step</th><th scope="col" class="machine" title="${STEP_TABLE_HEADERS.machine}" aria-label="${STEP_TABLE_HEADERS.machine}"${running ? "" : ` colspan="${WAITING_MACHINE_SPAN}"`}>${SERVER_ICON}</th>` +
@@ -5316,7 +5317,7 @@ function renderWalk(d) {
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
       (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
     const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
-    tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
+    tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${look.grip ?? ""}${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +
       (mergeGroup ? `<div class="merge-step">${step}${mergeGroupButton(mergeGroup, tip)}</div>` : step) + "</th>" +
       target + (waiting ? "" : `<td class="vcpus">${typeof vcpus === "number" ? vcpus : "—"}</td>` +
@@ -5368,10 +5369,11 @@ function renderWalk(d) {
       const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
       // List 595: a kept place offers nate one action, a New item about it.
-      cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w));
+      cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w),
+        "", "—", {grip:grip({...w, name:heldRowName(w)})});
       // nate named this row (List 2696): the Step cell names the failed job once; the label says what happened.
       const labels = {unit, name: "", nameSuffix: ": place kept", failureNote: !w.failed_step ? "" : w.failed_step === w.step ? "its last run failed" : `its last run failed in ${w.failed_step}`};
-      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:heldRowName(w)})}${rowLabel(labels)}</div>`);
+      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${rowLabel(labels)}</div>`);
       return;
     }
     const tip = `wait:${w.key}`;
@@ -5386,13 +5388,13 @@ function renderWalk(d) {
     const labels = mergeRow ? {name: w.name, unit: ownerText(w.unit), owner: ownerText(w.showrunner), step: ""} : queueRowLabels(w);
     const waited = ago(w.failed_run_since ?? w.since, d.read_at);
     cells(place, labels, mergeRow ? `${waited} since start` : waited, w.pid, target, null, tip, rowClass,
-      "—", w.name, "", "—", {}, w.merge_group);
+      "—", w.name, "", "—", {grip:grip(w)}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
     const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
     const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${grip(w)}${mergeRow ? rowLabel(labels) : rowLabel(labels, note, reason, candidateReasons)}` +
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${mergeRow ? rowLabel(labels) : rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -5649,19 +5651,18 @@ function fitWalkDetails(reading) {
       context.measureText(words.slice(index).join(" ")).width)));
   }));
   const minimumTrackWidth = Math.max(MIN_TRACK_WIDTH, (Math.max(amountWidth + LABEL_GAP, statusWidth) + 1) / (capFraction || 1));
-  // Measure labels and order notes with their reorder handle space.
+  // Measure labels and order notes.
   // fitWaitNotes gives inline wait reasons and candidate reasons the free space on their row.
   const labels = [...walk.querySelectorAll(
     ".wrow:not(.held, .merge-wait) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
-  )].map(label =>
-    [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
+  )].map(label => [label, label.textContent]);
   // The label column keeps the width of the Free label it held before List 1092.
   // Without this floor, a change to the waiting rows moves the table columns when no step runs.
   context.font = canvasFont(walk.querySelector(".queue-head .amounts"));
   const roomWidth = context.measureText(`Free ${room.text}`).width + 8;
-  const textWidth = Math.ceil(Math.max(roomWidth, ...labels.map(([label, text, handle]) => {
+  const textWidth = Math.ceil(Math.max(roomWidth, ...labels.map(([label, text]) => {
     context.font = canvasFont(label);
-    return context.measureText(text).width + handle;
+    return context.measureText(text).width;
   }))) + 1;
   const rem = parseFloat(getComputedStyle(root).fontSize);
   // Keep extra Step width proportional to the panel so the cap can move beside the table.

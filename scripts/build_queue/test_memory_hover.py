@@ -2623,7 +2623,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                 grips = grid.findall(".//button[@class='queue-grip']")
                 self.assertEqual([grip.get("data-move-id") for grip in grips], expected)
                 if "kept-1" in expected:
-                    kept = grid.find(".//div[@data-tip='held:4242-99']/button")
+                    kept = grid.find(".//tr[@data-tip='held:4242-99']/td[@class='place']/button")
                     assert kept is not None
                     self.assertEqual(kept.get("aria-label"), "Move queue kept place")
 

@@ -3459,8 +3459,8 @@ A pane still too narrow for the chart and the table scrolls the Running and Queu
 The card never scrolls down, and its axis labels fit their 16 px row.
 The fit measures and places the table half the cap line plus a gap after the cap.
 The gap starts at 12 px and can decrease to 4 px before the card needs to scroll.
-The label column is as wide as the widest row title or small line, running or waiting, with the reorder handle space of its row.
-When the queue shows reorder handles, every waiting row keeps the handle space, so the title of a fixed row lines up with the others.
+The label column is as wide as the widest row title or small line, running or waiting, so each memory bar starts right after the unit names.
+The reorder handle of a waiting row is beside its place number in the table. The Running and Waiting titles share one left edge.
 A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives the full text.
 A small line under a title shows the showrunner, the repository, or a waiting note. The line stays on one line and ends in an ellipsis when space is short.
 The layout starts with compact gaps and a label width of up to 9 rem.
@@ -3494,7 +3494,7 @@ At 1440 px and at 900 px, dark, it fails when one of these is false:
 3. A showrunner's own run starts with the showrunner in the showrunner color, and has no small line.
 4. Each row title has one line, and each small line under it has one line. At 1440 px no title ends in an ellipsis. No line of a Step ends in `-`.
 5. The table text and the machine icons are in line with the first line of the row title, within 2 px.
-6. Each movable waiting row has a reorder handle, and the handle does not cover the title. A fixed row has no handle. All waiting row titles start at the same left edge.
+6. Each movable waiting row has a reorder handle, and the handle does not cover the place number. A fixed row has no handle. All Running and Waiting row titles start at the same left edge.
 7. A running row shows one bright icon for its machine. A waiting row shows one dim icon for each machine that can take it. The hover names each machine.
 8. A Mac-only waiting step has no memory box, because the chart shows natedev memory.
 `test_memory_feed.PageTextTests.test_the_page_and_its_fixtures_use_only_configured_job_names` fails when `memory_live.html`, the page fixtures or the page tests show the retired job name "merge gate". Job names come from `config/build_steps.conf`.
