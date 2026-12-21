@@ -1467,6 +1467,15 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 try:
                     held_claim = claim_scope.enter_context(_write_for_selection(
                         group_name, selection_checks[group_name]))
+                    if _completion_owned(group_name, moves.AnyGroupSelection(), lines):
+                        target = selection_checks[group_name].account
+                        for member, event, _ in group:
+                            directory = Path(member.get("config_dir", str(accounts.main_config_dir())))
+                            if isinstance(target, str) and accounts.claude_config_label(directory) != target:
+                                _set_transition(state, member["session_id"], event.entry_id, "group selected", "")
+                        _save_state(state)
+                        busy_groups.add(group_name)
+                        continue
                 except accounts.GroupMoveBusy:
                     lines.append(f"{group_name}: {moves.GROUP_MOVE_BUSY_REASON}")
                     busy_groups.add(group_name)
@@ -1647,7 +1656,7 @@ def _completion_why(group_name: accounts.ClaudeGroup, target: str, transition: a
     return f"complete {group_name} move to {target}"
 
 
-def _completion_owned(group: accounts.ClaudeGroup, selection: str, lines: list[str]) -> bool:
+def _completion_owned(group: accounts.ClaudeGroup, selection: str | moves.AnyGroupSelection, lines: list[str]) -> bool:
     batch = moves.running_group_batch(group, selection)
     if batch is None:
         return False
@@ -2311,6 +2320,8 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
             continue
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
+                if limit is not None and not dry_run and _completion_owned(rule.group, moves.AnyGroupSelection(), lines):
+                    continue
                 lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim, preparation,
                                                     weekly_limit=limit is not None))
         except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):

@@ -6027,6 +6027,7 @@ class MoveHolderWatch:
             self.checked.update(row.session for row in rows)
             checks = {row.session: self.recoveries[row.session] for row in rows}
         proved: dict[lock_holder.ProvedLockHolder, list[RowHeld]] = {}
+        protected: set[lock_holder.HolderRecord] = set()
 
         def still_waiting(row: RowHeld) -> bool:
             current = self.held.get(row.session)
@@ -6042,7 +6043,12 @@ class MoveHolderWatch:
                 try:
                     with accounts.group_member_admission(intent, self.batch.request_id) if isinstance(
                             intent, moves.SelectedGroupMove) else nullcontext():
-                        send()
+                        holder = proof.record
+                        if self.batch.user_command:
+                            send()
+                        elif not moves.signal_stalled_holder(moves.ClaimOwner(holder.pid, holder.start), stuck_seconds, send):
+                            protected.add(holder)
+                            return False
                 except (moves.GroupAdmissionClosed, OSError, subprocess.SubprocessError):
                     return False
                 self.signaled.update(row.session for other, matched in proved.items() if other.record == proof.record
@@ -6059,19 +6065,27 @@ class MoveHolderWatch:
             if proved:
                 stuck_seconds = self.account_config.number("move.stuck_seconds")
 
+                ended: set[moves.ClaimOwner] = set()
+
                 def publish(proof: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
                     if outcome is lock_holder.HolderEnd.ENDED:
                         holder = proof.record
+                        ended.add(moves.ClaimOwner(holder.pid, holder.start))
                         operation = "restart" if holder.restart else _holder_operation(holder.command)
                         names = ", ".join(row.member.name or row.session for row in proved[proof])
                         limit_stops.record(limit_stops.ConfigLimit("accounts", "move.stuck_seconds"), stuck_seconds,
                                            f"account move ended a hung {operation} (pid {holder.pid}) that held {names}")
                     for row in proved[proof]:
-                        checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
+                        if proof.record in protected:
+                            checks[row.session].set_result(NoProvedHolder())
+                        else:
+                            checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
 
                 proofs = {proof: partial(_hung_row_holder, matched[0]) for proof, matched in proved.items()}
                 lock_holder.end_all(proofs, float(self.settings.text("kill_grace_seconds")),
                                     send_if_waiting=send_if_waiting, publish=publish)
+                for owner in ended:
+                    moves.record_ended_moves(owner, _deliver_move_prompt)
         except BaseException as error:
             for check in checks.values():
                 if not check.done():
