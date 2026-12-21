@@ -1410,7 +1410,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
             copy.move_issue_findings(source, {ids[0]: target})
 
-        self.compare_ticket_writers(seed, ("generation", "generation", "move-issue"), exercise)
+        self.compare_ticket_writers(seed, ("move-issue", "generation", "generation", "move-issue"), exercise)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
