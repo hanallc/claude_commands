@@ -495,6 +495,8 @@ class DirectorStopTests(unittest.TestCase):
             self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc"))
             _ = plan.write_text("## Phase 2 — Check the result · status: todo\n")
             self.assert_blocked(fixture.call())
+            plan.unlink()
+            self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on sdlc for the next order"))
 
     def test_direct_unit_with_queued_work_still_wakes_when_phase_state_is_unknown(self) -> None:
         with director_stop_fixture() as fixture:

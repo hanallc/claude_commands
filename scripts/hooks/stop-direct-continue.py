@@ -120,7 +120,7 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
             if not working_dir.is_absolute() and not Path(plan).expanduser().is_absolute():
                 raise ValueError("The plan has no recorded worktree.")
             plan_path = plan_history.resolve_plan_path(working_dir, plan)
-            if any(not phase["done"] for phase in plan_history.plan_phases(plan_path)):
+            if plan_path.is_file() and any(not phase["done"] for phase in plan_history.plan_phases(plan_path)):
                 return UnitWorkFound(f"{plan_path}: pending phase")
     except (OSError, ValueError, recorder_state.OldRecorderState) as error:
         errors.append(f"{path}: {error}")
