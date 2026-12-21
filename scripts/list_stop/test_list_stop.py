@@ -14,6 +14,7 @@ from typing import IO, cast, override
 from unittest.mock import patch
 
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_copy import manifest
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import Admission, StopState
 
@@ -175,6 +176,24 @@ class ListStopTest(unittest.TestCase):
         _ = (folder / "private").write_text("two", encoding="utf-8")
         backup.restore(stores, saved)
         self.assertEqual(backup.scan(stores[0]), before)
+
+    def test_a_store_with_patterns_restores_only_the_paths_that_match(self) -> None:
+        note = self.item.with_name("note")
+        _ = note.write_text("one", encoding="utf-8")
+        store = manifest.Store("list", self.root, ("*.lock",), ("*/list/L*.md",))
+        saved = self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        backup.back_up((store,), saved)
+        self.assertFalse((saved / "list/owner/list/note").exists())
+        old = self.item.read_text(encoding="utf-8")
+        self.item.unlink()
+        added = self.item.with_name("L99.md")
+        _ = added.write_text("new", encoding="utf-8")
+        _ = note.write_text("two", encoding="utf-8")
+        backup.restore((store,), saved)
+        self.assertEqual(self.item.read_text(encoding="utf-8"), old)
+        self.assertFalse(added.exists())
+        self.assertEqual(note.read_text(encoding="utf-8"), "two")
 
     def test_a_changed_backup_is_not_restored(self) -> None:
         stores, saved = list_stop.read_settings().stores, self.root.parent / "saved"

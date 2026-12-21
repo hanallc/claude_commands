@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TypedDict, cast
 
@@ -55,14 +56,14 @@ def scan(store: Store) -> Entries:
         folders[:] = [name for name in folders if not store.leaves_out(place / name)]
         for name in (*folders, *files):
             path = Path(current) / name
-            if store.leaves_out(place / name) or path.is_socket() or path.is_fifo():
+            if not store.holds(place / name) or path.is_socket() or path.is_fifo():
                 continue
             entries[str(place / name)] = _entry(path)
     return entries
 
 
 def _copied(store: Store, folder: Path) -> Store:
-    return Store(store.name, folder / store.name)
+    return replace(store, path=folder / store.name)
 
 
 def back_up(stores: tuple[Store, ...], folder: Path) -> None:

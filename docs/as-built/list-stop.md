@@ -50,5 +50,7 @@ Run `list_stop.py recover`. It acts by the state.
 ## The backup
 
 The backup holds a read-only copy of each `store.<name>` row, with a checksum of each file.
+An `only.<name>` row selects the paths of a store. A restore changes no other path.
+The List caches read the stamp of each file, so a restored file is read again. They are not in the backup.
 A restore first checks the backup. Then it changes only the paths that are different, and checks the result.
 The next stop removes the backup of a released stop.
