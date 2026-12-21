@@ -1005,6 +1005,11 @@ def _codex_home_account(home: Path) -> AccountLabel | AccountUnread:
 CodexAccountReader = Callable[[Path], AccountLabel | AccountUnread]
 
 
+def codex_account_reader() -> CodexAccountReader:
+    """Read each Codex home once per pass."""
+    return cache(_codex_home_account)
+
+
 @dataclass(frozen=True)
 class _AccountReaders:
     claude: Callable[[Path], account.Account | None]
@@ -1428,7 +1433,7 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
     entries: list[RosterEntry] = []
     problems: list[str] = []
     if codex is None:
-        codex = cache(_codex_home_account)
+        codex = codex_account_reader()
     worker_ids = frozenset(worker_threads)
     for observed in codex_panes(problems, productions):
         thread = observed.thread
@@ -1470,7 +1475,7 @@ def _local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnap
 def _read_local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnapshot,
                        registry: RegistryRead,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
-    readers = _AccountReaders(cache(account.claude_account), cache(_codex_home_account))
+    readers = _AccountReaders(cache(account.claude_account), codex_account_reader())
     home_state = account.home_account_state(read=readers.claude)
     problems: list[str] = []
     warnings: list[str] = []
