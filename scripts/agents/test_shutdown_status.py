@@ -549,7 +549,8 @@ else:
 
     @contextmanager
     def codex_roles(self) -> Generator[None]:
-        rows = (fixture_member("showrunner", name="north"), fixture_member("producer", name="west"),
+        owner = fixture_member("showrunner", name="north")
+        rows = (owner, fixture_member("unit", name="south", parent=owner.id), fixture_member("producer", name="west"),
                 fixture_member("producer", name="east"))
         agents = [{"pane_id": f"w1:p{i}", "agent": "codex", "agent_status": "idle",
                    "agent_session": herdr.ReportedAgentSession(row.current_session)}
@@ -588,6 +589,23 @@ else:
             for role in ("showrunner north", "producer west"):
                 self.assertIn(f"{role} · herdr agents · idle · not a checkout · codex2", local)
                 self.assertIn(f"{role} · herdr agents · idle · not a checkout · ~/.codex2", other)
+
+    def test_codex_unit_reports_its_showrunner_as_the_production(self) -> None:
+        with (self.codex_roles(), patch.object(status_entry, "inventory", return_value=empty_inventory("Mac")),
+              redirect_stdout(io.StringIO()) as peer):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--json", "--here", "--codex-homes"]), 0)
+        with (self.codex_roles(), patch.object(status_entry, "inventory", return_value=empty_inventory()),
+              patch.object(status_entry, "own_claude_account", return_value=Account("claude", LOGIN, "claude2")),
+              patch.object(remote, "run_remote", return_value=(0, peer.getvalue())),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", "--json"]), 0)
+        reports = cast(list[Inventory], json.loads(output.getvalue()))
+        self.assertEqual(len(reports), 2)
+        for report in reports:
+            rows = {row["name"]: row for row in report["sessions"]}
+            self.assertEqual(rows["south"].get("production"), "north")
+            self.assertEqual(rows["north"].get("production"), "north")
+            self.assertNotIn("production", rows["west"])
 
     def test_status_without_codex_preserves_claude_lines(self) -> None:
         report = empty_inventory()

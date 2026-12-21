@@ -794,6 +794,13 @@ def _machine() -> str:
     return name or ("mac" if sys.platform == "darwin" else "natedev")
 
 
+def _showrunner(member: staff.StaffRow | None, membership: staff.StaffSnapshot) -> staff.StaffRow | None:
+    owner = member
+    while owner is not None and base_kind(owner.kind) != "showrunner":
+        owner = membership.parent_of(owner)
+    return owner
+
+
 def _listed_session(
     record: SessionFile,
     membership: staff.StaffSnapshot,
@@ -811,9 +818,7 @@ def _listed_session(
     kind: staff.Kind | Literal["top-level"] = member.kind if member is not None and member.kind != "session" else (
         "worker" if record.get("kind") == "bg" else "top-level")
     name = member.name if member is not None else ""
-    owner = member
-    while owner is not None and base_kind(owner.kind) != "showrunner":
-        owner = membership.parent_of(owner)
+    owner = _showrunner(member, membership)
     production = owner.name if owner is not None else ""
     doc = str(owner.doc.path) if owner is not None and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else ""
     return ListedSession(
@@ -966,17 +971,19 @@ def add_codex_roles(report: Inventory, membership: staff.StaffSnapshot, *, homes
         if label and display != label:
             continue
         parent = membership.parent_of(member)
+        owner = _showrunner(member, membership)
         session = parse_session({
             "kind": member.kind, "name": member.name, "session_id": identity, "pid": pane.pid,
             "proc_start": pane.started, "cwd": pane.cwd, "config_dir": str(pane.home),
             "status": pane.status, "timers": _timers(identity), "model": {"kind": "no reply yet"},
             "checkout": {"kind": "not a checkout"},
             "host": {"kind": "herdr", "herdr_session": pane.place.session, "pane_id": pane.place.pane},
-            "production": member.name,
+            "production": owner.name if owner is not None else "",
             "doc": str(member.doc.path) if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) else "",
             "owner": ({"kind": "director", "session_id": parent.current_session} if parent else {"kind": "no director"}),
         }, "Codex role")
-        found.append(cast(Session, cast(object, {**session, "codex_account": display})))
+        session["codex_account"] = display
+        found.append(session)
         seen.add(identity)
     for problem in problems:
         print(problem, file=sys.stderr)
