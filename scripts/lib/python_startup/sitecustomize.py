@@ -304,9 +304,7 @@ def start_process(arguments: list[str]) -> str:
             and not any(type(finder).__name__ == DataclassCodeFinder.__name__ for finder in sys.meta_path)):
         sys.meta_path.insert(0, DataclassCodeFinder())
     if os.environ.get(_TEST_RUN_FOLDER_ENV) or os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
-        from scripts.lib.python_startup.message_test_guard import install
-
-        install()
+        _install_message_guard()
     _install_unittest_boundary()
     return selected
 
@@ -592,10 +590,20 @@ def _has_inherited_test_folder() -> bool:
         return False
 
 
-def _prepare_test_process() -> None:
+def _install_message_guard() -> None:
+    # A child can select a partial checkout. Load the guard beside this hook.
+    from importlib import import_module
+
+    name = "scripts.lib.python_startup.message_test_guard"
+    if name not in sys.modules:
+        sys.modules[name] = import_module(f"{runtime_test_proof.__package__}.message_test_guard")
     from scripts.lib.python_startup.message_test_guard import install
 
     install()
+
+
+def _prepare_test_process() -> None:
+    _install_message_guard()
     os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
     if os.environ.get("PYTHONPATH"):
         os.environ["PYTHONPATH"] = startup_pythonpath(os.environ["PYTHONPATH"])

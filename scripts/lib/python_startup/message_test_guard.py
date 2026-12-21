@@ -4,18 +4,34 @@ from __future__ import annotations
 import os
 import pwd
 import sys
-from contextlib import contextmanager
 from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
+_MAC = os.uname().sysname == "Darwin"
 _WRITE = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC | os.O_CREAT
 _DIRECTORY_ARGUMENT = {"os.mkdir": 2, "os.remove": 1, "os.rmdir": 1, "os.chmod": 2,
                        "os.chown": 3, "os.utime": 3, "os.truncate": -1}
 _live: tuple[str, ...] = ()
 _failures: list[str] = []
+_open_directory = ContextVar("open_directory", default=-1)
+_open = os.open
+
+
+def _open_at(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, mode: int = 0o777,
+             *, dir_fd: int | None = None) -> int:
+    # The Python open event omits dir_fd. Preserve it for the audit hook.
+    if dir_fd is None:
+        return _open(path, flags, mode)
+    token = _open_directory.set(dir_fd)
+    try:
+        return _open(path, flags, mode, dir_fd=dir_fd)
+    finally:
+        _open_directory.reset(token)
 
 
 def _descriptor_path(descriptor: int) -> str:
-    if sys.platform == "darwin":
+    if _MAC:
         import fcntl
 
         return os.fsdecode(fcntl.fcntl(descriptor, 50, bytes(1024)).partition(b"\0")[0])
@@ -24,7 +40,11 @@ def _descriptor_path(descriptor: int) -> str:
 
 def _check(value: object, directory: object = -1) -> None:
     if isinstance(value, int):
-        path = _descriptor_path(value)
+        try:
+            path = _descriptor_path(value)
+        except OSError:
+            # Pipes and sockets have no file path on macOS.
+            return
     elif isinstance(value, (str, bytes)):
         path = os.fsdecode(value)
         if isinstance(directory, int) and directory >= 0 and not os.path.isabs(path):
@@ -35,7 +55,7 @@ def _check(value: object, directory: object = -1) -> None:
     if not (resolved + "/").startswith(_live):
         return
     frame = sys._getframe(2)
-    while frame.f_back and frame.f_globals.get("__name__", "") in ("pathlib", "pathlib._local", "pathlib._abc", "io"):
+    while frame.f_back and frame.f_globals.get("__name__", "") in (__name__, "pathlib", "pathlib._local", "pathlib._abc", "io"):
         frame = frame.f_back
     detail = f"Unsafe message write {path} ({resolved}), caller {frame.f_code.co_filename}:{frame.f_lineno}"
     _failures.append(detail)
@@ -46,7 +66,7 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
     if event == "open":
         flags = args[2]
         if isinstance(flags, int) and flags & _WRITE:
-            _check(args[0])
+            _check(args[0], _open_directory.get())
     elif event in _DIRECTORY_ARGUMENT:
         index = _DIRECTORY_ARGUMENT[event]
         _check(args[0], args[index] if index >= 0 else -1)
@@ -88,3 +108,6 @@ def install() -> None:
         roots.append(extra)
     _live = tuple(os.path.realpath(root) + "/" for root in roots)
     sys.addaudithook(_audit)
+    if os.open in os.supports_dir_fd:
+        os.open = _open_at
+        os.supports_dir_fd.add(_open_at)

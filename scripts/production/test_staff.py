@@ -123,6 +123,14 @@ with patch.object(review_hold, "release_log_directory", return_value=Path(sys.ar
                 self.check_child_write("import sys; open(sys.argv[1], 'ab').close()", path)
                 self.assertFalse(path.exists())
 
+    def test_child_cannot_create_a_relative_file_in_a_live_directory(self) -> None:
+        self.outside.mkdir()
+        self.check_child_write("""import os, sys
+directory = os.open(sys.argv[1], os.O_RDONLY)
+os.close(os.open("relative", os.O_CREAT | os.O_WRONLY, dir_fd=directory))
+""", self.outside)
+        self.assertFalse((self.outside / "relative").exists())
+
     def test_child_cannot_publish_or_link_into_live_state(self) -> None:
         self.outside.mkdir()
         for operation in ("rename", "link", "symlink"):
