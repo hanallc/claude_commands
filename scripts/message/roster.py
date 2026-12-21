@@ -12,11 +12,12 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
+from functools import cache
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
@@ -1001,25 +1002,22 @@ def _codex_home_account(home: Path) -> AccountLabel | AccountUnread:
     return AccountLabel(identity.label) if isinstance(identity, agent_accounts.KnownCodexAccount) else AccountUnread(identity.reason)
 
 
-@dataclass(frozen=True)
-class _ReadHomeAccount:
-    """Account attribution must read the home state when requested."""
+CodexAccountReader = Callable[[Path], AccountLabel | AccountUnread]
 
 
-_HOME_ACCOUNT_UNCHECKED = _ReadHomeAccount()
-
-
-def _process_account(pid: int, kind: str, *,
-                     home_state: account.LegacyHomeLogin | account.ConfigOnlyHome | account.HomeAccountUnchecked | _ReadHomeAccount = _HOME_ACCOUNT_UNCHECKED,
-                     ) -> AccountLabel | AccountUnread:
+def _process_account(pid: int, kind: str, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                     codex: CodexAccountReader) -> AccountLabel | AccountUnread:
     if kind == "claude":
-        identity = account.account_of(pid, home_state=(account.HomeAccountUnchecked()
-                                      if isinstance(home_state, _ReadHomeAccount) else home_state))
+        identity = account.account_of(pid, home_state=home_state)
         return AccountLabel(identity.label) if identity is not None else AccountUnread("process account could not be read")
+    return _codex_process_account(pid, codex)
+
+
+def _codex_process_account(pid: int, codex: CodexAccountReader) -> AccountLabel | AccountUnread:
     home = account.process_codex_home(pid)
     if isinstance(home, account.ProcessEnvironmentUnread):
         return AccountUnread(home.reason)
-    return _codex_home_account(home.home if isinstance(home, account.ProcessCodexHome) else Path.home() / ".codex")
+    return codex(home.home if isinstance(home, account.ProcessCodexHome) else Path.home() / ".codex")
 
 
 
@@ -1062,7 +1060,7 @@ def _claude_entries(
     runner_ids: Mapping[str, showrunners.Showrunner],
     production_places: Mapping[str, _ProductionPlace], runs: list[_LiveRun],
     workers: Mapping[str, _WorkerPlace], *, membership: staff.StaffSnapshot,
-    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome, codex: CodexAccountReader,
     problems: list[str],
 ) -> dict[str, RosterEntry]:
     marker_directors = {
@@ -1131,7 +1129,7 @@ def _claude_entries(
             assignment=assignment,
             session=ClaudeSession(session_id),
             registry_name=RegistryName(record["name"]) if record["name"] else NoRegistryName(),
-            account=_process_account(record["pid"], "claude", home_state=home_state),
+            account=_process_account(record["pid"], "claude", home_state=home_state, codex=codex),
         )
     return entries
 
@@ -1186,7 +1184,7 @@ def _reviewer_cwd(process: _ReviewerProcess, fallback: str) -> str:
 def _review_workers(
     machine: str, run: _LiveRun, place: _RunPlace,
     table: Mapping[int, process_table.Process], problems: list[str], *,
-    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome, codex: CodexAccountReader,
     names_by_pid: Mapping[int, str],
 ) -> list[RosterEntry]:
     entries: list[RosterEntry] = []
@@ -1230,7 +1228,7 @@ def _review_workers(
             showrunner=place.showrunner,
             director=place.director,
             assignment=WorkerAssignment("review", str(run.path), "review", lens or "review"),
-            account=_process_account(process.pid, process.kind, home_state=home_state),
+            account=_process_account(process.pid, process.kind, home_state=home_state, codex=codex),
         ))
     return entries
 
@@ -1238,7 +1236,7 @@ def _review_workers(
 def _unit_workers(
     machine: str, runs: list[_LiveRun], claude_entries: Mapping[str, RosterEntry],
     production_places: Mapping[str, _ProductionPlace],
-    problems: list[str], *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    problems: list[str], *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome, codex: CodexAccountReader,
     membership: staff.StaffSnapshot,
     records: list[SessionRecord],
     participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS,
@@ -1273,8 +1271,9 @@ def _unit_workers(
                     if row.parent == staff.ReportsTo(parent.id)
                 ] for parent in parents}
             scanned = worker_panes.parent_run_index(membership)
+            read = cache(worker_panes.run_state)
             for parent in parents:
-                run = worker_panes.worker_run(parent, record=membership, scanned=scanned)
+                run = worker_panes.worker_run(parent, record=membership, scanned=scanned, read=read)
                 parent_owner = staff.resolve_owner(membership, parent.id)
                 for state in observations[parent.id]:
                     row = state.row
@@ -1319,7 +1318,7 @@ def _unit_workers(
                         assignment=assignment,
                         thread=CodexThread(row.current_session) if isinstance(backend, staff.CodexBackend) else NoCodexThread(),
                         session=ClaudeSession(row.current_session) if isinstance(backend, staff.ClaudeBackend) else NoClaudeSession(),
-                        account=_codex_home_account(backend.codex_home) if isinstance(backend, staff.CodexBackend)
+                        account=codex(backend.codex_home) if isinstance(backend, staff.CodexBackend)
                         else AccountUnread("worker account not read")))
     except (OSError, ValueError, herdr_types.HerdrFailure, ProductionDocumentRefused, ProductionPathsError) as error:
         _problem(problems, "pane workers", error)
@@ -1335,7 +1334,7 @@ def _unit_workers(
             _problem(problems, str(run.path), error)
             continue
         entries.extend(_review_workers(machine, run, place, table, problems,
-                                       home_state=home_state, names_by_pid=names_by_pid))
+                                       home_state=home_state, codex=codex, names_by_pid=names_by_pid))
     return entries, worker_threads
 
 
@@ -1349,11 +1348,11 @@ class CodexPane:
     thread: CodexThread | NoCodexThread
     home: Path | None
 
-    def account(self) -> AccountLabel | AccountUnread:
+    def account(self, codex: CodexAccountReader = _codex_home_account) -> AccountLabel | AccountUnread:
         if self.home is not None:
-            return _codex_home_account(self.home)
+            return codex(self.home)
         if self.pid:
-            return _process_account(self.pid, "codex")
+            return _codex_process_account(self.pid, codex)
         return AccountUnread("foreground Codex owner is unknown")
 
 
@@ -1415,6 +1414,7 @@ def codex_panes(problems: list[str], productions: Iterable[str] = ()) -> Iterato
 
 
 def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
+                       codex: CodexAccountReader = _codex_home_account,
                        worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
     """Use the proved foreground Codex process for pane roster entries."""
@@ -1424,7 +1424,7 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
     worker_ids = frozenset(worker_threads)
     for observed in codex_panes(problems, productions):
         thread = observed.thread
-        attribution = observed.account()
+        attribution = observed.account(codex)
         if isinstance(thread, CodexThread):
             if thread.thread_id in worker_ids:
                 continue
@@ -1462,7 +1462,8 @@ def _local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnap
 def _read_local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnapshot,
                        registry: RegistryRead,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
-    home_state = account.home_account_state()
+    home_state = account.home_account_state(read=cache(account.claude_account))
+    codex = cache(_codex_home_account)
     problems: list[str] = []
     warnings: list[str] = []
     machine = machine_name()
@@ -1503,14 +1504,14 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
     warnings.extend(diagnostics.warnings)
     claude = _claude_entries(
         machine, records, details, runner_ids, production_places, runs, workers,
-        home_state=home_state, problems=problems, membership=membership,
+        home_state=home_state, codex=codex, problems=problems, membership=membership,
     )
     unit_workers, worker_threads = _unit_workers(
         machine, runs, claude, production_places, problems,
-        home_state=home_state, membership=membership, records=records, participants=participants
+        home_state=home_state, codex=codex, membership=membership, records=records, participants=participants
     )
     interactive = _herdr_codex_panes(machine, (runner["name"] for runner in registered),
-                                    worker_threads=worker_threads, membership=membership, participants=participants)
+                                    codex=codex, worker_threads=worker_threads, membership=membership, participants=participants)
     # Send uses the foreground pane when the daemon also lists its thread.
     pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
     codex_sessions: list[RosterEntry] = []
@@ -1532,7 +1533,7 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 director=NoDirector(),
                 assignment=NotAWorker(),
                 thread=CodexThread(session.thread_id),
-                account=_codex_home_account(owner.home),
+                account=codex(owner.home),
                 daemon=owner,
             )
             for session in daemon

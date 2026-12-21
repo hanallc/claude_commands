@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict, cast
@@ -317,11 +317,14 @@ class LegacyHomeLogin:
     """The shared home still holds this login for a process-attribution pass."""
 
     account: Account
+    read: Callable[[Path], Account | None] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
 class ConfigOnlyHome:
     """The shared configuration home has no readable account login."""
+
+    read: Callable[[Path], Account | None] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -332,10 +335,10 @@ class HomeAccountUnchecked:
 _HOME_ACCOUNT_UNCHECKED = HomeAccountUnchecked()
 
 
-def home_account_state() -> LegacyHomeLogin | ConfigOnlyHome:
+def home_account_state(*, read: Callable[[Path], Account | None] | None = None) -> LegacyHomeLogin | ConfigOnlyHome:
     """Read the legacy home once for a pass that attributes several processes."""
-    identity = claude_account(_default_claude_config_dir())
-    return LegacyHomeLogin(identity) if identity is not None else ConfigOnlyHome()
+    identity = (read or claude_account)(_default_claude_config_dir())
+    return LegacyHomeLogin(identity, read) if identity is not None else ConfigOnlyHome(read)
 
 
 def process_account_directory(setting: ConfiguredClaudeFolder | NoAccountSetting | ProcessEnvironmentUnread, *,
@@ -356,7 +359,11 @@ def account_of(pid: int, *, home_state: LegacyHomeLogin | ConfigOnlyHome | HomeA
     setting = process_account_directory(setting, home_state=state)
     if isinstance(setting, ConfiguredClaudeFolder) and setting.path == _default_claude_config_dir() and isinstance(state, LegacyHomeLogin):
         return state.account
-    return claude_account(setting.path) if isinstance(setting, ConfiguredClaudeFolder) else None
+    if not isinstance(setting, ConfiguredClaudeFolder):
+        return None
+    if not isinstance(state, HomeAccountUnchecked) and state.read is not None:
+        return state.read(setting.path)
+    return claude_account(setting.path)
 
 
 def write_label(config_dir: Path, account: Account) -> None:
