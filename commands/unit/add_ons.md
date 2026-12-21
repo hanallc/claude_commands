@@ -17,6 +17,9 @@ work from memory of an earlier read: silence in automatic mode and the
 one-line reporting rule are the parts that drift.
 Phase-end order: `~/.claude/docs/direct/phase_end.md` → <PhaseEnd/>.
 
+A sequenced plan (`### Item` headings) has no add-ons. Ask found work with the command in
+`~/.claude/docs/direct_plan_format.md` → "Found work", and skip both contracts below.
+
 Everything below is the contract.
 
 ---

@@ -7,6 +7,11 @@ full.
 time — a work order composed from memory is the most common source of a phase
 that builds the wrong thing.
 
+In a sequenced plan (`### Item` headings), the target is the item that you work on. Its phase id is its number:
+use `--phase <number>` in step 1 and `--item L<number>` in step 3. Skip step 5.
+The List gives your next item. The order in the document does not.
+Save an edit of the document with `plan_tool.py save` (`~/.claude/docs/direct_plan_format.md` → "Sequenced plan").
+
 1. For a phased plan, validate the target Work Order before reading any of its
    fields:
 

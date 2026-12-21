@@ -25,6 +25,13 @@ already-compiled, in-progress plan to bring a hand-inserted or edited phase up t
 Work Order standard (reconcile mode). `<Locate/>` picks the mode; every later step
 branches on it.
 
+**Sequenced plan.** Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format` for a new plan.
+When it prints `sequenced`, or when the document has `### Item` headings, follow "Sequenced plan" in the format doc:
+- Write one `### Item` for each result that nate can check. Put work with no such result in the result that needs it.
+- Use the Work Order rules of <Restructure/>. Do not apply <PhaseNumbering/>, and write no status in a heading.
+- Do <Rewrite/> and each later edit on a copy, and save the copy with `plan_tool.py save`.
+- Validate each open result with `--phase <item number>` after the save.
+
 ---
 
 <ExecutionSteps>

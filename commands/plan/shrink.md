@@ -30,6 +30,11 @@ requires exactly one `--phases` id plus that phase's
 shrinks only that phase, uses no dependency-index or verification subagent, and
 must leave every earlier `done` phase and remaining `todo` phase byte-identical.
 
+**Sequenced plan.** When the document has `### Item` headings, follow "Sequenced plan" in the format doc:
+- A "phase" below is a result, and its id is the item number. Its heading matches `^### Item [0-9]+ —`.
+- A result is `done` when its item is Delivered or Closed on the List. Each other result is `todo`.
+- Splice into a copy, and save the copy with `plan_tool.py save`. Keep each heading and its `**After:**` line.
+
 Parse `--phases` and `--closeout` before <ResolvePlan/> and remove them from the
 path arguments. Set `${CLOSEOUT_DIR}` only when closeout was supplied; reject a
 missing directory, multiple phase ids, or closeout without `--phases`.

@@ -24,6 +24,8 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - `verbose`: brief and gate each phase; bounded `auto` controls temporarily remove
   the per-phase stops without removing the briefings.
 - Free text amends or narrows the selected work.
+- In a sequenced plan (`~/.claude/docs/direct_plan_format.md` → "Sequenced plan"), a phase is one List item.
+  The List holds its state, gives your next item and takes your found work as a question.
 - `single` and `verbose` are mutually exclusive.
 
 

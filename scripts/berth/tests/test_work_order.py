@@ -124,6 +124,13 @@ class LetteredPhaseTest(unittest.TestCase):
                 orders = self._orders((identifier,), EveryWorkOrderSelection())
                 self.assertEqual([order.phase for order in orders], [identifier])
 
+    def test_a_result_of_a_sequenced_plan_is_selected_by_its_item_number(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            plan = Path(root) / "plan.md"
+            _ = plan.write_text("".join(_phase(number).replace("### Phase", "### Item") for number in ("12", "120")))
+            _, orders = _validated_orders(str(plan), Path(root), ExactPhaseSelection("12"))
+        self.assertEqual([order.goal for order in orders], ["phase 12 works."])
+
     def test_work_order_rejects_a_bare_word_as_a_phase_id(self) -> None:
         for identifier in ("N", "Review"):
             with self.subTest(identifier=identifier), self.assertRaises(WorkOrderValidationError):

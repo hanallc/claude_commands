@@ -168,6 +168,63 @@ a frozen `done` phase cannot follow; omit if none>
 
 ---
 
+## Sequenced plan
+
+A sequenced plan is a list of results. Each result is one List item, in the order of the work.
+`plan_tool.py format` prints the format for your new plans: `phased` or `sequenced`.
+A document that has `### Item` headings is a sequenced plan. A phased plan keeps the format above.
+
+The Status line, the Delegation Context, the Work Order and the As-built form are the same as above.
+Each result has this form:
+
+```markdown
+### Item 12 — <the result, as nate can check it>
+**After:** item 10, item 11
+
+#### Work Order
+```
+
+- **Number.** The number is the List number of the result. The plan tool gives it. Never type a number for a new result.
+  Write `### Item — <title>` for a new result. The number stays when the result moves or its words change.
+- **After.** `**After:**` names the items that this result waits for, or says `none`.
+  Name another new result by its title in double quotes. The save puts the number there.
+- **State.** The document holds no state. The List holds the state of each item.
+- **Order.** Put a result after each result that it waits for.
+- **New work.** A result that the approved plan does not hold is found work. See "Found work" below.
+
+### Save
+
+Only `plan_tool.py` writes the document. Never edit the document itself.
+
+1. Print the revision: `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py show --plan <document>`.
+2. Copy the document to your scratch folder and edit the copy.
+3. Save the copy with the revision of step 1:
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py save --plan <document> --from <copy> --revision <revision>`.
+   Use `--revision none` for a new document.
+
+The save prints the new revision and the number of each result.
+A refused save changes nothing. When the document changed after step 1, start again at step 1.
+The save makes no List item. The approval of nate makes the items of the revision that nate approved.
+
+### Found work
+
+Found work is work that the plan needs and does not hold. It is a question for nate on the item that you work on:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py found-work L<n> \
+  --title "<result>" --words "<what and why>" --done-when "<done check>" \
+  --item-type <Bug|Enhancement|Feature|Investigation|Task> \
+  --recommend "<add|deny|start|queue>: <reason>" --request <id>
+```
+
+Use the same `--request` when you run the command again, so nate gets one question.
+Do not make the item, and do not add a result for it before the answer. The answer arrives as a message. Continue your work.
+Ask a usual question on the item when you propose to remove planned work.
+A sequenced plan has no `-next.md` file and no list of pending add-ons.
+A style team keeps its style list.
+
+---
+
 ## Forward-propagation <!-- shared rule; cited by /plan:phase_review and /plan:to_phased_plan -->
 
 **Propagate-Forward.** Whenever a phase is added, edited, or completed, the

@@ -25,6 +25,9 @@ a plan doc. Use it when the work shipped without a phased plan — a
 `/unit:direct single` ad hoc task, or any change already in the tree. The plan
 doc argument is then absent and nothing is deleted at the end.
 
+**Sequenced plan.** When the document has `### Item` headings, every phase is `done` when each item of the document
+is Delivered or Closed on the List. A result with no number was never saved: stop and name it.
+
 This command does not change code and does not commit.
 
 ---

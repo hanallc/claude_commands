@@ -27,7 +27,7 @@ PENDING_DECISION_HEADING = re.compile(
 )
 WORK_ORDER_HEADING = re.compile(r"^#### Work Order\s*$", re.MULTILINE)
 PHASE_ID = r"[A-Z]?\d+(?:\.\d+[a-z]{0,2}|[a-z]{1,2}\d*)?"
-PHASE_HEADING = re.compile(rf"^### Phase[ \t]+(?P<identifier>{PHASE_ID})\b(?!\.\d)(?P<title>.*)$", re.MULTILINE)
+PHASE_HEADING = re.compile(rf"^### (?:Phase|Item)[ \t]+(?P<identifier>{PHASE_ID})\b(?!\.\d)(?P<title>.*)$", re.MULTILINE)
 SECTION_HEADING = re.compile(r"^## ", re.MULTILINE)
 CODE_SPAN = re.compile(r"`([^`]+)`")
 LINE_REFERENCE = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?)$")
@@ -203,7 +203,7 @@ def _phase_for_offset(document: str, offset: int) -> tuple[str, str]:
     matches = [match for match in PHASE_HEADING.finditer(document, 0, offset)]
     if not matches:
         raise WorkOrderValidationError(
-            ["Work Order heading is not contained by a numbered Phase heading"]
+            ["Work Order heading is not contained by a numbered Phase or Item heading"]
         )
     match = matches[-1]
     return match.group("identifier"), match.group(0)
