@@ -147,11 +147,14 @@ class ListReviewKeys:
         closed_keys: set[ListReviewKey] = set()
         for item, original_question in rows:
             keys = closed_keys if item.state is list_records.ItemState.CLOSED else open_keys
-            report = item.report
+            scoped: dict[str, set[ListReportReview]] = {}
+            for report in list_records.item_reports(item):
+                key = report.evidence_key
+                if report.submission_scope and key.startswith('investigation/'):
+                    scoped.setdefault(key, set()).add(ListReportReview(key, report.submission_scope))
             for key in review_detail_keys(item, original_question=original_question):
-                if (isinstance(report, list_records.ListReport) and report.evidence_key == key
-                        and report.submission_scope and key.startswith('investigation/')):
-                    keys.add(ListReportReview(key, report.submission_scope))
+                if key in scoped:
+                    keys.update(scoped[key])
                 else:
                     keys.add(key)
         return cls(frozenset(open_keys), frozenset(closed_keys))
@@ -1404,9 +1407,9 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
                         else the_list.original_question_link(item) if original_question is None else original_question)
         if question_key and question_key not in change_keys and question_key not in keys:
             keys = (*keys, question_key)
-    report = item.report
-    if isinstance(report, list_records.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
-        return (*keys, report.evidence_key)
+    for report in list_records.item_reports(item):
+        if report.evidence_key not in change_keys and report.evidence_key not in keys:
+            keys = (*keys, report.evidence_key)
     return keys
 
 
@@ -1495,7 +1498,7 @@ def saved_item_links(rows: list[the_list.ListReviewRow], numbered: tuple[ReviewI
             add(key, destination, True)
         if isinstance(question := item.native_question, list_records.NativeQuestionItem):
             add(question.source_key, destination)
-        if isinstance(report := item.report, list_records.ListReport):
+        for report in list_records.item_reports(item):
             add(report.evidence_key, destination)
             add(report.original_evidence_key, destination)
             if report.submission_scope:

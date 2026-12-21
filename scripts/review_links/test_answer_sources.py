@@ -1550,6 +1550,55 @@ class AnswerSourceTests(unittest.TestCase):
         item = next(card for card in review_items.read(self.review, members=MEMBERS) if card.key == key)
         self.assertTrue(review_items.on_list(item))
 
+    def test_receipt_matches_the_key_and_scope_of_one_report(self) -> None:
+        path = self.root / "proposal.md"
+        request = f"r6-{'5' * 32}-proposal-{OWNER.id}"
+        details = origin(request)
+        saved = review_submissions.SavedSubmission(
+            "P1", new_item_dialog.SubmissionKind.PROPOSAL, OWNER.id, request, details.request_digest, path, path,
+            OWNER.id, Issue(path, {}), attachments=review_submissions.VerifiedAttachments(), details=details)
+        key = review_items.submission_review_key(saved)
+        first = list_records.ListReport(list_records.ReportKind.BUG, "bug/B1", "Check the width.", "first")
+        later = list_records.ListReport(list_records.ReportKind.PROPOSAL, key, "Use a wider page.", saved.key)
+        item = the_list.add(KEEPER.id, "Check the width", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        reservation = review_submissions.list_filing_reservation(saved)
+        reservation.parent.mkdir(parents=True, exist_ok=True)
+        _ = reservation.write_text(destination.encode())
+        store = list_records.item_store(KEEPER.id)
+        for reports, linked in (((first, later), True), ((later, first), True),
+                                ((first, replace(later, evidence_key="new", original_evidence_key=key)), True),
+                                ((replace(first, submission_scope=saved.key), replace(later, submission_scope="other")), False)):
+            with self.subTest(reports=reports):
+                the_list.save_item(store, replace(item, report=reports[0], later_reports=(reports[1],)))
+                self.assertTrue(investigation.list_destination_has_submission(destination, saved.key))
+                self.assertFalse(investigation.list_destination_has_submission(destination, "unknown"))
+                with patch.object(list_records, "load", wraps=list_records.load) as loads:
+                    receipt = review_actions.submission_list_receipt(saved, MEMBERS)
+                self.assertEqual(loads.call_count, 1)
+                self.assertEqual("list_url" in receipt, linked)
+
+    def test_moved_report_matches_the_kind_of_the_selected_report(self) -> None:
+        key = self.native("moved", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
+                           "review_log": encode((ReviewLog(START, "nate", "moved to List item 1"),))})
+        card = self.review_card(key)
+        item = the_list.add(KEEPER.id, "Choose a plan", owner=OWNER.id, source="nate", changes={})
+        question = list_records.ListReport(list_records.ReportKind.QUESTION, "renamed", "Which plan?")
+        bug = list_records.ListReport(list_records.ReportKind.BUG, key, "The page closed.")
+        for first, later, linked in (
+                (replace(question, submission_scope=key), (), True),
+                (replace(question, original_evidence_key=key), (), True),
+                (bug, (question,), False),
+                (question, (bug,), False),
+                (replace(bug, evidence_key="B1"), (replace(question, submission_scope=key),), True)):
+            with self.subTest(first=first, later=later):
+                saved = replace(item, report=first, later_reports=later)
+                the_list.save_item(list_records.item_store(KEEPER.id), saved)
+                row = the_list.read_review_handoff(KEEPER.id, item.id, user_zone())
+                rows = answer_sources.ReviewHandoffRows(reports=(row,))
+                result = answer_sources.apply_review_handoff(card, key, rows, user_zone(), MEMBERS, None)
+                self.assertEqual(review_items.on_list(result), linked)
+
     def test_moved_question_requires_a_readable_report_for_its_source(self) -> None:
         key = self.native("moved-question", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
                                            "review_log": encode((ReviewLog(START, "nate", "moved to List item 1"),))})

@@ -4918,6 +4918,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(verdicts[-1], (moved, "Check (picture deleted)"))
             self.assertEqual(retried.log, saved.log)
 
+        with self.subTest(retry="picture cleanup on a later report"):
+            other = self.add("Check a later picture")
+            words = "Check /console/images.html#image=abcdef123456"
+            _ = the_list.file_change_verdict_report(other.id, "runner/C14", "Keep this.", title=other.title)
+            _ = the_list.file_change_verdict_report(other.id, "runner/C13", words, title=other.title)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            retried = list_records.load(MORTY.id, other.id)
+            self.assertEqual(retried.later_reports[0].words, "Check (picture deleted)")
+            self.assertEqual(retried.report, list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C14", "Keep this."))
+
         with self.subTest(retry="cleanup removes just one of two stale links"):
             other = self.add("Check two stale pictures")
             first = self.register_list_picture("First picture")
@@ -6938,6 +6949,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                               "Needs me": ("--needs-me-sentence", sentence)}.get(mark, ())
                     self.assertEqual(self.command("update", "--id", finished.id, "--mark", mark, *fields,
                                                   "--source", "nate"), (0, "", ""))
+                marked = list_records.load(MORTY.id, finished.id)
+                self.assertEqual(marked.marks, set(list_records.OFFERED_MARKS))
+                all_marks = marked.marks | {list_records.ItemMark.WAITING_ON_QUESTION}
+                the_list.save_item(list_records.item_store(MORTY.id), replace(marked, marks=all_marks))
                 self.assertEqual(set(list_records.load(MORTY.id, finished.id).marks), set(list_records.ItemMark))
                 if final_state is list_records.ItemState.CLOSED:
                     result = self.command("close", "--id", finished.id, "--source", "nate", "--words", "Done.")
@@ -7184,6 +7199,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("work_group", "first\nsecond", "first\nsecond"),
             ("start_delay_hours", -1, -1),
             ("marks", frozenset({"Unknown"}), ["Unknown"]),
+            ("part_of", replace(item, part_of=item.number), item.number),
+            ("working_count", replace(item, working_count=-1), -1),
+            ("design", replace(item, design=list_records.DesignStarted("", START)),
+             {"value": "started", "run": "", "started": START.isoformat()}),
+            ("not_before", replace(item, not_before=START.replace(tzinfo=None)), START.replace(tzinfo=None).isoformat()),
         )
         self.assertEqual({field for field, _, _ in cases}, set(list_records.LogFields.__annotations__))
         for field, native, stored in cases:
@@ -7202,6 +7222,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                         assert isinstance(native, str)
                         with self.assertRaises(list_records.ListError):
                             _ = the_list.close(MORTY.id, item.id, native, source="nate")
+                    elif isinstance(native, list_records.ListItem):
+                        with self.assertRaises(list_records.ListError):
+                            the_list.save_item(list_records.item_store(MORTY.id), native)
+                        self.assertEqual(path.read_text(), before)
                     elif isinstance(native, list_records.ScheduledRun):
                         with self.assertRaisesRegex(list_records.ListError, "start does not exist"):
                             _ = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.SCHEDULED, "schedule": native},
@@ -7776,6 +7800,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((unproved.state, unproved.latest_status, unproved.next_step),
                          (list_records.ItemState.WORKING, "\n".join((the_list.NOT_PROVED, *lines)), "Build the button."))
         self.assertEqual(the_list.delivered_status_lines(unproved), ())
+        self.assertEqual(unproved.proofs, ())
         with patch.object(the_list, "now", return_value=live):
             self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open New item at any scroll position.",
                                           "--where", "Each console page, top right.", "--proof",
@@ -8312,7 +8337,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 with self.assertRaises(list_records.ListError):
                     _ = list_records.load(MORTY.id, item.id)
                 _ = path.write_text(before)
-        for fields in ({"eta": 1}, {"state": "Parked"}, {"unknown": "value"}, {"related_to": [True]}):
+        base, _, _ = before.partition("## Log\n\n")
+        future = {"time": START.isoformat(), "source": "nate", "action": "Updated", "fields": {"unknown": "value"}}
+        _ = path.write_text(base + "## Log\n\n- " + json.dumps(future) + "\n")
+        the_list.save_item(list_records.item_store(MORTY.id), list_records.load(MORTY.id, item.id))
+        self.assertEqual(json.loads(path.read_text().splitlines()[-1].removeprefix("- ")), future)
+        _ = path.write_text(before)
+        for fields in ({"eta": 1}, {"state": "Parked"}, {"working_count": "value"}, {"related_to": [True]}):
             with self.subTest(log_fields=fields):
                 base, _, _ = before.partition("## Log\n\n")
                 entry = {"time": START.isoformat(), "source": "nate", "action": "Updated", "fields": fields}

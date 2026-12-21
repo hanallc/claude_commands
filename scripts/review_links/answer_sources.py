@@ -1658,8 +1658,8 @@ def resolve_legacy_question_destination(
     if move_markers:
         reports = the_list.unique_destinations(list_destination.ListDestination(entry.keeper, entry.item.number)
                    for key in keys for entry in links.current.get(key, ())
-                   if isinstance(report := entry.item.report, list_records.ListReport)
-                   and report.kind is list_records.ReportKind.QUESTION and report.evidence_key == key
+                   if any(report.kind is list_records.ReportKind.QUESTION and report.evidence_key == key
+                          for report in list_records.item_reports(entry.item))
                    and f"moved to List item {entry.item.number}" in move_markers)
         if len(reports) == 1:
             return ResolvedQuestionDestination(next(iter(reports)), list_records.NoQuestionItem.ORDINARY)
@@ -2039,8 +2039,7 @@ def _list_review_links(entries: Iterable[list_records.ScannedListRow]) -> Review
     for entry in entries:
         links.filed_sources.update(exchange.source_key for exchange in entry.item.filed_exchanges)
         keys = set(entry.item.reviews)
-        if isinstance(entry.item.report, list_records.ListReport):
-            keys.add(entry.item.report.evidence_key)
+        keys.update(report.evidence_key for report in list_records.item_reports(entry.item))
         for key in keys:
             links.current[key].append(entry)
         if key := the_list.original_question_link(entry.item):
@@ -2094,8 +2093,9 @@ def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff
                 previous = list_records.load(keeper, f"L{target.number}")
                 if any(exchange.source_key == origin.source_key for exchange in previous.filed_exchanges):
                     return investigation.NoListDestination.ABSENT
-                if isinstance(previous.report, list_records.ListReport):
-                    if previous.report.kind is not list_records.ReportKind.QUESTION or previous.report.evidence_key != current.key:
+                if reports := list_records.item_reports(previous):
+                    if not any(report.kind is list_records.ReportKind.QUESTION and report.evidence_key == current.key
+                               for report in reports):
                         return investigation.NoListDestination.ABSENT
                 elif current.key not in previous.reviews or previous.state is list_records.ItemState.CLOSED:
                     return investigation.NoListDestination.ABSENT
@@ -2460,14 +2460,14 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
             if strict and record_store.saved_path_exists(list_records.folder(destination.keeper) / f"{identity}.md"):
                 raise
             return absent
-        report = row.item.report
-        if not (isinstance(report, list_records.ListReport) and report.kind is kind
-                and (report.evidence_key == item.key or record.submission_scope
-                     and report.submission_scope == record.submission_scope)):
+        report = next((candidate for candidate in list_records.item_reports(row.item)
+                       if candidate.kind is kind and (candidate.evidence_key == item.key or record.submission_scope
+                           and candidate.submission_scope == record.submission_scope)), list_records.NoListReport.ABSENT)
+        if report is list_records.NoListReport.ABSENT:
             return absent
         for entry in candidates:
             shown = list_destination.ListDestination(entry.keeper, entry.item.number)
-            if (entry.revision == row.revision and entry.item.report == report
+            if (entry.revision == row.revision and report in list_records.item_reports(entry.item)
                     and the_list.same_destination(shown, destination)):
                 return shown
         return absent
@@ -2496,8 +2496,10 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
             return absent
     matches = the_list.unique_destinations(
         list_destination.ListDestination(entry.keeper, entry.item.number)
-        for entry in candidates if isinstance(report := entry.item.report, list_records.ListReport)
-        and report.kind in expected and (ledger_proposal or marker == f"moved to List item {entry.item.number}"))
+        for entry in candidates if (ledger_proposal or marker == f"moved to List item {entry.item.number}")
+        and any(report.kind in expected and (not entry.item.later_reports or item.key in (
+            report.evidence_key, report.original_evidence_key, report.submission_scope))
+                for report in list_records.item_reports(entry.item)))
     return matches[0] if len(matches) == 1 else absent
 
 
@@ -2550,13 +2552,13 @@ class ReviewHandoffKeys:
                 failures.loaded(the_list.folder(row.keeper) / f'{row.item.id}.md')
             for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
                 exchanges[key].append(row)
-            if isinstance(report := row.item.report, list_records.ListReport):
-                reports[report.evidence_key].append(row)
+            keys = set(row.item.reviews)
+            for report in list_records.item_reports(row.item):
+                keys.add(report.evidence_key)
                 if report.submission_scope:
-                    reports[report.submission_scope].append(row)
-            for linked_key in set(row.item.reviews) & wanted:
-                if row not in reports[linked_key]:
-                    reports[linked_key].append(row)
+                    keys.add(report.submission_scope)
+            for linked_key in keys & wanted:
+                reports[linked_key].append(row)
         matched: dict[str, ReviewHandoffRows] = {}
         for key, report_keys in self.reports.items():
             filed = tuple(exchanges.get(self.exchanges.get(key, ""), ()))
@@ -2782,7 +2784,7 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if the_list.destination_key(destination) in keyless_paths:
                         continue
                     origin = item.native_question
-                    if origin is list_records.NoQuestionItem.ORDINARY and item.report is list_records.NoListReport.ABSENT:
+                    if origin is list_records.NoQuestionItem.ORDINARY and not list_records.item_reports(item):
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
                                                            list_records.native_question_origins(item.filed_exchanges))
                     if the_list.project_question_migration(item, submission_question=origin) != item:
