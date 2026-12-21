@@ -9,7 +9,7 @@ from scripts.production.list_records import (
     ItemMark, ItemState, ListError, ListItem, ListSummary, Timestamp, UnassignedOwner,
 )
 
-HOLDING_MARKS = (ItemMark.NEEDS_ME, ItemMark.BLOCKED, ItemMark.PAUSED)
+HOLDING_MARKS = (ItemMark.NEEDS_ME, ItemMark.WAITING_ON_QUESTION, ItemMark.BLOCKED, ItemMark.PAUSED)
 
 
 @dataclass(frozen=True)

@@ -45,6 +45,7 @@ class ReadinessTests(unittest.TestCase):
             Case("no owner", ("No owner",), owner=UnassignedOwner.NOT_RECORDED),
             Case("nate owns the item", owner=UnassignedOwner.NATE),
             Case("needs me", ("Needs me",), marks=(ItemMark.NEEDS_ME,)),
+            Case("waiting on question", ("Waiting on question",), marks=(ItemMark.WAITING_ON_QUESTION,)),
             Case("blocked", ("Blocked",), marks=(ItemMark.BLOCKED,)),
             Case("paused", ("Paused",), marks=(ItemMark.PAUSED,)),
             Case("new answer", marks=(ItemMark.NEW_ANSWER,)),
@@ -63,10 +64,11 @@ class ReadinessTests(unittest.TestCase):
             Case("another day", ("Not before Dec 23 14:30",),
                  not_before=datetime(2026, 12, 23, 19, 30, tzinfo=UTC)),
             Case("all reasons in order",
-                 ("No owner", "Needs me", "Blocked", "Paused", "After item 3", "After item 2",
-                  "After item 6: no such item", circle, "Not before 21:30"),
+                 ("No owner", "Needs me", "Waiting on question", "Blocked", "Paused", "After item 3",
+                  "After item 2", "After item 6: no such item", circle, "Not before 21:30"),
                  owner=UnassignedOwner.NOT_RECORDED,
-                 marks=(ItemMark.PAUSED, ItemMark.BLOCKED, ItemMark.NEW_ANSWER, ItemMark.NEEDS_ME),
+                 marks=(ItemMark.PAUSED, ItemMark.BLOCKED, ItemMark.NEW_ANSWER,
+                        ItemMark.WAITING_ON_QUESTION, ItemMark.NEEDS_ME),
                  after={1: (6, 3, 4, 2), 2: (1,)}, not_before=later),
         )
         for case in cases:
