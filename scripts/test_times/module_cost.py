@@ -124,7 +124,7 @@ def wait_for_stage(pid: int, deadline: float, timeout_s: float) -> tuple[int, fl
 
 
 def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place: QueuePlace | None, *,
-            command_rows: bool) -> ModuleCost | StageTimeout:
+            command_rows: bool, trace_only: bool = False) -> ModuleCost | StageTimeout:
     command = runner_command(tree, module)
     # Each module gets its folder under the gate's test-runs parent, as in a gate. A session caller's TMPDIR is a protected root.
     with build_folders.tool_folder("module-cost", gate_suite_parent(tree, box or CHECKOUT_TEST_RUNS)) as temporary:
@@ -137,8 +137,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
         _ = environment.pop("PYTHONPATH", None)
         lock_fd = build_folders.build_folder_lock_fd(root)
         environment, descriptors = measurement_child(place, environment, (lock_fd,))
-        if box:
-            # The gate runs the untraced suite after the measurements.
+        if trace_only:
             test_status, cpu_s, wall_s = 0, 0.0, 0.0
             tests: list[MeasuredTest] = []
         else:
@@ -190,7 +189,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
                     _ = output.seek(0)
                     _ = shutil.copyfileobj(output, sys.stderr)
     # The time run is not traced; it leaves out the CPU that the trace run measured for the scope checks.
-    if box:
+    if trace_only:
         return ModuleCost(module, trace.cpu_s, time.monotonic() - trace_start, trace.status, trace, tests)
     return ModuleCost(module, max(0.0, cpu_s - trace.left_out_cpu_s), wall_s, test_status, trace, tests)
 
@@ -462,7 +461,8 @@ def report_costs(request: CostArguments, timeout_s: float, stage_updates: int, p
         compile_bytecode(tree)
     results: list[ModuleCost | StageTimeout] = []
     for module in request.modules:
-        result = measure(tree, module, timeout_s, stage_updates, place, command_rows=bool(request.commands))
+        result = measure(tree, module, timeout_s, stage_updates, place, command_rows=bool(request.commands),
+                         trace_only=box is not None and not request.tests)
         results.append(result)
         # Each row is written when its module ends, so a later stop of the worker keeps the rows before it.
         print(f"{module}: ended: " + ", ".join(result.row()[1:]), file=sys.stderr, flush=True)
@@ -480,6 +480,12 @@ def report_costs(request: CostArguments, timeout_s: float, stage_updates: int, p
         print(f"Counts leave out {left_out} direct test scope checks (busctl get-property), which a gate does not run: "
               + f"{seconds(sum(cost.trace.left_out_cpu_s for cost in costs))} CPU s.")
     if request.tests:
+        if box:
+            for cost in costs:
+                print("L643TIME", cost.module, cost.cpu_s, cost.wall_s)
+                tests = [test for test in cost.tests if test["kind"] == "test"]
+                for test in sorted(tests, key=lambda entry: -entry["cpu_s"])[:request.tests]:
+                    print("L643TEST", cost.module, json.dumps(test))
         rows = [[cost.module, row["test"], row["kind"], seconds(row["cpu_s"]), seconds(row["s"])]
                 for cost in costs
                 for row in sorted(cost.tests, key=lambda row: (-row["cpu_s"], row["test"]))[:request.tests]]
@@ -502,9 +508,24 @@ def box_cost() -> None:
     """Use the parent folder and the reservation of the AWS gate."""
     global box
     box = GateBoxParent(Path(sys.argv.pop(1)))
-    parent = gate_suite_parent(Path.cwd(), box)
-    with build_folders.use_gate_publication_root(parent), build_folders.use_box_publication_home(Path.home()):
-        raise SystemExit(main())
+    deadline = float(sys.argv.pop(3))
+    _ = adopt_descendants()
+
+    def cut(_number: int, _frame: object) -> None:
+        raise SystemExit(124)
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SystemExit(124)
+    _ = signal.signal(signal.SIGALRM, cut)
+    _ = signal.setitimer(signal.ITIMER_REAL, remaining)
+    try:
+        parent = gate_suite_parent(Path.cwd(), box)
+        with build_folders.use_gate_publication_root(parent), build_folders.use_box_publication_home(Path.home()):
+            raise SystemExit(main())
+    finally:
+        _ = signal.setitimer(signal.ITIMER_REAL, 0)
+        _ = task_cpu.stop_pending()
 
 
 # Measure only outer import calls on each thread. Count the module bodies once.
