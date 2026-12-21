@@ -785,6 +785,33 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = tuple(ledger.cells())
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_refill_counts(self) -> None:
+        _ = self.rule("counts")
+        self.set_tip(self.initial_tip)
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+        paths = (*self.sources, self.sources[0])
+        expected = {path: len((self.repo / path).read_text().splitlines()) for path in paths}
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            replies.append([])
+
+            def count() -> None:
+                with copy.selection_write(), copy.selection_effect():
+                    _ = copy.line_counts(self.initial_tip, paths)
+
+            self._check_writer_rollback(copy, "INSERT ON refill_objects", count)
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    self.assertEqual(copy.line_counts(self.initial_tip, paths), expected)
+                    result = self.cli("status", "--json")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_coverage_cli(self) -> None:
         rule = self.rule("cli-coverage")
         self.set_tip(self.initial_tip)
@@ -804,6 +831,38 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(replies[-1][:3], replies[-1][3:])
             self.assertIn("unknown rule", replies[-1][-1][2])
             self.assertEqual(copy.rule_counts(style_ledger.WholeRepository())[0].current, 1)
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_locked_history(self) -> None:
+        rule = self.rule("locked")
+        path = self.sources[0]
+        self.set_tip(self.initial_tip)
+        self.record(rule, path, self.initial_tip)
+        self.write(path, "pub fn later() {}\n")
+        self.set_tip(self.commit("Change the judged file"))
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    with copy.selection_write():
+                        cells = tuple(copy.cells(rule))
+                        self.assertEqual([c.path for c in copy.judged_at_base(cells, self.initial_tip)], [path])
+                        with self.assertRaisesRegex(RuntimeError, "undo"), copy.selection_effect():
+                            _ = db.execute("DELETE FROM judgments WHERE rule=? AND path=?", (rule, path))
+                            self.assertFalse(copy.judged_at_base(cells, self.initial_tip))
+                            self.assertTrue(all(c.state == "open" for c in copy.cells(rule)))
+                            raise RuntimeError("undo")
+                        self.assertEqual(tuple(copy.cells(rule)), cells)
+                        result = self.cli("status", "--json")
+                        replies[-1].append((result.returncode, result.stdout, result.stderr))
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
         self.assertEqual(replies[0], replies[1])
@@ -2590,6 +2649,31 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             copy.tip_done(self.initial_tip)
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_split_paths(self) -> None:
+        seed, _, held = self.site_fixture(keep_ticket_open=True)
+        finding = replace(held, kind="restructure", after="Move one into a.rs. Move two into new.rs.")
+        base = seed.synced_commit()
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            ticket = copy.ticket_get("4001")
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(base))
+            copy.tip_done(base)
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    paths = copy.split_destinations(finding, base)
+                    self.assertEqual(paths.new, ("crates/alpha/src/new.rs",))
+                    self.assertEqual(paths.existing, (PARENT_FILE,))
+                    self.assertIn(PARENT_FILE, copy.pipeline_footprint(ticket, frozenset({base})))
+                    self.assertFalse(copy.ticket_changed_paths(ticket, base))
+                    result = self.cli("ticket", "checkpoint", "--id", "4001", "--commit", base)
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done", "checkpoint"), exercise)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

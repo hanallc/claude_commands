@@ -3423,6 +3423,8 @@ class Ledger:
         self._refill_available_blobs: set[str] = set()
         self._git_operation_depth: int = 0
         self._publishing_selection: bool = False
+        self._base_read: tuple[object, ...] = ()
+        self._base_indices: tuple[int, ...] = ()
         self.database: Path = database
         self.git_cache: GitReadCache | NoGitReadCache = git_cache
         self._rule_checkouts: list[Path] = []
@@ -3599,6 +3601,8 @@ class Ledger:
                 raise
             finally:
                 self._publishing_selection = False
+                self._base_read = ()
+                self._base_indices = ()
 
     @contextmanager
     def selection_effect(self) -> Generator[None]:
@@ -3622,6 +3626,7 @@ class Ledger:
         try:
             yield
         except BaseException:
+            self._base_read = ()
             _ = self._connection.execute("ROLLBACK TO selection_effect")
             raise
         finally:
@@ -4172,12 +4177,21 @@ class Ledger:
         if commit in self._synced_cell_ancestors:
             return self._synced_cell_ancestors[commit]
         key = (facts.object_store, commit)
-        if facts.rust:
-            witness = cast(str | None, facts.rust("lookup-ancestor", *key))
-            stored = (witness,) if witness is not None else None
-        else:
-            stored = cast(tuple[str] | None, self._connection.execute(
-                "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
+        if facts.rust and self._ticket_writer is not None:
+            answer, change = cast(tuple[bool, tuple[str, str] | None], self._history(self._ticket_writer, {
+                "ancestor": {"store": facts.object_store, "commit": commit, "tip": tip}}))
+            self._synced_cell_ancestors[commit] = answer
+            if change is not None:
+                action, witness = change
+                request = facts.rust
+
+                def save() -> None:
+                    _ = request(action, *key, witness)
+
+                facts.publish(save)
+            return answer
+        stored = cast(tuple[str] | None, self._connection.execute(
+            "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
         if stored is not None and self._judgment_objects_available((commit, stored[0])):
             try:
                 if self._read_ancestry(stored[0], tip):
@@ -4189,12 +4203,6 @@ class Ledger:
         self._synced_cell_ancestors[commit] = answer
 
         def publish() -> None:
-            if facts.rust:
-                if answer:
-                    _ = facts.rust("save-ancestor", *key, tip)
-                elif stored is not None:
-                    _ = facts.rust("save-removal", *key, stored[0])
-                return
             if answer:
                 _ = self._connection.execute(
                     "INSERT INTO refill_cell_ancestors VALUES (?,?,?) "
@@ -5938,14 +5946,31 @@ class Ledger:
     def pipeline_footprint(self, ticket: TicketRecord, commits: frozenset[str]) -> frozenset[str]:
         """Return the explicit paths in the ticket plan and its references at the requested commits."""
         if ticket["state"] != "queued":
-            return self._reserve_references(self.open_ticket_reservation(ticket), commits).paths
+            saved = self.open_ticket_reservation(ticket)
+            if self._ticket_writer is None:
+                return self._reserve_references(saved, commits).paths
+            if not commits or not (saved.reference_names or saved.scan_path_attributes):
+                return saved.paths
+            reply = self._path_read(references={"commits": sorted(commits), "names": sorted(saved.reference_names),
+                                                "attributes": saved.scan_path_attributes})
+            return saved.paths.union(cast(list[str], reply["paths"]))
         result = self.reservation_plan(ticket, ticket["base"], commits)
         if isinstance(result, RefusedReservation):
             raise LedgerError(result.reason)
         return result.paths
 
+    def _path_read(self, **selection: object) -> dict[str, object]:
+        try:
+            return _rule_request.read("ticket_paths", repo=str(self.repo), selection=selection)
+        except (OSError, ValueError, style_reader.ReaderError) as error:
+            raise LedgerError(str(error)) from error
+
     def split_destinations(self, finding: HeldFinding, base: str) -> DestinationPaths:
         """Classify the split destinations that the finding names."""
+        if self._ticket_writer is not None:
+            reply = self._path_read(split={"base": base or "HEAD", "kind": finding.kind,
+                                           "path": finding.path, "after": finding.after})
+            return DestinationPaths(tuple(cast(list[str], reply["new"])), tuple(cast(list[str], reply["existing"])))
         return self._classify_destinations(
             approved_renames.stated_split_destinations(finding.kind, finding.path, finding.after), base)
 
@@ -5954,6 +5979,9 @@ class Ledger:
         paths = tuple(paths)
         if not paths:
             return DestinationPaths()
+        if self._ticket_writer is not None:
+            reply = self._path_read(classify={"base": base or "HEAD", "paths": paths})
+            return DestinationPaths(tuple(cast(list[str], reply["new"])), tuple(cast(list[str], reply["existing"])))
         tip = self._tip(base or "HEAD")
         new: list[str] = []
         existing: list[str] = []
@@ -5968,15 +5996,18 @@ class Ledger:
         End may be a worktree snapshot, so uncommitted ticket edits count as well. Keep reverted paths:
         they were touched by the ticket even when its endpoint trees happen to match.
         """
+        if self._ticket_writer is not None:
+            return self._ticket_changed_paths(ticket, end, None)
         if not ticket["base"]:
             raise LedgerError(f"{ticket['id']}: changed paths require a ticket base")
         return self._ticket_changed_paths(ticket, end, self._style_branch_tip()[1])
 
-    def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str) -> frozenset[str]:
+    def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str | None) -> frozenset[str]:
         """Read ticket_changed_paths for a ticket with a base, with a style tip the caller already resolved."""
         if self._ticket_writer is not None:
             changed = self._history(self._ticket_writer, {"changed": {
-                "ticket": ticket["id"], "base": ticket["base"], "end": end, "style": style_tip}})
+                "ticket": ticket["id"], "base": ticket["base"], "end": end,
+                "style": "synced" if style_tip is None else {"resolved": style_tip}}})
             return frozenset(os.fsdecode(bytes(raw)) for raw in cast(list[list[int]], changed))
         else:
             peers = cast(list[tuple[str]], self._connection.execute(
@@ -8337,8 +8368,10 @@ class Ledger:
         facts = RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None)
         if facts.rust:
             objects = tuple(dict.fromkeys(blobs.values()))
-            counts = cast(dict[str, int], facts.rust("lookup-counts", store, objects))
-            unread = {blob: blob for blob in objects if blob not in counts}
+            counts, required_ids, missing = cast(tuple[dict[str, int], list[str], list[str]], facts.rust(
+                "lookup-counts", store, objects, tuple(self._refill_available_blobs.intersection(objects))))
+            unread = {blob: blob for blob in missing}
+            required = {blob: blob for blob in required_ids}
         else:
             for blob in dict.fromkeys(blobs.values()):
                 row = cast(tuple[int] | None, self._connection.execute(
@@ -8349,7 +8382,7 @@ class Ledger:
                     unread[blob] = blob
                 else:
                     counts[blob] = row[0]
-        required = {blob: blob for blob in blobs.values() if blob not in self._refill_available_blobs or blob in unread}
+            required = {blob: blob for blob in blobs.values() if blob not in self._refill_available_blobs or blob in unread}
         if facts.rust and required:
             reply = _rule_request.read("line_counts", repo=str(self.repo), blobs=list(required), cached=sorted(counts))
             if "status" in reply:
@@ -13070,6 +13103,12 @@ class Ledger:
         so does each row whose commit is not under every one of them, whenever it was recorded. A removed row outside tip
         stays.
         """
+        if self._ticket_writer is not None and at_tip is None and not self._maintaining_findings:
+            if not any(row.verdict == "removed" for row in rows):
+                return rows
+            retained = cast(list[int], self._history(self._ticket_writer, {"surviving": {
+                "tip": tip, "rows": [(row.commit, row.verdict == "removed") for row in rows]}}))
+            return tuple(rows[index] for index in retained)
         removals: set[str] = set()
         for row in rows:
             if row.verdict == "removed":
@@ -13308,7 +13347,8 @@ class Ledger:
                 action, status, detail = cast(tuple[str, int, str], reply["git_failure"])
                 raise GitReadFailed(("git", "-C", str(self.repo), action), status, detail)
             expected = "absent" if revision is None else {"revision": revision}
-            if (("checkpoint" not in selection and "decline" not in selection and "ledger_revision" not in reply)
+            if (("checkpoint" not in selection and "decline" not in selection and "history" not in selection
+                 and "ledger_revision" not in reply)
                     or reply.get("ledger_revision", expected) != expected
                     or self.selection_revision() != revision):
                 raise ChangedBeforeLock("the ledger changed during coverage")
@@ -13320,6 +13360,30 @@ class Ledger:
 
     def judged_at_base(self, cells: Iterable[Cell], base: str) -> tuple[Cell, ...]:
         """Return the stale cells that a ticket based at base cannot change. Only a merge into base changes their inputs."""
+        if self._ticket_writer is not None and self._connection.in_transaction:
+            stale = tuple(cell for cell in cells if cell.state == "stale")
+            if not stale:
+                return ()
+            tip = self._tip(base)
+            keys = [(cell.rule, cell.path) for cell in stale]
+            history = cast(dict[str, object], _decision(self._ticket_writer, "coverage", {"history": keys}))
+            # A savepoint rollback can restore an earlier revision. Compare the selected rows too.
+            inputs = (tip.commit, history, tuple(self._rule_checkouts), self.selection_revision())
+            if (self._publishing_selection and not history["branch"]
+                    and self._base_read == (*inputs, self._connection.total_changes, self._loaded_catalog)):
+                return tuple(stale[i] for i in self._base_indices)
+            result = self._ticket_coverage(history={"history": history, "query": {"repeated": tip.commit}})
+            ancestry = cast(list[tuple[tuple[str, str], bool]], result["ancestry"])
+            if ancestry:
+                facts = self._judgment_facts()
+                with facts.publication():
+                    for pair, answer in ancestry:
+                        facts.store_input("ancestor", pair, JUDGMENT_READER_VERSION, json.dumps(answer))
+            indices = tuple(cast(list[int], result["repeated"]))
+            if self._publishing_selection and not history["branch"]:
+                self._base_read = (*inputs, self._connection.total_changes, self._loaded_catalog)
+                self._base_indices = indices
+            return tuple(stale[i] for i in indices)
         if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
             supplied = tuple(cells)
             tip = self._tip(base)
@@ -13352,6 +13416,27 @@ class Ledger:
             yield from self._coverage_rows(rule_id, crate)
             # A coverage read inside a selection commits its cells now; the declaration stage does not hold them.
             self._flush_refill_writes()
+
+    def _locked_judgments(self, writer: style_reader.TicketWriter, cells: JudgmentCells, component: Rule,
+                          paths: list[tuple[str, str]]) -> Iterator[tuple[Cell, str]]:
+        """Read each component on the connection that owns the selection."""
+        if not paths:
+            return
+        keys = [(component.rule_id, path) for path, _ in paths]
+        history = cast(dict[str, object], _decision(writer, "coverage", {"history": keys}))
+        result = self._ticket_coverage(history={"history": history, "query": "states"})
+        states = cast(list[tuple[CellState, str | None]], result["states"])
+        rows = cast(list[dict[str, object]], history["cells"])
+        publications: list[dict[str, object]] = []
+        for (path, member), (state, verdict), row in zip(paths, states, rows, strict=True):
+            cell = Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state)
+            cells.used.add((cell.rule, path))
+            publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or ""})
+        if cells.facts.rust:
+            _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
+                                 cells.facts.catalog, publications)
+        for (path, member), (state, verdict) in zip(paths, states, strict=True):
+            yield Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state), verdict or ""
 
     def _coverage_rows(self, rule_id: str | None = None, crate: str | None = None) -> Iterator[tuple[Cell, str]]:
         self._catalog = self._load_rules()
@@ -13425,6 +13510,12 @@ class Ledger:
                 if rule_id is not None and rule_id.endswith("#uncovered") and component.rule_id != rule_id:
                     continue
                 observed_rules.append(component.rule_id)
+                if self._ticket_writer is not None and self._connection.in_transaction and component.tier != "A":
+                    members = [(path, path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path))
+                               for path in component_paths]
+                    yield from self._locked_judgments(self._ticket_writer, maintained, component,
+                                                      [(path, owner) for path, owner in members if crate is None or owner == crate])
+                    continue
                 for path in component_paths:
                     cell_crate = path if component.tier == "D" and component.input_scope == "manifest" else tip.crate(path)
                     if crate is not None and cell_crate != crate:
@@ -13574,14 +13665,14 @@ def record_refill(repo: Path, unit: str, outcome: str) -> None:
         return
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True,
                                 timeout=BUSY_TIMEOUT_SECONDS)) as connection, connection:
-        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
-            return
         now = _now()
         writer = _split_writer(connection)
         if writer is not None:
             _ = connection.execute("BEGIN IMMEDIATE")
             if writer.write("save-result", (unit, now, outcome)) != {"result": None}:
                 raise LedgerError("cargo style did not save the refill result")
+            return
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
             return
         _ = connection.execute(
             "INSERT INTO refill_results(unit,at,outcome) VALUES (?,?,?) "
