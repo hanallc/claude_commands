@@ -2373,6 +2373,33 @@ class AccountsTests(unittest.TestCase):
             reported=True, expected=accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh"),
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.1-sol", None)))
 
+    def test_claude_hidden_footer_uses_only_the_saved_session_and_process(self) -> None:
+        home = self.home / ".claude1"
+        key = accounts.WorkerModelKey(str(home), "unit-a", "claude", 42, "start")
+        saved = accounts.ObservedSessionModel("claude-opus-5-5", "high")
+        recorder = accounts.WorkerModelRecorder(read_footers=True)
+        upkeep = accounts.SessionModelReader(recorder)
+        with (patch.object(upkeep, "_footer", return_value=()),
+              patch.object(accounts, "session_started_at", return_value=datetime.now(timezone.utc)),
+              patch.object(recorder, "_claude_transcript_model", return_value=saved) as transcript):
+            self.assertEqual(upkeep.claude(key.identity, home=home, pid=42, started="start"), saved)
+            transcript.assert_called_once()
+        self.assertEqual(recorder.models, {key: saved})
+
+        reader = accounts.SessionModelReader()
+        with (patch.object(reader, "_footer", return_value=()) as footer,
+              patch.object(accounts, "_read_worker_models", return_value=recorder.models),
+              patch.object(accounts.WorkerModelRecorder, "_claude_transcript_model") as transcript):
+            self.assertEqual(reader.claude(key.identity, home=home, pid=42, started="start"), saved)
+            for other in (replace(key, identity="unit-b"), replace(key, pid=43), replace(key, started="later"),
+                          replace(key, started=""), replace(key, home=str(self.home / ".claude2"))):
+                self.assertIsInstance(reader.claude(other.identity, home=Path(other.home), pid=other.pid,
+                                                    started=other.started), accounts.SessionModelUnknown)
+            footer.return_value = ("Sonnet 4.5 max",)
+            self.assertEqual(reader.claude(key.identity, home=home, pid=42, started="start"),
+                             accounts.ObservedSessionModel("claude-sonnet-4-5", "max"))
+            transcript.assert_not_called()
+
     def test_worker_model_reads_claude_turn_settings_from_the_current_launch(self) -> None:
         home = self.home / ".claude1"
         project = home / "projects" / "fixture"

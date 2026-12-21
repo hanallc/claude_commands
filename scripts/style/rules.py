@@ -598,6 +598,31 @@ def _catalog_rule(row: dict[str, object]) -> Rule:
                 cast(RuleOrigin, row["origin"]), approval)
 
 
+class _Catalog(tuple[Rule, ...]):
+    """Index the components that the reader selected for this checkout."""
+
+    def __new__(cls, rows: list[dict[str, object]]) -> _Catalog:
+        catalog = super().__new__(cls, map(_catalog_rule, rows))
+        catalog.classified = {}
+        catalog.uncovered = {}
+        for rule, row in zip(catalog, rows, strict=True):
+            if rule.rule_id in catalog.classified:
+                continue
+            catalog.classified[rule.rule_id] = rule if row["classified"] else None
+            if row["uncovered"] is not None:
+                catalog.uncovered[json_text(row["uncovered"])] = rule
+        return catalog
+
+    classified: dict[str, Rule | None]
+    uncovered: dict[str, Rule]
+
+
+def _selected_rules(reply: dict[str, object]) -> _Catalog:
+    if "invalid" in reply:
+        raise RuleValidationError(Path(json_text(reply["path"])), json_text(reply["invalid"]))
+    return _Catalog([json_object(row) for row in json_list(reply["rules"])])
+
+
 def load_rules(repo_root: Path | None, *, catalog: dict[str, object] | None = None) -> tuple[Rule, ...]:
     """Read every global rule, then root and member rules in a repository.
 
@@ -610,9 +635,7 @@ def load_rules(repo_root: Path | None, *, catalog: dict[str, object] | None = No
     if style_config.ticket_source() is style_config.ReaderSource.RUST:
         reply = catalog if catalog is not None else _rule_request.read("rule_catalog", global_root=str(global_root),
                                    repository=str(repo_root.expanduser().resolve()) if repo_root else None)
-        if "invalid" in reply:
-            raise RuleValidationError(Path(json_text(reply["path"])), json_text(reply["invalid"]))
-        return tuple(_catalog_rule(json_object(row)) for row in json_list(reply["rules"]))
+        return _selected_rules(reply)
     rules = [_load_rule(path, "global", global_root, RepoReach()) for path in global_rule_paths()]
     if repo_root is not None:
         repo_root = repo_root.expanduser().resolve()

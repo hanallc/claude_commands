@@ -721,12 +721,44 @@ def reset_reader_cache() -> None:
     """Clear the process installation check for tests with a different environment."""
     with _installation_lock:
         _reader_installation.cache_clear()
+        _ticket_programs.clear()
+        _ticket_extensions.clear()
 
 
-def reader_binary() -> Path:
-    """Resolve the compatible installed cargo-style without building it."""
+_ticket_programs: dict[Path, tuple[os.stat_result, str]] = {}
+_ticket_extensions: dict[Path, str] = {}
+
+
+def _check_ticket_program(binary: Path) -> None:
+    state = binary.stat()
+    previous = _ticket_programs.get(binary)
+    if previous is not None and previous[0] == state:
+        return
+    check = subprocess.run([str(binary), "ticket", "--protocol", "--version"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    match = re.fullmatch(rb"([0-9]+) ([0-9a-f]{64})", check.stdout.strip())
+    if check.returncode or match is None or int(match[1]) != TICKET_PROTOCOL:
+        raise ReaderError(f"{binary} does not support ticket protocol {TICKET_PROTOCOL}")
+    build = match[2].decode()
+    if _ticket_extensions.get(binary, build) != build:
+        raise ReaderError(f"{binary} and the ticket extension come from different builds")
+    _ticket_programs[binary] = (state, build)
+
+
+def reader_binary(*, use: Literal["reader", "ticket", "extension"] = "reader") -> Path:
+    """Check the program when a command needs it. Locate the library without a process."""
     with _installation_lock:
-        return _require_reader(_reader_installation(_reader_location())).binary
+        location = _reader_location()
+        if use == "extension":
+            selected = str(location) if isinstance(location, Path) else shutil.which("cargo-style")
+            if selected is None:
+                raise ReaderError("cargo-style is not on PATH")
+            return Path(selected).resolve(strict=True)
+        binary = _require_reader(_reader_installation(location)).binary
+        if use == "ticket":
+            binary = binary.resolve(strict=True)
+            _check_ticket_program(binary)
+        return binary
 
 
 _command_binary: ContextVar[Path | None] = ContextVar("command_binary", default=None)
@@ -741,7 +773,7 @@ class TicketWriter:
     @staticmethod
     @contextmanager
     def command_reader() -> Generator[Path]:
-        binary = reader_binary()
+        binary = reader_binary(use="ticket")
         token = _command_binary.set(binary)
         try:
             yield binary
@@ -750,20 +782,27 @@ class TicketWriter:
 
     def __init__(self, connection: sqlite3.Connection, *, migrate: bool = False) -> None:
         self.connection: sqlite3.Connection = connection
-        binary = (_command_binary.get() or reader_binary()).resolve(strict=True)
+        binary = _command_binary.get() or reader_binary(use="extension")
         suffix = ".dylib" if sys.platform == "darwin" else ".so"
         extension = binary.with_name("libcargo_style_ticket" + suffix)
-        check = subprocess.run([str(binary), "ticket", "--protocol"], stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, check=False)
-        if check.returncode or check.stdout.strip() != str(TICKET_PROTOCOL):
-            raise ReaderError(f"{binary} does not support ticket protocol {TICKET_PROTOCOL}")
         connection.enable_load_extension(True)
         try:
             connection.load_extension(str(extension), entrypoint="sqlite3_styleticket_init")
         finally:
             connection.enable_load_extension(False)
-        if connection.execute("SELECT style_ticket_protocol()").fetchone() != (TICKET_PROTOCOL,):
-            raise ReaderError(f"{extension} does not support ticket protocol {TICKET_PROTOCOL}")
+        refusal = f"{extension} does not support ticket protocol {TICKET_PROTOCOL}"
+        try:
+            protocol, build = cast(tuple[int, str], connection.execute(
+                "SELECT style_ticket_protocol(), style_ticket_protocol('version')").fetchone())
+        except sqlite3.OperationalError as error:
+            raise ReaderError(refusal) from error
+        if protocol != TICKET_PROTOCOL or not re.fullmatch(r"[0-9a-f]{64}", build):
+            raise ReaderError(refusal)
+        with _installation_lock:
+            program = _ticket_programs.get(binary)
+            if program is not None and program[1] != build:
+                raise ReaderError(f"{binary} and the ticket extension come from different builds")
+            _ticket_extensions[binary] = build
 
         if migrate and self._execute("schema", {}) != {"status": "applied"}:
             raise ReaderError("the ticket extension did not open the ledger schema")

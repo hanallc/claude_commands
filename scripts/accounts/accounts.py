@@ -10151,11 +10151,20 @@ class SessionModelReader:
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return ()
 
-    def claude(self, identity: str, *, staff_pane: str = "") -> SessionModel:
+    def claude(self, identity: str, *, staff_pane: str = "", home: Path | None = None,
+               pid: int = 0, started: str = "") -> SessionModel:
+        key = WorkerModelKey(str(home), identity, "claude", pid, started) if home and pid and started else None
+        if key and self._recorder is not None:
+            self._recorder.observe(key)
+            if not self._recorder.read_footers:
+                return self._recorder.models.get(key) or SessionModelUnknown()
         shown = session_footer.current_claude_model(self._footer(identity, codex=False, staff_pane=staff_pane))
         model = f"claude-{shown.model}"
         if _full_session_model(model) and shown.effort in MODEL_EFFORTS:
             return ObservedSessionModel(model, shown.effort)
+        if key:
+            saved = self._saved_worker_models if self._recorder is None else self._recorder.models
+            return saved.get(key) or SessionModelUnknown()
         return SessionModelUnknown()
 
     def codex(self, home: Path, identity: str, *, staff_pane: str = "",
@@ -10722,7 +10731,11 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         return not isinstance(location, staff.PresentWorktree) or location.machine == machine
 
     def record_claude_model(directory: Path, identity: str) -> None:
-        if include_models and isinstance(model := model_reader.claude(identity), ObservedSessionModel):
+        if not include_models:
+            return
+        record = live[identity]
+        model = model_reader.claude(identity, home=directory, pid=record["pid"], started=record.get("procStart", ""))
+        if isinstance(model, ObservedSessionModel):
             models[directory, identity] = model
 
     worker_pane_ids: dict[str, str] = {}

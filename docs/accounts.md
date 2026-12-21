@@ -234,6 +234,8 @@ The JSON has no login or folder fields. `--json` cannot be combined with `--deta
 
 The accounts board orders its columns as account, left, role, busy, idle, paused, exited, total, resets, credits, enabled.
 The Models card below the accounts board counts the same sessions by full model ID, effort and role.
+The Models card uses the model and effort from the visible Claude footer first.
+If the footer is hidden, Herdr upkeep uses the last complete answer from the same Claude session and process.
 The `unknown` row counts sessions with missing model or effort evidence.
 Select a Models header to sort its rows.
 Use a model swatch to add or change its `model.<id>` color in `config/statusline.conf`.
