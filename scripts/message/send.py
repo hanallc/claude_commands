@@ -12682,6 +12682,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             result_fallback(entry, result.detail)
             return EXIT["failed"]
         confirm_result_transport(entry)
+        if not duty_pending and entry.get("duty_due"):
+            # The first attempt succeeded. Cancel its provisional notice before queue cleanup.
+            save_result_attempt(entry, due=False)
         if duty_pending:
             result_fallback(entry, "The director did not confirm an earlier attempt.")
             if entry.get("duty_due") and not entry.get("after_stop"):
