@@ -538,6 +538,107 @@ class CheckpointPackageTests(unittest.TestCase):
         run.assert_called_once_with(command, cwd=package, capture_output=True, text=True, check=False)
         return steps
 
+    def _gate_workspace_cargo(self, root: Path) -> None:
+        # The gate forbids Cargo. Replay the workspace metadata.
+        def dependency(name: str, kind: str | None = None, *, rename: str | None = None,
+                       optional: bool = False, target: str | None = None) -> dict[str, object]:
+            return {"name": name, "path": str(root / "crates" / name), "kind": kind, "rename": rename,
+                    "optional": optional, "target": target}
+
+        edges: dict[str, list[dict[str, object]]] = {
+            "alpha": [], "beta": [dependency("alpha", "dev")], "build_user": [dependency("alpha", "build")],
+            "chain": [], "consumer": [dependency("reader")], "reader": [],
+            "gamma": [dependency("alpha", optional=True, target="cfg(unix)")],
+            "indirect": [dependency("beta")], "renamed": [dependency("alpha", rename="alias")],
+        }
+
+        def metadata(args: list[str], **_options: object) -> object:
+            if args[0] != "cargo":
+                return cast(object, mock.DEFAULT)
+            self.assertEqual(args, ["cargo", "metadata", "--no-deps", "--format-version", "1"])
+            manifest = (root / "Cargo.toml").read_text()
+            if manifest == "[invalid":
+                return subprocess.CompletedProcess(args, 101, "", "error: unclosed table, expected `]`")
+            if "[package]" in manifest:
+                edges["root"] = []
+            packages: list[dict[str, object]] = []
+            for name, dependencies in edges.items():
+                folder = root if name == "root" else root / "crates" / name
+                packages.append({"name": name, "id": name, "manifest_path": str(folder / "Cargo.toml"), "targets": [],
+                                 "dependencies": dependencies})
+            output = json.dumps({"packages": packages, "workspace_members": list(edges)})
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        _ = self.enterContext(mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=metadata))
+
+    def test_merge_selects_workspace_dependents_and_source_users(self) -> None:
+        fixture = PackageStepFixture(self)
+        root = fixture.production.checkout
+        rule = checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS
+        for name in ("build_user", "renamed", "indirect", "reader", "consumer", "chain"):
+            _ = fixture.write_package(f"crates/{name}")
+        solo = fixture.write_package("crates/solo")
+        _ = (root / "crates/reader/src/lib.rs").write_text(dedent("""\
+            #[path = "../../gamma/src/lib.rs"]
+            mod imported;
+            const TEXT: &str = include_str!(
+                "../../../guide.md"
+            );
+            mod nested {
+                #[path = "../../../gamma/src/inline.rs"]
+                mod inline;
+            }
+            include!("../../chain/src/lib.rs");
+            """))
+        _ = (root / "crates/chain/src/lib.rs").write_text('include_bytes!("../../beta/src/data");')
+        for path in ("crates/gamma/src/inline.rs", "crates/beta/src/data", "guide.md"):
+            (root / path).touch()
+        old = "crates/indirect/src/moved.rs"
+        new = "crates/consumer/src/moved.rs"
+        _ = (root / old).write_text("pub fn moved() {}\n")
+        for args in (["init", "-q"], ["config", "diff.renames", "true"], ["add", "."],
+                     ["commit", "-qm", "Add the source"], ["mv", old, new], ["commit", "-qm", "Move the source"]):
+            _ = subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                               cwd=root, check=True)
+        self._gate_workspace_cargo(root)
+        moved = merge_checkpoint.merge_paths(root, "HEAD^", "HEAD")
+        self.assertCountEqual(moved, (old, new))
+        moved_steps = checkpoint_gate.test_steps(fixture.production, moved, (rule,))
+        self.assertEqual([step.label for step in moved_steps], ["package consumer", "package indirect"])
+        shared = ["alpha", "beta", "build_user", "gamma", "indirect", "renamed"]
+        members = sorted([*shared, "reader", "consumer", "chain"])
+        for path, names in (
+            ("crates/indirect/src/lib.rs", ["indirect"]),
+            ("crates/alpha/src/lib.rs", shared),
+            ("README.md", []),
+            ("crates/beta/README.md", ["beta", "indirect"]),
+            ("guide.md", ["consumer", "reader"]),
+            ("crates/gamma/src/lib.rs", ["consumer", "gamma", "reader"]),
+            ("crates/gamma/src/inline.rs", ["consumer", "gamma", "reader"]),
+            ("crates/beta/src/data", ["beta", "chain", "consumer", "indirect", "reader"]),
+            (solo, sorted([*members, "solo"])),
+            *((path, members) for path in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml",
+                                           ".github/workflows/ci.yml", "data/shared", "crates/deleted/src/lib.rs")),
+        ):
+            with self.subTest(path=path), mock.patch.object(checkpoint_gate, "tool", return_value=fixture.verify):
+                steps = checkpoint_gate.test_steps(fixture.production, (path,), (rule, GATE))
+                expected = [checkpoint_gate.CheckpointTestStep(f"package {name}", ["bash", fixture.verify, "test", name],
+                                                               root / "crates" / name) for name in names]
+                self.assertEqual(steps, [*expected, checkpoint_gate.CheckpointTestStep("merge test 1", list(GATE), root)])
+        for path, labels in (("Cargo.lock", []), ("crates/alpha/src/lib.rs", ["package alpha"])):
+            self.assertEqual([step.label for step in checkpoint_gate.test_steps(fixture.production, (path,), ())], labels)
+        with (root / "Cargo.toml").open("a") as manifest:
+            _ = manifest.write('\n[package]\nname = "root"\nversion = "0.1.0"\n')
+        (root / "src").mkdir()
+        (root / "src/lib.rs").touch()
+        steps = checkpoint_gate.test_steps(fixture.production, ("src/lib.rs",), (rule,))
+        self.assertEqual([step.label for step in steps], [f"package {name}" for name in ["root", *members]])
+        steps = checkpoint_gate.test_steps(fixture.production, ("src/guide.md",), (rule,))
+        self.assertEqual([step.label for step in steps], ["package root"])
+        _ = (root / "Cargo.toml").write_text("[invalid")
+        with self.assertRaises(checkpoint_gate.SelectionError):
+            _ = checkpoint_gate.test_steps(fixture.production, ("Cargo.lock",), (rule,))
+
     def test_three_packages_use_one_verify_step_list(self) -> None:
         fixture = PackageStepFixture(self)
         rows = "".join(f"verify.sh: step result: test {name} exit=0\n" for name in ("alpha", "beta", "gamma"))

@@ -40,6 +40,7 @@ from scripts.message import session_send
 from scripts.production import merge_bisect, production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
+CHANGED_CRATES_AND_DEPENDENTS = ("changed crates and their dependents",)
 TREE_CHANGED_STATUS = 77
 _TEST_RUN_KIND = ContextVar[placement.RunKind]("checkpoint_test_run_kind", default=placement.STANDARD_RUN)
 
@@ -213,7 +214,7 @@ _CARGO_MANIFEST_ERROR = re.compile(
 )
 
 
-def _cargo_example_targets(folder: Path) -> dict[Path, tuple[tuple[str, Path], ...]]:
+def _cargo_metadata(folder: Path, targets: dict[Path, tuple[tuple[str, Path], ...]]) -> CargoMetadata:
     try:
         result = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=folder,
                                 capture_output=True, text=True, check=False)
@@ -228,11 +229,84 @@ def _cargo_example_targets(folder: Path) -> dict[Path, tuple[tuple[str, Path], .
         raise SelectionToolFault(detail)
     try:
         metadata = cast(CargoMetadata, json.loads(result.stdout))
-        return {Path(package["manifest_path"]).resolve(): tuple(
+        targets.update({Path(package["manifest_path"]).resolve(): tuple(
             (target["name"], Path(target["src_path"]).resolve())
             for target in package["targets"] if "example" in target["kind"]
-        ) for package in metadata["packages"]}
+        ) for package in metadata["packages"]})
+        return metadata
     except (ValueError, KeyError, TypeError) as error:
+        raise SelectionToolFault(str(error)) from error
+
+
+_SOURCE_LINK = re.compile(
+    r'(?:#\s*\[\s*path\s*=\s*|\binclude(?:_str|_bytes)?\s*!\s*[(\[{]\s*)(?:r#*)?"([^"]+)"'
+)
+
+
+def _linked_sources(checkout: Path, members: set[Path], changed: set[Path]) -> set[Path]:
+    try:
+        result = subprocess.run(["git", "grep", "-lzE", r"path[[:space:]]*(=|$)|include(_str|_bytes)?[[:space:]]*(!|$)",
+                                 "--", "*.rs"], cwd=checkout, capture_output=True, text=True)
+        if result.returncode not in (0, 1):
+            raise SelectionToolFault(failure_detail(result))
+        links: dict[Path, set[Path]] = {}
+        suffixes: dict[tuple[str, ...], set[Path]] = {}
+        for name in result.stdout.split("\0"):
+            source = checkout / name
+            if not name or members.isdisjoint(source.parents):
+                continue
+            for match in _SOURCE_LINK.finditer(source.read_text(encoding="utf-8")):
+                target = (source.parent / match[1]).resolve()
+                if target.exists():
+                    links.setdefault(target, set()).add(source)
+                else:
+                    # An inline module can change the base folder of a path attribute.
+                    parts = Path(match[1]).parts
+                    while parts and parts[0] == "..":
+                        parts = parts[1:]
+                    if parts:
+                        suffixes.setdefault(parts, set()).add(source)
+    except (OSError, UnicodeError) as error:
+        raise SelectionToolFault(str(error)) from error
+    pending = list(changed)
+    sources = changed.copy()
+    while pending:
+        path = pending.pop()
+        users = links.get(path.resolve(), set()).copy()
+        for index in range(len(path.parts)):
+            users.update(suffixes.get(path.parts[index:], ()))
+        pending.extend(users - sources)
+        sources.update(users)
+    return sources
+
+
+def _workspace_tests(checkout: Path, changed: set[Path], metadata: CargoMetadata) -> dict[Path, str]:
+    try:
+        packages = {package["id"]: package for package in metadata["packages"]}
+        members = {Path(packages[key]["manifest_path"]).resolve().parent: packages[key]
+                   for key in metadata["workspace_members"]}
+        dependents: dict[Path, set[Path]] = {}
+        for folder, package in members.items():
+            for dependency in package["dependencies"]:
+                if "path" in dependency:
+                    dependents.setdefault(Path(dependency["path"]).resolve(), set()).add(folder)
+        folders = set(members)
+        selected: set[Path] = set()
+        for path in _linked_sources(checkout, folders, changed):
+            owner = next((parent for parent in path.parents if parent in folders), checkout)
+            if owner == checkout and path.suffix != ".md":
+                selected = folders
+                break
+            if owner in folders:
+                selected.add(owner)
+        pending = list(selected)
+        while pending:
+            for user in dependents.get(pending.pop(), ()):
+                if user not in selected:
+                    selected.add(user)
+                    pending.append(user)
+        return {folder: members[folder]["name"] for folder in selected}
+    except (KeyError, TypeError) as error:
         raise SelectionToolFault(str(error)) from error
 
 
@@ -240,7 +314,13 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                merge_tests: tuple[tuple[str, ...], ...]) -> list[CheckpointTestStep]:
     checkout = production.checkout
     manifests: dict[Path, CargoPackage | CargoWorkspace] = {}
-    packages: set[CargoPackage] = set()
+    targets: dict[Path, tuple[tuple[str, Path], ...]] = {}
+    packages: dict[Path, str] = {}
+    expand = CHANGED_CRATES_AND_DEPENDENTS in merge_tests
+    if expand:
+        metadata = _cargo_metadata(checkout, targets)
+        packages = _workspace_tests(checkout, {checkout / raw for raw in paths}, metadata)
+        merge_tests = tuple(command for command in merge_tests if command != CHANGED_CRATES_AND_DEPENDENTS)
     example_paths: dict[CargoPackage, set[Path]] = {}
     for raw in paths:
         path = checkout / raw
@@ -263,18 +343,19 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
             if selected_package is None:
                 selected_package = package
         if selected_package is not None:
-            packages.add(selected_package)
+            if expand and path.suffix == ".md" and selected_package.folder not in packages:
+                continue
+            packages[selected_package.folder] = selected_package.name
             if selected_package.has_declared_examples or path.is_relative_to(selected_package.folder / "examples"):
                 example_paths.setdefault(selected_package, set()).add(path)
     verify = tool("verify.sh", Path.home() / ".claude/scripts/direct/verify.sh", "MERGE_CHECKPOINT_VERIFY")
     verify_command = [verify] if os.access(verify, os.X_OK) else ["bash", verify]
-    steps = [CheckpointTestStep(f"package {package.name}", [*verify_command, "test", package.name], package.folder)
-             for package in sorted(packages)]
-    targets: dict[Path, tuple[tuple[str, Path], ...]] = {}
+    steps = [CheckpointTestStep(f"package {name}", [*verify_command, "test", name], folder)
+             for folder, name in sorted(packages.items())]
     for package, changed in sorted(example_paths.items()):
         manifest = (package.folder / "Cargo.toml").resolve()
         if manifest not in targets:
-            targets.update(_cargo_example_targets(package.folder))
+            _ = _cargo_metadata(package.folder, targets)
             _ = targets.setdefault(manifest, ())
         selected: set[str] = set()
         for path in changed:
