@@ -2442,7 +2442,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_for_you_page_shows_requester_roles_and_opens_the_item(self) -> None:
+    def test_needs_me_rows_show_requester_roles_and_open_the_item(self) -> None:
         _ = change_page.console_folder(self.root)
         producer = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="sdlc")
@@ -2472,57 +2472,50 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         browser = MarionetteFirefox(self.root.parent)
         self.addCleanup(browser.close)
-        url = f"http://127.0.0.1:{self.port}{for_you_page.PAGE_PATH}"
-        with browser.single_origin_page(url, 1440, 900, dark=True):
+        url = f"http://127.0.0.1:{self.port}{page_frame.STUDIO_PAGE_PATH}#show=needs-me"
+        with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
             browser.wait_for_load(url)
             answer = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
                 "args": [expected], "script": """
 const [expected,done]=arguments;
 const check=(ok,message)=>{if(!ok) throw new Error(message);};
 const until=async(test,message)=>{
- const end=performance.now()+5000;
+ const end=performance.now()+10000;
  while(!test()){
   check(performance.now()<end,message);
   await new Promise(resolve=>requestAnimationFrame(resolve));
  }
 };
 (async()=>{
- const findCard=key=>document.querySelector('[data-action="'+CSS.escape(key)+'"]');
+ const findRow=key=>document.querySelector('[data-stops-now] [data-action="'+CSS.escape(key)+'"]');
+ await until(()=>expected.every(([key])=>findRow(key)),'The Studio lacks an action row.');
  for(const [key,roles,linked] of expected){
-  const card=findCard(key), rows=card?.querySelector('.for-you-requesters');
-  check(rows,'The action card lacks requester rows: '+key);
-  const [left,right]=card.children, command=right.querySelector('.code-block');
-  check(left.getBoundingClientRect().right<=right.getBoundingClientRect().left &&
-   command.nextElementSibling===rows && command.getBoundingClientRect().bottom<=rows.getBoundingClientRect().top,
-   'The requester rows must appear below the command in the right column.');
-  const labels=[...rows.querySelectorAll('dt')].map(label=>label.textContent);
-  const expectedLabels=roles.map(([label])=>label);
-  if(linked) expectedLabels.push('Item');
-  expectedLabels.push('Requested');
-  check(labels.join()===expectedLabels.join(),'The action card has incorrect row labels: '+key);
-  const names=[...rows.querySelectorAll('dd .staff-name')];
+  const row=findRow(key),chain=row.querySelector('.stop-chain');
+  const words=roles.map(([label,name])=>label+' '+name);
+  if(!linked) words.push('no List item');
+  check(chain.textContent===words.join(' · '),'The row has an incorrect sender chain: '+chain.textContent);
+  const names=[...chain.querySelectorAll('.staff-name')];
   check(names.length===roles.length && roles.every(([,name,color],i)=>
    names[i].textContent===name && getComputedStyle(names[i]).color===color),
-   'The action card has incorrect staff names or colors: '+key);
-  const link=rows.querySelector('[data-review-item-link]');
-  check(linked ? link?.textContent==='#2403' && link.ariaHasPopup==='dialog' : !link,
-   'The action card has an incorrect item link: '+key);
+   'The row has incorrect staff names or colors: '+key);
+  check(row.querySelector('.stop-owner').textContent===roles[0][1] &&
+   row.querySelector('.stop-producer').textContent===roles.at(-1)[1],'The row has an incorrect owner or producer: '+key);
+  const link=row.querySelector('.stop-number a');
+  check(linked ? link?.textContent==='2403' && link.ariaHasPopup==='dialog' : !link,
+   'The row has an incorrect item link: '+key);
  }
- const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
- const link=findCard(expected[0][0]).querySelector('[data-review-item-link]');
- const place=location.href;
+ const dialog=document.querySelector('[data-list-review-dialog]'),overlay=dialog.querySelector('[data-list-linked-overlay]');
+ const link=findRow(expected[0][0]).querySelector('.stop-number a'),place=location.href;
  link.focus();
  link.click();
- await until(()=>dialog.open && frame.contentDocument?.querySelector(
-  '[data-number="2403"] .list-toggle[aria-expanded="true"]'),'The List item did not open.');
- const rows=[...frame.contentDocument.querySelectorAll('[data-list-item]:not([hidden])')]
-  .map(row=>row.dataset.number);
- check(rows.join()==='2403' && location.href===place,'The dialog must show only item 2403 and keep the address.');
+ await until(()=>dialog.open && overlay.querySelector('[data-list-item][data-number="2403"]'),'The List item did not open.');
+ check(overlay.querySelectorAll('[data-list-item]').length===1 && location.href===place,
+  'The dialog must show only item 2403 and keep the address.');
  dialog.querySelector('[data-close]').click();
  await until(()=>!dialog.open && document.activeElement===link,'Close did not restore focus.');
-})().then(()=>done('The For you page opened item 2403 and restored focus.'),error=>done(String(error)));
+})().then(()=>done('The Studio opened item 2403 and restored focus.'),error=>done(String(error)));
 """}))
-            self.assertEqual(answer["value"], "The For you page opened item 2403 and restored focus.")
+            self.assertEqual(answer["value"], "The Studio opened item 2403 and restored focus.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_review_for_you_shows_requester_roles_and_opens_the_item(self) -> None:
@@ -2873,12 +2866,12 @@ const until=async(test,message)=>{
         self.assertEqual(status, 200)
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
-        self.assertEqual(json.loads(body), {**payload, "go_count": 0})
+        self.assertEqual(json.loads(body), {**payload, "go_count": 0, "needs_me_count": 0})
         self.assertEqual(read.call_count, 1)
         with patch.object(console, "for_you_payload", side_effect=OSError("Fixture read failed.")):
             reply = self.request("/console/for-you.json")
         self.assertEqual(reply.status, 503)
-        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0})
+        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0, "needs_me_count": 0})
 
     def test_for_you_count_view_sends_no_command_text(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,

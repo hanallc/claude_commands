@@ -3685,7 +3685,8 @@ async function applyActionWords(""", 1)
 const nativeFetch=fetch, nativeTimeout=setTimeout, errors=[], reads=[],posts=[];
 let original=MARKUP,holdPost=false,finishPost,failRefresh=false,realFeedback=false,lostReplies=0;
 window.setInterval=()=>0;window.clearInterval=()=>{};
-window.fetch=withDeliveredSeenResponse(async(_path,options={})=>{
+window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
+ if(path==='/console/for-you.html') return new Promise(()=>{});
  if(options.method==='POST'){
   const fields=new URLSearchParams(options.body);posts.push(fields);
   if(realFeedback){

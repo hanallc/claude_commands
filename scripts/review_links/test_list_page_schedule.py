@@ -1726,6 +1726,7 @@ document.body.append(result);
                 setup = """<script>
 let countRequests=[],sendCounts;
 window.fetch=async (url,options)=>{
+ if(url==='/console/for-you.html') return new Promise(()=>{});
  countRequests.push([url,options.cache]);
  return new Promise(resolve=>{sendCounts=()=>resolve({headers:new Headers(),ok:true,text:async()=>MARKUP});});
 };
@@ -4384,7 +4385,7 @@ observer.observe(original.parentElement,{childList:true});
 const replies=[];
 let clock=1000;
 Object.defineProperty(performance,'now',{value:()=>clock});
-window.fetch=()=>new Promise(resolve=>replies.push(resolve));
+window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replies.push(resolve);});
 </script>'''
         probe = r'''<script>
 (async()=>{

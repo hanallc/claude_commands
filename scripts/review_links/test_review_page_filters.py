@@ -99,6 +99,10 @@ class ReviewPageTests(ReviewPageFixture):
             for page, card in (('Review', snapshot.body(row.key).decode()),
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(requester=row.requester_reference, page=page):
+                    if page == 'For you':
+                        self.assertIn(f'<div class="stop-owner">{expected}</div><div class="stop-producer"></div>', card)
+                        self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
+                        continue
                     self.assertEqual(card.count('<dt>Requester</dt>'), 1)
                     self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
                     self.assertNotIn('<dt>Unit</dt>', card)
@@ -124,6 +128,10 @@ class ReviewPageTests(ReviewPageFixture):
             for page, card in (('Review', snapshot.body(row.key).decode()),
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(role=role, page=page):
+                    if page == 'For you':
+                        self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
+                                      re.sub('<(?!/p>)[^>]+>', '', card))
+                        continue
                     fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
                     self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],
                                      [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])

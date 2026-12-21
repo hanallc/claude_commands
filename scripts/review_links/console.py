@@ -996,7 +996,7 @@ NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
  const entries=document.querySelectorAll('[data-page=studio],[data-mobile-page=studio]');
  const countKey='console.needs-me.count';
- let count=0,held=0,confirmed=null,stale=false,reading=false,again=false;
+ let count=0,held=0,nextHeld=0,confirmed=null,stale=false,reading=false,again=false;
  try{
   const saved=JSON.parse(localStorage.getItem(countKey));
   if(Number.isSafeInteger(saved) && saved>=0){count=confirmed=saved;stale=true;}
@@ -1055,7 +1055,10 @@ function createNavBadges(showNavLabel){
    if(confirmed!==null) count=confirmed;
    stale=true;
   }finally{
-   reading=false;draw();
+   reading=false;
+   // This read began after the last snapshot, so its count already leaves out the rows that the Studio released.
+   if(!again) held=nextHeld;
+   draw();
    if(again) refresh();
   }
  }
@@ -1073,7 +1076,9 @@ function createNavBadges(showNavLabel){
  // The Studio sends this event when its rows that stop work change. Its held rows leave the count at once.
  document.addEventListener('for-you-snapshot',event=>{
   const value=event.detail?.held;
-  held=Number.isSafeInteger(value) && value>=0 ? value : 0;
+  nextHeld=Number.isSafeInteger(value) && value>=0 ? value : 0;
+  // A released row stays out of the count until a new read, because the last count can still include it.
+  held=Math.max(held,nextHeld);
   draw();
   refresh();
  });
