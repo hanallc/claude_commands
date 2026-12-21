@@ -2079,7 +2079,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     result = self.cli("ticket", "checkpoint", "--id", "4001", "--commit", base)
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
 
-        self.compare_ticket_writers(seed, ("tip-done", "checkpoint"), exercise)
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done", "checkpoint"), exercise)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
