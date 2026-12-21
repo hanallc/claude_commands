@@ -3580,6 +3580,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             self.assertEqual((destination, target), (pane, identity))
             continuations.append(message)
 
+        _ = scope.enter_context(patch.object(client, "run", return_value=""))
         _ = scope.enter_context(patch.object(client, "run_in_pane", side_effect=run_in_pane))
         _ = scope.enter_context(patch.object(client, "submit_opening_prompt", side_effect=prompt))
         _ = scope.enter_context(patch.object(client, "prompt", side_effect=codex_prompt))
