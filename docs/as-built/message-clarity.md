@@ -152,6 +152,9 @@ A temporary failure leaves the request for the normal retry without a charge aga
 The worker prints a temporary error only when it starts or changes.
 At the attempt limit, the worker sends the pending reader one notice for each error text.
 The notice names the recipient and the previous session. The worker continues to retry.
+If the worker cannot save the count, it sends the notice immediately.
+If storage fails, a separate request retries the notice even after recovery succeeds.
+The worker checks its deadline between transcript records. Its successor retries an incomplete scan.
 An incomplete account search requires a retry even when another account has a transcript.
 A missing folder does not make the search incomplete.
 After all processes exit, a complete search without a transcript counts as a failed attempt.

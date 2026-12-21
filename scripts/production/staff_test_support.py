@@ -1207,19 +1207,20 @@ class SharedStaffOwner:
 
 def guard_unread_notices(test: unittest.TestCase, root: Path) -> None:
     """Refuse a notice before it can write outside the test folder."""
-    from scripts.message import review_hold, send
+    from scripts.message import send
 
-    report = send.report_unread_failure
+    save = send.save_failed_message
 
-    def checked(owner: str, previous: str, detail: str) -> None:
+    def checked(target: str, sender: str, body: str, reason: str, receipt: str, *,
+                print_archive: bool = True) -> send.Result:
         for path in (send.STATE, review_hold.message_state_directory(), review_hold.release_log_directory(), Path.home()):
             if not path.resolve().is_relative_to(root.resolve()):
                 # Staff catches errors after a commit. Fail the test at cleanup too.
                 test.addCleanup(test.fail, f"Unsafe unread notice path {path}")
                 raise AssertionError(f"Unsafe unread notice path {path}")
-        report(owner, previous, detail)
+        return save(target, sender, body, reason, receipt, print_archive=print_archive)
 
-    _ = test.enterContext(mock.patch.object(send, "report_unread_failure", checked))
+    _ = test.enterContext(mock.patch.object(send, "save_failed_message", checked))
 
 
 def save_unread_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "") -> None:
@@ -1290,7 +1291,7 @@ class StaffTestCase(unittest.TestCase):
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
-        from scripts.message import review_hold, send
+        from scripts.message import send
 
         _ = self.enterContext(mock.patch.object(send, "STATE", review_hold.message_state_directory()))
         guard_unread_notices(self, self.root)

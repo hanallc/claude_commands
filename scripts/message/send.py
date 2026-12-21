@@ -14605,10 +14605,10 @@ def report_unread_failure(owner: str, previous: str, detail: str) -> None:
     review_hold.request_kept_delivery(PENDING_READER)
 
 
-def record_unread_failure(warning: Path, owner: str, previous: str, detail: str) -> None:
+def record_unread_failure(warning: Path, identity: staff.StaffId, previous: str, detail: str) -> None:
     """Count each error across retries and worker restarts."""
     counts: dict[str, object] = {}
-    with suppress(FileNotFoundError, UnicodeError):
+    with suppress(OSError, UnicodeError):
         counts = as_dict(loads(warning.read_text()))
     receipt = text_hash(detail)
     changed = counts.get("last") != receipt
@@ -14618,14 +14618,38 @@ def record_unread_failure(warning: Path, owner: str, previous: str, detail: str)
     count = counts.get(receipt)
     attempts = count if isinstance(count, int) else 0
     limit = conf.read("send").value("release_request_attempts", conf.positive_whole, default=3)
-    if attempts < limit:
-        attempts += 1
-        if attempts == limit:
-            report_unread_failure(owner, previous, detail)
-        counts[receipt] = attempts
-    elif not changed:
+    if attempts >= limit and not changed:
         return
-    write_atomic(warning, json.dumps(counts))
+    counts[receipt] = min(attempts + 1, limit)
+
+    def notify() -> None:
+        try:
+            report_unread_failure(staff_queue_key(identity), previous, detail)
+        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as error:
+            # A successful scan must not remove the notice retry.
+            path, payload = review_hold.release_request([*review_hold.kept_command(identity), "--unread",
+                                                        previous, "--damage", detail])
+            write_atomic(path, payload)
+            report_release_error(path.name, str(error))
+
+    if attempts + 1 == limit:
+        notify()
+    try:
+        write_atomic(warning, json.dumps(counts))
+    except OSError:
+        # Without a counter, report the error now. The reader deduplicates the receipt.
+        if attempts + 1 < limit:
+            notify()
+
+
+def possible_peer_enqueue(line: bytes) -> bool:
+    if not re.search(rb'"operation"\s*:\s*"enqueue"', line):
+        return False
+    content = re.search(rb'"content"\s*:\s*"([^"]*)', line)
+    if not content or b"cross-session-message" in line:
+        return True
+    return any(prefix.startswith(content[1]) or content[1].startswith(prefix)
+               for prefix in (b"<cross-session-message", b"Another Claude session sent a message:"))
 
 
 def unread_peers(previous: str, current: str, owner: str, damage: list[str]) -> list[Message]:
@@ -14633,19 +14657,20 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str]) -> 
     pending: dict[str, Message] = {}
     received: set[str] = set()
     for session in (previous, current):
+        operation_deadline.check()
         sources = unread_sources(session)
         if session == previous and not sources:
             raise MissingPreviousTranscript(f"No transcript for {previous}")
         for source in sources:
             for number, line in enumerate(transcripts.transcript_lines(source), 1):
+                operation_deadline.check()
                 if b"cross-session-message" not in line and b'"queue-operation"' not in line:
                     continue
                 row = transcripts.transcript_fields(line)
                 if row is None:
                     detail = f"{source}:{number}: skipped a damaged transcript record."
                     print(detail, file=sys.stderr)
-                    if (session == previous and re.search(rb'"operation"\s*:\s*"enqueue"', line)
-                            and (b"cross-session-message" in line or b'"content"' not in line)):
+                    if session == previous and possible_peer_enqueue(line):
                         damage.append(detail)
                     continue
                 match row:
@@ -14749,6 +14774,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                            retries: dict[staff.StaffId, float] | None = None, *,
                            failed: dict[Path, tuple[int, int]] | None = None,
                            deferred: dict[Path, DeferredRelease] | None = None,
+                           expires: float = math.inf,
                            collect_into: ReleaseGroups | None = None) -> set[staff.StaffId]:
     notices: set[staff.StaffId] = set()
     deadlines: dict[str, float] = {}
@@ -14781,36 +14807,40 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 identity = staff.StaffId(key.value)
                 owner = staff_queue_key(identity)
                 damage: list[str] = []
-                try:
-                    finished = recover_unread(identity, args, damage)
-                    warning.unlink(missing_ok=True)
-                    current = request.stat()
-                    if (current.st_mtime_ns, current.st_ino) != info:
-                        return
-                    if damage:
-                        detail = "\n".join(dict.fromkeys(damage))
-                        try:
-                            report_unread_failure(owner, args[3], detail)
-                        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as failure:
-                            # Retry the notice without delivering the intact messages again.
-                            stage = "--damage" if finished else "--after-exit"
-                            write_atomic(request, json.dumps([*args[:4], stage, detail]))
-                            report_release_error(request.name, str(failure))
-                        else:
-                            damage.clear()
-                    if not damage:
-                        if finished:
-                            request.unlink()
+                with recipient_release_budget(min(deadline, expires)):
+                    try:
+                        operation_deadline.check()
+                        finished = recover_unread(identity, args, damage)
+                        with suppress(OSError):
+                            warning.unlink(missing_ok=True)
+                        current = request.stat()
+                        if (current.st_mtime_ns, current.st_ino) != info:
                             return
-                        if len(args) != 5:
-                            write_atomic(request, json.dumps([*args[:4], "--after-exit"]))
-                except InvalidUnreadRequest as error:
-                    warning.unlink(missing_ok=True)
-                    unreadable_release_request(request, info, OSError(str(error)), deferred, interval)
-                    return
-                except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
-                    detail = " ".join(str(error).split()) or type(error).__name__
-                    record_unread_failure(warning, owner, args[3], detail)
+                        if damage:
+                            detail = "\n".join(dict.fromkeys(damage))
+                            try:
+                                report_unread_failure(owner, args[3], detail)
+                            except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as failure:
+                                # Retry the notice without delivering the intact messages again.
+                                stage = "--damage" if finished else "--after-exit"
+                                write_atomic(request, json.dumps([*args[:4], stage, detail]))
+                                report_release_error(request.name, str(failure))
+                            else:
+                                damage.clear()
+                        if not damage:
+                            if finished:
+                                request.unlink()
+                                return
+                            if len(args) != 5:
+                                write_atomic(request, json.dumps([*args[:4], "--after-exit"]))
+                    except InvalidUnreadRequest as error:
+                        with suppress(OSError):
+                            warning.unlink(missing_ok=True)
+                        unreadable_release_request(request, info, OSError(str(error)), deferred, interval)
+                        return
+                    except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+                        detail = " ".join(str(error).split()) or type(error).__name__
+                        record_unread_failure(warning, identity, args[3], detail)
                 saved = request.stat()
                 deferred[request] = DeferredRelease((saved.st_mtime_ns, saved.st_ino), time.monotonic() + interval)
                 return
@@ -14961,7 +14991,7 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
         def collect() -> ReleaseGroups:
             incoming: ReleaseGroups = {}
             updates.append(drain_release_requests(folder, owner_unit, retries, failed=failed, deferred=deferred,
-                                                  collect_into=incoming))
+                                                  expires=until, collect_into=incoming))
             return incoming
 
         drain = True

@@ -6163,11 +6163,11 @@ class SendTests(SendFixture):
 
         with ((folder / "owner").open("a") as lock,
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
-              mock.patch.object(transcripts, "transcript_lines", slow_read),
               mock.patch.object(send, "hand_over_release_worker") as successor):
             fcntl.flock(lock, fcntl.LOCK_EX)
             review_hold.request_unread_delivery(identity, previous)
-            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+            with mock.patch.object(transcripts, "transcript_lines", slow_read):
+                self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
             successor.assert_called_once_with(lock.fileno())
             _ = send.drain_release_requests(folder)
         self.assertFalse(list(folder.glob("*.json")))
@@ -6181,8 +6181,7 @@ class SendTests(SendFixture):
             with self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"):
                 _ = send.save_failed_message("request", "send.py", "Failed", "Check the release request.", "fixture")
         finally:
-            with self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"):
-                _ = case.doCleanups()
+            self.assertFalse(case.doCleanups(), "The guard must fail cleanup if staff catches the error.")
 
     def test_archive_failure_keeps_the_notice_retry_and_delivers_intact_messages(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
