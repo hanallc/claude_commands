@@ -196,6 +196,7 @@ A store with no row is missing in the box. Add the row in the change that adds t
 Each `checkout.<name>` row makes an empty Git checkout, then its worktrees as `<branch>:<path>`.
 `library_address` is the one address that the box browser answers, from a file.
 The `proof_` rows name the staff that the proof uses and the places that the box must not reach.
+
 ## list_stop.conf
 
 `scripts/list_stop/list_stop.py` reads this file. `docs/as-built/list-stop.md` describes the List stop.
