@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import tempfile
 from typing import final
@@ -9,6 +10,34 @@ import unittest
 from unittest.mock import patch
 
 from scripts.lib import live_state_tests as check
+
+
+def scans_live_state(path: Path) -> bool:
+    return path.match("test_*.py") or path.match("*_test.py") or path.match("test_*.sh")
+
+
+def live_state_findings(relative: str, source: str, tree: ast.Module | None) -> tuple[check.Finding, ...]:
+    if relative.endswith(".sh"):
+        return tuple(check.shell_findings(relative, source))
+    if not check.CANDIDATE.search(source):
+        return ()
+    if tree is None:
+        return tuple(check.TestSource(relative, source).scan())
+    # TestSource parses in its constructor. Supply this file's tree only for that call.
+    def parsed(text: str, *, filename: str) -> ast.Module:
+        if text != source or filename != relative:
+            raise ValueError(f"Unexpected source for {filename}")
+        return tree
+
+    with patch.object(ast, "parse", new=parsed):
+        module = check.TestSource(relative, source)
+    return tuple(module.scan())
+
+
+def live_state_violations(repository: Path, findings: list[check.Finding]) -> list[check.Finding]:
+    # Keep the production sort, duplicate removal and one-use KEPT_PLACES accounting.
+    with patch.object(check, "findings", return_value=iter(findings)):
+        return check.violations(repository)
 
 
 @final
@@ -20,6 +49,22 @@ class LiveStateTests(unittest.TestCase):
             scripts.mkdir()
             _ = (scripts / name).write_text(source, encoding="utf-8")
             return check.violations(repository)
+
+    def test_shared_scan_matches_the_live_state_check(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repository = Path(folder)
+            scripts = repository / "scripts"
+            scripts.mkdir()
+            for name, source in (("test_task.py", "import os\ndef test_task(): os.getppid()"),
+                                 ("task_test.py", "import os\ndef test_task(): os.getppid()"),
+                                 ("test_task.sh", "test_task() {\n rm /build/claim\n}\n"),
+                                 ("task_test_support.py", "import os\ndef test_task(): os.getppid()")):
+                path = scripts / name
+                _ = path.write_text(source, encoding="utf-8")
+                tree = ast.parse(source) if path.suffix == ".py" else None
+                findings = list(live_state_findings(f"scripts/{name}", source, tree)) if scans_live_state(path) else []
+                self.assertEqual(live_state_violations(repository, findings), check.violations(repository))
+                path.unlink()
 
     def test_detached_launch_requires_a_staff_fixture(self) -> None:
         source = (
@@ -830,10 +875,6 @@ def test_home():
                                   '        with patch.dict(os.environ, {"HOME": root}):\n'
                                   + '            Path(os.environ["HOME"]).iterdir()')
         self.assertEqual(self.findings(isolated), [])
-
-    def test_repository_uses_private_state_or_named_kept_places(self) -> None:
-        repository = Path(__file__).resolve().parents[2]
-        self.assertEqual([finding.message() for finding in check.violations(repository)], [])
 
     def test_quota_fixture_inherits_private_staff_file(self) -> None:
         source = """\
