@@ -1662,6 +1662,10 @@ class StopResumeTests(unittest.TestCase):
         self.kill.assert_not_called()
         self.assertEqual(errors.getvalue(), "")
 
+    def codex_until_signal(self, *, wanted: str = "") -> herdr.CodexConversations:
+        del wanted
+        return herdr.CodexConversations({} if self.kill.called else {self.entry["session_id"]: (123,)}, ())
+
     def test_closed_worker_still_signals_its_live_native_conversation(self) -> None:
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "impl", staff.ReportsTo(staff.StaffId("holder")),
@@ -1672,7 +1676,7 @@ class StopResumeTests(unittest.TestCase):
         self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
               patch.object(worker_panes, "observe", return_value=[worker_panes.ClosedWorker(row)]),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=self.codex_until_signal),
               patch.object(stop_resume, "_stop", wraps=stop_resume._stop) as native_stop):  # pyright: ignore[reportPrivateUsage]
             self.assertTrue(restart.stop_row(row, self.client))
         native_stop.assert_called_once_with(identity, "")
@@ -1808,15 +1812,44 @@ class StopResumeTests(unittest.TestCase):
                 read.assert_called_once_with(identity, kind)
         self.kill.assert_not_called()
 
+    def test_codex_stop_confirms_the_thread_without_a_delay(self) -> None:
+        identity = self.entry["session_id"]
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with patch.object(herdr, "codex_conversations", side_effect=[
+                herdr.CodexConversations({identity: (123,)}, ()), herdr.CodexConversations({}, ())]) as scan:
+            self.assertEqual(stop_resume.stop(identity, "codex", exact_native=True), stop_resume.Stopped(identity, 123))
+        self.assertEqual(scan.call_count, 2)
+        self.wait.assert_not_called()
+
+    def test_codex_stop_uses_the_earlier_deadline_when_the_thread_remains(self) -> None:
+        identity = self.entry["session_id"]
+        row = staff.StaffRow(staff.StaffId("stable-row"), "producer", "alpha", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(identity))
+        grace = stop_resume.stop_grace_seconds()
+        for rows, name, limit in (((row,), "alpha", grace / 2), ((), identity, grace * 2)):
+            self.clock.elapsed = 0.0
+            self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+            with (self.subTest(name=name), patch.object(time, "monotonic", lambda: self.clock.elapsed),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
+                  patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: ()}, ()))):
+                result = stop_resume.stop(identity, "codex", exact_native=True, deadline=limit,
+                                          codex=herdr.CodexConversations({identity: (123,)}, ()))
+                assert isinstance(result, stop_resume.StopUnproved), result
+                self.assertIn("daemon still lists the thread after the process ended", result.reason)
+                self.assertIn(f"agents resume {name}", result.reason)
+                self.assertAlmostEqual(self.clock.elapsed, min(limit, grace))
+        self.start.assert_not_called()
+
     def test_stop_without_a_publication_still_finds_a_live_codex_session(self) -> None:
         identity = self.entry["session_id"]
         self.process.side_effect = self.alive_until_kill
         with (patch.object(pane_record, "publication_for_session", return_value=None),
               patch.object(runtime_sessions, "session_liveness", return_value=runtime_sessions.SessionNotLive()),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ("unrelated unknown",))),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({identity: (123,)}, ("unrelated unknown",)), herdr.CodexConversations({}, ())]),
               patch.object(herdr, "read_conversation", wraps=herdr.read_conversation) as read):
             self.assertEqual(stop_resume.stop(identity), stop_resume.Stopped(identity, 123))
-        read.assert_called_once_with(identity, "")
+        self.assertEqual(read.call_args_list, [call(identity, ""), call(identity, "codex")])
 
     def test_launch_read_error_reports_once_and_reads_both_runtimes(self) -> None:
         identity = self.entry["session_id"]
@@ -6155,7 +6188,7 @@ class StopResumeTests(unittest.TestCase):
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
               patch.object(self.client, "pane_activity", side_effect=pane_activity),
               patch.object(self.client, "result", side_effect=self.client_result),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=self.codex_until_signal),
               patch.object(pane_reader, "native_process", side_effect=native_process) as native):
             self.assertEqual(stop_resume.stop("stable-row"), stop_resume.Stopped(identity, 123))
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
@@ -6179,7 +6212,7 @@ class StopResumeTests(unittest.TestCase):
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
               patch.object(self.client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(self.client, "result", side_effect=self.client_result),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ()))):
+              patch.object(herdr, "codex_conversations", side_effect=self.codex_until_signal)):
             self.assertEqual(stop_resume.stop("stable-row"), stop_resume.Stopped(identity, 123))
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM)])
 
@@ -9659,6 +9692,11 @@ class StopResumeTests(unittest.TestCase):
                                  environment={"CODEX_HOME": str(self.root / f".{source}")})
                     pane_record.write("agents", entry)
                 up = stop_resume.ClaudeUp(identity, "w1:p2", target)
+                def conversation(*_args: object, **_kwargs: object) -> herdr.LiveConversation | herdr.StoppedConversation:
+                    if self.kill.called and not resume.called:
+                        return herdr.StoppedConversation()
+                    return herdr.LiveConversation("codex" if family == "codex" else "claude", (456,))
+
                 def process_home(pid: int) -> account.ProcessCodexHome:
                     self.assertEqual(pid, 456)
                     return account.ProcessCodexHome(self.root / f".{target if resume.called else source}")
@@ -9686,8 +9724,7 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START),
                       patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(456)
                                    if family == "claude" else sessions.SessionNotLive()),
-                      patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation(
-                          "codex" if family == "codex" else "claude", (456,))),
+                      patch.object(herdr, "read_conversation", side_effect=conversation),
                       patch.object(herdr, "check_native_target", return_value=True),
                       patch.object(account, "process_codex_home", side_effect=process_home),
                       patch.object(stop_resume, "_check_stay", side_effect=check_stay),

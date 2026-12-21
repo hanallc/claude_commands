@@ -610,6 +610,90 @@ class CastTests(unittest.TestCase):
             self.assertEqual(status, 0, text)
             self.assertIn("producer.dwight=codex:gpt-test:high", text)
 
+    def test_cast_waits_for_the_codex_daemon_before_resume(self) -> None:
+        self.check_daemon_stop(drops=True)
+
+    def test_cast_does_not_start_when_the_daemon_keeps_the_thread(self) -> None:
+        self.check_daemon_stop(drops=False)
+
+    def check_daemon_stop(self, *, drops: bool) -> None:
+        read = herdr.read_conversation
+        stop = stop_resume.stop_producer
+        with self.journal_fixture() as world:
+            case = world.case
+            remaining = 2
+
+            def same_process(_pid: int, _started: str) -> bool:
+                return world.active
+
+            def signal_exit(_pid: int, _signal: int) -> None:
+                world.active = False
+
+            def scan(*, wanted: str) -> herdr.CodexConversations:
+                nonlocal remaining
+                self.assertEqual(wanted, world.identity)
+                if world.active:
+                    return herdr.CodexConversations({wanted: (456,)}, ())
+                if not drops or remaining:
+                    remaining -= 1
+                    return herdr.CodexConversations({wanted: ()}, ())
+                return herdr.CodexConversations({}, ())
+
+            def resume(_session: str, *, why: str, client: herdr.Herdr) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+                del why, client
+                current = stop_resume.running_on_account(world.identity, world.pane, kind="codex")
+                if isinstance(current, stop_resume.ResumeFailed):
+                    return current
+                return stop_resume.ClaudeUp(world.identity, world.pane, "codex1")
+
+            with (patch.object(stop_resume, "stop_producer", stop),
+                  patch.object(stop_resume, "_signal_process", side_effect=signal_exit),
+                  patch.object(stop_resume, "_same_process", side_effect=same_process),
+                  patch.object(herdr, "check_native_target", return_value=True),
+                  patch.object(herdr, "read_conversation", read),
+                  patch.object(herdr, "codex_conversations", side_effect=scan),
+                  patch.object(stop_resume, "resume", side_effect=resume) as start):
+                status, text = self.invoke(world.identity, "producer", "dwight")
+            if not drops:
+                self.assertEqual(status, 2, text)
+                self.assertIn("agents resume dwight", text)
+                start.assert_not_called()
+                self.assertAlmostEqual(case.clock.elapsed, stop_resume.stop_grace_seconds())
+                return
+            self.assertEqual(status, 0, text)
+            start.assert_called_once()
+            self.assertAlmostEqual(case.clock.elapsed, 0.2)
+            self.assertLessEqual(case.clock.elapsed, stop_resume.stop_grace_seconds())
+
+    def test_cast_closes_only_its_empty_source_terminal(self) -> None:
+        for route in ("new", "same", "retry", "resumed", "busy", "replacement"):
+            with self.subTest(route=route), self.journal_fixture() as world:
+                client = world.case.client
+                source = world.pane
+                destination = source if route == "same" else "w2:p8"
+                args = (world.identity, "producer", "dwight")
+
+                def resume(*_args: object, **_kwargs: object) -> stop_resume.ClaudeUp:
+                    world.active = route == "busy"
+                    if route == "replacement":
+                        client.rows[-1]["terminal_id"] = "other"
+                    return stop_resume.ClaudeUp(world.identity, destination, "codex1")
+
+                if route == "retry":
+                    with patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed(world.identity, "failed")):
+                        self.assertEqual(self.invoke(*args)[0], 2)
+                    self.assertFalse(client.closed)
+                    world.active = False
+                with patch.object(stop_resume, "resume", side_effect=resume) as start:
+                    if route == "resumed":
+                        with patch.object(client, "close_tab_confirmed", side_effect=RuntimeError("interrupted")):
+                            self.assertEqual(self.invoke(*args)[0], 2)
+                    status, text = self.invoke(*args)
+                    start.assert_called_once()
+                self.assertEqual(status, 0, text)
+                self.assertEqual(client.closed, [source] if route in ("new", "retry", "resumed") else [])
+                self.assertEqual(any(row["pane_id"] == source for row in client.rows), not client.closed)
+
     def test_id_adopts_the_live_thread_and_retries_after_stop(self) -> None:
         with producer_first_fixture("codex") as world:
             client = world.case.client

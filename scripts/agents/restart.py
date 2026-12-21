@@ -2737,7 +2737,11 @@ def _after_unconfirmed_stop(row: staff.StaffRow, before: herdr.CodexConversation
         return herdr.LiveConversation("codex", tuple(live))
     if unknown:
         return herdr.UnknownConversation(unknown[0])
-    return herdr.StoppedConversation()
+    current = herdr.read_conversation(identity, kind)
+    if isinstance(current, herdr.LiveConversation) and not current.pids:
+        return herdr.UnknownConversation("The Codex daemon still lists the thread after the process ended. "
+                                         + f"Run agents resume {shlex.quote(row.name)}")
+    return current
 
 
 class AfterStop(Enum):
@@ -2846,7 +2850,9 @@ def _restart_one(reference: str, why: str) -> str:
         live = herdr.read_conversation(identity)
         if isinstance(live, herdr.UnknownConversation):
             raise OSError(live.reason)
-        if not isinstance(live, herdr.LiveConversation) or len(live.pids) != 1:
+        if isinstance(live, herdr.StoppedConversation):
+            raise OSError(f"The session has no unique live process. Run agents resume {shlex.quote(row.name)}")
+        if len(live.pids) != 1:
             raise OSError("The session has no unique live process")
         pid = live.pids[0]
         place = pane_reader.herdr_place_of(pid)

@@ -2535,6 +2535,34 @@ def _stop(session: str, kind: str = "", *,
             if attempt.triggered_at is not None:
                 attempt.step_times[moves.MoveStep.TRIGGER_TO_EXIT] = exited - attempt.triggered_at
 
+    def after_exit(pid: int, deadline: float) -> Stopped | StopUnproved:
+        nonlocal release_after_stop
+        confirm_exit()
+        if kind == "codex":
+            listed = "The Codex daemon still lists the thread after the process ended."
+            reason = listed
+            try:
+                while monotonic() < deadline:
+                    operation_deadline.check()
+                    current = herdr.read_conversation(identity, "codex")
+                    operation_deadline.check()
+                    if isinstance(current, herdr.StoppedConversation) and monotonic() <= deadline:
+                        release_after_stop = True
+                        return Stopped(identity, pid)
+                    reason = current.reason if isinstance(current, herdr.UnknownConversation) else listed
+                    remaining = deadline - monotonic()
+                    if remaining > 0:
+                        _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
+            except TimeoutError:
+                pass
+            except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+                reason = str(error)
+            row = staff.initial_snapshot().by_current_session(identity)
+            name = row.name if row is not None else identity
+            return StopUnproved(identity, f"{reason} Run agents resume {shlex.quote(name)}")
+        release_after_stop = True
+        return Stopped(identity, pid)
+
     try:
         scheduled = attempt.scheduled if isinstance(attempt, MoveStopAttempt) else UnscheduledStop.NONE
         if isinstance(scheduled, ScheduledStop):
@@ -2653,9 +2681,7 @@ def _stop(session: str, kind: str = "", *,
                 break
             _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
         else:
-            confirm_exit()
-            release_after_stop = True
-            return Stopped(identity, live.pid)
+            return after_exit(live.pid, deadline)
         if _same_process(live.pid, started):
             limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), stop_grace,
                                f"session {identity} (pid {live.pid}) still ran after SIGTERM")
@@ -2663,9 +2689,7 @@ def _stop(session: str, kind: str = "", *,
                 if not herdr.check_native_target(live.pid, kind, proved):
                     return StopFailed(identity, "process identity changed; no signal sent")
             except ProcessLookupError:
-                confirm_exit()
-                release_after_stop = True
-                return Stopped(identity, live.pid)
+                return after_exit(live.pid, monotonic() + kill_grace)
             except pane_reader.NativeRegistryUnavailable:
                 pass
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
@@ -2681,9 +2705,7 @@ def _stop(session: str, kind: str = "", *,
                 if remaining <= 0:
                     return StopFailed(identity, f"pid {live.pid} is still running after {last_signal}")
                 _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
-        confirm_exit()
-        release_after_stop = True
-        return Stopped(identity, live.pid)
+        return after_exit(live.pid, deadline)
     except moves.GroupAdmissionClosed as error:
         if str(error) == moves.USER_STOP_REASON:
             return moves.MoveStoppedByUser(identity)
