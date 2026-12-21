@@ -10,7 +10,7 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.production import list_records as r
 from scripts.production import list_settings, queue_order, repeat_rule, staff, test_the_list, the_list
-from scripts.review_links import decision_items, review_items, review_submissions
+from scripts.review_links import change_page, decision_items, list_page, review_items, review_submissions
 from scripts.production.list_records import ItemState, ItemType
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.production.test_the_list import MORTY, START
@@ -184,6 +184,31 @@ class WorkflowTests(unittest.TestCase):
         for row in (task, other):
             self.assertEqual(r.load(KEEPER, row.id).state, ItemState.WORKING)
         self.assertCountEqual([owner for owner, text in self.fixture.notices if "can start" in text], [OTHER.id, RUNNER.id])
+
+        for model in list_settings.Model:
+            with self.subTest(model=model):
+                list_settings.write_model(r.folder(KEEPER), model)
+                leader = self.fixture.add("Leader", changes={"state": ItemState.WORKING, "item_type": ItemType.BUG})
+                dependency = r.ItemDependency(leader.number, the_list.AFTER_CONDITION)
+                waiting: the_list.ItemChanges = {"item_type": ItemType.TASK, "blocked_by": (dependency,)}
+                if model is list_settings.Model.OLD:
+                    waiting["marks"] = frozenset({r.ItemMark.BLOCKED})
+                follower = self.fixture.add("Follower", changes=waiting)
+                self.fixture.send_patch.stop()
+                with patch.object(change_page, "send_to_staff", side_effect=SystemExit) as stopped, self.assertRaises(SystemExit):
+                    _ = the_list.close(KEEPER, leader.id, "Done.", source="nate")
+                self.assertEqual(r.load(KEEPER, follower.id).state, ItemState.WORKING)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+                    for _ in range(2):
+                        list_page.recover_pending(self.fixture.root / "reviews")
+                        sent.assert_called_once()
+                        self.assertEqual(sent.call_args, stopped.call_args)
+                        self.assertTrue(sent.call_args.kwargs["key"])
+                        self.assertEqual(sent.call_args.args[0], RUNNER.id)
+                        self.assertEqual(sent.call_args.args[2], f"Item {follower.number} can start: Follower\n"
+                                         + f"The items before it are done: item {leader.number} (Leader). The item is Working now.")
+
+                _ = self.fixture.send_patch.start()
 
     def test_close_retry_checks_each_dependency_again(self) -> None:
         first = self.fixture.add(changes={"item_type": ItemType.BUG})
