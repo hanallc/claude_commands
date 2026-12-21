@@ -438,8 +438,18 @@ Each member checks its own process and saves the recovery receipt before SIGTERM
 A shared signal fence permits concurrent member signals.
 Stop Move closes the fence while it saves the stop request.
 A member that has received SIGTERM resumes on the admitted destination.
-For an active Claude unit, the member thread counts the move when it proves the destination process and account.
-The thread releases the row and sends the message even if another member still waits for admission.
+For an active Claude unit, the thread proves the destination process and account, then releases the row before it sends the resume message.
+Claude moves with a resume message allow up to 90 seconds for submission.
+After submission, the thread allows up to 90 seconds for the first answer.
+The move deadline can shorten this period.
+The thread checks the process outside the row lock and fails the move if the process exits.
+The thread checks the current transcript immediately and then once each second.
+After a copy, it checks the new session and ignores records from before launch.
+Any message can start the turn, even if Claude still has the resume message in its queue.
+The first assistant record with a model name counts the move immediately, except for synthetic records and API errors.
+A separate process then checks that Claude stays active for 10 seconds.
+Without that record, the move fails and the pending move alert includes the member.
+A live process alone cannot clear this failure.
 The row records the opening message status separately from the move count.
 Member step times include the wait for the signal and claim locks.
 They also time source exit, prompt retirement, shell proof, command submission and native start.
