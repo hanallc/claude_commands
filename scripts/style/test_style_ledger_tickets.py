@@ -1589,17 +1589,22 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(len(copy.fold_test_files()), 1)
                 self.assertEqual(copy.fold_test_files(), ())
             backup = copy.database.with_name(copy.database.stem + ".before-unfold-test-files.sqlite")
-            backup.mkdir()
-            before = self.ledger_contents(copy)
-            with self.assertRaises(sqlite3.OperationalError):
-                _ = copy.unfold_test_files()
-            self.assertEqual(self.ledger_contents(copy), before)
-            backup.rmdir()
+            with closing(sqlite3.connect(copy.database)) as db:
+                _ = db.execute("CREATE TRIGGER undo_withdrawal AFTER INSERT ON fold_withdrawals BEGIN "
+                               + "UPDATE held_findings SET state='unfiled' WHERE finding_id=NEW.finding_id; END")
+                before = self.ledger_contents(copy)
+                with self.assertRaises(style_ledger.LedgerError) as failure:
+                    _ = copy.unfold_test_files()
+                self.assertEqual(str(failure.exception),
+                                 "held unfold-test-files did not verify. SQLite rolled back the writes. The ledger did not change.")
+                self.assertEqual(self.ledger_contents(copy), before)
+                self.assertFalse(backup.exists())
+                _ = db.execute("DROP TRIGGER undo_withdrawal")
             _ = copy.unfold_test_files()
             _ = copy.unfold_test_files()
             self.assertEqual(copy.named_held((original.finding_id,)), (original,))
 
-        self.compare_ticket_writers(ledger, ("fold", "unfold"), exercise)
+        self.compare_ticket_writers(ledger, ("fold", "unfold", "unfold"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_duplicate(self) -> None:

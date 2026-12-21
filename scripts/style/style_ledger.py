@@ -8921,12 +8921,10 @@ class Ledger:
         return UnfoldPlan(tuple(restored), tuple(withdrawn),
                           tuple(UnfoldedRule(rule, *count) for rule, count in sorted(counts.items())))
 
-    def _read_unfold(self, *, locked: bool = False) -> UnfoldPlan:
+    def _read_unfold(self) -> UnfoldPlan:
         if self._ticket_writer is None:
             return self._unfold_plan()
-        reply = self._ticket_read("unfold", locked=locked)
-        if reply["revision"] != self.revision():
-            raise LedgerError("the ledger changed during the unfold check")
+        reply = json_object(_decision(self._ticket_writer, "finding-unfold"))
         counts = tuple(UnfoldedRule(text(row["rule"]), number(row["restored_unfiled"]),
                                    number(row["restored_filed"]), number(row["folds_kept"]),
                                    number(row["folds_withdrawn"]))
@@ -8938,7 +8936,7 @@ class Ledger:
         """Return findings to their decisions and verify all changes before the commit."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            plan = self._read_unfold(locked=True)
+            plan = self._read_unfold()
             if not plan.restored and not plan.withdrawn:
                 return UnfoldedTestFiles(plan.rules, "unchanged")
             now = _now()
@@ -8957,7 +8955,7 @@ class Ledger:
                                                  [(now, fold_id) for fold_id in plan.withdrawn])
                 _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
                                                  [(fold_id, now) for fold_id in plan.withdrawn])
-            after = self._unfold_plan()
+            after = self._read_unfold()
             returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
             if (after.restored or after.withdrawn
                     or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
