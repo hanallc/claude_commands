@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TypedDict, cast
@@ -29,11 +30,17 @@ class Entry(TypedDict):
 type Entries = dict[str, Entry]
 
 
+class _Checksums(TypedDict):
+    """The files that the change named, and the entries of each store and of each named file."""
+    files: list[str]
+    stores: dict[str, Entries]
+
+
 class BackupFault(ValueError):
     """The backup and its checksums, or the restored stores and the backup, are not the same."""
 
 
-def _entry(path: Path) -> Entry:
+def entry(path: Path) -> Entry:
     status = path.lstat()
     if stat.S_ISLNK(status.st_mode):
         return {"kind": "link", "content": os.readlink(path), "mode": 0}
@@ -48,7 +55,7 @@ def scan(store: Store) -> Entries:
     """Read each path of a store that the backup holds. An absent store has no entry."""
     if not store.path.exists():
         return {}
-    entries: Entries = {SELF: _entry(store.path)}
+    entries: Entries = {SELF: entry(store.path)}
     if store.path.is_file():
         return entries
     for current, folders, files in os.walk(store.path):
@@ -58,7 +65,7 @@ def scan(store: Store) -> Entries:
             path = Path(current) / name
             if not store.holds(place / name) or path.is_socket() or path.is_fifo():
                 continue
-            entries[str(place / name)] = _entry(path)
+            entries[str(place / name)] = entry(path)
     return entries
 
 
@@ -66,18 +73,25 @@ def _copied(store: Store, folder: Path) -> Store:
     return replace(store, path=folder / store.name)
 
 
-def back_up(stores: tuple[Store, ...], folder: Path) -> None:
-    """Copy each store, prove the copy with checksums, and make it read only."""
+def _named(files: Sequence[Path]) -> tuple[Store, ...]:
+    return tuple(Store(f"file.{number}", path) for number, path in enumerate(files))
+
+
+def back_up(stores: tuple[Store, ...], folder: Path, files: Sequence[Path] = ()) -> None:
+    """Copy each store and each named file, prove the copy with checksums, and make it read only."""
+    if wrong := [str(path) for path in files if not path.is_absolute() or path.is_dir()]:
+        raise BackupFault(f"name each file by its absolute path: {', '.join(wrong)}")
     folder.mkdir(parents=True)
     saved: dict[str, Entries] = {}
-    for store in stores:
+    for store in (*stores, *_named(files)):
         saved[store.name] = scan(store)
         if saved[store.name]:
             copy_store(store, folder / store.name)
         _check(store.name, saved[store.name], scan(_copied(store, folder)))
-    write_text_atomic(folder / CHECKSUMS, json.dumps(saved, indent=0, sort_keys=True) + "\n")
-    for current, _, files in os.walk(folder, topdown=False):
-        for name in files:
+    checksums: _Checksums = {"files": [str(path) for path in files], "stores": saved}
+    write_text_atomic(folder / CHECKSUMS, json.dumps(checksums, indent=0, sort_keys=True) + "\n")
+    for current, _, names in os.walk(folder, topdown=False):
+        for name in names:
             path = Path(current) / name
             if not path.is_symlink():
                 path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o222)
@@ -96,8 +110,13 @@ def _check(name: str, wanted: Entries, found: Entries) -> None:
 
 
 def restore(stores: tuple[Store, ...], folder: Path) -> None:
-    """Give each store the content of the backup. An interrupted restore can run again from its start."""
-    saved = cast(dict[str, Entries], json.loads((folder / CHECKSUMS).read_text(encoding="utf-8")))
+    """Give each store and each named file the content of the backup. A named file that was absent goes away.
+
+    An interrupted restore can run again from its start.
+    """
+    checksums = cast(_Checksums, json.loads((folder / CHECKSUMS).read_text(encoding="utf-8")))
+    saved = checksums["stores"]
+    stores = (*stores, *_named([Path(path) for path in checksums["files"]]))
     if set(saved) != {store.name for store in stores}:
         raise BackupFault("the backup holds other stores than the config")
     for store in stores:

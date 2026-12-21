@@ -195,6 +195,23 @@ class ListStopTest(unittest.TestCase):
         self.assertFalse(added.exists())
         self.assertEqual(note.read_text(encoding="utf-8"), "two")
 
+    def test_a_restore_of_a_shared_folder_changes_only_the_named_files(self) -> None:
+        shared = self.root.parent / "shared"
+        shared.mkdir()
+        named, added, other = shared / "named", shared / "added", shared / "other"
+        for path in (named, other):
+            _ = path.write_text("one", encoding="utf-8")
+        saved = self.root.parent / "saved"
+        self.addCleanup(backup.remove, saved)
+        stores = list_stop.read_settings().stores
+        backup.back_up(stores, saved, (named, added))
+        for path in (named, added, other):
+            _ = path.write_text("two", encoding="utf-8")
+        backup.restore(stores, saved)
+        self.assertEqual(named.read_text(encoding="utf-8"), "one")
+        self.assertFalse(added.exists())
+        self.assertEqual(other.read_text(encoding="utf-8"), "two")
+
     def test_a_changed_backup_is_not_restored(self) -> None:
         stores, saved = list_stop.read_settings().stores, self.root.parent / "saved"
         self.addCleanup(backup.remove, saved)

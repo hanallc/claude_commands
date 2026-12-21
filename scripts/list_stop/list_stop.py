@@ -50,8 +50,9 @@ class ListStop:
         self.record = replace(self.record, state=state)
         admission.write(self.record)
 
-    def back_up(self) -> None:
-        backup.back_up(self.settings.stores, self.record.backup)
+    def back_up(self, files: Sequence[Path] = ()) -> None:
+        """Back up the stores of the config, and each file of a shared folder that the change can write."""
+        backup.back_up(self.settings.stores, self.record.backup, files)
         self._save(StopState.BACKED_UP)
 
     def start_change(self) -> None:
