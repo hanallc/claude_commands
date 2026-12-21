@@ -10,9 +10,10 @@ import argparse
 import codecs
 import json
 from collections.abc import Generator
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 import io
+from inspect import currentframe
 import math
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ from scripts.build_queue.queue_place import QueuePlace
 from scripts.lib import build_folders, conf
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.terminal_cells import print_table, seconds
-from scripts.production.gate import CHECKOUT_TEST_RUNS, compile_bytecode, gate_suite_parent, test_module_environment
+from scripts.production.gate import CHECKOUT_TEST_RUNS, GateBoxParent, compile_bytecode, gate_suite_parent, test_module_environment
 from scripts.test_times import task_cpu
 from scripts.test_times.measurement_gate import MeasurementBlocked, measurement_child, measurement_place
 
@@ -126,7 +127,7 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
             command_rows: bool) -> ModuleCost | StageTimeout:
     command = runner_command(tree, module)
     # Each module gets its folder under the gate's test-runs parent, as in a gate. A session caller's TMPDIR is a protected root.
-    with build_folders.tool_folder("module-cost", gate_suite_parent(tree, CHECKOUT_TEST_RUNS)) as temporary:
+    with build_folders.tool_folder("module-cost", gate_suite_parent(tree, box or CHECKOUT_TEST_RUNS)) as temporary:
         root = Path(temporary)
         environment = test_module_environment(root, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         report = root / "times.json"
@@ -164,7 +165,8 @@ def measure(tree: Path, module: str, timeout_s: float, stage_updates: int, place
             data = cast(TimeReport, json.loads(report.read_text()))
             tests = [row for row in data["tests"] if row["kind"] == "test"] + data["fixtures"]
         _ = environment.pop("TEST_TIMES_OUT")
-        with (root / "trace.log").open("w+") as output:
+        with ((root / "trace.log").open("w+") as output,
+              trace_details(install_clock(root, environment)) if box else nullcontext()):
             _ = os.write(stage_updates, STAGE_START.pack(time.monotonic()))
             print(f"{module}: starting trace run", file=sys.stderr, flush=True)
             try:
@@ -428,7 +430,7 @@ def run_measurements(request: CostArguments, timeout_s: float, stage_updates: in
     _ = adopt_descendants()
     try:
         tree = request.tree.resolve()
-        with measurement_place(tree, tree) as place:
+        with (measurement_place(tree, tree) if box is None else nullcontext(None)) as place:
             try:
                 status = report_costs(request, timeout_s, stage_updates, place)
                 if place is not None:
@@ -477,11 +479,188 @@ def report_costs(request: CostArguments, timeout_s: float, stage_updates: int, p
     if request.commands:
         for cost in costs:
             tasks = cost.trace
+            print("L643 trace CPU", tasks.cpu_s)
             print_table([cost.module + " command", "starts", "CPU s"],
                         [[row.command, str(row.starts), seconds(row.cpu_s)]
                          for row in tasks.commands[:request.commands]])
             print(f"unassigned {tasks.cpu_s - sum(row.cpu_s for row in tasks.commands):+.6f} CPU s")
     return int(not passed)
+
+
+box: GateBoxParent | None = None
+
+
+def box_cost() -> None:
+    """Use the parent folder and the reservation of the AWS gate."""
+    global box
+    box = GateBoxParent(Path(sys.argv.pop(1)))
+    parent = gate_suite_parent(Path.cwd(), box)
+    with build_folders.use_gate_publication_root(parent), build_folders.use_box_publication_home(Path.home()):
+        raise SystemExit(main())
+
+
+# Measure only outer import calls on each thread. Count the module bodies once.
+IMPORT_TIMER = r"""
+def _l643_install():
+    import _thread, atexit, os, sys, time
+    if hasattr(sys, "_l643_imports"):
+        return
+    sys._l643_imports = 0
+    bootstrap = sys.modules["_frozen_importlib"]
+    original = bootstrap._find_and_load
+    active = set()
+    pid = os.getpid()
+    saved = 0
+    def save():
+        nonlocal saved
+        saved = sys._l643_imports
+        try:
+            with open(LOG_PATH, "a") as output:
+                output.write(f"import {os.getpid()} {saved}\n")
+        except OSError:
+            pass
+    def load(name, import_):
+        nonlocal pid, saved
+        if os.getpid() != pid:
+            pid = os.getpid()
+            saved = sys._l643_imports = 0
+            active.clear()
+        key = _thread.get_ident()
+        if key in active:
+            return original(name, import_)
+        active.add(key)
+        start = time.thread_time_ns()
+        try:
+            return original(name, import_)
+        finally:
+            sys._l643_imports += time.thread_time_ns() - start
+            active.remove(key)
+            if sys._l643_imports - saved > 5000000:
+                save()
+    bootstrap._find_and_load = load
+    atexit.register(lambda: save() if pid == os.getpid() else None)
+_l643_install()
+"""
+
+# The fixture filters PYTHONPATH. Give its temporary copies the same clock as the trace runner.
+RUNNER_TIMER = r"""
+def _l643_fixture():
+    import os, sys
+    if not sys.argv[0].endswith("module_run.py"):
+        return
+    from scripts.lib import helper_tree_test_support as helpers
+    copy = helpers.copy_helpers
+    def measured(home, *folders):
+        scripts = copy(home, *folders)
+        if not scripts.resolve().is_relative_to(ROOT_PATH):
+            return scripts
+        startup = scripts / "lib/python_startup/sitecustomize.py"
+        marker = "from __future__ import annotations"
+        text = startup.read_text()
+        startup.write_text(text.replace(marker, marker + "\n" + TIMER_CODE, 1))
+        helper = scripts / "direct/verify_helper.py"
+        if helper.exists():
+            call = "                result = run_call(call, programs)"
+            helper.write_text(helper.read_text().replace(call, CALL_CODE))
+        return scripts
+    helpers.copy_helpers = measured
+_l643_fixture()
+"""
+
+CALL_TIMER = r"""                began_cpu = time.process_time_ns()
+                result = run_call(call, programs)
+                cost_cpu = time.process_time_ns() - began_cpu
+                action = call.arguments[0] if call.arguments else "-"
+                if not action.replace("-", "").isalpha() or len(action) > 35:
+                    action = "-"
+                with open(LOG_PATH, "a") as timing:
+                    timing.write(f"call {Path(call.program).name}:{action} {cost_cpu}\n")"""
+
+
+def install_clock(root: Path, environment: dict[str, str]) -> Path:
+    log = root / "imports.log"
+    log.touch()
+    hook = root / "clock"
+    hook.mkdir()
+    timer = IMPORT_TIMER.replace("LOG_PATH", repr(str(log)))
+    call = CALL_TIMER.replace("LOG_PATH", repr(str(log)))
+    code = RUNNER_TIMER.replace("ROOT_PATH", repr(str(root.resolve()))).replace(
+        "CALL_CODE", repr(call)).replace("TIMER_CODE", repr(timer))
+    _ = (hook / "sitecustomize.py").write_text(timer + code)
+    environment["PYTHONPATH"] += os.pathsep + str(hook)
+    return log
+
+
+original_command_name = task_cpu.command_name
+
+def short_command(arguments: Sequence[str]) -> str:
+    if "-c" in arguments:
+        i = arguments.index("-c")
+        if len(arguments) > i + 2 and 'L643_CHILD_LOG' in arguments[i+1] and arguments[i+2].endswith("process_supervisor.py"):
+            return "python process_supervisor.py"
+        if len(arguments) > i + 4 and "_shim_python_startup" in arguments[i+1] and arguments[i+3] == "file":
+            return "python " + Path(arguments[i+4]).name
+    name = original_command_name(arguments)
+    program, _, script = name.partition(" ")
+    if program.startswith("python"):
+        program = "python"
+    return (program + " " + Path(script).name).strip() if script else program
+
+
+@contextmanager
+def trace_details(log: Path) -> Generator[None]:
+    """Use the same task stops as task_cpu. Keep each stage before the tracer combines its samples."""
+    read_clock = task_cpu.schedstat_cpu_s
+    read_ids = task_cpu.task_ids
+    parents: dict[int, int] = {}
+    stages: list[tuple[int, str, float, int]] = []
+
+    def ids(pid: int) -> tuple[int, int]:
+        group, parent = read_ids(pid)
+        parents[pid] = parent if group == pid else group
+        return group, parent
+
+    def clock(pid: int) -> float:
+        cpu = read_clock(pid)
+        frame = currentframe()
+        if frame is None or frame.f_back is None:
+            return cpu
+        state = cast(dict[str, object], frame.f_back.f_locals)
+        del frame
+        names = cast(dict[int, str], state["commands"])
+        starts = cast(dict[int, float], state["stage_starts"])
+        if pid not in cast(set[int], state["left_out"]):
+            event = cast(int, state["event"])
+            status = 0
+            if event == 6:
+                with suppress(OSError, ValueError, IndexError):
+                    status = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[49])
+            stages.append((pid, names[pid], cpu - starts.get(pid, 0.0), -1 if event == 4 else status))
+        return cpu
+
+    name = task_cpu.command_name
+    task_cpu.task_ids = ids
+    task_cpu.schedstat_cpu_s = clock
+    task_cpu.command_name = short_command
+    try:
+        yield
+    finally:
+        task_cpu.task_ids = read_ids
+        task_cpu.schedstat_cpu_s = read_clock
+        task_cpu.command_name = name
+    imports: dict[int, float] = {}
+    calls: dict[str, list[float]] = {}
+    for line in log.read_text().splitlines():
+        kind, key, ns = line.split()
+        if kind == "import":
+            imports[int(key)] = int(ns) / 1e9
+        else:
+            calls.setdefault(key, []).append(int(ns) / 1e9)
+    for key, values in calls.items():
+        print("L643call", key, json.dumps(values))
+    for pid, program, cpu, status in stages:
+        print("L643stage", json.dumps([pid, parents.get(pid, 0), program, round(cpu, 8), status,
+                                      imports.get(pid, 0.0) if status != -1 else 0.0]))
 
 
 if __name__ == "__main__":
