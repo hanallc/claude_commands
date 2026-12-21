@@ -289,7 +289,7 @@ The merge gate already gives each run its own TMPDIR (`scripts/production/merge_
 1. Make one per-run folder through the maker in `targeted_test.py` and in direct unittest runs through the shared bootstrap.
 2. Set TMPDIR to that folder for the run and its children. The run holds the folder's lease lock.
 3. Remove the folder when the run exits.
-4. Remove a killed run's folder when its lease lock is free. Add no signal handler (user rule).
+4. Remove a killed run's folder when its lease lock is free. Add no signal handler (sdlc's call, 2026-11-09, not a user rule).
 5. Do not change the tests that make temporary folders.
 
 **Acceptance gate:** Kill a run with SIGTERM and with SIGKILL; require its folder to be removed once its lock is free.

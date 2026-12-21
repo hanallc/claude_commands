@@ -558,13 +558,19 @@ print('Type check: ' + ', '.join(paths))
 '''
 
 
-GUEST_BOOTSTRAP = '''from importlib.util import module_from_spec, spec_from_file_location
+GUEST_BOOTSTRAP = '''import contextvars
+from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import socket
+import subprocess
 import sys
+import tempfile
+import traceback
+from types import SimpleNamespace
 
 # Resolve AWS modules from the fixture checkout when the runner first imports them.
 import scripts.aws_target
@@ -590,7 +596,9 @@ if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate
 real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red', 'import-red')
 gate_root = Path(scripts.__path__[0]) if real_report else runner_root / 'scripts'
 scripts.__path__ = [str(runner_root / 'scripts'), *scripts.__path__]
-if '--run-copy' in sys.argv:
+
+
+def load_gate():
     spec = spec_from_file_location('scripts.production.gate', gate_root / 'production/gate.py')
     gate = module_from_spec(spec)
     if os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
@@ -600,6 +608,68 @@ if '--run-copy' in sys.argv:
     if real_report:
         gate._gate_job_parent = lambda: Path(os.environ['TMPDIR'])
         os.environ['GATE_PYTHON'] = sys.executable
+
+
+class ForkedRunCopy(subprocess.Popen):
+    """Run the gate copy in a fork of the guest entry, which has the imports. The fork keeps the run group."""
+
+    def _execute_child(self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env, *_):
+        self.pid = os.fork()
+        if self.pid:
+            self._child_created = True
+            return
+        status = 1
+        try:
+            contextvars.Context().run(self._run_copy, args, pass_fds, cwd, env)
+            status = 0
+        except SystemExit as stop:
+            status = stop.code if isinstance(stop.code, int) else int(stop.code is not None)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            sys.stderr.flush()
+            os._exit(status)
+
+    @staticmethod
+    def _run_copy(args, pass_fds, cwd, env):
+        os.dup2(2, 1)
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+        first = 3
+        for descriptor in sorted(pass_fds):
+            os.closerange(first, descriptor)
+            os.set_inheritable(descriptor, True)
+            first = descriptor + 1
+        os.closerange(first, os.sysconf('SC_OPEN_MAX'))
+        os.environ.clear()
+        os.environ.update(env)
+        tempfile.tempdir = None
+        os.chdir(cwd)
+        started = []
+        # The bwrap fixture checks its own words, then gives the command that it starts.
+        os.execvp = lambda _, command: started.extend(command)
+        sys.argv = list(args)
+        runpy.run_path(shutil.which(args[0]), run_name='__main__')
+        assert started[:2] == ['dbus-run-session', '--'], started
+        shim, option, processors, runner, request, word, reply = started[2:]
+        assert (option, word) == ('-X', '--run-copy') and runner == runner_path, started
+        assert shim == str(runner_root / 'scripts/lib/py'), started
+        processors = int(processors.removeprefix('cpu_count='))
+        os.cpu_count = os.process_cpu_count = lambda: processors
+        load_gate()
+        sys.modules['scripts.build_targets.mac_linux'].run_copy(Path(request), int(reply))
+
+
+if '--run-copy' in sys.argv:
+    load_gate()
+elif ('FIXTURE_FORK_RUN_COPY' in os.environ and 'FIXTURE_REAL_BWRAP' not in os.environ
+        and os.environ['FIXTURE_GUEST_RESULT'] in ('pass', 'red', 'child-stdout', 'leave-edit', 'runner-failure', 'sequential')):
+    popen = subprocess.Popen
+
+    def start(args, **options):
+        # Only the run copy forks. Each other command starts as usual.
+        return (ForkedRunCopy if '--run-copy' in args else popen)(args, **options)
+    from scripts.build_targets import mac_linux
+    mac_linux.subprocess = SimpleNamespace(**{**vars(subprocess), 'Popen': start})
 with host_account_home(Path(os.environ['FIXTURE_GUEST_HOME'])):
     if entry:
         _, code, *arguments = sys.argv

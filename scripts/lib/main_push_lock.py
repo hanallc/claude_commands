@@ -20,7 +20,7 @@ import sys
 import time
 from typing import cast
 
-from scripts.lib import conf
+from scripts.lib import conf, git_files
 
 
 _HELD_LOCKS: set[str] = set()
@@ -28,6 +28,11 @@ RECORD_NAME = "main-push-lock.jsonl"
 
 
 def _lock_path(checkout: Path) -> str:
+    try:
+        directory = git_files.standard_checkout(checkout)[0].common_dir
+        return str((directory / "main-push.lock").resolve())
+    except git_files.GitFilesError:
+        pass
     common = subprocess.run(
         ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
@@ -114,6 +119,10 @@ _MERGE_LOCK_FDS: ContextVar[tuple[int, ...]] = ContextVar("merge_lock_fds", defa
 
 def common_directory(checkout: Path) -> Path:
     """The absolute Git common directory of `checkout`; OSError when it is not in Git."""
+    try:
+        return git_files.standard_checkout(checkout)[0].common_dir
+    except git_files.GitFilesError:
+        pass
     common = subprocess.run(
         ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
