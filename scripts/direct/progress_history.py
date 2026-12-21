@@ -813,11 +813,14 @@ def pass_for_finalization(run: Path, instance: str) -> dict[str, object]:
 class ActiveDispatch:
     instance_id: str
     launcher_command: tuple[str, ...]
+    after_stop: bool = False
 
 
 @dataclass(frozen=True)
 class NoActiveDispatch:
     """The worker has no active pass."""
+
+    after_stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -852,8 +855,9 @@ def active_dispatch(worker_id: staff.StaffId, run: Path, *,
             return NoActiveDispatch()
         recorder_state.require_current_shape(pass_recorder.state_path(run), state)
         matches = [item for item in pass_recorder.open_passes(state).values() if item.get("worker_id") == worker_id]
+        after_stop = worker_id in pass_recorder.string_list(state.get("stopped_worker_ids"))
         if not matches:
-            return NoActiveDispatch()
+            return NoActiveDispatch(after_stop=after_stop)
         if len(matches) != 1:
             return ActiveDispatchUnavailable(f"worker {worker_id}: multiple active passes")
         instance = pass_recorder.string(matches[0].get("instance_id"))
@@ -861,7 +865,7 @@ def active_dispatch(worker_id: staff.StaffId, run: Path, *,
         if not instance or not isinstance(command, list) or not command or any(
                 not isinstance(part, str) for part in cast(list[object], command)):
             return ActiveDispatchUnavailable(f"worker {worker_id}: active pass identity or launcher command is unavailable")
-        return ActiveDispatch(instance, tuple(pass_recorder.worker_launcher(cast(list[str], command), row.name)))
+        return ActiveDispatch(instance, tuple(pass_recorder.worker_launcher(cast(list[str], command), row.name)), after_stop)
     except FileNotFoundError:
         return NoActiveDispatch()
     except recorder_state.OldRecorderState as error:
@@ -2321,6 +2325,11 @@ def confirm_assignment_submission(run: Path, instance_id: str, completion_id: st
             passed["submitted_worker_thread"] = worker_thread
         if completion_id not in confirmed or new_thread:
             passed["confirmed_delivery_ids"] = confirmed if completion_id in confirmed else [*confirmed, completion_id]
+            worker_id = pass_recorder.string(passed.get("worker_id"))
+            stopped = pass_recorder.string_list(state.get("stopped_worker_ids"))
+            if worker_id in stopped:
+                stopped.remove(worker_id)
+                state["stopped_worker_ids"] = stopped
             _write_state(run, state)
         if status_file:
             try:
@@ -3232,6 +3241,14 @@ def stopped_pass_receipts(run: Path, worker_id: staff.StaffId) -> Generator[Stop
         unit_runs.report_anomaly(" ".join(f"anomaly: stopped pass receipts: {error}".splitlines()))
 
 
+def worker_pass_stopped(run: Path, worker_id: staff.StaffId, instance: str) -> bool:
+    """Check the saved stop even if a new pass occupies the slot."""
+    state = _run_state(run)
+    notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
+    notice = pass_recorder.object_dict(notices.get(instance))
+    return notice is not None and notice.get("worker_id") == worker_id
+
+
 def stopped_run_notice(run: Path, run_id: str) -> StoppedPassNotice | NoStoppedPassNotice:
     """Read the notice even if another pass now occupies the slot."""
     if not pass_recorder.state_path(run).is_file():
@@ -3271,6 +3288,10 @@ def _stage_stopped_pass(state: dict[str, object], passed: dict[str, object], wor
     notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
     notices[instance_id] = {**asdict(notice), "receipt": receipt}
     state["stopped_pass_notices"] = notices
+    # A phase change clears pass slots. Keep the worker ID until the worker accepts an assignment.
+    stopped = pass_recorder.string_list(state.get("stopped_worker_ids"))
+    if worker.id not in stopped:
+        state["stopped_worker_ids"] = [*stopped, worker.id]
     return notice
 
 

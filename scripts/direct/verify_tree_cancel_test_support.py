@@ -260,7 +260,9 @@ if sys.argv[1] == "launch-command":
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
 
-def queue(identity, run_id, text):
+def queue(identity, run_id, text, *, after_stop):
+    if after_stop:
+        raise AssertionError("This run started before cancellation.")
     Path(sys.argv[2]).with_suffix(".result").write_text(text)
 
 with (patch.object(send, "queue_run_result", side_effect=queue),

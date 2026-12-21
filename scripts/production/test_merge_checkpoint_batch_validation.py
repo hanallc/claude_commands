@@ -424,6 +424,60 @@ if not changed.exists():
         self.assertEqual(self.gates[0].present, frozenset({"alpha", "beta", "delta"}))
         self.assertTrue(all(call.present == frozenset({"alpha", "delta"}) for call in self.gates[1:]))
 
+    @contextmanager
+    def return_before_first_gate(self, label: str) -> Generator[None]:
+        """Ask the group to return the row after its claim and before its first test run."""
+        original = merge_checkpoint._with_member_items  # pyright: ignore[reportPrivateUsage]
+        asked: list[str] = []
+
+        def with_member_items(batch: merge_checkpoint._GroupBatch,  # pyright: ignore[reportPrivateUsage]
+                              group: merge_group_record.GroupRecord) -> merge_checkpoint._GroupBatch:  # pyright: ignore[reportPrivateUsage]
+            if not asked:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    asked.append(land_queue.return_member(label))
+            return original(batch, group)
+
+        with patch.object(merge_checkpoint, "_with_member_items", side_effect=with_member_items):
+            yield
+        self.assertEqual(len(asked), 1)
+
+    def test_a_return_requested_before_the_first_test_run_returns_the_row_with_no_test_run(self) -> None:
+        # List 5821 (Dec 20): the request on the group of devtools-l5699f waited for a full first test run.
+        beta = self.row("beta", 2)
+        with self.gate(lambda _: self.red()), self.return_before_first_gate("beta 2"):
+            result = self.batch(beta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.assertEqual(self.gates, [])
+        self.outcomes(beta=merge_bisect.Outcome.SENT_BACK)
+        group = self.group()
+        self.assertIs(group.step, merge_group_record.Step.DONE)
+        returned, = group.returns
+        self.assertEqual((returned.row.commit, returned.receipt, returned.requested), (beta.commit, beta.commit, True))
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            self.assertEqual(land_runs.last_results()[beta.commit]["state"], "returned")
+            self.assertEqual(land_queue.read_items(), [])
+        # The row left the claim clean, so the line takes a fresh add of it.
+        self.queued_commits.clear()
+        self.queue_rows(beta)
+        with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+            items = land_queue.read_items()
+            assert isinstance(items, list)
+            row, = items
+            self.assertFalse(row.get("claimed_by") or row.get("return_requested"))
+
+    def test_a_return_requested_before_the_first_test_run_leaves_that_row_out_of_every_gate(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        with self.gate(lambda _: self.red()), self.return_before_first_gate("beta 2"):
+            result = self.batch(alpha, beta)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        self.assertTrue(self.gates)
+        self.assertTrue(all(call.present == frozenset({"alpha"}) for call in self.gates), self.gates)
+        returned, = self.group().returns
+        self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+
     def test_a_push_validation_failure_in_one_row_returns_that_row_and_the_rest_merge(self) -> None:
         # Group 52 (Dec 13): a cargo-mend warning in the row's own file stopped the group at adding_entries.
         alpha = self.row("alpha", 1)

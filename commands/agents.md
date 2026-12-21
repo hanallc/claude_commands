@@ -7,6 +7,10 @@ Use the `agents` program.
 
 - `agents help`: show the usage. `agents` without arguments prints the same text.
 - `agents status [ACCOUNT] [--json] [--here]`: show live sessions. `--here` selects this machine.
+  Without an account, status includes Codex roles on both machines.
+  On natedev, the command shows local account labels (`codexN`) and Codex home folders for the Mac.
+  On the Mac, the command shows Codex home folders for both machines.
+  Use `agents status codexN` on natedev to list only local sessions for that account.
 - Use `agents pause NAME [--keep-workers] --why TEXT` to pause a unit or a producer or showrunner tree.
   Each director finishes its turn and holds at the prompt. The workers stop by default.
 - `agents exit NAME --why TEXT`: stop the director and its workers. Keep their staff rows, tabs, and shells.
