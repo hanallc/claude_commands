@@ -599,6 +599,34 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["systemMessage"], line)
         self.assertEqual([call["argv"] for call in self.berth_calls()], [["hook", "post-tool-use"]])
 
+    def test_a_worker_pane_without_a_director_session_reaches_berth(self) -> None:
+        # List 5877: the pane launch removes CLAUDE_CODE_SESSION_ID; a worker pane has only its work name.
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        work = work_name.legacy_work_name(DIRECTOR, "15")
+        self.environment["CARGO_BERTH_SESSION_ID"] = work
+        self.hook_answer("INCURSION: reservation 01a1 entered src/lib.rs, held by 01a2; incident 7. STOP.", stop=True)
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = cast(dict[str, object], json.loads(result.stdout))
+        self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+        self.assertEqual([call["payload_session"] for call in self.berth_calls()], [work])
+
+    def test_a_worker_pane_shell_write_that_berth_allows_is_not_stopped(self) -> None:
+        # List 2818: the real pane environment of a unit worker; no false stop on a clear change.
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+        self.environment["UNIT_RUN_DIR"] = str(self.session_dir)
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for answer in ("silent", "notice"):
+            with self.subTest(answer=answer):
+                if answer == "notice":
+                    self.hook_answer("cargo-berth reserved src/lib.rs for this worktree", stop=False)
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout)) if result.stdout else {}
+                self.assertNotIn("continue", output)
+                self.assertNotIn("decision", output)
+
     def test_a_shell_command_outside_a_unit_or_this_filesystem_asks_no_berth(self) -> None:
         self.assertEqual(self.shell_hook(remote=True).stdout, "")
         _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")

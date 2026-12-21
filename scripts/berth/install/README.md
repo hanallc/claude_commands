@@ -29,6 +29,10 @@ When the response sets `berth.stop`, the hook stops the turn with cargo-berth's 
 Any other response goes to the worker as context.
 When the response has no `berth.stop` (an older cargo-berth, or no response), the hook runs the earlier check.
 That check gives the changed paths from `git status` to `berth_edit_check.check_edit`, and a refusal stops the turn.
+The hook runs in a director session and in each unit worker pane; a worker pane has `CARGO_BERTH_SESSION_ID` and no `CLAUDE_CODE_SESSION_ID`.
+
+Known gap: Codex sends no `PostToolUse` after a shell command that fails (Codex 0.179 `core/src/tools/registry.rs`, the post-hook payload needs a successful result).
+A change that such a command leaves in the worktree is found at the next successful command, because both checks read the worktree, not the command.
 `scripts/hooks/codex_hooks.py install` registers and trusts it as a Codex `PostToolUse` hook on `Bash`.
 
 Each wrapper checks for `cargo-berth` on PATH.
