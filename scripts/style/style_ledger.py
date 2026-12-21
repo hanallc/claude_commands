@@ -4154,12 +4154,21 @@ class Ledger:
         if commit in self._synced_cell_ancestors:
             return self._synced_cell_ancestors[commit]
         key = (facts.object_store, commit)
-        if facts.rust:
-            witness = cast(str | None, facts.rust("lookup-ancestor", *key))
-            stored = (witness,) if witness is not None else None
-        else:
-            stored = cast(tuple[str] | None, self._connection.execute(
-                "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
+        if facts.rust and self._ticket_writer is not None:
+            answer, change = cast(tuple[bool, tuple[str, str] | None], self._history(self._ticket_writer, {
+                "ancestor": {"store": facts.object_store, "commit": commit, "tip": tip}}))
+            self._synced_cell_ancestors[commit] = answer
+            if change is not None:
+                action, witness = change
+                request = facts.rust
+
+                def save() -> None:
+                    _ = request(action, *key, witness)
+
+                facts.publish(save)
+            return answer
+        stored = cast(tuple[str] | None, self._connection.execute(
+            "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
         if stored is not None and self._judgment_objects_available((commit, stored[0])):
             try:
                 if self._read_ancestry(stored[0], tip):
@@ -4171,12 +4180,6 @@ class Ledger:
         self._synced_cell_ancestors[commit] = answer
 
         def publish() -> None:
-            if facts.rust:
-                if answer:
-                    _ = facts.rust("save-ancestor", *key, tip)
-                elif stored is not None:
-                    _ = facts.rust("save-removal", *key, stored[0])
-                return
             if answer:
                 _ = self._connection.execute(
                     "INSERT INTO refill_cell_ancestors VALUES (?,?,?) "
@@ -7881,9 +7884,10 @@ class Ledger:
         unread: dict[str, str] = {}
         facts = RefillFacts(self._connection, store, "", rust=self._ticket_writer is not None)
         if facts.rust:
-            objects = tuple(dict.fromkeys(blobs.values()))
-            counts = cast(dict[str, int], facts.rust("lookup-counts", store, objects))
-            unread = {blob: blob for blob in objects if blob not in counts}
+            counts, required_ids, missing = cast(tuple[dict[str, int], list[str], list[str]], facts.rust(
+                "lookup-counts", store, tuple(blobs.values()), tuple(self._refill_available_blobs.intersection(blobs.values()))))
+            unread = {blob: blob for blob in missing}
+            required = {blob: blob for blob in required_ids}
         else:
             for blob in dict.fromkeys(blobs.values()):
                 row = cast(tuple[int] | None, self._connection.execute(
@@ -7894,7 +7898,7 @@ class Ledger:
                     unread[blob] = blob
                 else:
                     counts[blob] = row[0]
-        required = {blob: blob for blob in blobs.values() if blob not in self._refill_available_blobs or blob in unread}
+            required = {blob: blob for blob in blobs.values() if blob not in self._refill_available_blobs or blob in unread}
         if facts.rust and required:
             reply = _rule_request.read("line_counts", repo=str(self.repo), blobs=list(required), cached=sorted(counts))
             if "status" in reply:
@@ -12784,14 +12788,14 @@ def record_refill(repo: Path, unit: str, outcome: str) -> None:
         return
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True,
                                 timeout=BUSY_TIMEOUT_SECONDS)) as connection, connection:
-        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
-            return
         now = _now()
         writer = _split_writer(connection)
         if writer is not None:
             _ = connection.execute("BEGIN IMMEDIATE")
             if writer.write("save-result", (unit, now, outcome)) != {"result": None}:
                 raise LedgerError("cargo style did not save the refill result")
+            return
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
             return
         _ = connection.execute(
             "INSERT INTO refill_results(unit,at,outcome) VALUES (?,?,?) "

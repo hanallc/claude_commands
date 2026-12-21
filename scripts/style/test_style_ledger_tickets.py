@@ -701,6 +701,33 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = tuple(ledger.cells())
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_refill_counts(self) -> None:
+        _ = self.rule("counts")
+        self.set_tip(self.initial_tip)
+        seed = self.ledger()
+        replies: list[list[tuple[int, str, str]]] = []
+        paths = (*self.sources, self.sources[0])
+        expected = {path: len((self.repo / path).read_text().splitlines()) for path in paths}
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(self.initial_tip)
+            replies.append([])
+
+            def count() -> None:
+                with copy.selection_write(), copy.selection_effect():
+                    _ = copy.line_counts(self.initial_tip, paths)
+
+            self._check_writer_rollback(copy, "INSERT ON refill_objects", count)
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    self.assertEqual(copy.line_counts(self.initial_tip, paths), expected)
+                    result = self.cli("status", "--json")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+
+        self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_coverage_cli(self) -> None:
         rule = self.rule("cli-coverage")
         self.set_tip(self.initial_tip)
