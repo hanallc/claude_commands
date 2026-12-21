@@ -4128,14 +4128,12 @@ def mirror_removal_parent(tree: Path, *, create: bool = False) -> Generator[buil
 def _mirror_lease_parent(tree: Path, parent: build_folders.AuthorizedRemovalParent
                          ) -> Generator[tuple[build_folders.AuthorizedRemovalParent, str]]:
     from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
 
-    location = parent.canonical(tree)
-    digest = hashlib.sha256(os.fsencode(location)).hexdigest()
-    if parent.path == copy_record.build_root():
-        # The user can write in the build root. Its parent can be /.
-        yield parent, ".copy-parent-lease-" + digest
+    outer_lock = floor_claims.mirror_parent_lock_path(parent.canonical(tree))
+    if outer_lock.parent == parent.path:
+        yield parent, outer_lock.name
         return
-    outer_lock = parent.path.parent / (".copy-parent-lease-" + digest)
     authority = (parent.enclosing_parent() if parent.path != parent.root
                  else build_folders.authorized_removal_parent(outer_lock, root=outer_lock.parent))
     with authority as enclosing:

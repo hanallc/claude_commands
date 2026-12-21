@@ -1348,6 +1348,11 @@ class StandingTests(StandingCopyFixture):
                         _ = fixtures.enter_context(mock.patch.object(scratch, "task_spec", return_value=spec))
                     tree = copies.clone(self.source, "gate:old-clone", owner=self.owner_id, repository="hana",
                                         session="fixture", register_mirror=case == "registered outside scope")
+                    if case == "registered outside scope":
+                        outer = floor_claims.mirror_parent_lock_path(tree)
+                        self.assertEqual(outer.parent, copy_record.build_root())
+                        self.assertTrue(outer.is_file())
+                        self.assertEqual(floor_claims.mirror_parent_lock_path(tree / "checkout").parent, tree.parent)
                 if case in ("no task record", "uncommitted changes"):
                     (tree / copy_record.RECORD).unlink()
                 if case in ("uncommitted changes", "dirty build clone"):
