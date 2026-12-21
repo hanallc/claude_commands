@@ -6144,24 +6144,30 @@ class SendTests(SendFixture):
                     self.assertEqual(sum(previous in row["text"] for row in pending), 1)
 
             wake, _ = review_hold.release_request(review_hold.kept_command(send.PENDING_READER))
+
             def refuse_notice(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
                 if path.parent == folder and path.suffix == ".json":
                     raise OSError("inbox full")
                 write_text_atomic(path, text, new_file_mode=new_file_mode)
 
+            sessions_to_report: list[str] = []
             for fault in ("delivery request", "archive and request", "write only", "invalid"):
                 with self.subTest(fault=fault), ExitStack() as faults:
                     previous = staff.native_id(str(uuid4()))
                     source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
                     source.touch()
+                    sessions_to_report.append(previous)
                     projects.symlink_to(projects)
                     review_hold.request_unread_delivery(member.id, previous)
                     request, _ = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
                     warning = request.with_suffix(".warning")
                     if fault in ("write only", "invalid"):
-                        warning.write_text("invalid")
                         if fault == "write only":
+                            digest = send.text_hash("Previous error")
+                            _ = warning.write_text(json.dumps({"last": digest, digest: 1}))
                             warning.chmod(0o200)
+                        else:
+                            _ = warning.write_text("invalid")
                     else:
                         for _ in range(2):
                             _ = send.drain_release_requests(folder)
@@ -6183,8 +6189,17 @@ class SendTests(SendFixture):
                         _ = send.drain_release_requests(folder)
                     pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
                     self.assertTrue(any(previous in row["text"] for row in pending))
-                    self.assertEqual(json.loads(wake.read_text()), ["deliver-kept", send.PENDING_READER])
+                    self.assertEqual(send.loads(wake.read_text()), ["deliver-kept", send.PENDING_READER])
                     _ = send.drain_release_requests(folder)
+
+            self.session("supervisor", "Supervisor")
+            holder = replace(self.staff_rows["supervisor"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+            self.staff_rows["supervisor"] = holder
+            for _ in send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER))):
+                self.assertEqual(send.deliver_kept(send.PENDING_READER), 0)
+            delivered = send.read_queue(send.queue_path(send.staff_queue_key(holder.id)))
+            for session in sessions_to_report:
+                self.assertTrue(any(session in row["text"] for row in delivered), session)
 
     def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
@@ -6217,7 +6232,7 @@ class SendTests(SendFixture):
 
         _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=1")
         text = '<cross-session-message from-name="relay/Writer">\nLate\n</cross-session-message>'
-        source.write_text('{}\n{}\n' + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+        _ = source.write_text('{}\n{}\n' + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
         read = transcripts.transcript_lines
 
         def timed_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:

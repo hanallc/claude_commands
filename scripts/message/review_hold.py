@@ -1949,7 +1949,13 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     return state
 
 
-def _start_release(command: list[str]) -> None:
+def request_notice_delivery(identity: StaffId) -> None:
+    """Return only after the inbox owns the delivery request."""
+    mark_kept(identity)
+    _start_release(kept_command(identity), require_request=True)
+
+
+def _start_release(command: list[str], *, require_request: bool = False) -> None:
     # The release runs in its own scope. In the caller's scope, a caller over its memory limit
     # stalls the release while it holds a conversation lock (rca 261215-1).
     from scripts.lib import process_stop
@@ -1990,7 +1996,7 @@ def _start_release(command: list[str]) -> None:
                         raise
                     report_release_error("release worker", f"Retrying the worker launch. {error}")
     except OSError as error:
-        if command[4:5] == ["--unread"]:
+        if require_request or command[4:5] == ["--unread"]:
             raise
         report_release_error("release worker", f"producer batch release: {error}")
 

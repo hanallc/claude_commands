@@ -152,9 +152,16 @@ A temporary failure leaves the request for the normal retry without a charge aga
 The worker prints a temporary error only when it starts or changes.
 At the attempt limit, the worker sends the pending reader one notice for each error text.
 The notice names the recipient and the previous session. The worker continues to retry.
-If the worker cannot save the count, it sends the notice immediately.
-If storage fails, a separate request retries the notice even after recovery succeeds.
-The worker checks its deadline between transcript records. Its successor retries an incomplete scan.
+If the worker cannot read, validate or save the count, it requests a notice immediately.
+Before each scan, the worker records that it started the attempt.
+If the worker stops before it records the result, the next worker reports the uncertainty.
+The release inbox stores the notice text and receipt separately from the scan request.
+The worker processes notices before scans. Each notice has its own time limit within the worker lifetime.
+The worker removes the notice only after it saves the message and the delivery request for the pending reader.
+A refusal can still stop delivery after this transfer.
+The worker checks its deadline during directory searches and between transcript records.
+After a timeout, it saves the byte position and peer records for each transcript.
+The next worker resumes the scan. A compressed transcript requires decoding from the start.
 An incomplete account search requires a retry even when another account has a transcript.
 A missing folder does not make the search incomplete.
 After all processes exit, a complete search without a transcript counts as a failed attempt.
