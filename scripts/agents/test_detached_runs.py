@@ -4947,14 +4947,20 @@ class PaneRunDeliveryTests(unittest.TestCase):
                         self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
                         continue
                     self.assertEqual(finish(path, 143), 0)
-                self.assertEqual(error.getvalue(), "")
+                reason = ("the worker pass does not match the detached result" if linked
+                          else "no finished run matches the worker pass")
+                self.assertEqual(error.getvalue(), f"deliver-kept: {path.stem}: {reason}\n")
                 self.assertEqual((self.run_dir / unit_runs.STATE_FILE).read_bytes(), original)
                 self.assertFalse(reply.exists())
         self.assertFalse(self.inputs)
         queued = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
         self.assertCountEqual([entry["key"] for entry in queued],
                               ["detached-run:no-pane-pass", "detached-run:different-pass"])
-        self.assertEqual(self.notices, [])
+        director = send.staff_queue_key(self.fixture.parent.id)
+        self.assertEqual(len(self.notices), 2)
+        for name in ("no-pane-pass", "different-pass"):
+            self.assertEqual([target for target, text in self.notices if f"Detached run: {name}" in text.splitlines()],
+                             [director])
 
     def cancel_pass_after_result(self, row: staff.StaffRow, dispatch: str, path: Path) -> None:
         """Exercise pass cancellation separately from delivery of a stopped run."""
