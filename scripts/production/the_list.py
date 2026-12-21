@@ -5016,7 +5016,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
         _after_task_write(keeper, result.before, result.item)
     if before_done(result.item) and (
             isinstance(result, SavedEdit) and not before_done(result.before)
-            or isinstance(result, UnchangedEdit) and _new_model(keeper) and source != FOLLOW_SOURCE):
+            or isinstance(result, UnchangedEdit) and _new_model(keeper) and what is not _start_event):
         _start_followers(keeper, result.item)
     return result
 
@@ -5259,7 +5259,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = replace(changed, log=(*changed.log, *entries),
                               unread_since=kept_unread_since if isinstance(kept_unread_since, datetime)
                               else changed.unread_since)
-            if (source == FOLLOW_SOURCE or (
+            if (what is _start_event or (
                     item.state is ItemState.QUEUED and item.blocked_by != changed.blocked_by
                     and changed.state in (ItemState.WORKING, ItemState.SCHEDULED)
                     and ItemType.TASK in (item_type(item), item_type(changed)) and _new_model(keeper))):
