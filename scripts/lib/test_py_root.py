@@ -388,6 +388,20 @@ class PythonRootTests(unittest.TestCase):
                     self.assertEqual(result.stderr, "")
                     self.assertEqual(json.loads(result.stdout), [str(child / "scripts")])
 
+    def test_marked_startup_stops_before_writing_if_the_proof_import_fails(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shim = self.checkout(base / "selected", "selected")
+        proof = shim.parent / "python_startup/runtime_test_proof.py"
+        _ = proof.write_text("raise RuntimeError('proof import failed')\n")
+        target = base / "message"
+        _ = target.write_text("original")
+        result = subprocess.run([str(shim), "-c", "open('message', 'w').close()"], cwd=base,
+                                env=dict(os.environ, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target)),
+                                capture_output=True, text=True)
+        self.assertIn("proof import failed", result.stderr)
+        self.assertEqual(target.read_text(), "original")
+        self.assertNotEqual(result.returncode, 0)
+
     def test_failed_startup_hook_is_not_retained(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

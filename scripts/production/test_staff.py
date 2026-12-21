@@ -119,7 +119,8 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
         environment["PYTHONPATH"] = str(Path(environment["PYTHONPATH"]).resolve())
         marked = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
         del marked["PYTHONPATH"]
-        for child in (environment, marked):
+        replaced = dict(marked, PYTHONPATH=str(self.private))
+        for child in (environment, marked, replaced):
             with self.subTest(marker=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")):
                 result = subprocess.run([sys.executable, "-c", """import os, sys
 os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
@@ -128,6 +129,34 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
                 self.assertFalse(self.outside.exists())
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
                     check_failures()
+
+    def test_python_replacements_preserve_the_active_guard(self) -> None:
+        target = self.outside
+        _ = target.write_text("original")
+        program = """import os, sys
+command = [sys.executable, "-I", "-S", "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[2]]
+if sys.argv[1] == "exec":
+    os.execve(sys.executable, command, {})
+pid = os.posix_spawn(sys.executable, command, {})
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"""
+        for operation in ("exec", "spawn"):
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(target)):
+                    result = subprocess.run([sys.executable, "-c", program, operation, str(target)],
+                                            env={}, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(target.read_text(), "original")
+
+    def test_isolated_commands_keep_the_parent_guard(self) -> None:
+        _ = self.outside.write_text("original")
+        for flags in (["-I"], ["-S"], ["-I", "-S"]):
+            with self.subTest(flags=flags):
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
+                    result = subprocess.run([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
+                                             str(self.outside)], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outside.read_text(), "original")
 
     def test_old_checkout_runs_a_case_without_a_guard_module(self) -> None:
         from scripts.lib.python_startup.sitecustomize import startup_environment
@@ -165,9 +194,15 @@ except AssertionError:
         pass
 unittest.main()
 """
-        for phase in ("setUpClass", "tearDownClass"):
+        for phase in ("setUpClass", "tearDownClass", "load_tests"):
             with self.subTest(phase=phase):
-                result = subprocess.run([sys.executable, "-c", program.replace("setUpClass", phase)],
+                source = program.replace("setUpClass", phase)
+                if phase == "load_tests":
+                    source = source.replace("unittest.main()", """def load_tests(loader, tests, pattern):
+    Example.load_tests()
+    return tests
+unittest.main()""")
+                result = subprocess.run([sys.executable, "-c", source],
                                         env=environment, capture_output=True, text=True)
                 self.assertIn("caught", result.stdout)
                 self.assertIn("Unsafe message write", result.stderr)
@@ -179,7 +214,13 @@ unittest.main()
         environment = startup_environment({"XDG_STATE_HOME": str(self.outside), "HOME": str(self.private),
                                            "TMPDIR": str(self.private)}, inherit=False)
         self.outside.mkdir()
-        result = subprocess.run([sys.executable, "-c", """import os, sys, unittest
+        home = dict(environment, HOME=str(self.private))
+        del home["XDG_STATE_HOME"]
+        default = self.private / ".local/state"
+        default.mkdir(parents=True)
+        for child, folder in ((environment, self.outside), (home, default)):
+            with self.subTest(folder=folder):
+                result = subprocess.run([sys.executable, "-c", """import os, sys, unittest
 from pathlib import Path
 from scripts.message.review_hold import message_state_directory
 live = message_state_directory()
@@ -188,10 +229,10 @@ class Example(unittest.TestCase):
         os.environ["XDG_STATE_HOME"] = os.environ["HOME"]
         live.mkdir()
 unittest.main()
-"""], env=environment, capture_output=True, text=True)
-        self.assertIn("Unsafe message write", result.stderr)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(list(self.outside.iterdir()), [])
+"""], env=child, capture_output=True, text=True)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(folder.iterdir()), [])
 
     def test_child_cannot_change_live_file_attributes(self) -> None:
         if not hasattr(os, "setxattr"):
@@ -217,15 +258,17 @@ unittest.main()
         self.outside.mkdir()
         target = self.private / "target"
         target.touch()
-        for operation in ("unlink", "rename", "utime", "link"):
+        for operation in ("unlink", "rename", "utime", "link", "chown"):
             with self.subTest(operation=operation):
                 private = self.private / operation
                 live = self.outside / operation
                 live.symlink_to(target)
                 private.symlink_to(self.outside / "protected")
-                if operation in ("utime", "link"):
+                if operation in ("utime", "link", "chown"):
                     def change(link: Path) -> None:
-                        if operation == "utime":
+                        if operation == "chown":
+                            os.chown(link, os.getuid(), os.getgid(), follow_symlinks=False)
+                        elif operation == "utime":
                             os.utime(link, ns=(0, 0), follow_symlinks=False)
                         else:
                             os.link(link, self.private / (link.parent.name + "-copy"), follow_symlinks=False)
@@ -263,17 +306,25 @@ unittest.main()
 
         environment = startup_environment()
         environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
-        result = subprocess.run([sys.executable, "-c", """import sys
+        missing = environment.copy()
+        _ = missing.pop("DEVTOOLS_TEST_MESSAGE_REPORT", None)
+        replacement = self.private / "report"
+        _ = replacement.write_text("private")
+        for child in (environment, missing, dict(environment, DEVTOOLS_TEST_MESSAGE_REPORT=str(replacement))):
+            with self.subTest(report=child.get("DEVTOOLS_TEST_MESSAGE_REPORT")):
+                result = subprocess.run([sys.executable, "-c", """import sys
 try:
     open(sys.argv[1], "w").close()
 except AssertionError:
     print("caught")
-""", str(self.outside)], env=environment, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "caught")
-        self.assertFalse(self.outside.exists())
-        with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
-            check_failures()
+""", str(self.outside)], env=child, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "caught")
+                self.assertFalse(self.outside.exists())
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+                    check_failures()
+
+        self.assertEqual(replacement.read_text(), "private")
 
     def test_failed_direct_release_cannot_append_to_the_live_log(self) -> None:
         self.check_child_write("""import sys
