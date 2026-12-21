@@ -4963,7 +4963,8 @@ class Ledger:
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
             request = json.dumps({"operation": operation, **inputs})
-            if operation == "rename_proofs" and "applied_only" in inputs:
+            if (operation == "recheck_merged" or (operation == "rename_proofs" and "applied_only" in inputs)
+                    or (operation == "reservation" and (inputs["change"] == "assign" or "checkpoint" in inputs))):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
             else:
                 result = subprocess.run([style_reader.reader_binary(use="ticket"), "ticket", action, "--repo", self.repo,
@@ -7109,6 +7110,10 @@ class Ledger:
         return tuple(self._held(finding_id) for (finding_id,) in rows)
 
     def _rust_recheck_merged(self) -> tuple[FindingNotBuilt, ...]:
+        writer = self._ticket_writer
+        assert writer is not None
+        if not _decision(writer, "finding-recheck"):
+            return ()
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
         reply = self._ticket_read("recheck_merged", policy=str(policy))
         effect = json_object(reply["effect"])
@@ -7121,12 +7126,8 @@ class Ledger:
             failures.append(FindingNotBuilt(text(row["identity"]), cause))
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            current = cast(list[tuple[str]], self._connection.execute(
-                "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
-                + "WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
-            ).fetchall())
             revision = self.revision()
-            if reply["revision"] != revision or ids != [identity for identity, in current]:
+            if reply["revision"] != revision or ids != _decision(writer, "finding-recheck"):
                 raise ChangedBeforeLock("the merged findings changed before the recheck")
             if ids:
                 self._apply_rust_ticket("build-change", {"revision": revision, "recorded_at": _now(), "effect": effect})

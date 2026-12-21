@@ -1982,6 +1982,17 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("move-issue",) * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_empty_recheck(self) -> None:
+        self._use_reader_protocol()
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              closing(style_ledger.Ledger(self.repo, seed.database)) as copy,
+              mock.patch.object(_rule_request, "read", side_effect=AssertionError("empty recheck read the repository")),
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("empty recheck started a process"))):
+            self.assertEqual(copy.recheck_merged_findings(), ())
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_recheck_cli(self) -> None:
         seed, _, _, _, checkpoint = self.checkpointed_decision_ticket()
         self.assertEqual(seed.ticket_merge("1"), ())
