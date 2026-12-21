@@ -2563,7 +2563,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         wait_rows = [row for row in grid.findall(".//div") if "wait" in row.get("class", "").split()]
         self.assertEqual([row.get("data-tip") for row in wait_rows], ["wait:fixture-wait-0", "wait:fixture-wait-1"])
         self.assertTrue(all(row.find(".//div[@class='track']") is not None for row in wait_rows))
-        self.assertEqual(grid.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "3")
+        self.assertEqual(step_text(grid, ".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "3")
         reading["held_places"] = [{**held, "failed_step": ""}]
         html = self.page_expression(render, reading, walk=True)
         self.assertNotIn("its last run failed", str(html))
