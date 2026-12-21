@@ -1190,8 +1190,7 @@ If the role has no selected account, the tooltip lists the count for each observ
 If a role has no selected account, the account cell shows muted `no account` text.
 A test role row shows the saved test route account for each family with sessions of that role.
 If none of those families has a saved route, the cell shows muted `no account` text.
-The next column shows the next move of the selected account as text.
-Only the Accounts table has the control that changes the next move.
+Only the Accounts table has the `next` column and its control for the next move.
 The total row stays last, including when the account list is empty.
 
 The Models table groups session counts by model ID and effort.
