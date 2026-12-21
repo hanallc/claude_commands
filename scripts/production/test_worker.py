@@ -48,7 +48,7 @@ from scripts.production.worker_compaction_fixture import SUPERVISOR_RECORDS, own
 from scripts.production import fake_unit_host, staff, test_holds, worker, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
-from scripts.lib import atomic_file, conf, file_lock, models_registry, process_stop, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_stop, session_folder, unit_runs
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
@@ -108,7 +108,6 @@ def launch_settings_key(args: list[str], options: dict[str, object], folders: tu
     files = [Path(environment.get(name, str(home / default))) for name, default in (
         ("CODEX_CONFIG_FILE", ".codex/config.toml"), ("CODEX_MODELS_CACHE_FILE", ".codex/models_cache.json"),
         ("CODEX_CATALOG_SYNC_STATE_FILE", ".local/state/codex-agent-catalog-sync/last_success"),
-        ("CODEX_PACER_TIER_FILE", ".local/state/codex-pacer/tier"),
         ("MODELS_CONFIG_FILE", ".claude/config/models.conf"), ("STAFF_CONFIG", ".claude/config/staff.conf"))]
     files.extend(sorted(catalogs.glob("*-cc.json")))
     files.extend([Path(args[4])] + ([Path(claude)] if claude else []))
@@ -647,7 +646,8 @@ class WorkerCommandTests(unittest.TestCase):
                     code, output, errors = self.command("restore")
                     self.assertEqual((code, errors), (0, ""), errors)
                     self.assertEqual(output.count("reaped detached run orphan"), int(attempt == 0))
-            deliver.assert_called_once_with(opened.row.id)
+            # The first finish and both confirmed resumes request the same queued result.
+            self.assertEqual(deliver.call_args_list, [call(opened.row.id)] * 3)
             self.assertEqual(reap.call_args_list, [call(str(self.run_dir))] * 2)
         saved = worker_lifecycle.read_json_object(path)
         entry, = send.read_queue(send.queue_path(send.staff_queue_key(opened.row.id)))
@@ -998,6 +998,9 @@ class WorkerCommandTests(unittest.TestCase):
                 finally:
                     _ = case.doCleanups()
 
+    def test_restore_opens_a_closed_worker_for_a_finished_result_after_escalation(self) -> None:
+        self.check_restore_parked_account("finished before restore")
+
     def test_restore_checks_the_saved_result_receipt_on_a_second_invocation(self) -> None:
         self.check_restore_parked_account("second restore")
 
@@ -1097,6 +1100,27 @@ class WorkerCommandTests(unittest.TestCase):
               patch.object(review_hold, "request_kept_delivery", side_effect=send_result) as deliver_result,
               patch.object(agent_accounts, "codex_account_home",
                            return_value=agent_accounts.CodexHomeHoldingLogin("codex2", target_home, "fixture"))):
+            if cause == "finished before restore":
+                with patch.object(detached_runs, "_send_result"):
+                    _ = reap(str(self.run_dir), name)
+                queue = send.queue_path(send.staff_queue_key(row.id))
+                saved, = send.read_queue(queue)
+                deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
+                with (patch.object(send, "now", return_value=deadline),
+                      patch.object(send, "hand_off_kept", return_value=send.DirectorHandoff.ACCEPTED)):
+                    self.assertEqual(send.deliver_kept(row.id), 0)
+                waiting, = send.read_queue(queue)
+                self.assertFalse(send.active_kept(waiting))
+                self.assertNotIn(pane, self.fixture.world.locations)
+
+                def accept(options: send.Options) -> send.Result:
+                    self.assertEqual(options.to, send.staff_queue_key(row.id))
+                    self.assertIn("Detached run: " + name, options.text or "")
+                    send_result(row.id)
+                    return send.Result("sent", "Worker accepted the result.")
+
+                deliver_result.side_effect = send.deliver_kept
+                _ = context.enter_context(patch.object(send, "send", side_effect=accept))
             if cause == "unidentified at reap":
                 _ = context.enter_context(patch.object(detached_runs, "reap_orphans", new=add_before_reap))
             if cause == "unidentified at startup":
@@ -1111,6 +1135,11 @@ class WorkerCommandTests(unittest.TestCase):
                 _ = context.enter_context(patch.object(turn_end, "recover_completion", side_effect=close_during_recovery))
             outcome = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({row.id}),
                                      started_panes=started_panes, report=report)
+            if cause == "finished before restore":
+                self.assertIn(row.id, report.restored, report.failures)
+                self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+                self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(row.id))))
+                deliver_result.assert_called_once_with(row.id)
             if cause == "second restore":
                 self.assertIs(outcome, worker.ExitCode.OK, report.failures)
                 self.assertEqual(received, [started_panes[row.id]])
@@ -6583,6 +6612,24 @@ class WorkerCommandTests(unittest.TestCase):
         atomic_file.write_text_atomic(state_path, json.dumps(state))
         return owner, paths
 
+    def test_a_review_reply_can_go_in_a_work_folder_of_the_unit(self) -> None:
+        owner, paths = self.enrolled_showrunner()
+        root = (self.fixture.root / "session").resolve()
+        run = root / "demo" / session_folder.UNIT
+        work = run.parent / "L2899"
+        for folder in (run, work, root / "other"):
+            folder.mkdir(parents=True)
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: owner.id}))
+        with (patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)}),
+              patch.object(worker_panes, "resolve_production_paths", return_value=paths)):
+            artifacts = worker.CompletionArtifacts(owner, run)
+            self.assertEqual(artifacts.authorized_path(work / "reply.md"), work / "reply.md")
+            with self.assertRaises(OSError):
+                _ = artifacts.authorized_path(root / "other/reply.md")
+            _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: "other-member"}))
+            with self.assertRaises(OSError):
+                _ = artifacts.authorized_path(work / "reply.md")
+
     def test_restart_restores_an_active_astra_review_and_keeps_the_closed_legacy_worker(self) -> None:
         from scripts.agents import restart, shutdown_record
 
@@ -7061,6 +7108,46 @@ class WorkerCommandTests(unittest.TestCase):
                 second = worker_panes.stage_two_completion_id(instance)
                 self.assertEqual(passed["confirmed_delivery_ids"], [instance, second])
                 self.assertEqual(progress_history.dispatch_delivery(passed).completion_id, second)
+
+    def test_restore_sends_stage_two_to_a_reviewer_stopped_after_stage_one(self) -> None:
+        for ready_event in (True, False):
+            with self.subTest(ready_event=ready_event):
+                row = self.review_with_stage_one_reply(f"review-paused-{int(ready_event)}", confirmed=True)
+                instance = str(worker_panes.worker_pass(row, self.run_dir)["instance_id"])
+                second = worker_panes.stage_two_completion_id(instance)
+                _ = self.fixture.world.stop(row, self.fixture.world)
+                submitted = len(self.agent.submitted)
+                if ready_event:
+                    self.assertEqual(self.finish(row.name, turn_end.EventKind.STAGE_READY), turn_end.TurnOutcome.UNCERTAIN)
+                    self.assertIn("Run worker.py restore to send Stage 2.", self.agent.notices[-1])
+                self.assertEqual(len(self.agent.submitted), submitted)
+
+                code, output, errors = self.command("restore")
+
+                self.assertEqual((code, errors), (0, ""))
+                self.assertIn("workers restored", output)
+                self.assertEqual(len(self.agent.submitted), submitted + 1)
+                pane, line = self.agent.submitted[-1]
+                self.assertEqual(self.agent.row(pane).id, row.id)
+                self.assertIn("\nStage 2: the final diff is at ", line)
+                self.assertIn(f"DONE {second}", line)
+                passed = worker_panes.worker_pass(row, self.run_dir)
+                self.assertEqual(passed["confirmed_delivery_ids"], [instance, second])
+                stage_one = self.run_dir / f"{row.name}_reply_stage1_{instance}.md"
+                self.assertIn(f"DONE {instance}", stage_one.read_text())
+
+                self.assertEqual(self.command("restore")[0], 0)
+                self.assertEqual(len(self.agent.submitted), submitted + 1)
+                self.agent.complete(pane)
+                self.assertEqual(self.finish(row.name), turn_end.TurnOutcome.DONE)
+
+    def test_restore_waits_for_the_final_diff_of_a_stopped_reviewer(self) -> None:
+        row = self.review_with_stage_one_reply("review-not-ready", confirmed=True)
+        (self.run_dir / "review-not-ready.ready").unlink()
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        submitted = len(self.agent.submitted)
+        self.assertEqual(self.command("restore")[0], 0)
+        self.assertEqual(len(self.agent.submitted), submitted)
 
     def test_early_review_keeps_stage_one_when_confirmation_save_fails(self) -> None:
         row = self.review_with_stage_one_reply("review-recorder", confirmed=False)
@@ -8546,15 +8633,20 @@ class WorkerCommandTests(unittest.TestCase):
             "codex.agents": {"gpt-fixture": "high", "gpt-override": "medium"},
         }, update=True)
         state = self.run_dir / unit_runs.STATE_FILE
-        for status in ("canceled", "interrupted"):
-            with self.subTest(status=status):
-                name = f"i1716-fixture-{status}-inherited"
+        for status, result in (("canceled", False), ("interrupted", False), ("interrupted", True)):
+            with self.subTest(status=status, result=result):
+                name = f"i1716-fixture-{status}-inherited" + ("-result" if result else "")
+                self.agent.without_done = result
                 arguments = ("--session-dir", str(self.run_dir), "--slot", name, "--phase", "8", "--kind", "impl",
                              "--launcher-command", '["assign.sh"]', "--name", name)
                 code, _, errors = self.command("assign", "impl", str(self.prompt), *arguments)
                 self.assertEqual(code, worker.ExitCode.OK, errors)
                 pane, _ = self.agent.submitted[-1]
                 row = self.agent.row(pane)
+                if result:
+                    self.agent.append(pane, "user", "Detached run: verify\nResult: PASS")
+                    self.agent.append_codex_record(pane, {"type": "event_msg", "payload": {
+                        "type": "task_complete", "last_agent_message": None, "error": {"message": "Turn failed."}}})
                 fields = cast(dict[str, object], json.loads(state.read_text()))
                 pass_recorder.pass_slots(fields)[name]["status"] = status
                 atomic_file.write_text_atomic(state, json.dumps(fields))

@@ -740,7 +740,7 @@ class TicketWriter:
 
     @staticmethod
     @contextmanager
-    def command_reader() -> Iterator[Path]:
+    def command_reader() -> Generator[Path]:
         binary = reader_binary()
         token = _command_binary.set(binary)
         try:

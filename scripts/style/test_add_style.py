@@ -31,7 +31,7 @@ from scripts.style import style_rules
 from scripts.production.production_doc import production_field, read_production
 from scripts.accounts.accounts import NamedAccount
 from scripts.herdr import herdr
-from scripts.production import change_review, production_doc, staff
+from scripts.production import change_review, production_doc, showrunners, staff
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.lib import conf_fixture
@@ -1121,7 +1121,7 @@ class AddStyleTests(unittest.TestCase):
             for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
                 with (mock.patch.object(style_config, "ticket_source", return_value=source),
                       mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY),
-                      mock.patch.object(add_style.showrunners, "timer_names",
+                      mock.patch.object(showrunners, "timer_names",
                                         return_value={"sample-style"} if state == "timer" else set())):
                     result = self.run_bootstrap("--check", success=False)
                     results.append((result.returncode, result.stdout, result.stderr))

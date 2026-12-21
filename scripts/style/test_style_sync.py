@@ -974,7 +974,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
             with closing(sqlite3.connect(database)) as connection:
                 rows = cast(list[tuple[object, ...]], connection.execute(
                     "SELECT tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json "
-                    "FROM lint_runs ORDER BY tool").fetchall())
+                + "FROM lint_runs ORDER BY tool").fetchall())
             self.assertEqual(len(rows), 3)
             return records, rows, out.getvalue(), code
 
@@ -1055,7 +1055,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                   mock.patch.object(os, "waitid") as wait_call,
                   mock.patch.object(StyleWorkerGroup, "send") as send,
                   mock.patch.object(lint_keeper, "stop_verifier_group") as stop_group):
-                clock.monotonic.side_effect = [10.0, 12.0]
+                cast(mock.Mock, clock.monotonic).side_effect = [10.0, 12.0]
                 lint_keeper.stop_lint_worker(worker, self.root, 1.0)
             stop_group.assert_called_once_with(456, 1.0)
             self.assertEqual(send.call_args_list, [mock.call(signal.SIGTERM), mock.call(signal.SIGKILL)])
@@ -1226,7 +1226,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                 extra.mkdir()
                 _ = (extra / "gitdir").write_text(str(marker))
             elif case == "missing":
-                (registration / "gitdir").rename(registration / "saved")
+                _ = (registration / "gitdir").rename(registration / "saved")
             link = registration / "gitdir"
             saved_link = link.read_bytes() if case == "moved" else b""
             if case == "moved":
@@ -1263,7 +1263,7 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
                 (extra / "gitdir").unlink()
                 extra.rmdir()
             elif case == "missing":
-                (registration / "saved").rename(registration / "gitdir")
+                _ = (registration / "saved").rename(registration / "gitdir")
             elif case == "wrong marker":
                 _ = marker.write_bytes(original)
             elif case == "modified":

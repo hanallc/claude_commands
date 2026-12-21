@@ -165,6 +165,7 @@ from scripts.build_queue.admission_records import (
     StartsAlone,
     StepMemory,
     TestPhaseNeed,
+    TestPhaseNeedHistoryFilters,
     TestPhaseNeedForm,
     TestPhaseStarted,
     TokenWaitersOnly,
@@ -706,9 +707,12 @@ def has_running_step(running: list[StepMemory]) -> bool:
 
 def _need_record(basis: NeedBasis | BasisNotRecorded | TestPhaseNeed | NoTestPhaseNeed) -> dict[str, object]:
     if isinstance(basis, TestPhaseNeed):
-        return {"kind": "test_phase_need", "bytes": basis.bytes, "runs": basis.runs,
-                "width": basis.width, "recorded_width": basis.recorded_width, "form": basis.form,
-                "margin": basis.margin}
+        record: dict[str, object] = {"kind": "test_phase_need", "bytes": basis.bytes, "runs": basis.runs,
+                                     "width": basis.width, "recorded_width": basis.recorded_width, "form": basis.form,
+                                     "margin": basis.margin}
+        if basis.history_filters == "any_filter_set":
+            record["history_filters"] = basis.history_filters
+        return record
     if isinstance(basis, NoTestPhaseNeed):
         return {"kind": "no_test_phase_need", "reason": basis.reason}
     if isinstance(basis, (BasisNotRecorded, str)):
@@ -750,13 +754,15 @@ def _read_need_record(raw: object) -> NeedBasis | BasisNotRecorded | TestPhaseNe
     if kind == "test_phase_need":
         numbers = [row.get(name) for name in ("bytes", "runs", "width", "recorded_width")]
         if (all(type(number) is int and number > 0 for number in numbers)
-                and row.get("form") in ("same_width", "wider_unscaled", "scaled_up")):
+                and row.get("form") in ("same_width", "wider_unscaled", "scaled_up")
+                and row.get("history_filters", "same_filter_set") in ("same_filter_set", "any_filter_set")):
             margin = row.get("margin")
             if type(margin) is not float or not math.isfinite(margin) or margin < 1.0:
                 return NoTestPhaseNeed("not_recorded")
             return TestPhaseNeed(cast(int, numbers[0]), cast(int, numbers[1]),
                                  cast(int, numbers[2]), cast(int, numbers[3]),
-                                 cast(TestPhaseNeedForm, row["form"]), margin)
+                                 cast(TestPhaseNeedForm, row["form"]), margin,
+                                 history_filters=cast(TestPhaseNeedHistoryFilters, row.get("history_filters", "same_filter_set")))
         return BasisNotRecorded()
     if kind in ("measured", "buildlog", "pooled", "fallback"):
         return kind
@@ -851,7 +857,10 @@ def test_phase_need_from_rows(rows: Iterable[Mapping[str, object]],
                              row: Mapping[str, object], host: str, now: datetime, margin: float, *,
                              share_percent: int | progress.ConfiguredPeakShare = progress.CONFIGURED_PEAK_SHARE
                              ) -> TestPhaseNeed | NoTestPhaseNeed:
-    """Choose narrow-family history at the closest usable width."""
+    """Choose narrow-family history at the closest usable width.
+
+    With no history of the exact filter set, hold the highest peak of any filter set (L78).
+    """
     recorded = row.get("test_threads")
     width = recorded.threads if isinstance(recorded, RequestedTestWidth) else recorded
     if type(width) is not int or width <= 0:
@@ -860,13 +869,14 @@ def test_phase_need_from_rows(rows: Iterable[Mapping[str, object]],
     if not isinstance(repository, str) or not repository:
         return NoTestPhaseNeed("no_history")
     cutoff = now - timedelta(days=HISTORY_DAYS)
+    filters = sorted(step_estimator.history_arguments(row.get("filters")))
     by_width: dict[int, list[int]] = {}
+    any_filter_by_width: dict[int, list[int]] = {}
     for item in rows:
         if (item.get("host") != host or item.get("step") != "nextest"
                 or item.get("repo_identity") != repository
                 or item.get("test_scope", "full") != row.get("test_scope", "full")
-                or item.get("package", "") != row.get("package", "")
-                or sorted(step_estimator.history_arguments(item.get("filters"))) != sorted(step_estimator.history_arguments(row.get("filters")))):
+                or item.get("package", "") != row.get("package", "")):
             continue
         peak, recorded_width = item.get("test_phase_peak_bytes"), item.get("test_threads")
         if type(peak) is not int or peak <= 0 or type(recorded_width) is not int or recorded_width <= 0:
@@ -877,9 +887,14 @@ def test_phase_need_from_rows(rows: Iterable[Mapping[str, object]],
                 continue
         except (ValueError, TypeError):
             continue
-        by_width.setdefault(recorded_width, []).append(peak)
+        any_filter_by_width.setdefault(recorded_width, []).append(peak)
+        if sorted(step_estimator.history_arguments(item.get("filters"))) == filters:
+            by_width.setdefault(recorded_width, []).append(peak)
+    history_filters: TestPhaseNeedHistoryFilters = "same_filter_set"
     if not by_width:
-        return NoTestPhaseNeed("no_history")
+        if not any_filter_by_width:
+            return NoTestPhaseNeed("no_history")
+        by_width, history_filters = any_filter_by_width, "any_filter_set"
     form: TestPhaseNeedForm
     if width in by_width:
         recorded_width, form = width, "same_width"
@@ -888,10 +903,12 @@ def test_phase_need_from_rows(rows: Iterable[Mapping[str, object]],
     else:
         recorded_width, form = max(by_width), "scaled_up"
     peaks = by_width[recorded_width]
-    need = progress.ranked_peak(peaks, 1, share_percent=share_percent)
+    need = (progress.ranked_peak(peaks, 1, share_percent=share_percent) if history_filters == "same_filter_set"
+            else max(peaks))
     if form == "scaled_up":
         need = (need * width + recorded_width - 1) // recorded_width
-    return TestPhaseNeed(max(FILTERED_FLOOR, need), len(peaks), width, recorded_width, form, margin)
+    return TestPhaseNeed(max(FILTERED_FLOOR, need), len(peaks), width, recorded_width, form, margin,
+                         history_filters=history_filters)
 
 
 def test_phase_need(row: Mapping[str, object], host: str, now: datetime, root: Path, *,

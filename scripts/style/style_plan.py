@@ -53,7 +53,7 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               inline_modules, module_name)
 from scripts.style import _rule_request, rules, style_config, style_finding
 from scripts.style import style_ledger
-from scripts.style import style_finding, style_reader
+from scripts.style import style_reader
 from scripts.style import style_next_adapter, style_stage_times
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
 from scripts.style.style_ledger import (PendingPublication, SplitDeadline as SplitDeadline,
@@ -1928,6 +1928,8 @@ def _rust_gate_plan(origin: Literal["coverage", "proposal"], repo: Path,
                 def paths(key: str) -> frozenset[str]:
                     return frozenset(map(style_reader.json_text, style_reader.json_list(reply.get(key))))
                 return _CheckRenames(paths("changed"), paths("extracted"), paths("mechanical"))
+            case _:
+                pass
         raise style_reader.ReaderError(f"invalid gate action for {origin}")
     except style_reader.ReaderError as error:
         raise style_ledger.CheckCouldNotRun(f"ticket-work gate_plan: {error}") from error
@@ -2071,7 +2073,7 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         split_bindings = {path: values for path, values in bindings.items()
                           if path in split_paths and not os.path.lexists(repo / path)}
         binding_checks = (binding_worktree_checks(repo, split_bindings, origin.base, split_paths=split_paths)
-                          if split_bindings else {})
+                          if split_bindings else dict[str, Mapping[BindingRename, AppliedCheck]]())
     else:
         binding_checks = binding_worktree_checks(repo, bindings, origin.base, split_paths=split_paths)
     for finding in findings:
@@ -3694,12 +3696,22 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
     from scripts.lib import build_folders, unit_runs
     from scripts.whoami import quota_state
 
+    def call(command: list[str]) -> str:
+        result = subprocess.run(command, cwd=worktree, capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise style_ledger.LedgerError(failure_detail(result) or "worker dispatch failed")
+        return result.stdout.strip()
+
     match = next(match for match in PHASE.finditer(plan.read_text()) if match.group("id") == ticket_id)
     phase = re.search(r"^### Phase (\d+)", match.group(0))
     assert phase is not None
     phase_id = phase.group(1)
     slot = "style-ticket-" + ticket_id
-    directory = phase_reservation.phase_directory(run, phase_id)
+    recorder = [str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py")]
+    named = ["--session-dir", str(run), "--phase-id", phase_id, "--phase-title", ticket_id, "--kind", "style"]
+    if not (run / unit_runs.STATE_FILE).exists():
+        _ = call([*recorder, "start-run", "--session-dir", str(run), "--working-dir", str(worktree)])
+    directory = Path(call([*recorder, "work-folder", *named]))
     directory = build_folders.create_build_folder(build_folders.StableOwnerFolder(
         directory.name, build_folders.ExplicitBuildParent(directory.parent)))
     prompt = directory / "ticket-work-order.md"
@@ -3731,23 +3743,14 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
             atomic_write(files, paths.read_bytes())
         if not (directory / phase_reservation.STATE_FILE).exists() and not (directory / phase_reservation.RELEASED_FILE).exists():
             _ = phase_reservation.enroll(directory, phase_id, ticket_phase_board(worktree, ticket_id))
-    commands: list[list[str]] = []
-    if not record:
-        commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-run",
-                         "--session-dir", str(run), "--working-dir", str(worktree)])
-    commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-phase",
-                     "--session-dir", str(run), "--phase-id", phase_id, "--phase-title", ticket_id])
+    _ = call([*recorder, "start-phase", *named])
     if passed.get("status") not in ("active", "completed"):
         if quota_state.no_worker_mode():
             print(f"{slot}: {quota_state.NO_WORKER_START}")
         else:
-            commands.append(["bash", str(SCRIPTS / "direct/assign.sh"), "--role", "implement", "--new-worker", slot,
-                             "--session-dir", str(run), "--phase", phase_id, "--prompt", str(prompt),
-                             "--cwd", str(worktree), "--paths", str(paths)])
-    for command in commands:
-        result = subprocess.run(command, cwd=worktree, capture_output=True, text=True, check=False)
-        if result.returncode:
-            raise style_ledger.LedgerError(failure_detail(result) or "worker dispatch failed")
+            _ = call(["bash", str(SCRIPTS / "direct/assign.sh"), "--role", "implement", "--new-worker", slot,
+                      "--session-dir", str(run), "--phase", phase_id, "--prompt", str(prompt),
+                      "--cwd", str(worktree), "--paths", str(paths)])
 
 
 def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: str) -> str:

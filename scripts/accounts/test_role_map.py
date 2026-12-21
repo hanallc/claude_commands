@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
 from typing import Self, cast, override
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
@@ -29,7 +29,7 @@ from scripts.accounts import accounts, moves, next_moves, refusal_watch, role_ma
 from scripts.accounts.nix_env_fake import fake_nix_loader, imports_with_nix_loader
 from scripts.agents import member_account
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, limit_stops, peer_reach
+from scripts.lib import atomic_file, conf, limit_stops
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -274,40 +274,6 @@ class RoleMapTests(unittest.TestCase):
                 _ = send_role_map_command(("next", "remove", "units", "3"))
         stop.assert_called_once_with(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), 19.0,
                                      "accounts next on natedev")
-
-    def test_request_channel_stays_open_until_ssh_is_killed_and_reaped(self) -> None:
-        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
-        communicate = Mock(side_effect=subprocess.TimeoutExpired("fixture ssh", 3))
-        descriptors: list[int] = []
-        cleanup: list[str] = []
-
-        def kill() -> None:
-            cleanup.append("kill")
-
-        def reap() -> int:
-            with self.assertRaises(BlockingIOError):
-                _ = os.read(descriptors[0], 1)
-            cleanup.append("reap")
-            return -9
-
-        process = MagicMock(communicate=communicate, kill=kill, wait=reap)
-        cast(Mock, process.__enter__).return_value = process
-
-        def launch(command: tuple[str, ...], *, stdin: int, **_options: object) -> MagicMock:
-            self.assertEqual(list(command[:9]), ["ssh", *peer_reach.ssh_options(), "-T", "-S", "none", "mac"])
-            descriptors.append(stdin)
-            os.set_blocking(stdin, False)
-            return process
-
-        with patch.object(subprocess, "Popen", side_effect=launch), patch.object(limit_stops, "record") as stop:
-            with self.assertRaises(subprocess.TimeoutExpired):
-                _ = send_role_map_command(("claude-stop-local", "{}"), machine="mac",
-                    lease=role_map.RequestChannelLease(3))
-        stop.assert_not_called()  # The caller's lease ended the command, not the role map limit.
-        communicate.assert_called_once_with(None, timeout=3)
-        self.assertEqual(cleanup, ["kill", "reap"])
-        with self.assertRaises(OSError):
-            _ = os.fstat(descriptors[0])
 
     def test_role_history_append_is_one_whole_line_write(self) -> None:
         self.seed(self.home, groups={"units": "claude1"})

@@ -75,6 +75,22 @@ class ParentProductionTests(unittest.TestCase):
             self.assertEqual(submitted[1], list(verify))
             self.assertEqual(cast(dict[str, str], run.call_args_list[1].kwargs["env"])[placement.MERGE_TEST_RUN_ENV], "1")
 
+    def test_every_command_of_a_merge_test_marks_its_queued_steps(self) -> None:
+        # A plain cargo or unittest command is a merge test too: its queued steps go first (List 2714).
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            folder = Path(temporary).resolve()
+            production = production_doc.ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                folder / "production.log", ZoneInfo("UTC"))
+            commands = (("cargo", "nextest", "run"), ("scripts/lib/py", "-m", "unittest", "scripts.fixture"))
+            result = subprocess.CompletedProcess(commands[0], 0, "", "")
+            with mock.patch.object(subprocess, "run", return_value=result) as run:
+                _ = merge_checkpoint.run_checkpoint_tests(production, (), commands, frozenset(), frozenset(),
+                    folder / "test.log", "fixture-tip", "fixture-base", checkpoint="fixture-tip",
+                    base_tip="")
+            self.assertEqual([cast(list[str], call.args[0]) for call in run.call_args_list], [list(command) for command in commands])
+            for call in run.call_args_list:
+                self.assertEqual(cast(dict[str, str], call.kwargs["env"])[placement.MERGE_TEST_RUN_ENV], "1")
+
     def test_rust_merge_test_ranks_ahead_of_an_older_step(self) -> None:
         with AdmissionFixture() as fixture:
             folder = fixture.root
@@ -118,7 +134,7 @@ class ParentProductionTests(unittest.TestCase):
 
             def run_steps(*_: object, **_options: object) -> tuple[mock.Mock]:
                 marks.append(checkpoint_gate.merge_test_options(gate))
-                return (mock.Mock(result=merge_bisect.Passed(), retried=()),)
+                return (mock.Mock(result=merge_bisect.Passed(), retried=(), confirmed=()),)
 
             with (mock.patch.object(checkpoint_gate, "restore_test_tree"),
                   mock.patch.object(checkpoint_gate, "test_steps",
@@ -1166,12 +1182,36 @@ done
             with self.subTest(attempt=attempt):
                 result = self.run_checkpoint(checkpoint).process
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("alpha: staff parent is receiving; use that production", result.stdout)
+                self.assertIn("alpha: staff parent is receiving, and the unit made no worktree", result.stdout)
                 self.assertEqual((self.git("show-ref"), self.git("status", "--porcelain")), before)
                 self.assertEqual(self.git("show-ref", cwd=self.origin), origin)
                 self.assertEqual(self.doc.read_bytes(), document)
                 self.assertEqual(Path(self.env["STAFF_FILE"]).read_bytes(), record)
                 self.assertEqual(self.events("checkpoint-test"), [])
+
+    def test_a_unit_of_another_repo_merges_from_its_worktree_in_this_repo(self) -> None:
+        """List 5805: a unit whose own worktree is in another repo sends a row from a worktree it made here."""
+        checkpoint = self.checkpoint()
+        receiving_checkout = self.root / "receiving"
+        _ = self.git("init", "-b", "main", str(receiving_checkout), cwd=self.root)
+        _ = shutil.copy(self.unit / ".unit.toml", receiving_checkout / ".unit.toml")
+        _ = self.git("-c", "user.name=Checkpoint Test", "-c", "user.email=checkpoint@example.invalid",
+                     "commit", "--allow-empty", "-m", "receiving start", cwd=receiving_checkout)
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+            parent = recorded_showrunner("receiving", self.root / "receiving-production.md")
+            unit = unit_membership("example", "alpha")
+            moved = staff.move(unit.id, staff.ReportsTo(parent.id))
+            _ = staff.set_worktree(moved.id, staff.PresentWorktree(local_machine(), receiving_checkout),
+                                   expected=moved.worktree)
+        records = self.root / "worktree-records"
+        self.env["WORKTREES_STATE_DIR"] = str(records)
+        made = {"version": 1, "path": str(self.unit), "branch": "alpha-branch", "repo": str(self.checkout),
+                "base": checkpoint, "merge_branch": "production", "owner": "alpha", "made_at": STARTED, "stage": "done"}
+        (records / "made").mkdir(parents=True)
+        _ = (records / "made" / "alpha.json").write_text(json.dumps(made), encoding="utf-8")
+        result = self.run_checkpoint(checkpoint).process
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), checkpoint)
 
 
 @final
@@ -1252,6 +1292,20 @@ class GateScopeEnvironmentTests(unittest.TestCase):
     def test_a_gate_without_its_own_scope_keeps_the_run_slice(self) -> None:
         environment = {process_stop.DETACHED_SLICE_ENV: "builds-detached-r1.slice"}
         self.assertEqual(merge_checkpoint.GateScope("", ()).environment(environment), environment)
+
+    # L5715: the run removed its TMPDIR when the merge command ended, and the bump gate lost its temporary files.
+    def test_a_gate_takes_back_the_caller_temp_folder(self) -> None:
+        run_temp = {"TMPDIR": "/session/u/t/run/tmp", "TEMP": "/session/u/t/run/tmp", "TMP": "/session/u/t/run/tmp"}
+        for unit in ("bump-gate-x.scope", ""):
+            with self.subTest(unit=unit):
+                scope = merge_checkpoint.GateScope(unit, ("systemd-run",) if unit else ())
+                environment = scope.environment({**run_temp, process_stop.DETACHED_OUTER_TEMP_ENV: "/session/u/tmp",
+                                                 "KEEP": "1"})
+                self.assertEqual(environment, {"TMPDIR": "/session/u/tmp", "TEMP": "/session/u/tmp",
+                                               "TMP": "/session/u/tmp", "KEEP": "1"})
+                environment = scope.environment({**run_temp, process_stop.DETACHED_OUTER_TEMP_ENV: "", "KEEP": "1"})
+                self.assertEqual(environment, {"KEEP": "1"})
+                self.assertEqual(scope.environment({**run_temp, "KEEP": "1"}), {**run_temp, "KEEP": "1"})
 
 
 @final

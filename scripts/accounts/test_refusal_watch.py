@@ -35,7 +35,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Self, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
-from scripts.lib import conf, transcripts
+from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -538,6 +538,47 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(self.head_deliveries, [])
         attempt = accounts.login_renewal_attempts()["claude2"]
         self.assertEqual(attempt, accounts.LoginRenewalAttempt(NOW, accounts.LoginRenewed()))
+
+    def test_watcher_uses_the_reading_from_a_concurrent_renewal(self) -> None:
+        path = self.groups()
+        self.next_entries(self.low_rule())
+        self.expired_login()
+        started = Event()
+        waiting = Event()
+        exclusive = file_lock.exclusive
+
+        def renew(label: str, **_options: object) -> accounts.LoginRenewed:
+            self.assertEqual(label, "claude2")
+            started.set()
+            self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+            WatchTime.at = NOW + timedelta(seconds=2)
+            self.reading("main@example.invalid", 90, at=WatchTime.at)
+            return accounts.LoginRenewed()
+
+        @contextmanager
+        def observe_lock(lock: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if lock == accounts.login_renewals_file().with_suffix(".probe.lock") and started.is_set():
+                self.assertTrue(wait)
+                with exclusive(lock, wait=False) as result:
+                    self.assertIs(result, file_lock.LockResult.BUSY)
+                waiting.set()
+            with exclusive(lock, wait=wait) as result:
+                yield result
+
+        with (patch.object(accounts, "renew_login", side_effect=renew) as probe,
+              patch.object(file_lock, "exclusive", observe_lock),
+              patch.object(agent_notes, "datetime", WatchTime),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            first = pool.submit(agent_notes.renew_logins)
+            self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+            lines = refusal_watch.run(NOW)
+            first.result()
+        probe.assert_called_once()
+        self.assertTrue(waiting.is_set())
+        self.assertTrue(any("move from claude1 to claude2" in line for line in lines), lines)
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+        self.assertEqual(self.head_deliveries, [])
 
     def test_damaged_login_renewal_state_does_not_stop_the_pass(self) -> None:
         self.expired_login()
@@ -1809,7 +1850,6 @@ class RefusalWatchTests(unittest.TestCase):
               patch.object(role_map, "write_role_map", side_effect=AssertionError("the Mac wrote the role map")),
               patch.object(accounts, "set_group_account", side_effect=AssertionError("the Mac selected a group account")),
               patch.object(agent_notes, "datetime", WatchTime),
-              patch.object(agent_notes, "_publish_mac_token", return_value=[]),
               patch("scripts.whoami.github_unlock.publish"),
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
@@ -4168,7 +4208,7 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_failed_timer_refresh_keeps_refusal_placement_and_watchdog(self) -> None:
         from scripts.accounts import unit_watchdog
-        from scripts.whoami import agent_notes, codex_pacer
+        from scripts.whoami import agent_notes
 
         selection = accounts.claude_account_selection()
         readings = quota_alert.codex_alert_pass(agent_accounts.NoWorkersHome("fixture"), [], NOW)
@@ -4186,7 +4226,6 @@ class RefusalWatchTests(unittest.TestCase):
                           patch.object(agent_notes, "live_reports", return_value=[]) as live,
                           patch.object(usage_store, "save") as save,
                           patch.object(agent_notes, "alert", return_value=[]),
-                          patch.object(codex_pacer, "tick"), patch.object(agent_notes, "mark_tier"),
                           patch.object(unit_watchdog, "run", return_value=[]) as watchdog,
                           patch.object(sys, "argv", ["agent_notes.py"]),
                           redirect_stderr(output), redirect_stdout(io.StringIO())):

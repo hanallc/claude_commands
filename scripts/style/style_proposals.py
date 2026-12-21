@@ -759,7 +759,7 @@ def print_finding_waits(issue: Path, waits: Mapping[tuple[str, str], int]) -> No
 
 def _rank_family(value: object) -> rules.Family:
     if isinstance(value, str) and value in (*rules.FAMILY_RANKS, "modules"):
-        return cast(rules.Family, value)
+        return value
     raise style_ledger.LedgerError(f"unknown family in the ranking plan: {value!r}")
 
 
@@ -772,8 +772,10 @@ def _rust_ranked_work(ledger: style_ledger.Ledger, cells: Iterable[style_ledger.
                                    else {"kind": "all_crates"}) for family, scope in scopes.items()}}
     reply = _ledger_plan(ledger, request, "ticket-work")
     try:
-        families = {path: frozenset(map(_rank_family, json_list(values)))
-                    for path, values in json_object(reply["families"]).items()}
+        families: dict[str, frozenset[rules.Family]] = {
+            path: frozenset(_rank_family(value) for value in json_list(values))
+            for path, values in json_object(reply["families"]).items()
+        }
         waits = json_object(reply["waits"])
         return RankedWork(families, {family: {path: RankWait(family, path, _rank_family(higher))
                                             for path, higher in json_object(waits[family]).items()}
@@ -1026,8 +1028,10 @@ def _file_proposals(ledger: style_ledger.Ledger, proposals: Path, parent: str, t
     batches: dict[DecisionKey, list[style_ledger.HeldFinding]] = defaultdict(list)
     unfiled = ledger.held_findings(style_ledger.HeldFindingsInState("unfiled"))
     keys = _filing_keys(unfiled, waiting_ids, writer.definitions, directories)
-    candidates = [(finding, writer.definitions[key.rule].family) for finding in unfiled
-                  if (key := keys.get(finding.finding_id)) is not None]
+    candidates: list[tuple[style_ledger.HeldFinding, rules.Family | None]] = [
+        (finding, writer.definitions[key.rule].family) for finding in unfiled
+        if (key := keys.get(finding.finding_id)) is not None
+    ]
     # The units and cells are read only when a finding of a family ranked below another can wait.
     scopes: Mapping[rules.Family, PilotScope] = {}
     work = RankedWork({})
@@ -1873,26 +1877,29 @@ def _reopen_plan(ledger: style_ledger.Ledger, issue: Path, findings: tuple[style
     applied: list[style_ledger.HeldFinding] = []
     unchecked_renames: list[style_ledger.HeldFinding] = []
     unjudged_restructures: list[style_ledger.HeldFinding] = []
+    def needs_check(item: style_ledger.HeldFinding) -> bool:
+        if item.finding_id in verdicts.not_applied:
+            return False
+        if item.finding_id in verdicts.applied:
+            return True
+        if isinstance(item.state, style_ledger.Built):
+            return not isinstance(item.reading, style_ledger.ReadByPerson)
+        return not decision and isinstance(item.state, style_ledger.Filed)
+
+    checks = ledger.proposal_applied_check(tuple(filter(needs_check, findings)), commit)
     for finding in findings:
-        # A person's verdict comes before the check, so the check does not run for it.
         if finding.finding_id in verdicts.not_applied:
             unbuilt.append(finding)
             continue
+        if finding.finding_id not in checks:
+            continue
+        check = checks[finding.finding_id]
         if finding.finding_id in verdicts.applied:
-            # The check is certain when the old name is still declared, so it refuses a verdict of applied.
-            if isinstance(ledger.proposal_applied_check(finding, commit), RenameNotApplied):
+            if isinstance(check, RenameNotApplied):
                 raise style_ledger.LedgerError(
                     f"{issue}: finding {finding.finding_id}: the check finds the rename not applied; use --finding")
             applied.append(finding)
             continue
-        # A run that stopped before the move leaves an old issue's findings filed to it.
-        if not (isinstance(finding.state, style_ledger.Built)
-                or not decision and isinstance(finding.state, style_ledger.Filed)):
-            continue
-        # A person who read the code of a built finding settled it, so the check does not judge it again.
-        if isinstance(finding.state, style_ledger.Built) and isinstance(finding.reading, style_ledger.ReadByPerson):
-            continue
-        check = ledger.proposal_applied_check(finding, commit)
         if isinstance(check, RenameNotApplied):
             unbuilt.append(finding)
         elif isinstance(check, NoAppliedCheck) and isinstance(finding.state, style_ledger.Built):

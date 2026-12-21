@@ -70,11 +70,114 @@ DOCUMENT_NAVIGATION = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
+    def test_studio_builds_only_for_changes_to_the_inputs_it_uses(self) -> None:
+        case = self.review_fixture()
+        keeper, identity, key, _, _ = case.linked_question_copies()
+        linked = case.fixture.file_user_question("Check the link", question=f"Should we change {identity}?")
+        answer_sources.file_saved_question(update_registration.read_question_record(case.question_path(linked)),
+                                           staff.snapshot())
+        unrelated = case.question("Unlinked question")
+        reviews = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(reviews.close)
+        snapshot = reviews.get()
+        members = staff.snapshot()
+        person = members.by_id(keeper)
+        assert person is not None
+        cache = self.server.studio_cache
+        root = record_store.state_root()
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", reviews),
+              patch.object(staff, "snapshot", return_value=members) as read_staff):
+            page = cache.read("")
+            now = datetime.now(timezone.utc)
+            pending = staff.PendingDelivery("test", 1, staff.DeliveryPhase.STARTED)
+            for field, changed in (
+                    ("role", replace(person, role=staff.KnownWorkerRole("impl"))),
+                    ("home", replace(person, home=staff.SessionHome(root))),
+                    ("receipt", replace(person, delivery_receipts={"message": now})),
+                    ("settlement", replace(person, delivery_settlements={"message": now})),
+                    ("pending", replace(person, pending_deliveries={"message": pending})),
+                    ("name", replace(person, name="Renamed producer"))):
+                with self.subTest(field=field):
+                    read_staff.return_value = replace(members, rows=tuple(
+                        changed if row.id == keeper else row for row in members.rows))
+                    if field == "name":
+                        self.assertIsNot(cache.read(""), page)
+                    else:
+                        self.assertTrue(cache.current(page))
+            read_staff.return_value = members
+            page = cache.read("")
+            (root / "temporary").touch()
+            with self.subTest(change="temporary file"):
+                self.assertTrue(cache.current(page))
+            folder = list_records.folder(staff.StaffId("another-owner"))
+            folder.mkdir(parents=True)
+            self.assertIsNot(cache.read(""), page)
+            page = cache.read("")
+            folder.rmdir()
+            self.assertIsNot(cache.read(""), page)
+            page = cache.read("")
+            cards = {**snapshot.records, unrelated: replace(snapshot.records[unrelated], title="Other title")}
+            with (self.subTest(change="unlinked card"),
+                  patch.object(reviews, "_snapshot", replace(snapshot, version="other", records=cards))):
+                self.assertTrue(cache.current(page))
+            details = {**snapshot.list_detail_records, key: replace(snapshot.list_detail_records[key], title="New title")}
+            with patch.object(reviews, "_snapshot", replace(snapshot, list_detail_records=details)):
+                self.assertIsNot(cache.read(""), page)
+            page = cache.read("")
+            number = int(identity[1:])
+            targets = {**snapshot.item_targets, number: replace(snapshot.item_targets[number], title="New target")}
+            with (self.subTest(change="inline question target"),
+                  patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
+                self.assertIsNot(cache.read(""), page)
+            page = cache.read("")
+            target = list_page.SequenceUnlinkTarget(folder, keeper, 1, 2, ())
+            held = list_page.HeldSequenceUnlink("hold", target, time.time())
+            with patch.object(self.server.send_holds, "sequence_unlinks", return_value={folder: (held,)}):
+                self.assertFalse(cache.current(page))
+            with patch.object(settings_page, "theme", return_value=settings_page.Theme.DARK):
+                self.assertFalse(cache.current(page))
+
+            fresh = replace(snapshot, list_detail_records=details)
+            notify = Mock()
+            watch = Mock(spec=studio_cache.SourceWatch, notify=notify)
+            reviews.on_review_publication = cache.wake_worker
+            with patch.object(cache, "watch", watch), patch.object(reviews, "_rebuild", return_value=fresh):
+                reviews.start()
+                reviews.invalidate()
+                reviews.synchronize()
+                self.assertIs(reviews.get(), fresh)
+                self.assertEqual(fresh.version, snapshot.version)
+                notify.assert_called()
+
     def test_studio_refresh_uses_each_tabs_render_as_the_delta_base(self) -> None:
         keeper, first = self.list_keeper_item("Original first title")
         _, second = self.list_keeper_item("Original second title")
         path = studio_page.PAGE_PATH
-        oldest = self.request(path).headers["etag"]
+        cache = self.server.studio_cache
+        build_page = cache.build
+        now = time.monotonic()
+        clock = Mock(wraps=time, monotonic=lambda: now)
+
+        def slow_build(query: str) -> bytes:
+            nonlocal now
+            now += 5.19
+            return build_page(query)
+
+        timing = studio_page.RENDER_HEADER.lower()
+        with (patch.object(serve, "time", clock), patch.object(studio_cache, "time", clock),
+              patch.object(cache, "build", slow_build)):
+            initial = self.request(path, headers=DOCUMENT_NAVIGATION)
+            oldest = initial.headers["etag"]
+            self.assertEqual(initial.headers[timing], "5.190000,5.190000,1")
+            self.assertIn(b'data-render-seconds="5.190000"', initial.body)
+            for headers, status in ((DOCUMENT_NAVIGATION, 200), ({}, 200), ({"If-None-Match": oldest}, 304)):
+                with self.subTest(response=status, headers=headers):
+                    kept = self.request(path, headers=headers)
+                    self.assertEqual((kept.status, kept.headers["etag"]), (status, oldest))
+                    self.assertEqual(kept.headers[timing], "0.000000,5.190000,1")
+                    if headers == DOCUMENT_NAVIGATION:
+                        self.assertIn(b'data-render-seconds="0.000000" data-render-median="5.190000" '
+                                      + b'data-render-count="1"', kept.body)
         with patch.object(self.server.studio_cache, "build", wraps=self.server.studio_cache.build) as build:
             for target, reveal in ((first, ""), (second, "&reveal=1")):
                 with self.subTest(item=target.id):
@@ -85,13 +188,18 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = the_list.update(keeper.id, first.id, {"title": "Updated first title"}, source="morty")
         prior = self.request(path).headers["etag"]
         _ = the_list.update(keeper.id, second.id, {"title": "Updated second title"}, source="morty")
-        current = self.request(path).headers["etag"]
+        with (patch.object(serve, "time", clock), patch.object(studio_cache, "time", clock),
+              patch.object(cache, "build", slow_build)):
+            current = self.request(path).headers["etag"]
         for base, changed in ((prior, 1), (oldest, 2), (prior, 1), (oldest, 2)):
             with self.subTest(base=base):
                 reply = self.request(path, headers={"If-None-Match": base, studio_page.DELTA_HEADER: "1",
                                                     "Accept-Encoding": "gzip"})
                 self.assertEqual((reply.status, reply.content_type, reply.headers["etag"]),
                                  (200, studio_page.DELTA_MEDIA, current))
+                elapsed, median, count = reply.headers[timing].split(",")
+                self.assertLess(float(elapsed), 5.19)
+                self.assertEqual((median, count), ("5.190000", "3"))
                 delta = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(reply.body)))
                 self.assertEqual(delta["base"], base)
                 self.assertEqual(delta["rows"].count("<tbody data-list-item"), changed)

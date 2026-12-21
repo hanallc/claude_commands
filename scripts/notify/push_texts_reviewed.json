@@ -774,31 +774,6 @@
       "time": "2026-11-22T21:28:41.382725-05:00"
     }
   },
-  "quota.mac_token_login": {
-    "refused": {
-      "objections": [
-        {
-          "quote": "Read the Accounts page.",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Read the Accounts page.",
-          "rule": "say-where-to-act"
-        },
-        {
-          "quote": "Mac token login failed Sat 11-21 10:07 EST",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "Read the Accounts page.",
-          "rule": "push-only-what-the-user-must-do"
-        }
-      ],
-      "reviewer": "user-spec: nate typed 'record quota.token_expiry and quota.mac_token_login' in the accounts session, 2026-11-22; reviewer: claude-opus-5-5",
-      "sha256": "642e0e25d02d4faf40934e4b4e546f1fc877d40cb0273767ea7d7608c306c1fb",
-      "time": "2026-11-22T10:01:54.575715-05:00"
-    }
-  },
   "quota.paid_credits": {
     "from_session": {
       "objections": [

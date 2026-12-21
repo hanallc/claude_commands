@@ -34,7 +34,7 @@ from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path, PurePosixPath
 from types import TracebackType
-from typing import Concatenate, Literal, TypedDict, cast
+from typing import Concatenate, Literal, TypedDict, cast, overload
 
 from scripts.production.issues import Issue, frontmatter
 from scripts.lib import berth_board, conf
@@ -1001,16 +1001,11 @@ class UnfoldPlan:
 
 
 @dataclass(frozen=True)
-class NoUnfoldBackup:
-    """No fold needed a change, so the command wrote nothing and copied nothing."""
-
-
-@dataclass(frozen=True)
 class UnfoldedTestFiles:
-    """The per-rule counts, and the ledger copy made before the writes; it was deleted after verification."""
+    """The counts for each rule and the result of the transaction."""
 
     rules: tuple[UnfoldedRule, ...]
-    backup: Path | NoUnfoldBackup
+    status: Literal["unchanged", "verified"]
 
 
 @dataclass(frozen=True)
@@ -1599,8 +1594,11 @@ def _rust_outside_refusal(value: object) -> OutsideRenameNotProven:
         case kind:
             raise LedgerError(f"cargo style returned unknown mapped evidence {kind!r}")
     candidates = json_object(proof["candidates"])
-    examined: OutsideCandidates | NoOutsideCandidates
-    if candidates["kind"] == "examined_candidates":
+    examined: OutsideCandidates | OutsideCandidateCounts | NoOutsideCandidates
+    if candidates["kind"] == "examined_candidates" and "check_counts" in candidates:
+        counts = {OutsideFailure(key): number(count) for key, count in json_object(candidates["check_counts"]).items()}
+        examined = OutsideCandidateCounts(number(candidates["total"]), number(candidates["passed"]), counts)
+    elif candidates["kind"] == "examined_candidates":
         examined = OutsideCandidates(tuple(
             OutsideCandidate(text(item["path"]), style_finding.declaration(item["declaration"]),
                                           number(item["line"]), number(item["unchanged"]),
@@ -1612,6 +1610,27 @@ def _rust_outside_refusal(value: object) -> OutsideRenameNotProven:
         examined = NoOutsideCandidates()
     reasons = tuple(OutsideFailure(text(reason)) for reason in json_list(proof["reasons"]))
     return OutsideRenameNotProven(site, examined, reasons)
+
+
+def _rust_outside(value: object) -> OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence:
+    row = json_object(value)
+    if row["status"] == "not_applicable":
+        return NoOutsideEvidence()
+    if row["status"] == "not_proven":
+        return _rust_outside_refusal(row)
+    if row["status"] != "proven":
+        raise LedgerError("unknown outside rename result")
+    proof = json_object(row["proof"])
+    match proof["kind"]:
+        case "mapped_site_proof":
+            site = json_object(proof["site"])
+            evidence = MappedSiteProof(declarations.MappedDeclaration(
+                text(site["path"]), number(site["line"]), style_finding.declaration(site["declaration"])))
+        case "gained_file_proof":
+            evidence = GainedFileProof(text(proof["path"]), style_finding.declaration(proof["declaration"]))
+        case _:
+            raise LedgerError("unknown outside rename evidence")
+    return OutsideRenameProven(style_finding.declaration(row["declaration"]), text(row["path"]), number(row["line"]), evidence)
 
 
 def _rust_finding_anchor(value: Mapping[str, object]) -> FindingAnchor:
@@ -2458,14 +2477,8 @@ def _tip_input_blobs(blobs: dict[str, str]) -> dict[str, str]:
             if PurePosixPath(path).name == "Cargo.toml" or path in TIP_CONFIG_PATHS}
 
 
-_VALID_REF_NAMES: set[str] = set()
-
-
 def _check_ref_format(repo: Path, name: str) -> None:
-    """Refuse an invalid ref name. The answer depends only on the name, so keep each valid one."""
-    if name not in _VALID_REF_NAMES:
-        _ = _git(repo, "check-ref-format", name)
-        _VALID_REF_NAMES.add(name)
+    _ = _git(repo, "check-ref-format", name)
 
 
 @lru_cache(maxsize=16)
@@ -4211,42 +4224,64 @@ class Ledger:
             raise LedgerError(f"cargo style ticket {action} did not apply the checked change")
 
     def set_tip(self, tip: str, style_branch: str | None = None) -> None:
-        commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+        self._sync_tip(tip, style_branch, ensure=False)
+
+    def _sync_tip(self, tip: str, style_branch: str | None, *, ensure: bool) -> None:
+        version = expected = 0
+        updates: object = None
         if self._ticket_writer is not None:
-            style_branch = cast(str | None, _decision(self._ticket_writer, "sync", commit, style_branch, False))
-        elif style_branch is not None:
-            style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
-        if style_branch is not None:
-            _check_ref_format(self.repo, style_branch)
+            result = self._ticket_decision("sync", str(self.repo), tip, style_branch, ensure)
+            if result is None:
+                return
+            commit, style_branch, expected, version, updates = cast(tuple[str, str | None, int, int, object], result)
+        else:
+            commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+            if style_branch is not None:
+                style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
+                _check_ref_format(self.repo, style_branch)
         # The sites exist before the tip is visible, so the write lock holds only the sync row.
+        changes = self._connection.total_changes
         self._catalog = self._load_rules()
         self._refresh_sites(self._tip(commit))
+        if updates is not None and changes != self._connection.total_changes:
+            # Site refresh can advance our own revision. Only other connections change data_version.
+            expected = self.revision()
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if updates is not None:
+                if self.revision() != expected or self._connection.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise ChangedBeforeLock("the ledger changed before sync")
+                if isinstance(updates, dict):
+                    holder, paths = cast(tuple[str, list[str]], cast(dict[str, object], updates)["overlap"])
+                    raise TicketPathOverlap(frozenset(paths), holder)
             self._write_row(
                 "set-tip", "INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,?,?,?) "
                 + "ON CONFLICT(id) DO UPDATE SET tip=excluded.tip,"
                 + "style_branch=COALESCE(NULLIF(excluded.style_branch,''),sync.style_branch),synced_at=excluded.synced_at",
                 (commit, style_branch or "", _now()),
             )
-            for ticket in self.open_tickets():
-                previous = self.open_ticket_reservation(ticket)
-                updated = self._reserve_references(previous, frozenset({commit}))
-                if updated != previous:
-                    self._store_reservation_update(ticket, previous, updated)
+            if updates is not None:
+                for identity, plan in cast(list[tuple[str, dict[str, object]]], updates):
+                    self._save_reservation(identity, self._decode_reservation(plan))
+            else:
+                for ticket in self.open_tickets():
+                    previous = self.open_ticket_reservation(ticket)
+                    updated = self._reserve_references(previous, frozenset({commit}))
+                    if updated != previous:
+                        self._store_reservation_update(ticket, previous, updated)
             self._check_ticket_pipelines()
 
     def ensure_synced_tip(self, tip: str, style_branch: str) -> None:
         """Initialize a production at its style branch tip without rewriting an exact match."""
         if self._ticket_writer is not None:
-            branch = cast(str | None, _decision(self._ticket_writer, "sync", tip, style_branch, True))
-            if branch is not None:
-                self.set_tip(tip, branch)
+            self._sync_tip(tip, style_branch, ensure=True)
             return
         style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
         sync = cast(list[tuple[str, str]], self._connection.execute("SELECT tip,style_branch FROM sync WHERE id=1").fetchall())
         if not sync or sync[0] != (tip, style_branch):
             self.set_tip(tip, style_branch)
+        else:
+            _check_ref_format(self.repo, style_branch)
 
     def synced_at(self) -> datetime:
         rows = cast(list[tuple[str]], self._connection.execute("SELECT synced_at FROM sync WHERE id=1").fetchall())
@@ -4377,10 +4412,9 @@ class Ledger:
                     return True
                 if kind == "proposal" and len(decisions) > 1:
                     snapshot = self._tip(self.synced_commit(), facts=TipFacts.ON_DEMAND)
-                    for identity in finding_ids:
-                        held = self._held(identity)
-                        if snapshot.crate(held.path) != crate or self._component_rule(held.rule).family != family:
-                            raise LedgerError(f"{id}: combined decisions must share one family and crate")
+                    families = {rule_id: self._component_rule(rule_id).family for rule_id in rules}
+                    _ = _decision(self._ticket_writer, "add-scope", id, finding_ids, snapshot.crate_dirs,
+                                  families, crate, family)
                 return False
             exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
             if exists:
@@ -4922,6 +4956,24 @@ class Ledger:
             "edit": {"action": action, **edit}, "plan": self._reservation_json(plan) if plan else None,
         })
 
+    def _ticket_read(self, operation: str, *, locked: bool = False, **inputs: object) -> dict[str, object]:
+        """Only pass locked immediately after BEGIN IMMEDIATE, before any writes."""
+        if self._connection.in_transaction and not locked and operation != "fold_members":
+            raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
+        action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
+        try:
+            result = subprocess.run([style_reader.reader_binary(), "ticket", action, "--repo", self.repo,
+                                     "--ledger", self.database], input=json.dumps({"operation": operation, **inputs}),
+                                    text=True, capture_output=True, check=False)
+            if result.returncode:
+                raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
+            reply = json_object(cast(object, json.loads(result.stdout)))
+            if reply.get("status") == "changed":
+                raise ChangedBeforeLock(text(reply["message"]))
+            return reply
+        except (OSError, style_reader.ReaderError, json.JSONDecodeError) as error:
+            raise LedgerError(str(error)) from error
+
     @_ticket_operation("yield")
     def ticket_yield(self, id: str, path: str) -> tuple[str, ...]:
         """Give up the assigned ticket's work on path, and return the proposal findings that the yield frees.
@@ -4949,7 +5001,16 @@ class Ledger:
             if recorded(ticket):
                 return ()
             findings = tuple(self._held(finding_id) for finding_id in ticket["finding_ids"])
-            read = self._yielded_findings(ticket, findings, path)
+            revision = self.revision() if self._ticket_writer is not None else None
+            needs = tuple(self.finding_needs(item.finding_id) for item in findings) if revision is not None else ()
+            if self._ticket_writer is None:
+                read = self._yielded_findings(ticket, findings, path)
+            else:
+                plan = self._ticket_read("yield_path", id=id, path=path)
+                if plan.get("revision") != revision:
+                    raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                read = (FindingYield(tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"]))),
+                                     style_reader.json_text(plan["commit"])) if "commit" in plan else FileYield())
             freed = read.freed if isinstance(read, FindingYield) else ()
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -4957,12 +5018,17 @@ class Ledger:
                 self._check_publication_mutation(id)
                 if recorded(current):
                     return ()
-                if current != ticket or tuple(self._held(finding_id) for finding_id in current["finding_ids"]) != findings:
+                if (current != ticket or tuple(self._held(finding_id) for finding_id in current["finding_ids"]) != findings
+                        or (self._ticket_writer is not None and (self.revision() != revision
+                            or tuple(self.finding_needs(item.finding_id) for item in findings) != needs))):
                     raise ChangedBeforeLock(f"{id}: the ticket changed while it yielded {path}; rerun")
                 if isinstance(read, FindingYield) and (current["base"] or self.synced_commit()) != read.read_commit:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
                 now = _now()
+                updated = None
                 if self._ticket_source is style_config.ReaderSource.RUST:
+                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), release=True,
+                                                       locked=True, freed=freed, yielded=[path])
                     self._rust_ticket_edit(ticket, "yield-path", now, {"path": path}, self.open_ticket_reservation(ticket))
                 else:
                     _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
@@ -4972,7 +5038,10 @@ class Ledger:
                     if freed:
                         self._release_yielded_findings(ticket, frozenset(freed), now)
                     _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
-                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                if updated is None:
+                    self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                else:
+                    self._save_reservation(id, updated)
             return freed
 
         return retry_on_change(attempt)
@@ -5004,10 +5073,22 @@ class Ledger:
             if not named:
                 return ()
             tip = self.synced_commit()
-            _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
+            revision = self.revision() if self._ticket_writer is not None else None
+            if self._ticket_writer is None:
+                _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
             findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
             needs = tuple(self.finding_needs(finding.finding_id) for finding in findings)
-            paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
+            if self._ticket_writer is None:
+                paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
+            else:
+                plan = self._ticket_read("yield_findings", id=id, named=identities)
+                if (plan.get("revision") != revision or plan.get("tip") != tip
+                        or plan.get("base") != ticket["base"] or plan.get("named") != list(named)):
+                    raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                paths = {key: tuple(map(style_reader.json_text, style_reader.json_list(value)))
+                         for key, value in style_reader.json_object(plan["paths"]).items()}
+                yielded = tuple(YieldedFinding(style_reader.json_text(row["finding_id"]), style_reader.json_text(row["reason"]))
+                                for row in map(style_reader.json_object, style_reader.json_list(plan["freed"])))
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 current = self._ticket(id)
@@ -5015,13 +5096,17 @@ class Ledger:
                 if not pending(current):
                     return ()
                 if (current != ticket or self.synced_commit() != tip
+                        or (self._ticket_writer is not None and self.revision() != revision)
                         or tuple(self._held(identity) for identity in current["finding_ids"]) != findings
                         or tuple(self.finding_needs(finding.finding_id) for finding in findings) != needs):
                     raise ChangedBeforeLock(f"{id}: the ticket or its edit paths changed during yield; rerun")
                 if len(yielded) == len(findings):
                     raise LedgerError(f"{id}: the yield frees every finding; drop the ticket with style_ledger.py ticket drop")
                 now = _now()
+                updated = None
                 if self._ticket_source is style_config.ReaderSource.RUST:
+                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), release=True,
+                                                       locked=True, freed=[item.finding_id for item in yielded])
                     self._rust_ticket_edit(ticket, "yield-findings", now, {"named": named, "paths": paths},
                                            self.open_ticket_reservation(ticket))
                 else:
@@ -5040,7 +5125,10 @@ class Ledger:
                         "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
                         [(id, item.finding_id, item.reason, now) for item in yielded],
                     )
-                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                if updated is None:
+                    self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
+                else:
+                    self._save_reservation(id, updated)
             return yielded
 
         return retry_on_change(attempt)
@@ -5102,6 +5190,20 @@ class Ledger:
         members = tuple(sorted(set(ids)))
         if not members:
             return
+        if self._ticket_snapshot_available():
+            def share() -> None:
+                result = self._ticket_read("share_checkpoint", ids=members)
+                with self._connection:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if result["revision"] != self.revision():
+                        raise ChangedBeforeLock("workspace tickets changed before sharing the checkpoint")
+                    if result["members"] != list(members):
+                        raise LedgerError("unexpected workspace proof group")
+                    self._ensure_rust_ticket("share-checkpoint", members)
+
+            retry_on_change(share)
+            self._binding_proofs.clear()
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             tickets = tuple(self._ticket(id) for id in members)
@@ -5129,8 +5231,21 @@ class Ledger:
                 )
         self._binding_proofs.clear()
 
+    def _rust_binding_renames(self, ticket: TicketRecord, paths: Sequence[str],
+                              commit: str) -> dict[str, tuple[BindingRename, ...]]:
+        result = self._ticket_read("binding_renames", id=ticket["id"], paths=paths, commit=commit)
+        if result["revision"] != self.revision() or self._ticket(ticket["id"]) != ticket:
+            raise ChangedBeforeLock("ticket changed during the binding proof")
+        groups = style_reader.json_object(result["renames"])
+        return {path: tuple(BindingRename(style_reader.json_integer(row["line"]), style_reader.json_text(row["text"]),
+                                          style_reader.json_text(row["old"]), style_reader.json_text(row["new"]))
+                            for row in map(style_reader.json_object, style_reader.json_list(groups[path])))
+                for path in paths}
+
     def _binding_renames(self, ticket: TicketRecord, path: str, commit: str) -> tuple[BindingRename, ...]:
         """The ticket's own renames plus recorded companions at this exact checkpoint."""
+        if self._ticket_snapshot_available():
+            return self._rust_binding_renames(ticket, (path,), commit)[path]
         membership = "t.id=?"
         parameters: tuple[str, ...] = (path, ticket["id"])
         if ticket["checkpoint"] == commit:
@@ -5148,12 +5263,44 @@ class Ledger:
         return tuple(pair for kind, before, after, line, text in rows
                      if isinstance(pair := binding_rename(kind, before, after, line, text), BindingRename))
 
+    def _rust_release(self, id: str, operation: str, **inputs: object) -> tuple[BulkRefusal, ...]:
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+
+        def release() -> tuple[BulkRefusal, ...]:
+            reply = self._ticket_read(operation, locked=False, id=id, policy=str(policy), **inputs)
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                if reply["revision"] != self.revision():
+                    raise ChangedBeforeLock(f"{id}: the ticket changed before release")
+                ticket = self._ticket(id)
+                self._check_publication_mutation(id)
+                recorded = self.bulk_refusals(id)
+                if reply["recorded"] != [dict(finding_id=row.finding_id, ticket=row.ticket, reason=row.reason, at=row.at)
+                                         for row in recorded]:
+                    raise ChangedBeforeLock(f"{id}: the refusals changed before release")
+                if reply["status"] == "matching":
+                    return recorded
+                edit = style_reader.json_object(reply["edit"])
+                rules = edit["decision_rules"]
+                if rules is not None:
+                    for path, rule in style_reader.json_object(rules).items():
+                        issue = Path(path)
+                        if Issue(issue, frontmatter(issue)).value("style_rule") != rule:
+                            raise ChangedBeforeLock(f"{id}: the decision changed before release")
+                self._rust_ticket_edit(ticket, "refuse", _now(), edit)
+            self._binding_proofs = {key: proof for key, proof in self._binding_proofs.items() if key[0] != id}
+            return self.bulk_refusals(id)
+
+        return retry_on_change(release)
+
     def ticket_refuse(self, id: str, findings: Sequence[str], by: str, reason: str) -> tuple[BulkRefusal, ...]:
         """Release a person's named findings while keeping every contributing decision buildable."""
         if not by.strip() or not reason.strip():
             raise LedgerError("ticket refuse requires a non-empty --by and --reason")
         if not findings:
             raise LedgerError("ticket refuse requires at least one finding")
+        if self._ticket_snapshot_available():
+            return self._rust_release(id, "ticket_refuse", findings=findings, by=by, reason=reason)
         return self.bulk_release(id, dict.fromkeys(findings, reason), keep_decisions=True)
 
     def bulk_release(self, id: str, reasons: Mapping[str, str | OuterBindingBlocked | OuterBindingUnproved], *, keep_decisions: bool = False) -> tuple[BulkRefusal, ...]:
@@ -5169,6 +5316,12 @@ class Ledger:
                     for identity, cause in reasons.items()}
         if any(not reason.strip() for reason in messages.values()):
             raise LedgerError("bulk refusal requires a reason")
+        if self._ticket_snapshot_available() and not keep_decisions:
+            return self._rust_release(id, "bulk_release", entries=[
+                {"identity": identity, "reason": reason,
+                 "disposition": self._rust_disposition(supplied[identity]) if identity in supplied else None}
+                for identity, reason in messages.items()
+            ])
         # Reuse the syntax proof for released renames; a scope block has a structured disposition too.
         blocks: dict[str, OuterBindingBlocked | OuterBindingUnproved] = dict(supplied)
         for identity in messages:
@@ -5408,6 +5561,8 @@ class Ledger:
                 raise LedgerError(f"{id}: invalid authorized path: {path!r}")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if self._ticket_writer is not None:
+                return self._rust_widen(self._ticket_writer, id, normalized, reason, by, approved)
             ticket = self._ticket(id)
             self._check_publication_mutation(id)
             if ticket["kind"] != "proposal":
@@ -5432,19 +5587,45 @@ class Ledger:
                 previous_plan = self.open_ticket_reservation(ticket)
                 extra = frozenset(ReservedPath(path, ReservationRole.WIDENED) for path in added)
                 plan = replace(previous_plan, entries=previous_plan.entries | self._widened_entries(ticket) | extra)
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                self._rust_ticket_edit(ticket, "widen", now, {
-                    "paths": added, "reason": reason, "by": by, "approved": True, "allowed": sorted(allowed),
-                }, plan)
-            else:
-                _ = self._connection.executemany(
-                    "INSERT INTO ticket_widened_paths VALUES (?,?,?,?,?)",
-                    [(id, path, reason, by, now) for path in added],
-                )
-                if plan is not None:
-                    self._save_reservation(id, plan)
+            _ = self._connection.executemany(
+                "INSERT INTO ticket_widened_paths VALUES (?,?,?,?,?)",
+                [(id, path, reason, by, now) for path in added],
+            )
+            if plan is not None:
+                self._save_reservation(id, plan)
             self._check_ticket_pipelines(ticket["unit"])
             return self._ticket(id)["widened"]
+
+    def _rust_widen(self, writer: style_reader.TicketWriter, identity: str, paths: tuple[str, ...], reason: str,
+                    by: str, approved: Callable[[], frozenset[str]]) -> tuple[WidenedPath, ...]:
+        revision, unit, rows, added, plan, overlap = cast(
+            tuple[int, str, list[tuple[str, str, str, str]], list[str], dict[str, object] | None, object],
+            _decision(writer, "reservation-widen", identity, paths, reason))
+        current = [WidenedPath(path=path, reason=why, widened_by=actor, widened_at=at) for path, why, actor, at in rows]
+        if not added:
+            return tuple(current)
+        allowed = approved()
+        for path in added:
+            if path in allowed:
+                raise LedgerError(f"{identity}: {path} is already allowed by the approved findings")
+        if overlap == "queued":
+            reply = self._ticket_read("widen_overlap", locked=True, id=identity, paths=added)
+            if reply["revision"] != {"revision": revision}:
+                raise ChangedBeforeLock(f"{identity}: reservation changed during widening")
+            overlap = reply["overlap"]
+        if overlap is not None:
+            holder, common = cast(tuple[str, list[str]], overlap)
+            raise TicketPathOverlap(frozenset(common), holder)
+        now = _now()
+        self._apply_rust_ticket("widen", {
+            "id": identity, "revision": revision, "recorded_at": now,
+            "edit": {"action": "widen", "paths": added, "reason": reason, "by": by,
+                     "approved": True, "allowed": sorted(allowed)},
+            "plan": self._reservation_json(self._decode_reservation(plan)) if plan is not None else None,
+        })
+        self._check_ticket_pipelines(unit)
+        current.extend(WidenedPath(path=path, reason=reason, widened_by=by, widened_at=now) for path in added)
+        return tuple(sorted(current, key=lambda entry: entry["path"]))
 
     def _check_widen_overlap(self, id: str, paths: frozenset[str]) -> None:
         """Refuse a path that another queued, assigned or checkpointed ticket holds."""
@@ -5489,9 +5670,39 @@ class Ledger:
                 return result.stdout.decode().strip()
         return _git(self.repo, "rev-parse", "--verify", "HEAD^{commit}")
 
+    def _read_reservation(self, ticket: TicketRecord, change: object, *, locked: bool = False,
+                          **inputs: object) -> TicketReservation | RefusedReservation:
+        revision = self.selection_revision()
+        reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
+                                  word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",
+                                  **inputs)
+        expected = "absent" if revision is None else {"revision": revision}
+        if (reply["revision"] != expected or self.selection_revision() != revision
+                or self._ticket(ticket["id"]) != ticket):
+            raise ChangedBeforeLock(f"{ticket['id']}: ticket changed during reservation planning; rerun")
+        if "overlap" in reply:
+            raise TicketPathOverlap(frozenset(cast(list[str], reply["overlap"])), style_reader.json_text(reply["holder"]))
+        if "refused" in reply:
+            return RefusedReservation(style_reader.json_text(reply["refused"]))
+        return self._decode_reservation(json_object(reply["plan"]))
+
+    def _reservation_change(self, ticket: TicketRecord, previous: TicketReservation, *, release: bool = False,
+                            locked: bool = False, **inputs: object) -> TicketReservation:
+        change = {"update": {"previous": self._reservation_data(previous), "release": release}}
+        result = self._read_reservation(ticket, change, locked=locked, **inputs)
+        if isinstance(result, RefusedReservation):
+            raise LedgerError(result.reason)
+        return result
+
     def check_assignment_paths(self, ticket: TicketRecord, branch: str = "") -> TicketReservation:
         """Build the candidate plan and compare all its paths with active reservations."""
-        plan = self._plan_assignment(ticket, self._reservation_base(ticket, branch))
+        base = self._reservation_base(ticket, branch)
+        if self._ticket_snapshot_available():
+            result = self._read_reservation(ticket, "assign", branch_tip=base)
+            if isinstance(result, RefusedReservation):
+                raise TicketReservationRefused(result.reason)
+            return result
+        plan = self._plan_assignment(ticket, base)
         self._check_reservation_overlap(ticket, plan)
         needs = frozenset(entry for entry in plan.entries if entry.role == ReservationRole.NEED)
         if needs:
@@ -5505,15 +5716,19 @@ class Ledger:
         return plan
 
     @staticmethod
-    def _reservation_json(plan: TicketReservation) -> str:
-        return json.dumps({
+    def _reservation_data(plan: TicketReservation) -> dict[str, object]:
+        return {
             "base": plan.base,
             "paths": sorted((entry.path, entry.role) for entry in plan.entries),
             "moves": [(move.old, move.new) for move in plan.moves],
             "names": sorted(plan.reference_names),
             "attributes": plan.scan_path_attributes,
             "roots": sorted(plan.crate_roots),
-        })
+        }
+
+    @staticmethod
+    def _reservation_json(plan: TicketReservation) -> str:
+        return json.dumps(Ledger._reservation_data(plan))
 
     def _save_reservation(self, ticket: str, plan: TicketReservation) -> None:
         data = self._reservation_json(plan)
@@ -5570,8 +5785,8 @@ class Ledger:
         return self._decode_reservation(data)
 
     @staticmethod
-    def _decode_reservation(data: str) -> TicketReservation:
-        encoded = cast(dict[str, object], json.loads(data))
+    def _decode_reservation(data: str | dict[str, object]) -> TicketReservation:
+        encoded = cast(dict[str, object], json.loads(data)) if isinstance(data, str) else data
         return TicketReservation(
             frozenset(ReservedPath(path, ReservationRole(role))
                       for path, role in cast(list[tuple[str, str]], encoded["paths"])),
@@ -5598,8 +5813,64 @@ class Ledger:
     def _widened_entries(ticket: TicketRecord) -> frozenset[ReservedPath]:
         return frozenset(ReservedPath(entry["path"], ReservationRole.WIDENED) for entry in ticket["widened"])
 
-    def _check_ticket_pipelines(self, unit: str = "") -> None:
+    def _pipeline_history(self, **inputs: object) -> object:
+        request = {"operation": "pipeline", "repo": str(self.repo), **inputs}
+        command = ("cargo-style", "ticket-work")
+        try:
+            command = (str(style_reader.reader_binary()), "ticket-work")
+            result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
+        except (OSError, style_reader.ReaderError) as error:
+            raise GitReadFailed(command, -1, str(error)) from error
+        if result.returncode:
+            raise GitReadFailed(command, result.returncode, result.stderr.strip())
+        return cast(object, json.loads(result.stdout))
+
+    def _pipeline_snapshot(self, pair: dict[str, object]) -> None:
+        """Capture local work only for a branch that the unit has checked out."""
+        from scripts.agents import remote
+
+        if "git" in pair:
+            raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], pair["git"])),
+                                cast(int, pair["status"]), str(pair["stderr"]))
+        if "failure" in pair:
+            raise LedgerError(str(pair["failure"]))
+        for work in cast(list[dict[str, object]], pair["tickets"]):
+            if not work["assigned"]:
+                continue
+            location = self.unit_row(text(work["unit"])).worktree
+            tree = (location.path if isinstance(location, staff.PresentWorktree)
+                    and location.machine == remote.local_machine() else self.repo)
+            if tree.is_dir() and _git(tree, "rev-parse", "--symbolic-full-name", "HEAD") == work["branch"]:
+                plan = self._decode_reservation(json_object(work["plan"]))
+                paths = self._reserve_references(plan, frozenset(cast(list[str], pair["commits"]))).paths
+                work["end"] = style_footprint.worktree_commit(tree, style_footprint.TicketSourcePaths(tuple(sorted(paths))))
+
+    def _check_ticket_pipelines(self, unit: str = "", *, resume: str = "") -> None:
         """Check each peer pair with an open ticket under the caller's write lock."""
+        if self._ticket_writer is not None:
+            rows = cast(list[dict[str, object]], _decision(self._ticket_writer, "pipeline-pairs", str(self.repo), unit, resume))
+            batch: list[dict[str, object]] = []
+
+            def check_prepared() -> None:
+                if not batch:
+                    return
+                failure = cast(list[object], self._pipeline_history(pairs=batch))
+                if failure:
+                    pair = batch[cast(int, failure[0])]
+                    raise LedgerError(f"{pair['right']}: waiting for merge: {pair['left']}; footprint check: {failure[1]}")
+
+            for pair in rows:
+                try:
+                    self._pipeline_snapshot(pair)
+                except GitReadFailed:
+                    check_prepared()
+                    raise
+                except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                    check_prepared()
+                    raise LedgerError(f"{pair['right']}: waiting for merge: {pair['left']}; footprint check: {error}") from error
+                batch.append(pair)
+            check_prepared()
+            return
         pairs = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT p.predecessor,p.ticket FROM ticket_predecessors p "
             + "JOIN tickets t ON t.id=p.ticket JOIN tickets peer ON peer.id=p.predecessor "
@@ -5615,6 +5886,9 @@ class Ledger:
         """Revalidate a resumed ticket before publishing work; footprint writes cannot race this reading."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if self._ticket_writer is not None:
+                self._check_ticket_pipelines(resume=id)
+                return
             ticket = self._ticket(id)
             if ticket["state"] in FINAL_TICKET_STATES:
                 raise LedgerError(f"{id}: cannot resume or gate from {ticket['state']}")
@@ -5625,6 +5899,8 @@ class Ledger:
     def reservation_plan(self, ticket: TicketRecord, base: str, commits: frozenset[str], *,
                          extra_paths: frozenset[str] = _NO_CHECKPOINT_EDITS) -> TicketReservation | RefusedReservation:
         """Classify edit paths and collect references at the requested trees."""
+        if self._ticket_snapshot_available():
+            return self._read_reservation(ticket, "plan", trees=(base, sorted(commits)), actual=sorted(extra_paths))
         entries = set(self._widened_entries(ticket))
         entries.update(ReservedPath(path, ReservationRole.CHECKPOINT_EDIT) for path in extra_paths)
         if ticket["kind"] != "proposal":
@@ -5675,6 +5951,8 @@ class Ledger:
     def _reserve_references(self, plan: TicketReservation, commits: frozenset[str]) -> TicketReservation:
         entries = set(plan.entries)
         for commit in sorted(commits):
+            if self._ticket_snapshot_available() and not self._maintaining_findings:
+                self._read_reference_names(commit, plan.reference_names)
             for name in sorted(plan.reference_names):
                 entries.update(ReservedPath(path, ReservationRole.REFERENCE_UPDATE)
                                for path in self.files_naming(commit, name, ("*.rs", "*.md")))
@@ -5821,6 +6099,24 @@ class Ledger:
 
     def applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
         """Whether the finding's change is in the code at commit."""
+        if self._ticket_snapshot_available():
+            revision = self.selection_revision()
+            policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+            reply = self._ticket_read("rename_proofs", ids=[finding.finding_id], commit=commit, policy=str(policy),
+                                      applied_only={"kind": finding.kind, "path": finding.path, "line": finding.line,
+                                                    "text": finding.text, "before": finding.before, "after": finding.after})
+            if self._held(finding.finding_id) != finding or self.selection_revision() != revision:
+                raise ChangedBeforeLock("the finding changed while Rust read its rename proofs; rerun")
+            try:
+                if "applied" in reply:
+                    return style_finding.applied_check(reply["applied"])
+                row, = map(json_object, json_list(reply["findings"]))
+                expected = "absent" if revision is None else {"revision": revision}
+                if row["id"] != finding.finding_id or json_object(reply["observed"])["ledger_revision"] != expected:
+                    raise ChangedBeforeLock("the ledger changed while Rust read finding proofs; rerun")
+                return style_finding.applied_check(row["rename_applied"])
+            except (KeyError, ValueError, style_reader.ReaderError) as error:
+                raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
         rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
         if isinstance(rename, BindingRename):
             # Releasing a blocked finding's claim does not discard the merged ticket's
@@ -5874,6 +6170,8 @@ class Ledger:
 
     def _built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
         """A built boundary requires current-snapshot admission beside the applied/person proof."""
+        if self._ticket_snapshot_available():
+            return self._held_built_check(finding, commit)
         check = self.applied_check(finding, commit)
         source = self._commit_file(commit, finding.path)
         companions: tuple[BindingRename, ...] = ()
@@ -5900,22 +6198,48 @@ class Ledger:
         if any(row["status"] == "unknown_finding" for row in reply.rows):
             raise ChangedBeforeLock("a finding changed while Rust read its proof; rerun")
 
-    def _rust_rename_proofs(self, finding: HeldFinding, commit: str) -> dict[str, object]:
+    def _ticket_snapshot_available(self) -> bool:
+        return self._ticket_writer is not None and not self._publishing_selection and not self._connection.in_transaction
+
+    def _rust_rename_proofs(self, findings: tuple[HeldFinding, ...], commit: str) -> tuple[dict[str, object], ...]:
         revision = self.selection_revision()
+        ids = tuple(finding.finding_id for finding in findings)
         try:
-            reply = style_finding.rename_proofs(self.repo, self.database, finding.finding_id, commit)
-        except style_reader.ReaderError as error:
+            reply = style_finding.rename_proofs(self.repo, self.database, ids, commit,
+                                                ticket=self._ticket_read if self._ticket_snapshot_available() else None)
+        except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(str(error)) from error
         self._check_finding_reply(reply, revision)
-        row, = reply.rows
-        if self._held(finding.finding_id) != finding:
+        if self._requested_findings(ids) != findings:
             raise ChangedBeforeLock("the finding changed while Rust read its rename proofs; rerun")
-        return row
+        return reply.rows
+
+    def _merge_proofs(self, findings: tuple[HeldFinding, ...], checkpoint: str,
+                      branch: str) -> tuple[tuple[dict[str, object], ...], bool]:
+        revision = self.revision()
+        ids = tuple(item.finding_id for item in findings)
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        edits = [{"kind": item.kind, "path": item.path, "line": item.line, "text": item.text,
+                  "before": item.before, "after": item.after} for item in findings]
+        reply = self._ticket_read("rename_proofs", ids=ids, commit=checkpoint, policy=str(policy),
+                                  merge_edits=edits, merge_branch=branch)
+        rows = tuple(map(json_object, json_list(reply["findings"])))
+        # Only the full proof reads another ledger snapshot. The write checks every filed row under the lock.
+        if (tuple(row["id"] for row in rows) != ids or self.revision() != revision
+                or ("observed" in reply and (self._requested_findings(ids) != findings
+                    or json_object(reply["observed"])["ledger_revision"] != {"revision": revision}))):
+            raise ChangedBeforeLock("the findings changed during merge; rerun")
+        return rows, reply.get("at_checkpoint") is True
 
     def _held_built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
-        if self._finding_source == style_config.ReaderSource.PYTHON:
+        if not self._ticket_snapshot_available() and (self._finding_source == style_config.ReaderSource.PYTHON
+                                                      or self._connection.in_transaction):
             return self._built_check(finding, commit)
-        row = self._rust_rename_proofs(finding, commit)
+        row, = self._rust_rename_proofs((finding,), commit)
+        return self._built_evidence(row)
+
+    @staticmethod
+    def _built_evidence(row: dict[str, object]) -> BuiltEntryEvidence:
         try:
             admission = json_object(row["rename_admission"])
             match admission["status"]:
@@ -5929,15 +6253,29 @@ class Ledger:
         except (KeyError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot decode cargo style finding rename proofs: {error}") from error
 
-    def proposal_applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
-        """Read the rename evidence used to reopen a proposal."""
-        if self._finding_source == style_config.ReaderSource.PYTHON:
-            return self.applied_check(finding, commit)
-        row = self._rust_rename_proofs(finding, commit)
-        try:
-            return style_finding.applied_check(row["rename_applied"])
-        except (KeyError, style_reader.ReaderError) as error:
-            raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
+    @overload
+    def proposal_applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck: ...
+
+    @overload
+    def proposal_applied_check(self, finding: tuple[HeldFinding, ...], commit: str) -> dict[str, AppliedCheck]: ...
+
+    def proposal_applied_check(self, finding: HeldFinding | tuple[HeldFinding, ...],
+                               commit: str) -> AppliedCheck | dict[str, AppliedCheck]:
+        """Read the rename evidence for one proposal in finding order."""
+        findings = finding if isinstance(finding, tuple) else (finding,)
+        if not findings:
+            return {}
+        if not self._ticket_snapshot_available() and (self._finding_source == style_config.ReaderSource.PYTHON
+                                                      or self._connection.in_transaction):
+            answers = {item.finding_id: self.applied_check(item, commit) for item in findings}
+        else:
+            rows = self._rust_rename_proofs(findings, commit)
+            try:
+                answers = {item.finding_id: style_finding.applied_check(row["rename_applied"])
+                           for item, row in zip(findings, rows, strict=True)}
+            except (KeyError, style_reader.ReaderError) as error:
+                raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
+        return answers if isinstance(finding, tuple) else answers[finding.finding_id]
 
     @staticmethod
     def _rust_disposition(block: OuterBindingBlocked | OuterBindingUnproved) -> dict[str, object]:
@@ -6045,29 +6383,36 @@ class Ledger:
     def _ticket_arrived(self, ticket: TicketRecord, target: TicketState, commit: str = "", branch: str = "",
                         reservation: tuple[str, str] = ("", "")) -> bool:
         """Check state, repeats and predecessor order from ledger rows, before any Git proof."""
-        if target == "checkpointed" and self._ticket_writer is not None:
-            return cast(bool, _decision(self._ticket_writer, "checkpoint", {"arrived": (ticket["id"], commit, reservation)}))
-        state = ticket["state"]
-        if state == target:
-            if target == "assigned" and ticket["branch"] != branch:
-                raise LedgerError(f"{ticket['id']}: assigned to branch {ticket['branch']}")
-            if target == "checkpointed" and reservation[0]:
-                held = self._ticket_reservation(ticket["id"])
-                if held[0] and held != reservation:
-                    raise LedgerError(f"{ticket['id']}: checkpointed holding the reservation of phase {held[1]} in {held[0]}")
-                # A repeat stores the reservation an earlier checkpoint did not name.
-                return ticket["checkpoint"] == commit and held == reservation
+        if self._ticket_writer is not None:
             if target == "checkpointed":
-                return ticket["checkpoint"] == commit
-            return True
-        predecessor = {"assigned": "queued", "checkpointed": "assigned", "merged": "checkpointed"}
-        if (target == "dropped" and state in ("merged", "dropped")) or (target != "dropped" and predecessor.get(target) != state):
-            raise LedgerError(f"{ticket['id']}: cannot become {target} from {state}")
+                return bool(_decision(self._ticket_writer, "checkpoint", {"arrived": [ticket["id"], commit, reservation]}))
+            if target != "merged":
+                raise LedgerError(f"{ticket['id']}: unexpected arrival check for {target}")
+            if _decision(self._ticket_writer, "pipeline-merged", ticket["id"]):
+                return True
+        else:
+            state = ticket["state"]
+            if state == target:
+                if target == "assigned" and ticket["branch"] != branch:
+                    raise LedgerError(f"{ticket['id']}: assigned to branch {ticket['branch']}")
+                if target == "assigned":
+                    _check_ref_format(self.repo, branch)
+                if target == "checkpointed" and reservation[0]:
+                    held = self._ticket_reservation(ticket["id"])
+                    if held[0] and held != reservation:
+                        raise LedgerError(f"{ticket['id']}: checkpointed holding the reservation of phase {held[1]} in {held[0]}")
+                    # A repeat stores the reservation an earlier checkpoint did not name.
+                    return ticket["checkpoint"] == commit and held == reservation
+                if target == "checkpointed":
+                    return ticket["checkpoint"] == commit
+                return True
+            predecessor = {"assigned": "queued", "checkpointed": "assigned", "merged": "checkpointed"}
+            if (target == "dropped" and state in ("merged", "dropped")) or (target != "dropped" and predecessor.get(target) != state):
+                raise LedgerError(f"{ticket['id']}: cannot become {target} from {state}")
         if target == "assigned":
             active = self._assignment_predecessors(ticket)
             assigned = tuple(peer for peer in active if peer["state"] == "assigned")
             waiting = sum(peer["state"] == "checkpointed" for peer in active)
-            # Zero assigned tickets fit every positive limit from the configuration contract.
             if waiting >= 2 or (assigned and len(assigned) >= self._ticket_capacity(ticket["unit"])):
                 held = assigned[0] if assigned else active[0]
                 raise LedgerError(f"{ticket['id']}: unit {ticket['unit']} already has {held['id']} in state {held['state']}")
@@ -6089,6 +6434,9 @@ class Ledger:
         """Return waiting checkpoints that the ticket's checkpoint contains."""
         if not ticket["checkpoint"] or self.unit_row(ticket["unit"]).kind == "showrunner":
             return ()
+        if self._ticket_writer is not None:
+            candidates = _decision(self._ticket_writer, "pipeline-merge", ticket["unit"], ticket["id"], ticket["checkpoint"])
+            return tuple(cast(list[str], self._pipeline_history(predecessors=candidates))) if candidates else ()
         peers = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT id,checkpoint FROM tickets WHERE unit=? AND id<>? AND state='checkpointed' ORDER BY length(id),id",
             (ticket["unit"], ticket["id"]),
@@ -6100,12 +6448,26 @@ class Ledger:
         return tuple(id for id, checkpoint in peers if (id in older if checkpoint == ticket["checkpoint"]
                      else self._is_ancestor(checkpoint, ticket["checkpoint"])))
 
-    def _assignment_predecessors(self, ticket: TicketRecord) -> tuple[TicketRecord, ...]:
+    def _assignment_predecessors(self, ticket: TicketRecord) -> tuple[Mapping[str, str], ...]:
         """Return open peers for ordinary tickets; bulk tickets share their showrunner."""
         if (isinstance(self.ticket_batch_owner(ticket["id"]), BatchOwner)
                 and self.unit_row(ticket["unit"]).kind == "showrunner"):
             return ()
-        return self.ticket_open(ticket["unit"])
+        return tuple({"id": peer["id"], "state": peer["state"], "branch": peer["branch"],
+                      "base": peer["base"], "checkpoint": peer["checkpoint"]}
+                     for peer in self.ticket_open(ticket["unit"]))
+
+    def _ticket_decision(self, action: str, *inputs: object) -> object:
+        assert self._ticket_writer is not None
+        result = _decision(self._ticket_writer, action, *inputs)
+        if isinstance(result, dict):
+            failure = cast(dict[str, object], result)
+            raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], failure["git"])),
+                                cast(int, failure["status"]), str(failure["stderr"]))
+        if isinstance(result, list) and len(cast(list[object], result)) == 1:
+            batch, = cast(list[str | None], result)
+            raise TicketBatchMismatch(str(inputs[0]), BatchOwner(batch) if batch else UNBATCHED_TICKET)
+        return cast(object, result)
 
     def _ticket_transition(self, id: str, target: TicketState, commit: str = "", branch: str = "",
                            reservation: tuple[str, str] = ("", ""), *,
@@ -6120,9 +6482,26 @@ class Ledger:
         """
         assignment_tip = ""
 
-        def arrived(ticket: TicketRecord) -> bool:
+        predecessors: dict[str, str | None] = {}
+
+        def arrived(ticket: TicketRecord, *, locked: bool = False) -> bool:
             """Whether the ticket is already at target; refuses a move its state does not allow."""
-            nonlocal assignment_tip
+            nonlocal assignment_tip, predecessors
+            if self._ticket_writer is not None and target == "assigned":
+                bulk = self.unit_row(ticket["unit"]).kind == "showrunner"
+                args = (str(self.repo), id, branch, bulk)
+                result = self._ticket_decision("pipeline-assign", *args, None, locked)
+                if result is None:
+                    result = self._ticket_decision("pipeline-assign", *args, self._ticket_capacity(ticket["unit"]), locked)
+                if result is True:
+                    _ = self.open_ticket_reservation(ticket)
+                    return True
+                assignment_tip, predecessors = cast(tuple[str, dict[str, str | None]], result)
+                return False
+            if self._ticket_writer is not None and target == "dropped":
+                return bool(self._ticket_decision("pipeline-drop", id,
+                            required_state if isinstance(required_state, str) else None,
+                            required_owner.batch if isinstance(required_owner, BatchOwner) else None))
             if isinstance(required_state, str) and ticket["state"] != required_state:
                 raise LedgerError(f"{id}: expected a {required_state} ticket, found {ticket['state']}")
             if target in ("dropped", "merged"):
@@ -6172,14 +6551,24 @@ class Ledger:
             return False
 
         def attempt() -> TicketMergeResult:
+            snapshot = target == "assigned" and self._ticket_snapshot_available()
+            revision = self.revision() if snapshot else None
             ticket = self._ticket(id)
+            predecessors.clear()
             if arrived(ticket):
                 return ()
-            if target == "merged":
-                style_branch, branch_tip = self._style_branch_tip()
-                if not branch_tip or not self._is_ancestor(ticket["checkpoint"], branch_tip):
-                    raise LedgerError(f"{id}: checkpoint {ticket['checkpoint'][:7]} is not on {style_branch or 'the style branch'}")
             checkpoint = commit if target == "checkpointed" else ticket["checkpoint"]
+            building = target == "merged" and ticket["kind"] == "proposal"
+            findings = self.filed_build_findings(id) if building else ()
+            proofs: tuple[dict[str, object], ...] = ()
+            if target == "merged":
+                at_checkpoint = False
+                if findings and self._ticket_snapshot_available():
+                    proofs, at_checkpoint = self._merge_proofs(findings, checkpoint, self._style_branch_name())
+                if not at_checkpoint:
+                    style_branch, branch_tip = self._style_branch_tip()
+                    if not branch_tip or not self._is_ancestor(checkpoint, branch_tip):
+                        raise LedgerError(f"{id}: checkpoint {checkpoint[:7]} is not on {style_branch or 'the style branch'}")
             restamps = self.checkpoint_restamps(ticket, checkpoint) if target in ("checkpointed", "merged") else NoRestamps()
             actual = _NO_CHECKPOINT_EDITS
             if target == "checkpointed":
@@ -6187,18 +6576,40 @@ class Ledger:
                 base = ticket["base"] or plan.base
                 if checkpoint != base:
                     actual = self.ticket_changed_paths({**ticket, "base": base}, checkpoint)
-            building = target == "merged" and ticket["kind"] == "proposal"
-            findings = self.filed_build_findings(id) if building else ()
-            checks = tuple((finding.finding_id, self._built_check(finding, checkpoint)) for finding in findings)
+            if proofs:
+                checks = tuple((finding.finding_id, self._built_evidence(row))
+                               for finding, row in zip(findings, proofs, strict=True))
+            else:
+                checks = tuple((finding.finding_id, self._built_check(finding, checkpoint)) for finding in findings)
             carry = self.binding_carry_forward(ticket, checkpoint) if building else BindingCarryForward()
             not_built: list[FindingNotBuilt] = []
             holder_release_pending = ""
+            prepared = None
+            assignment_error = None
+            if snapshot or (target == "checkpointed" and self._ticket_snapshot_available()):
+                if revision is None:
+                    revision = self.revision()
+                if target == "assigned":
+                    try:
+                        prepared = self.check_assignment_paths(ticket, branch)
+                    except ChangedBeforeLock:
+                        raise
+                    except LedgerError as error:
+                        # The worktree check precedes a reservation refusal in the write transaction.
+                        assignment_error = error
+                else:
+                    prepared = self._reservation_change(ticket, self.open_ticket_reservation(ticket),
+                                                        checkpoint=checkpoint, actual=sorted(actual))
             with self._write_transaction(immediate=True):
                 current = self._ticket(id)
-                if arrived(current):
+                # An unchanged revision preserves the empty peer set. Active peers need fresh branch tips.
+                changed = revision is not None and revision != self.revision()
+                reuse = snapshot and not assignment_tip and current == ticket and not changed
+                if not reuse and arrived(current, locked=True):
                     return ()
                 # A removal recorded since the read moves the boundary that decides which verdicts carry.
-                if (current != ticket or (building and self.filed_build_findings(id) != findings)
+                if (current != ticket or changed
+                        or (building and self.filed_build_findings(id) != findings)
                         or (building and self.binding_carry_forward(ticket, checkpoint) != carry)
                         or (isinstance(restamps, CheckpointRestamps)
                             and (self.latest_ticket_judgments(id) != restamps.latest
@@ -6215,7 +6626,7 @@ class Ledger:
                             return pending
                 verdicts = (restamps.carried if isinstance(restamps, CheckpointRestamps) else ()) + carry.verdicts
                 if target == "checkpointed" and self._ticket_source is style_config.ReaderSource.RUST:
-                    request = self._checkpoint_request(ticket, checkpoint, reservation, self.open_ticket_reservation(ticket), actual)
+                    request = self._checkpoint_request(ticket, checkpoint, reservation, self.open_ticket_reservation(ticket), actual, prepared)
                     request.update(recorded_at=_now(), restamps=[asdict(row) for row in verdicts])
                     self._apply_rust_ticket("checkpoint", request)
                     self._check_ticket_pipelines(ticket["unit"])
@@ -6261,7 +6672,10 @@ class Ledger:
                         _ = self._connection.execute("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?", (_now(), id))
                     self._queue_ticket_drop(ticket)
                 elif target == "assigned":
-                    self._assign_ticket(ticket, branch, assignment_tip)
+                    self._remember_assigned_worktree(ticket, branch)
+                    if assignment_error is not None:
+                        raise assignment_error
+                    self._assign_ticket(ticket, branch, assignment_tip, prepared, predecessors)
                 else:
                     # Check the pipeline before merge removes the successor from the open set.
                     if target == "merged":
@@ -6300,31 +6714,33 @@ class Ledger:
         return failures
 
     def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
-                            previous: TicketReservation, actual: frozenset[str]) -> dict[str, object]:
-        candidate: TicketRecord = {**ticket, "state": "checkpointed", "checkpoint": checkpoint}
-        plan = self._updated_reservation(candidate, previous, actual=actual)
-        self._check_reservation_update(candidate, previous, plan)
+                            previous: TicketReservation, actual: frozenset[str],
+                            plan: TicketReservation | None = None) -> dict[str, object]:
+        if plan is None:
+            candidate: TicketRecord = {**ticket, "state": "checkpointed", "checkpoint": checkpoint}
+            plan = self._updated_reservation(candidate, previous, actual=actual)
+            self._check_reservation_update(candidate, previous, plan)
         return {"id": ticket["id"], "branch": ticket["branch"], "candidate": checkpoint,
                 "session_dir": reservation[0], "phase": reservation[1], "revision": self.revision(),
                 "plan": self._reservation_json(plan)}
 
-    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str) -> None:
+    def _assign_ticket(self, ticket: TicketRecord, branch: str, tip: str, plan: TicketReservation | None,
+                       predecessors: dict[str, str | None]) -> None:
         id = ticket["id"]
-        self._remember_assigned_worktree(ticket, branch)
-        plan = self.check_assignment_paths(ticket, branch)
-        predecessors: dict[str, str | None] = {}
-        for peer in self._assignment_predecessors(ticket):
-            base = None
-            if peer["state"] == "assigned" and not peer["base"]:
-                base = tip if peer["branch"] == branch else _git(
-                    self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}")
-            predecessors[peer["id"]] = base
+        if plan is None:
+            plan = self.check_assignment_paths(ticket, branch)
         if self._ticket_source is style_config.ReaderSource.RUST:
             self._apply_rust_ticket("assign", {
                 "id": id, "branch": branch, "tip": tip, "predecessors": predecessors,
                 "plan": self._reservation_json(plan), "recorded_at": _now(),
             })
             return
+        for peer in self._assignment_predecessors(ticket):
+            base = None
+            if peer["state"] == "assigned" and not peer["base"]:
+                base = tip if peer["branch"] == branch else _git(
+                    self.repo, "rev-parse", "--verify", f"{peer['branch']}^{{commit}}")
+            predecessors[peer["id"]] = base
         self._save_reservation(id, plan)
         self._acquire_blocked_needs(ticket)
         if predecessors:
@@ -6341,7 +6757,10 @@ class Ledger:
         """Save the owner's run in the transaction that drops the ticket."""
         if not ticket["branch"]:
             return
-        owner = self.staff_resolver().record.by_id(staff.StaffId(ticket["unit"]))
+        self._queue_drop_owner(ticket["id"], ticket["unit"])
+
+    def _queue_drop_owner(self, identity: str, unit: str) -> None:
+        owner = self.staff_resolver().record.by_id(staff.StaffId(unit))
         run = str(owner.run.path) if owner is not None and isinstance(owner.run, staff.OpenRun) else ""
         self._write_row(
             "berth-drops-table",
@@ -6353,7 +6772,7 @@ class Ledger:
         self._write_row(
             "berth-queue-drop",
             "INSERT OR IGNORE INTO pending_ticket_drops(ticket,run) VALUES (?,?)",
-            (ticket["id"], run),
+            (identity, run),
         )
 
     def _drop_ticket_phases(self, ticket: TicketRecord) -> None:
@@ -6368,8 +6787,11 @@ class Ledger:
         id = ticket["id"]
         with self._write_transaction(immediate=True):
             self._queue_ticket_drop(ticket)
-            saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
-                "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
+            if self._ticket_writer is not None:
+                saved, pending_run, pending_phase = cast(tuple[str, str, str], _decision(self._ticket_writer, "claim-drop", id))
+            else:
+                saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
+                    "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
         session, checkpoint = self._ticket_reservation(id)
         if session and checkpoint:
             checkpoint_folder = phase_reservation.phase_directory(Path(session), checkpoint)
@@ -6377,15 +6799,18 @@ class Ledger:
             if held is not None and held.worktree is not None:
                 self._save_phase_claim(id, held.reservation_id, held.worktree, checkpoint_folder, "dropped")
         claims: list[tuple[str, str, str, str]] = []
-        if self._has_berth_table("ticket_berth_claims"):
-            has_work = self._has_berth_table("ticket_berth_claim_work")
-            claims = cast(list[tuple[str, str, str, str]], self._connection.execute(
-                "SELECT c.reservation,c.worktree,"
-                + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
-                + "FROM ticket_berth_claims c "
-                + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
-                + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
-        runs = {Path(directory).parent.parent for _, _, directory, _ in claims if directory}
+        if self._ticket_writer is not None or self._has_berth_table("ticket_berth_claims"):
+            if self._ticket_writer is not None:
+                claims = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "claim-dropped", id))
+            else:
+                has_work = self._has_berth_table("ticket_berth_claim_work")
+                claims = cast(list[tuple[str, str, str, str]], self._connection.execute(
+                    "SELECT c.reservation,c.worktree,"
+                    + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
+                    + "FROM ticket_berth_claims c "
+                    + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
+                    + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
+        runs = {phase_reservation.run_directory(Path(directory)) for _, _, directory, _ in claims if directory}
         if saved:
             runs.add(Path(saved))
         if pending_phase:
@@ -6394,9 +6819,9 @@ class Ledger:
             state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
             if state.get("owner_staff_id") != ticket["unit"]:
                 raise LedgerError(f"ticket {id}: cannot confirm the phase owner in {run}")
-            for phase in recorder_state.open_phases(state):
-                if phase.get("title") != id:
-                    continue
+            phases = recorder_state.open_phases(state)
+            phases = [phase for phase in phases if phase.get("title") == id]
+            for phase in phases:
                 phase_id = phase.get("id")
                 if not isinstance(phase_id, str) or not phase_id:
                     raise LedgerError(f"ticket {id}: missing phase ID in {run}")
@@ -6419,8 +6844,8 @@ class Ledger:
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
             if folder is not None and any(
-                    phase_reservation.phase_directory_name(phase_id) == folder.name
-                    for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
+                    phase_reservation.phase_directory_name(phase_id) == phase_reservation.phase_name(folder)
+                    for phase_id in recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))):
                 raise LedgerError(f"ticket {id}: phase {folder} is still open")
             release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name, keep_work=True)
             if release.still_held:
@@ -6495,20 +6920,33 @@ class Ledger:
     def ticket_base(self, id: str) -> str:
         """Remember the assigned branch's start before publishing its first phase."""
         ticket = self._ticket(id)
-        if ticket["base"]:
-            return ticket["base"]
-        if ticket["state"] != "assigned":
-            raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
-        # Resolve the branch before the write lock; an assigned ticket keeps its branch.
-        base = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
-        with self._write_transaction(immediate=True):
-            ticket = self._ticket(id)
+        if self._ticket_writer is not None:
+            stored, base = cast(tuple[bool, str], self._ticket_decision("pipeline-base", id, False, str(self.repo)))
+            if stored:
+                return base
+        else:
             if ticket["base"]:
                 return ticket["base"]
             if ticket["state"] != "assigned":
                 raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
-            self._check_publication_mutation(id)
+            base = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
+        with self._write_transaction(immediate=True):
+            ticket = self._ticket(id)
+            if self._ticket_writer is not None:
+                _, stored = cast(tuple[bool, str], self._ticket_decision("pipeline-base", id, True, str(self.repo)))
+                if stored:
+                    return stored
+            else:
+                if ticket["base"]:
+                    return ticket["base"]
+                if ticket["state"] != "assigned":
+                    raise LedgerError(f"{id}: cannot record start commit in state {ticket['state']}")
+                self._check_publication_mutation(id)
+            updated = None
             if self._ticket_source is style_config.ReaderSource.RUST:
+                if not self._publishing_selection:
+                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), locked=True,
+                                                       trees=(base, sorted(self._reservation_commits(ticket, base))))
                 reply = self._write_rust_ticket("base", {
                     "id": id, "branch": ticket["branch"], "base": base, "recorded_at": _now(),
                 })
@@ -6516,7 +6954,10 @@ class Ledger:
                     raise LedgerError(f"{id}: cargo style ticket base returned a different commit")
             else:
                 _ = self._connection.execute("UPDATE tickets SET base=?,updated_at=? WHERE id=?", (base, _now(), id))
-            self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket))
+            if updated is None:
+                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket))
+            else:
+                self._save_reservation(id, updated)
             self._check_ticket_pipelines(ticket["unit"])
             return base
 
@@ -6554,16 +6995,18 @@ class Ledger:
                            if isinstance(f.state, Unfiled | Filed) and base_rule(f.rule) in definitions)
         verdicts: list[CarriedVerdict] = []
         moves: list[CarriedTypesFinding] = []
-        type BindingRow = tuple[int, str, str, str, str, Verdict, str, str, str, str]
-        by_path: dict[str, list[BindingRow]] = {}
+        by_path: dict[str, list[tuple[int, str, str, str, str, Verdict, str, str, str, str]]] = {}
         if self._ticket_writer is not None:
             selected = cast(list[tuple[str, int, str, str, str, str, Verdict, str, str, str, str]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
             for selected_row in selected:
                 by_path.setdefault(selected_row[0], []).append(selected_row[1:])
+        groups = self._rust_binding_renames(ticket, tuple(renames), checkpoint) if self._ticket_snapshot_available() else None
         for path in ticket["files"]:
             if path not in base.blobs or path not in tip.blobs or base.blobs[path] == tip.blobs[path]:
                 continue
-            pairs = self._binding_renames(ticket, path, checkpoint) if path in renames else ()
+            if path not in renames:
+                continue
+            pairs = groups[path] if groups is not None else self._binding_renames(ticket, path, checkpoint)
             if not pairs:
                 continue
             key = (ticket["id"], path, checkpoint)
@@ -6653,13 +7096,43 @@ class Ledger:
 
     def filed_build_findings(self, ticket_id: str) -> tuple[HeldFinding, ...]:
         """The filed findings this ticket holds for its build."""
+        if self._ticket_writer is not None:
+            findings = cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-build", ticket_id))
+            return tuple(self._held_from(row) for row in findings)
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT finding_id FROM held_findings WHERE build_ticket=? AND state='filed' ORDER BY finding_id", (ticket_id,),
         ).fetchall())
         return tuple(self._held(finding_id) for (finding_id,) in rows)
 
+    def _rust_recheck_merged(self) -> tuple[FindingNotBuilt, ...]:
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        reply = self._ticket_read("recheck_merged", policy=str(policy))
+        effect = json_object(reply["effect"])
+        ids = [text(item["identity"]) for item in map(json_object, json_list(effect["recheck"]))]
+        failures: list[FindingNotBuilt] = []
+        for row in map(json_object, json_list(reply["failures"])):
+            cause = style_finding.applied_check(row["cause"])
+            if isinstance(cause, AppliedInCode):
+                raise LedgerError("the recheck reported an applied finding as a failure")
+            failures.append(FindingNotBuilt(text(row["identity"]), cause))
+        with self._connection:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            current = cast(list[tuple[str]], self._connection.execute(
+                "SELECT h.finding_id FROM held_findings h JOIN tickets t ON t.id=h.build_ticket "
+                + "WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
+            ).fetchall())
+            revision = self.revision()
+            if reply["revision"] != revision or ids != [identity for identity, in current]:
+                raise ChangedBeforeLock("the merged findings changed before the recheck")
+            if ids:
+                self._apply_rust_ticket("build-change", {"revision": revision, "recorded_at": _now(), "effect": effect})
+        return tuple(failures)
+
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
         """Check the build evidence for filed findings with merged proposal tickets."""
+        if self._ticket_snapshot_available():
+            with self.git_operation("held recheck-merged"):
+                return retry_on_change(self._rust_recheck_merged)
         with self.git_operation("held recheck-merged"), self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             rows = cast(list[tuple[str, str]], self._connection.execute(
@@ -6770,9 +7243,11 @@ class Ledger:
         Report holder lookup failures after the merge. Retry only the saved claim IDs.
         A completed merge returns the findings that wait for a person to mark them built.
         """
-        ticket = self._ticket(id)
-        if self._ticket_arrived(ticket, "merged"):
-            # Merge clears the build ticket of a rename that is not applied, so a finding that keeps it has no check.
+        if self._ticket_writer is not None:
+            pending = cast(list[tuple[str, FindingKind]] | None, _decision(self._ticket_writer, "merge-pending", id))
+            if pending is not None:
+                return tuple(FindingNotBuilt(identity, NoAppliedCheck(kind)) for identity, kind in pending)
+        elif self._ticket_arrived(self._ticket(id), "merged"):
             return tuple(FindingNotBuilt(finding.finding_id, NoAppliedCheck(finding.kind)) for finding in self.filed_build_findings(id))
         return self._ticket_transition(id, "merged")
 
@@ -6789,7 +7264,7 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             ticket = self._ticket(id)
             self._check_restorable_checkpoint(ticket)
-            if self._connection.execute("SELECT 1 FROM tickets WHERE unit=? AND state IN ('queued','assigned','checkpointed') LIMIT 1",
+            if self._ticket_writer is None and self._connection.execute("SELECT 1 FROM tickets WHERE unit=? AND state IN ('queued','assigned','checkpointed') LIMIT 1",
                                         (ticket["unit"],)).fetchone():
                 raise LedgerError(f"{id}: cannot restore while its unit has open tickets")
             self._check_reservation_overlap(ticket, self.open_ticket_reservation(ticket))
@@ -6807,6 +7282,9 @@ class Ledger:
     def _check_restorable_checkpoint(self, ticket: TicketRecord) -> None:
         """Check the retained ticket and its rule withdrawal evidence."""
         id = ticket["id"]
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "restore", id)
+            return
         if ticket["state"] != "dropped":
             raise LedgerError(f"{id}: restore requires a dropped ticket")
         if not ticket["checkpoint"]:
@@ -6836,10 +7314,16 @@ class Ledger:
         if not withdrawn:
             raise LedgerError(f"{id}: no findings prove rule-body withdrawal")
 
+    def _style_branch_name(self) -> str:
+        if self._ticket_writer is not None:
+            branch = text(_decision(self._ticket_writer, "style-branch"))
+        else:
+            rows = cast(list[tuple[str]], self._connection.execute("SELECT style_branch FROM sync WHERE id=1").fetchall())
+            branch = rows[0][0] if rows else ""
+        return branch
+
     def _style_branch_tip(self) -> tuple[str, str]:
-        """The style branch the ledger syncs with and the full id of its tip; both empty when it names none."""
-        rows = cast(list[tuple[str]], self._connection.execute("SELECT style_branch FROM sync WHERE id=1").fetchall())
-        branch = rows[0][0] if rows else ""
+        branch = self._style_branch_name()
         return branch, _git(self.repo, "rev-parse", "--verify", f"{branch}^{{commit}}") if branch else ""
 
     def pending_publication(self, branch: str) -> PendingPublication | NoPendingPublication:
@@ -6886,8 +7370,10 @@ class Ledger:
             self._check_checkpoint_cells(id, publication.commit)
             actual = self.ticket_changed_paths({**ticket, "base": ticket["base"] or checked_plan.base}, publication.commit)
             if self._ticket_source is style_config.ReaderSource.RUST:
+                updated = self._reservation_change(ticket, checked_plan, locked=True, checkpoint=publication.commit,
+                                                   actual=sorted(actual))
                 request = self._checkpoint_request(ticket, publication.commit, (publication.session_dir, publication.phase),
-                                                   checked_plan, actual)
+                                                   checked_plan, actual, updated)
                 request.update(parent=publication.parent, index_paths=json.dumps(publication.paths))
                 self._apply_rust_ticket("prepare-publication", request)
                 self._check_ticket_pipelines(ticket["unit"])
@@ -6910,6 +7396,9 @@ class Ledger:
 
     def _ticket_reservation(self, id: str) -> tuple[str, str]:
         """The run folder and phase of the reservation record the ticket's checkpoint kept."""
+        if self._ticket_writer is not None:
+            run, phase = cast(list[str], _decision(self._ticket_writer, "claim-reference", id))
+            return run, phase
         return cast(tuple[str, str], self._connection.execute(
             "SELECT reservation_session_dir,reservation_phase FROM tickets WHERE id=?", (id,)).fetchone())
 
@@ -6921,15 +7410,21 @@ class Ledger:
         when that tip contains it. A confirmed release, or a record that holds no reservation, clears the run folder
         and phase, so a later merge makes no berth call; a release that fails keeps them for the next merge or reconcile.
         """
-        rows = cast(list[tuple[str, str, str]], self._connection.execute(
-            "SELECT state,reservation_session_dir,reservation_phase FROM tickets WHERE id=?", (id,)).fetchall())
-        if not rows:
-            raise LedgerError(f"unknown ticket {id}")
-        state, session_dir, phase = rows[0]
-        if not session_dir:
-            return None
-        if state not in FINAL_TICKET_STATES:
-            raise LedgerError(f"{id}: its reservation is released at ticket merge, not in state {state}")
+        if self._ticket_writer is not None:
+            reference = cast(tuple[str, str] | None, _decision(self._ticket_writer, "claim-phase", id))
+            if reference is None:
+                return None
+            session_dir, phase = reference
+        else:
+            rows = cast(list[tuple[str, str, str]], self._connection.execute(
+                "SELECT state,reservation_session_dir,reservation_phase FROM tickets WHERE id=?", (id,)).fetchall())
+            if not rows:
+                raise LedgerError(f"unknown ticket {id}")
+            state, session_dir, phase = rows[0]
+            if not session_dir:
+                return None
+            if state not in FINAL_TICKET_STATES:
+                raise LedgerError(f"{id}: its reservation is released at ticket merge, not in state {state}")
         scripts = Path(__file__).resolve().parents[1]
         merged = self._style_branch_tip()[1]
         result = subprocess.run([str(scripts / "lib/py"), str(scripts / "direct/phase_reservation.py"), "release-held",
@@ -6980,13 +7475,18 @@ class Ledger:
                 + "released=0",
                 (),
             )
-            previous = cast(tuple[str, str] | None, self._connection.execute(
-                "SELECT ticket,worktree FROM ticket_berth_claims WHERE reservation=?", (reservation,)).fetchone())
-            if previous is not None and previous != (id, str(root)):
-                raise LedgerError(f"reservation {reservation} already belongs to ticket {previous[0]} in {previous[1]}")
-            if previous is None:
-                if ticket["state"] != expected:
-                    raise LedgerError(f"ticket {id}: cannot record a berth claim in state {ticket['state']}")
+            if self._ticket_writer is not None:
+                insert = bool(_decision(self._ticket_writer, "claim-save", id, reservation, str(root), expected))
+            else:
+                previous = cast(tuple[str, str] | None, self._connection.execute(
+                    "SELECT ticket,worktree FROM ticket_berth_claims WHERE reservation=?", (reservation,)).fetchone())
+                if previous is not None and previous != (id, str(root)):
+                    raise LedgerError(f"reservation {reservation} already belongs to ticket {previous[0]} in {previous[1]}")
+                if previous is None:
+                    if ticket["state"] != expected:
+                        raise LedgerError(f"ticket {id}: cannot record a berth claim in state {ticket['state']}")
+                insert = previous is None
+            if insert:
                 self._write_row(
                     "berth-save-claim",
                     "INSERT INTO ticket_berth_claims(reservation,ticket,worktree) VALUES (?,?,?)",
@@ -7005,10 +7505,13 @@ class Ledger:
                     "INSERT OR IGNORE INTO ticket_berth_claim_work VALUES (?,?,?)",
                     (reservation, *identity),
                 )
-                saved = cast(tuple[str, str], self._connection.execute(
-                    "SELECT directory,work_name FROM ticket_berth_claim_work WHERE reservation=?", (reservation,)).fetchone())
-                if saved != identity:
-                    raise LedgerError(f"reservation {reservation} already belongs to another phase instance")
+                if self._ticket_writer is not None:
+                    _ = _decision(self._ticket_writer, "claim-work", reservation, *identity)
+                else:
+                    saved = cast(tuple[str, str], self._connection.execute(
+                        "SELECT directory,work_name FROM ticket_berth_claim_work WHERE reservation=?", (reservation,)).fetchone())
+                    if saved != identity:
+                        raise LedgerError(f"reservation {reservation} already belongs to another phase instance")
 
     def _has_berth_table(self, table: str) -> bool:
         return self._connection.execute(
@@ -7017,11 +7520,11 @@ class Ledger:
     def _remember_assigned_worktree(self, ticket: TicketRecord, branch: str) -> None:
         """Record the holder worktree while the ticket is assigned."""
         output = _git(self.repo, "for-each-ref", "--format=%(refname)%00%(worktreepath)", branch)
-        for line in output.splitlines():
-            ref, _, worktree = line.partition("\0")
-            if ref == branch and worktree:
-                self._save_ticket_berth_worktree(ticket["id"], Path(worktree).resolve())
-                return
+        refs = [(ref, path) for ref, _, path in (line.partition("\0") for line in output.splitlines())]
+        worktree = next((path for ref, path in refs if ref == branch and path), None)
+        if worktree:
+            self._save_ticket_berth_worktree(ticket["id"], Path(worktree).resolve())
+            return
         row = self.unit_row(ticket["unit"]).worktree
         if isinstance(row, staff.PresentWorktree):
             self._save_ticket_berth_worktree(ticket["id"], row.path.resolve())
@@ -7050,15 +7553,18 @@ class Ledger:
     def _holder_has_live_ticket(self, id: str, unit: str, worktree: Path) -> bool:
         from scripts.direct import phase_reservation
 
-        if self._has_berth_table("ticket_berth_worktrees"):
-            join = "LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id "
-            column = "w.worktree"
+        if self._ticket_writer is not None:
+            rows = cast(list[tuple[str, str | None]], _decision(self._ticket_writer, "claim-live", id))
         else:
-            join = ""
-            column = "NULL"
-        rows = cast(list[tuple[str, str | None]], self._connection.execute(
-            f"SELECT DISTINCT t.unit,{column} FROM tickets t {join}"
-            + "WHERE t.id<>? AND t.state IN ('assigned','checkpointed')", (id,)).fetchall())
+            if self._has_berth_table("ticket_berth_worktrees"):
+                join = "LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id "
+                column = "w.worktree"
+            else:
+                join = ""
+                column = "NULL"
+            rows = cast(list[tuple[str, str | None]], self._connection.execute(
+                f"SELECT DISTINCT t.unit,{column} FROM tickets t {join}"
+                + "WHERE t.id<>? AND t.state IN ('assigned','checkpointed')", (id,)).fetchall())
         for owner, path in rows:
             if path is None and owner == unit:
                 return True
@@ -7078,12 +7584,15 @@ class Ledger:
 
         try:
             checked: set[Path] = set()
-            rows = cast(list[tuple[str, str, str, int]], self._connection.execute(
-                "SELECT ticket,session_dir,phase,max(publishing) FROM ("
-                + "SELECT id AS ticket,reservation_session_dir AS session_dir,reservation_phase AS phase,0 AS publishing "
-                + "FROM tickets WHERE reservation_session_dir!='' OR reservation_phase!='' "
-                + "UNION ALL SELECT ticket,session_dir,phase,1 FROM ticket_publications WHERE session_dir!='' OR phase!=''"
-                + ") GROUP BY ticket,session_dir,phase").fetchall())
+            if self._ticket_writer is not None:
+                rows = cast(list[tuple[str, str, str, int]], _decision(self._ticket_writer, "claim-exclusions"))
+            else:
+                rows = cast(list[tuple[str, str, str, int]], self._connection.execute(
+                    "SELECT ticket,session_dir,phase,max(publishing) FROM ("
+                    + "SELECT id AS ticket,reservation_session_dir AS session_dir,reservation_phase AS phase,0 AS publishing "
+                    + "FROM tickets WHERE reservation_session_dir!='' OR reservation_phase!='' "
+                    + "UNION ALL SELECT ticket,session_dir,phase,1 FROM ticket_publications WHERE session_dir!='' OR phase!=''"
+                    + ") GROUP BY ticket,session_dir,phase").fetchall())
             named: set[str] = set()
             for ticket, session, phase, publishing in rows:
                 try:
@@ -7097,10 +7606,13 @@ class Ledger:
                     raise _HolderReleaseCheckRefused(f"ticket {ticket}: {error}") from error
                 checked.add(directory)
             holders = phase_reservation.phase_claim_holders(self.repo, checked, unit, self._reported_missing_holders)
-            if self._has_berth_table("ticket_berth_claims"):
-                exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
-                    "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
-                    + "WHERE c.released=0 OR t.state IS NULL OR t.state NOT IN ('merged','dropped')").fetchall())
+            if self._ticket_writer is not None or self._has_berth_table("ticket_berth_claims"):
+                if self._ticket_writer is not None:
+                    exact = cast(list[tuple[object, str, str | None]], _decision(self._ticket_writer, "claim-exact"))
+                else:
+                    exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
+                        "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
+                        + "WHERE c.released=0 OR t.state IS NULL OR t.state NOT IN ('merged','dropped')").fetchall())
                 for value, path, state in exact:
                     reservation = phase_reservation.berth_claim_id(value, "saved ticket claim")
                     if state is None:
@@ -7133,11 +7645,15 @@ class Ledger:
                 _ = journal.stat()
             except FileNotFoundError:
                 return None
-            row: tuple[str] | None = None
-            if self._has_berth_table("ticket_berth_worktrees"):
-                row = cast(tuple[str] | None, self._connection.execute(
-                    "SELECT worktree FROM ticket_berth_worktrees WHERE ticket=?", (id,)).fetchone())
-            worktree = Path(row[0]) if row else self._legacy_berth_worktree(unit)
+            if self._ticket_writer is not None:
+                saved = cast(str | None, _decision(self._ticket_writer, "claim-holder", id))
+            else:
+                row: tuple[str] | None = None
+                if self._has_berth_table("ticket_berth_worktrees"):
+                    row = cast(tuple[str] | None, self._connection.execute(
+                        "SELECT worktree FROM ticket_berth_worktrees WHERE ticket=?", (id,)).fetchone())
+                saved = row[0] if row else None
+            worktree = Path(saved) if saved is not None else self._legacy_berth_worktree(unit)
             if worktree is None:
                 raise LedgerError("the ticket has no recorded holder worktree")
             worktree = phase_reservation.holder_path(worktree)
@@ -7201,19 +7717,27 @@ class Ledger:
         except sqlite3.Error as error:
             return (HeldReservationRelease(f"berth claims stay pending: {error}", True),)
 
+    def _holder_claim_ids(self, worktree: str) -> list[str]:
+        rows = cast(list[tuple[str]], self._connection.execute(
+            "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
+        return [row[0] for row in rows]
+
     def _release_saved_berth_claims(self, id: str) -> tuple[HeldReservationRelease, ...]:
         from scripts.direct import phase_reservation
 
         releases: list[HeldReservationRelease] = []
-        if self._has_berth_table("ticket_berth_claims"):
-            has_work = self._has_berth_table("ticket_berth_claim_work")
-            rows = cast(list[tuple[str, str, str, str, str, str, str]], self._connection.execute(
-                "SELECT c.ticket,c.reservation,c.worktree,t.reservation_session_dir,t.reservation_phase,"
-                + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
-                + "FROM ticket_berth_claims c JOIN tickets t ON t.id=c.ticket "
-                + ("LEFT JOIN ticket_berth_claim_work w ON w.reservation=c.reservation " if has_work else "")
-                + "WHERE t.state='merged' AND c.released=0 AND (?='' OR c.ticket=?) ORDER BY c.ticket,c.reservation",
-                (id, id)).fetchall())
+        if self._ticket_writer is not None or self._has_berth_table("ticket_berth_claims"):
+            if self._ticket_writer is not None:
+                rows = cast(list[tuple[str, str, str, str, str, str, str]], _decision(self._ticket_writer, "claim-merged", id))
+            else:
+                has_work = self._has_berth_table("ticket_berth_claim_work")
+                rows = cast(list[tuple[str, str, str, str, str, str, str]], self._connection.execute(
+                    "SELECT c.ticket,c.reservation,c.worktree,t.reservation_session_dir,t.reservation_phase,"
+                    + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
+                    + "FROM ticket_berth_claims c JOIN tickets t ON t.id=c.ticket "
+                    + ("LEFT JOIN ticket_berth_claim_work w ON w.reservation=c.reservation " if has_work else "")
+                    + "WHERE t.state='merged' AND c.released=0 AND (?='' OR c.ticket=?) ORDER BY c.ticket,c.reservation",
+                    (id, id)).fetchall())
             for ticket, reservation, worktree, session, phase, saved_directory, name in rows:
                 directory = Path(saved_directory) if saved_directory else None
                 if directory is None and session:
@@ -7249,9 +7773,12 @@ class Ledger:
                                 )
                 releases.append(release)
 
-        saved = cast(list[tuple[str]], self._connection.execute(
-            "SELECT id FROM tickets WHERE state='merged' AND reservation_session_dir!='' "
-            + "AND (?='' OR id=?) ORDER BY id", (id, id)).fetchall())
+        if self._ticket_writer is not None:
+            saved = cast(list[tuple[str]], _decision(self._ticket_writer, "claim-sessions", id))
+        else:
+            saved = cast(list[tuple[str]], self._connection.execute(
+                "SELECT id FROM tickets WHERE state='merged' AND reservation_session_dir!='' "
+                + "AND (?='' OR id=?) ORDER BY id", (id, id)).fetchall())
         for (ticket,) in saved:
             try:
                 release = self.release_held_reservation(ticket)
@@ -7259,18 +7786,30 @@ class Ledger:
                 release = HeldReservationRelease(f"ticket {ticket}: phase release stays pending: {error}", True)
             if release is not None:
                 releases.append(release)
-        if self._has_berth_table("ticket_berth_releases"):
-            holders = cast(list[tuple[str, str, str, str]], self._connection.execute(
-                "SELECT r.ticket,r.reservation,r.worktree,t.unit FROM ticket_berth_releases r "
-                + "JOIN tickets t ON t.id=r.ticket WHERE t.state='merged' AND (?='' OR r.ticket=?) "
-                + "ORDER BY r.ticket,r.reservation", (id, id)).fetchall())
+        if self._ticket_writer is not None or self._has_berth_table("ticket_berth_releases"):
+            if self._ticket_writer is not None:
+                holders = cast(list[tuple[str, str, str, str]], _decision(self._ticket_writer, "claim-holders", id))
+            else:
+                holders = cast(list[tuple[str, str, str, str]], self._connection.execute(
+                    "SELECT r.ticket,r.reservation,r.worktree,t.unit FROM ticket_berth_releases r "
+                    + "JOIN tickets t ON t.id=r.ticket WHERE t.state='merged' AND (?='' OR r.ticket=?) "
+                    + "ORDER BY r.ticket,r.reservation", (id, id)).fetchall())
             for ticket, reservation, worktree, unit in holders:
                 with self._connection:
                     # Keep assignment from changing the result until Berth answers.
                     _ = self._connection.execute("BEGIN IMMEDIATE")
-                    current = cast(tuple[str, str] | None, self._connection.execute(
-                        "SELECT r.worktree,t.unit FROM ticket_berth_releases r JOIN tickets t ON t.id=r.ticket "
-                        + "WHERE r.reservation=? AND r.ticket=? AND t.state='merged'", (reservation, ticket)).fetchone())
+                    values: list[str] = []
+                    if self._ticket_writer is not None:
+                        selected = cast(tuple[str, str, list[str]] | None,
+                                        _decision(self._ticket_writer, "claim-current", reservation, ticket))
+                        if selected is None:
+                            continue
+                        current = (selected[0], selected[1])
+                        values = selected[2]
+                    else:
+                        current = cast(tuple[str, str] | None, self._connection.execute(
+                            "SELECT r.worktree,t.unit FROM ticket_berth_releases r JOIN tickets t ON t.id=r.ticket "
+                            + "WHERE r.reservation=? AND r.ticket=? AND t.state='merged'", (reservation, ticket)).fetchone())
                     if current is None:
                         continue
                     try:
@@ -7279,9 +7818,9 @@ class Ledger:
                         holder = Path(worktree)
                         if phase_reservation.holder_path(holder) != holder:
                             raise LedgerError(f"{worktree}: the saved holder path changed")
-                        claim_rows = cast(list[tuple[object]], self._connection.execute(
-                            "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
-                        candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for (value,) in claim_rows}
+                        if self._ticket_writer is None:
+                            values = self._holder_claim_ids(worktree)
+                        candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for value in values}
                         live = self._holder_has_live_ticket(ticket, unit, holder)
                         needed = live or reservation in self._holder_release_exclusions(unit, holder, candidates)
                     except _HolderReleaseCheckRefused as error:
@@ -7422,14 +7961,18 @@ class Ledger:
     @_ticket_operation("recover")
     def ticket_drop_batch(self, id: str, owner: BatchOwner) -> None:
         """Release only this intent's claim, rechecking ownership under the transition write lock."""
-        exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
-        if not exists:
-            return
-        actual = self.ticket_batch_owner(id)
-        if actual != owner:
-            raise TicketBatchMismatch(id, actual)
-        if self._ticket(id)["state"] == "merged":
-            return
+        if self._ticket_writer is not None:
+            if not self._ticket_decision("pipeline-batch", id, owner.batch):
+                return
+        else:
+            exists = cast(list[tuple[str]], self._connection.execute("SELECT id FROM tickets WHERE id=?", (id,)).fetchall())
+            if not exists:
+                return
+            actual = self.ticket_batch_owner(id)
+            if actual != owner:
+                raise TicketBatchMismatch(id, actual)
+            if self._ticket(id)["state"] == "merged":
+                return
         _ = self._ticket_transition(id, "dropped", required_owner=owner)
 
     def open_tickets(self, *, include_queued: bool = False) -> tuple[TicketRecord, ...]:
@@ -7674,7 +8217,7 @@ class Ledger:
             if self._ticket_writer is not None:
                 while True:
                     action, identity = cast(tuple[str, str], _decision(
-                        self._ticket_writer, "finding-hold", finding_ids, rule, path, line, text, rule_blob, change))
+                        self._ticket_writer, "finding-hold", finding_ids, *site, change))
                     if action != "replacement":
                         return write_hold(identity, new=action == "new")
                     finding_ids = (_finding_id((*site, *change, identity)),
@@ -7744,7 +8287,10 @@ class Ledger:
         return tuple(cast(list[HeldFindingRow], self._connection.execute(query, parameters).fetchall()))
 
     def _held(self, finding_id: str) -> HeldFinding:
-        rows = self._held_rows("WHERE h.finding_id=?", (finding_id,))
+        if self._ticket_writer is not None:
+            rows = tuple(cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-row", finding_id)))
+        else:
+            rows = self._held_rows("WHERE h.finding_id=?", (finding_id,))
         if not rows:
             raise LedgerError(f"unknown held finding {finding_id}")
         return self._held_from(rows[0])
@@ -7863,8 +8409,8 @@ class Ledger:
 
     def _judging_ticket(self, ticket_id: str) -> JudgingTicket:
         if self._ticket_writer is not None:
-            rows = cast(list[tuple[str, str]], _decision(self._ticket_writer, "finding-anchor", ticket_id))
-            return tuple((checkpoint, base) for checkpoint, base in rows)
+            origin = cast(tuple[str, str] | None, _decision(self._ticket_writer, "finding-origin", ticket_id))
+            return ((origin[0], origin[1]),) if origin else ()
         return tuple(cast(list[tuple[str, str]], self._connection.execute(
             "SELECT checkpoint,base FROM tickets WHERE id=?", (ticket_id,),
         ).fetchall()))
@@ -7997,7 +8543,7 @@ class Ledger:
 
     def _open_cell_finding_ids(self, rule: str, path: str, commit: str) -> tuple[str, ...]:
         """Use the held-verdict rule to select live findings for a cell."""
-        return tuple(finding_id for finding_id, state in self._cell_finding_states(rule, path, commit, live=True))
+        return tuple(finding_id for finding_id, _ in self._cell_finding_states(rule, path, commit, live=True))
 
     def _holding_inputs(self, writer: style_reader.TicketWriter, definition: Rule, path: str,
                         tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
@@ -8006,7 +8552,7 @@ class Ledger:
         findings = _decision(writer, "finding-inputs", rule, path, crates, rule_blob, definition.blob,
                              bool(definition.judgment_identity), definition.input_scope, definition.tier, tip.blobs.get(path))
         if isinstance(findings, dict):
-            return tuple(cast(list[str], style_reader.json_object(findings)["conflicts"]))
+            return tuple(cast(list[str], cast(dict[str, object], findings)["conflicts"]))
         result = self._ticket_coverage(holdings={"rule": rule, "pin": rule_blob, "path": path,
                                                "commit": tip.commit, "findings": findings})
         return tuple(cast(list[str], result["conflicts"]))
@@ -8154,12 +8700,13 @@ class Ledger:
             raise LedgerError("candidate requires a positive line and one line of text")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            owner = self._ticket(ticket)
-            if self._ticket_source is style_config.ReaderSource.RUST:
+            if self._ticket_writer is not None:
+                unit = text(_decision(self._ticket_writer, "candidate-owner", ticket))
                 self._apply_rust_ticket("candidate", {
-                    "ticket": ticket, "unit": owner["unit"], "path": path, "line": line, "idea": idea, "now": _now(),
+                    "ticket": ticket, "unit": unit, "path": path, "line": line, "idea": idea, "now": _now(),
                 })
                 return
+            owner = self._ticket(ticket)
             _ = self._connection.execute(
                 "INSERT INTO rule_candidates VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (ticket, owner["unit"], path, line, idea, _now()),
@@ -8459,19 +9006,24 @@ class Ledger:
         return UnfoldPlan(tuple(restored), tuple(withdrawn),
                           tuple(UnfoldedRule(rule, *count) for rule, count in sorted(counts.items())))
 
+    def _read_unfold(self) -> UnfoldPlan:
+        if self._ticket_writer is None:
+            return self._unfold_plan()
+        reply = json_object(_decision(self._ticket_writer, "finding-unfold"))
+        counts = tuple(UnfoldedRule(text(row["rule"]), number(row["restored_unfiled"]),
+                                   number(row["restored_filed"]), number(row["folds_kept"]),
+                                   number(row["folds_withdrawn"]))
+                       for row in map(json_object, json_list(reply["rules"])))
+        return UnfoldPlan(tuple(self._held(text(identity)) for identity in json_list(reply["restored"])),
+                          tuple(map(text, json_list(reply["withdrawn"]))), counts)
+
     def unfold_test_files(self) -> UnfoldedTestFiles:
-        """Return wrongly folded item findings to their decisions; copy the ledger first and verify after the writes."""
-        backup = self.database.with_name(self.database.stem + ".before-unfold-test-files" + self.database.suffix)
+        """Return findings to their decisions and verify all changes before the commit."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            plan = self._unfold_plan()
+            plan = self._read_unfold()
             if not plan.restored and not plan.withdrawn:
-                return UnfoldedTestFiles(plan.rules, NoUnfoldBackup())
-            # A second reader copies the committed ledger; this connection holds the write lock and has not written.
-            with (closing(sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True,
-                                          timeout=BUSY_TIMEOUT_SECONDS)) as source,
-                  closing(sqlite3.connect(backup, timeout=BUSY_TIMEOUT_SECONDS)) as copy):
-                source.backup(copy)
+                return UnfoldedTestFiles(plan.rules, "unchanged")
             now = _now()
             # The row keeps its proposal, so a finding filed before the fold returns to the same decision.
             if self._ticket_source is style_config.ReaderSource.RUST:
@@ -8488,16 +9040,15 @@ class Ledger:
                                                  [(now, fold_id) for fold_id in plan.withdrawn])
                 _ = self._connection.executemany("INSERT OR REPLACE INTO fold_withdrawals VALUES (?,?)",
                                                  [(fold_id, now) for fold_id in plan.withdrawn])
-        after = self._unfold_plan()
-        returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
-        if (after.restored or after.withdrawn
-                or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
-                                      and isinstance(original.state.proposal, Path) else Unfiled)
-                       for finding, original in zip(returned, plan.restored, strict=True))
-                or any(not isinstance(self._held(fold_id).state, Withdrawn) for fold_id in plan.withdrawn)):
-            raise LedgerError(f"held unfold-test-files did not verify; the ledger before it is {backup}")
-        backup.unlink()
-        return UnfoldedTestFiles(plan.rules, backup)
+            after = self._read_unfold()
+            returned = tuple(self._held(finding.finding_id) for finding in plan.restored)
+            if (after.restored or after.withdrawn
+                    or any(not isinstance(finding.state, Filed if isinstance(original.state, Withdrawn)
+                                          and isinstance(original.state.proposal, Path) else Unfiled)
+                           for finding, original in zip(returned, plan.restored, strict=True))
+                    or any(not isinstance(self._held(fold_id).state, Withdrawn) for fold_id in plan.withdrawn)):
+                raise LedgerError("held unfold-test-files did not verify. SQLite rolled back the writes. The ledger did not change.")
+        return UnfoldedTestFiles(plan.rules, "verified")
 
     def fold_test_files(self) -> tuple[FoldedTestFile, ...]:
         """Fold pending sibling test file moves in one transaction and retain their item rows as duplicates."""
@@ -8514,9 +9065,30 @@ class Ledger:
                     groups.setdefault((finding.rule, finding.path), []).append(finding)
             return tuple(result for findings in groups.values() for result in self._fold_test_file_group(tuple(findings)))
 
-    def _fold_test_file_findings(self, finding: HeldFinding) -> tuple[FoldedTestFile, ...]:
+    def _fold_test_file_findings(self, finding: HeldFinding, *, locked: bool = False) -> tuple[FoldedTestFile, ...]:
         """Select and fold the unclaimed group for one sibling test file finding."""
         if finding.path.endswith("_tests.rs") and isinstance(finding.build_ticket, NoBuildTicket):
+            if self._ticket_writer is not None and not self._rule_checkouts:
+                if locked:
+                    reply = self._ticket_read("fold", id=finding.finding_id, locked=True)
+                    if reply["revision"] != self.revision():
+                        raise LedgerError("the ledger changed during the fold check")
+                else:
+                    # Only this connection sees the new finding. The child reads Git and the catalog only.
+                    members = _decision(self._ticket_writer, "fold-members", finding.finding_id)
+                    reply = self._ticket_read("fold_members", members=members)
+                folds = json_list(reply["folds"])
+                if not folds:
+                    return ()
+                row = json_object(folds[0])
+                identity = text(row["identity"])
+                if not locked and not _decision(self._ticket_writer, "fold-available", identity):
+                    return ()
+                move = WHOLE_TEST_FILE_MOVE.fullmatch(text(row["text"]))
+                if move is None:
+                    raise LedgerError(f"{identity}: invalid whole file move")
+                self._apply_rust_ticket("fold", {**row, "revision": self.revision(), "recorded_at": _now()})
+                return (FoldedTestFile(finding.rule, finding.path, identity, len(json_list(row["members"])), move.group(1)),)
             definitions = {rule.rule_id: rule for rule in self._load_rules()}
             definition = definitions.get(base_rule(finding.rule))
             if definition is not None and definition.family == "modules":
@@ -8541,7 +9113,7 @@ class Ledger:
                     if retained.text.startswith("Move the whole file "):
                         finding = retained
                         finding_id = finding.finding_id
-            folded = self._fold_test_file_findings(finding)
+            folded = self._fold_test_file_findings(finding, locked=True)
             if folded:
                 finding_id = folded[0].finding_id
                 finding = self._held(finding_id)
@@ -8717,25 +9289,82 @@ class Ledger:
         Workers judge outside this transaction. Their hold/record writes check pins and ticket state under
         their own write locks, so cancellation cannot race an old-body finding back into the ledger.
         """
+        def read(reply: dict[str, object] | None) -> tuple[Withdrawal, tuple[TicketRecord, ...], tuple[RuleGenerationChange, ...]]:
+            if reply is None:
+                plan = self._superseded(definitions)
+                return plan, self._obsolete_tickets(definitions, plan), self._rule_generation_changes(definitions)
+            if reply["rule_pins"] != {key: rule.blob for key, rule in definitions.items()}:
+                raise ChangedBeforeLock("the rule pins changed during withdrawal")
+
+            def reason(row: dict[str, object]) -> RuleBodyChanged | SupersedingJudgment:
+                evidence = json_object(row["reason"])
+                blob = text(evidence["rule_blob"])
+                if evidence["kind"] == "rule_body_changed":
+                    return RuleBodyChanged(blob)
+                if evidence["kind"] != "superseding_judgment":
+                    raise LedgerError("unknown withdrawal reason")
+                return SupersedingJudgment(number(evidence["judgment_id"]), cast(Verdict, text(evidence["verdict"])), blob)
+
+            removed = tuple(map(json_object, json_list(reply["withdrawn"])))
+            protected = tuple(map(json_object, json_list(reply["kept"])))
+            ids = tuple(text(row["finding_id"]) for row in (*removed, *protected))
+            findings = self._requested_findings(ids) if ids else ()
+            withdrawn = tuple(WithdrawnFinding(item, reason(row))
+                              for item, row in zip(findings[:len(removed)], removed, strict=True))
+            kept = tuple(KeptForBuild(item, reason(row), text(row["ticket"]))
+                         for item, row in zip(findings[len(removed):], protected, strict=True))
+            changes: list[RuleGenerationChange] = []
+            previous = json_object(reply["previous_blobs"])
+            for row in map(json_object, json_list(reply["generations"])):
+                rule = text(row["rule"])
+                changes.append(RuleGenerationChange(rule, text(previous[rule]), number(row["generation"]),
+                                                    text(row["current_blob"]), tuple(map(number, json_list(row["fresh_judgments"])))))
+            return Withdrawal(withdrawn, kept), (), tuple(changes)
+
         def attempt() -> Withdrawal:
-            plan = self._superseded(definitions)
-            cancelled = self._obsolete_tickets(definitions, plan)
-            generations = self._rule_generation_changes(definitions)
-            if not plan.withdrawn and not cancelled and not generations:
+            rust = (self._ticket_snapshot_available() and not self._rule_checkouts
+                    and definitions == {rule.rule_id: rule for rule in self._load_rules()})
+            reply = None
+            if rust and self._ticket_writer is not None:
+                with self._connection:
+                    _ = self._connection.execute("BEGIN")
+                    pins = json_object(_decision(self._ticket_writer, "withdrawal-pins"))
+                    rules = {name: {"blob": rule.blob, "identities": {
+                        pin: rule_catalog.historical_judgment_identity(pin, rule)
+                        for pin in {rule.blob, *map(text, json_list(pins.get(name, [])))}
+                    }} for name, rule in definitions.items()}
+                    reply = json_object(_decision(self._ticket_writer, "withdrawal", rules))
+                if reply.get("status") == "source_proof":
+                    reply = self._ticket_read("withdrawal")
+            revision = self.revision() if reply is not None else 0
+            if reply is not None and json_object(reply["observed"])["ledger_revision"] != {"revision": revision}:
+                raise ChangedBeforeLock("the ledger changed during withdrawal")
+            plan, cancelled, generations = read(reply)
+            identities = (tuple(map(text, json_list(reply["cancelled"]))) if reply is not None
+                          else tuple(ticket["id"] for ticket in cancelled))
+            if not plan.withdrawn and not identities and not generations:
                 return plan
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                if (self._superseded(definitions) != plan
-                        or self._obsolete_tickets(definitions, plan) != cancelled
-                        or self._rule_generation_changes(definitions) != generations):
+                if rust:
+                    if self.revision() != revision or definitions != {rule.rule_id: rule for rule in self._load_rules()}:
+                        raise ChangedBeforeLock("the ledger or rules changed during withdrawal")
+                elif read(None) != (plan, cancelled, generations):
                     raise ChangedBeforeLock("the findings or tickets changed while they were withdrawn; rerun")
                 now = _now()
-                for ticket in cancelled:
-                    self._check_publication_mutation(ticket["id"])
-                    self._queue_ticket_drop(ticket)
+                if reply is not None:
+                    owners = json_object(reply["drop_owners"])
+                    for identity in identities:
+                        self._check_publication_mutation(identity)
+                        if identity in owners:
+                            self._queue_drop_owner(identity, text(owners[identity]))
+                else:
+                    for ticket in cancelled:
+                        self._check_publication_mutation(ticket["id"])
+                        self._queue_ticket_drop(ticket)
                 if self._ticket_source is style_config.ReaderSource.RUST:
                     self._apply_rust_ticket("withdraw-superseded", {
-                        "revision": self.revision(), "recorded_at": now, "cancelled": [ticket["id"] for ticket in cancelled],
+                        "revision": self.revision(), "recorded_at": now, "cancelled": identities,
                         "generations": [{"rule": change.rule, "generation": change.generation,
                                          "current_blob": change.current_blob, "fresh_judgments": change.fresh_judgments}
                                         for change in generations],
@@ -8792,8 +9421,25 @@ class Ledger:
             self._changed_paths[key] = frozenset(sys.intern(path) for path in changed.split("\0") if path)
         return self._changed_paths[key]
 
+    def _read_reference_names(self, commit: str, names: frozenset[str]) -> None:
+        """Read known reservation names together. Dynamic searches share the word index."""
+        specs = ("*.rs", "*.md")
+        missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
+                         and name.isascii() and re.fullmatch(r"\w+", name))
+        if not missing:
+            return
+        reply = self._ticket_read("files_naming", commit=commit, files="rust_and_markdown",
+                                  names=missing, word_class="ascii")
+        if reply["commit"] != commit:
+            raise ChangedBeforeLock("the reservation commit changed while reading names")
+        groups = json_list(reply["paths"])
+        if len(groups) != len(missing):
+            raise LedgerError("incomplete reference search")
+        for name, paths in zip(missing, groups, strict=True):
+            self._named_files[(commit, name, specs)] = tuple(map(text, json_list(paths)))
+
     def files_naming(self, tip: str, name: str, pathspecs: tuple[str, ...] = ("*.rs",)) -> tuple[str, ...]:
-        """The files at tip that match pathspecs and hold name as a whole word, read once for each ledger."""
+        """Return the files that match the path patterns and contain the whole word."""
         key = (tip, name, pathspecs)
         if self._maintaining_findings:
             domain = self._search_domain(tip, pathspecs)
@@ -8801,7 +9447,10 @@ class Ledger:
             self._finding_objects.add(domain.group)
             if re.fullmatch(r"\w+", name) and pathspecs in (("*.rs",), ("*.rs", "*.md")):
                 return self._indexed_files_naming(domain, tip, name, pathspecs)
-        if (self._reader_source == style_config.ReaderSource.RUST
+        elif key in self._named_files:
+            # A reservation can supply all the paths in one search.
+            return self._named_files[key]
+        if ((self._reader_source == style_config.ReaderSource.RUST or self._ticket_writer is not None)
                 and re.fullmatch(r"\w+", name) and pathspecs in (("*.rs",), ("*.rs", "*.md"))
                 and name.isascii()):
             return self._rust_files_naming(self._search_domain(tip, pathspecs), tip, name, pathspecs)
@@ -8815,14 +9464,32 @@ class Ledger:
         """Build each search inventory once and store it as one object group."""
         domain = self._search_domains.get((commit, pathspecs))
         if domain is None:
-            tip = self._tip(commit)
             paths: dict[str, list[str]] = {}
-            for path, entry in sorted(tip.entries.items()):
-                if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
-                    paths.setdefault(entry.object, []).append(path)
+            if (self._ticket_snapshot_available() and not self._maintaining_findings and self._follow_words is None
+                    and pathspecs in (("*.rs",), ("*.rs", "*.md"))):
+                reply = self._ticket_read("name_domain", commit=commit,
+                                          files="rust" if len(pathspecs) == 1 else "rust_and_markdown")
+                resolved = text(reply["commit"])
+                for pair in json_list(reply["paths"]):
+                    path, blob = map(text, json_list(pair))
+                    paths.setdefault(blob, []).append(path)
+                word_class = style_reader.NameWordClass.ASCII
+                for blob, words in json_object(reply["words"]).items():
+                    if words is None:
+                        self._reader_missing_blobs.add(blob)
+                    else:
+                        for word in map(text, json_list(words)):
+                            self._reader_word_blobs.setdefault((word_class, word), set()).add(blob)
+                    self._reader_indexed_blobs.add((word_class, blob))
+            else:
+                tip = self._tip(commit)
+                resolved = tip.commit
+                for path, entry in sorted(tip.entries.items()):
+                    if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
+                        paths.setdefault(entry.object, []).append(path)
             blobs = tuple(paths)
             group = (refill_findings.OBJECT_GROUP_PREFIX + "search:"
-                     + input_identity((tip.commit, pathspecs, SEARCH_DOMAIN_VERSION)))
+                     + input_identity((resolved, pathspecs, SEARCH_DOMAIN_VERSION)))
             domain = SearchDomain(group, blobs, frozenset(blobs), {blob: tuple(names) for blob, names in paths.items()})
             self._search_domains[(commit, pathspecs)] = domain
         if self._maintaining_findings:
@@ -8832,6 +9499,7 @@ class Ledger:
     def _indexed_files_naming(self, domain: SearchDomain, commit: str, name: str,
                               pathspecs: tuple[str, ...]) -> tuple[str, ...]:
         """Share each search inventory and query word matches together."""
+        # The refill reader owns the stored word index. Ticket reads must preserve its rows.
         if self._reader_source == style_config.ReaderSource.RUST:
             return self._rust_files_naming(domain, commit, name, pathspecs)
         results = self._finding_results()
@@ -8842,9 +9510,21 @@ class Ledger:
                        else frozenset(blob for blob in domain.blobs if not self._judgment_objects_available((blob,))))
             locale = self._search_locale()
             if (domain.group, locale) not in results.search.indexed_domains:
-                for blob in domain.blobs:
-                    if blob not in missing:
-                        results.word_index(blob, locale, lambda blob=blob: _git_words(self.repo, blob))
+                available = tuple(blob for blob in domain.blobs if blob not in missing)
+                for batch in batched(available, FOLLOW_BATCH_SIZE):
+                    words: dict[str, frozenset[str] | style_reader.UnreadableNames] = {}
+
+                    def calculate(blob: str) -> frozenset[str]:
+                        if self._ticket_writer is None:
+                            return _git_words(self.repo, blob)
+                        if not words:
+                            with _reader_prerequisite():
+                                words.update(style_reader.read_names(self.repo, batch, self._reader_word_class))
+                        entry = words[blob]
+                        return _git_words(self.repo, blob) if isinstance(entry, style_reader.UnreadableNames) else entry
+
+                    for blob in batch:
+                        results.word_index(blob, locale, lambda blob=blob: calculate(blob))
                 if not missing:
                     results.search.indexed_domains.add((domain.group, locale))
             matches = results.blobs_with_word(name, locale, domain.blob_set - missing if missing else domain.blob_set)
@@ -9713,8 +10393,12 @@ class Ledger:
         return OutsideRenameProven(item.declaration, path, site_line, proof)
 
     def _outside_refusal_evidence(self, finding: HeldFinding, read: str, old_file: DeclaredFile, old: DeclaredItem,
-                                  tip: RepositoryTip, changed: frozenset[str]) -> OutsideRenameNotProven:
-        evidence = self._outside_rename(finding, read, old_file, old, tip, changed)
+                                  tip: RepositoryTip, changed: frozenset[str],
+                                  proof: OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence | None,
+                                  ) -> OutsideRenameNotProven:
+        if isinstance(proof, NoOutsideEvidence):
+            raise LedgerError(f"{finding.finding_id}: missing outside rename evidence")
+        evidence = proof or self._outside_rename(finding, read, old_file, old, tip, changed)
         if isinstance(evidence, OutsideRenameNotProven):
             return evidence
         return OutsideRenameNotProven(self._outside_mapping(read, tip.commit, finding.path, finding.line),
@@ -9973,6 +10657,15 @@ class Ledger:
             self.git_cache.read_blobs(wanted)
             cached = self.git_cache.contents
             contents = ((blob, cached[blob]) for blob in wanted)
+        elif wanted and self._maintaining_findings and self._ticket_writer is not None:
+            # The batch checks each object ID. Only cached and untracked sources need a separate check.
+            fresh: dict[str, bytes] = {}
+            for blob, data in blob_contents(self.repo, wanted, report_missing=True):
+                if not isinstance(data, bytes):
+                    data = _git_bytes(self.repo, "cat-file", "blob", blob).stdout
+                fresh[blob] = data
+                self._judgment_objects[blob] = True
+            contents = fresh.items()
         else:
             contents = blob_contents(self.repo, wanted) if wanted else ()
         if self._maintaining_findings:
@@ -10239,7 +10932,9 @@ class Ledger:
 
     def _declaration_outcome(self, finding: HeldFinding, tip: RepositoryTip, rust_files: frozenset[str],
                              approved: Callable[[Path], bool], renames: tuple[BuiltRename, ...],
-                             built_findings: tuple[HeldFinding, ...]) -> DeclarationOutcome:
+                             built_findings: tuple[HeldFinding, ...],
+                             proof: OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence | None = None,
+                             ) -> DeclarationOutcome:
         if self._declaration_unread(finding):
             return DeclarationNotRead(finding)
         if (missing := self._missing_file_rename_source(finding, tip)) is not None:
@@ -10285,11 +10980,11 @@ class Ledger:
                 found[path] = items
         if len(found) > 1 or any(len(items) != 1 for items in found.values()):
             return DeclaredInSeveralFiles(finding, declaration, tuple(sorted(found)),
-                                          self._outside_refusal_evidence(finding, read, old_file, old, tip, changed))
+                                          self._outside_refusal_evidence(finding, read, old_file, old, tip, changed, proof))
         for path in found:
             if isinstance(finding.state, Filed) and tip.crate(path) != tip.crate(finding.path):
                 return DeclaredInAnotherCrate(finding, declaration, path,
-                                              self._outside_refusal_evidence(finding, read, old_file, old, tip, changed))
+                                              self._outside_refusal_evidence(finding, read, old_file, old, tip, changed, proof))
         # The open build holds the finding whatever the rename check would find, so the check does not run.
         if (kept := self._kept_for_open_build(finding)) is not None:
             return kept
@@ -10318,7 +11013,9 @@ class Ledger:
             if isinstance(finding.state, Filed) and finding.path in tip.blobs:
                 return DeclarationGoneFromFile(finding, declaration)
             return DeclarationRemoved(finding, declaration)
-        outside = self._outside_rename(finding, read, old_file, old, tip, changed)
+        if isinstance(proof, NoOutsideEvidence):
+            raise LedgerError(f"{finding.finding_id}: missing outside rename evidence")
+        outside = proof or self._outside_rename(finding, read, old_file, old, tip, changed)
         # Search first. A scoped built pair that also names a gained candidate keeps the prior filed refusal.
         # This is no authority to follow or withdraw an unfiled row, and an old spelling alone is insufficient.
         if isinstance(finding.state, Filed) and finding.path in tip.blobs:
@@ -10607,9 +11304,11 @@ class Ledger:
         self._refresh_site_rows()
         if tip.commit in self._built_rename_evidence:
             if self._maintaining_findings:
-                for object_id in self._built_rename_objects.get(tip.commit, ()):
-                    if not self._judgment_objects_available((object_id,)):
-                        _ = _git_bytes(self.repo, "cat-file", "-p", object_id)
+                objects = tuple(self._built_rename_objects.get(tip.commit, ()))
+                if not self._judgment_objects_available(objects):
+                    for object_id in objects:
+                        if not self._judgment_objects_available((object_id,)):
+                            _ = _git_bytes(self.repo, "cat-file", "-p", object_id)
             return self._built_rename_evidence[tip.commit]
         built_renames: list[BuiltRename] = []
         required_objects: set[str] = set()
@@ -10783,6 +11482,36 @@ class Ledger:
             return None
         return DeclarationInPlace(finding) if proof.in_place else DeclarationNotRead(finding)
 
+    def _rust_follow_groups(self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
+                            proofs: dict[str, QuietFollowProof], outcomes: dict[str, DeclarationOutcome],
+                            quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None],
+                            revision: int) -> tuple[tuple[str, ...], ...]:
+        available = [item for item in findings if self._missing_file_rename_source(item, tip) is None]
+        answers: dict[str, dict[str, object]] = {}
+        if available:
+            reply = self._ticket_read("quiet_follow", tip=tip.commit, ids=[item.finding_id for item in available],
+                                      proofs={key: {"witness": proof.witness, "ancestry": proof.ancestry,
+                                                    "in_place": proof.in_place} for key, proof in proofs.items()})
+            if revision != reply["revision"] or revision != self.revision():
+                raise ChangedBeforeLock("the ledger changed during follow")
+            answers = {item.finding_id: json_object(row) for item, row in
+                       zip(available, json_list(reply["answers"]), strict=True)}
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for item in findings:
+            key = item.finding_id
+            answer = answers.get(key, {"group": []})
+            if "reuse" in answer:
+                outcomes[key] = DeclarationInPlace(item) if answer["reuse"] else DeclarationNotRead(item)
+            elif "not_read" in answer:
+                quiet(DeclarationNotRead(item), tuple(map(text, json_list(answer["not_read"]))))
+            elif "in_place" in answer:
+                objects = tuple(map(text, json_list(answer["in_place"])))
+                blob = tip.blobs.get(item.path)
+                quiet(DeclarationInPlace(item), (*objects, blob) if blob else objects)
+            else:
+                groups.setdefault(tuple(map(text, json_list(answer["group"]))), []).append(key)
+        return tuple(tuple(group) for group in groups.values())
+
     def _follow_source_groups(
             self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
             quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None]
@@ -10824,6 +11553,9 @@ class Ledger:
                                        approved: Callable[[Path], bool]) -> DeclarationReading:
         results = self._finding_results()
         versions = results.facts.source_versions()
+        rust_groups = self._follow_outcomes_only and self._ticket_snapshot_available()
+        revision = self.revision() if rust_groups else 0
+        proofs: dict[str, QuietFollowProof] = {}
         findings = self._requested_findings(finding_ids)
         _ = self._built_renames(tip)
         results.prepare(finding_ids, "synced", self._judgment_objects_available)
@@ -10855,6 +11587,18 @@ class Ledger:
                     else:
                         scoped = results.load(finding_id, "follow_quiet", portable_identity,
                                               self._judgment_objects_available, approved)
+                        if rust_groups:
+                            if isinstance(scoped, StoredFindingProof):
+                                proof = cast(QuietFollowProof, self._decode_finding_proof(scoped.result))
+                                try:
+                                    if self._quiet_follow_site_inputs(tip, proof.explicit_paths, proof.scope) == proof.site_inputs:
+                                        proofs[finding_id] = proof
+                                except GitReadFailed:
+                                    raise
+                                except LedgerError:
+                                    pass
+                            pending[finding_id] = None
+                            continue
                         quiet = self._reuse_quiet_follow(scoped, finding, tip)
                         if quiet is None:
                             pending[finding_id] = None
@@ -10953,8 +11697,9 @@ class Ledger:
                                   objects, tuple(approvals.items()), crate=tip.crate(finding.path))
                 approvals.clear()
             if self._follow_outcomes_only:
-                groups = self._follow_source_groups(tuple(finding for finding in findings if finding.finding_id in pending),
-                                                     tip, quick)
+                candidates = tuple(finding for finding in findings if finding.finding_id in pending)
+                groups = (self._rust_follow_groups(candidates, tip, proofs, outcomes, quick, revision)
+                          if rust_groups else self._follow_source_groups(candidates, tip, quick))
                 del findings
                 self._flush_refill_writes()
                 for group in groups:
@@ -11020,6 +11765,10 @@ class Ledger:
                                     approved: Callable[[Path], bool],
                                     publish: Callable[[DeclarationOutcome], None] = lambda _: None) -> DeclarationReading:
         findings = self._requested_findings(finding_ids)
+        proofs: dict[str, OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence] = {}
+        if findings and self._ticket_snapshot_available() and not self._maintaining_findings:
+            rows = self._rust_follow_rows(findings, tip.commit, self.selection_revision(), approved, outside=True)
+            proofs = {text(row["id"]): _rust_outside(row["outside_rename"]) for row in rows}
         self._prepare_sites(findings, tip)
         rust_files = frozenset(tip.rust_files)
         built = self._built_renames(tip)
@@ -11038,7 +11787,7 @@ class Ledger:
                     for index, finding in members:
                         with self._finding_calculation(finding, tip):
                             outcome = self._declaration_outcome(self._held(finding.finding_id), tip, rust_files, approved,
-                                                                built.renames, built.findings)
+                                                                built.renames, built.findings, proofs.get(finding.finding_id))
                             outcomes[index] = _follow_outcome_summary(outcome) if self._follow_outcomes_only else outcome
                             finding = outcome.finding
                             if (self._follow_outcomes_only
@@ -11128,10 +11877,16 @@ class Ledger:
 
     def _use_finding_reader(self) -> bool:
         # Selection effects can read changes in their open transaction.
-        return self._finding_source == style_config.ReaderSource.RUST and not self._publishing_selection
+        # The first Python read records dependencies for the next refill.
+        maintain = self._maintain_findings and not self._git_operation_depth
+        return (not self._publishing_selection and not self._connection.in_transaction
+                and (self._finding_source == style_config.ReaderSource.RUST
+                     or self._ticket_writer is not None and not maintain))
 
     def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
-                          approved: Callable[[Path], bool]) -> tuple[dict[str, object], ...]:
+                          approved: Callable[[Path], bool], *, outside: bool = False,
+                          recheck: tuple[Path, ...] = (),
+                          changes: dict[str, object] | None = None) -> tuple[dict[str, object], ...]:
         ids = tuple(finding.finding_id for finding in findings)
         pins: dict[str, set[str]] = defaultdict(set)
         for finding in findings:
@@ -11141,8 +11896,21 @@ class Ledger:
             + f"WHERE {base_rule_sql('rule')} IN (SELECT value FROM json_each(?))", (json.dumps(list(pins)),)
         ).fetchall()):
             pins[base_rule(rule)].add(pin)
+
+        def follow(rules: Path, approvals: Path) -> dict[str, object]:
+            locked = self._connection.in_transaction
+            reply = self._ticket_read("follow", locked=locked, revalidate=locked,
+                                      ids=ids, tip=at, rules=str(rules),
+                                      approvals=str(approvals), outcomes_only=self._follow_outcomes_only)
+            if changes is not None:
+                for key in ("moves", "renames", "removals", "reservations"):
+                    changes[key] = reply[key]
+            return reply
+
         try:
-            reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved)
+            reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
+                                                recheck=recheck, outside=self._ticket_read if outside else None,
+                                                follow=follow if not outside and self._ticket_writer is not None else None)
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:
@@ -11154,12 +11922,16 @@ class Ledger:
         return reply.rows
 
     def _proposal_declarations(self, ids: tuple[str, ...], at: str,
-                               approved: Callable[[Path], bool]) -> tuple[DeclarationReading, Mapping[str, str]]:
+                               approved: Callable[[Path], bool], *,
+                               renamed: tuple[HeldFinding, ...] = (),
+                               changes: dict[str, object] | None = None) -> tuple[DeclarationReading, Mapping[str, str]]:
         if not ids:
             return DeclarationReading(at, ()), {}
         revision = self.selection_revision()
         findings = self._requested_findings(ids)
-        rows = self._rust_follow_rows(findings, at, revision, approved)
+        # Check the same proposals again under the lock. Rust can request any additional decisions.
+        recheck = tuple(item.state.proposal for item in renamed if isinstance(item.state, Filed)) if changes is not None else ()
+        rows = self._rust_follow_rows(findings, at, revision, approved, changes=changes, recheck=recheck)
         try:
             outcomes = tuple(_rust_declaration_outcome(finding, row) for finding, row in zip(findings, rows, strict=True))
             if self._follow_outcomes_only:
@@ -11202,12 +11974,23 @@ class Ledger:
             if self.synced_commit() != at:
                 raise moved_tip()
             tip = None if self._use_finding_reader() else self._tip(at)
+            ticket_read = self._ticket_snapshot_available()
+            revision = self.revision() if ticket_read and reading is None else None
+            decisions: dict[Path, bool] = {}
+            changes: dict[str, object] = {}
+
+            def observe(path: Path) -> bool:
+                answer = approved(path)
+                decisions[path] = answer
+                return answer
+
             if reading is None:
+                check = observe if ticket_read else approved
                 if tip is None:
-                    plan, _ = self._proposal_declarations(ids, at, approved)
+                    plan, _ = self._proposal_declarations(ids, at, check, changes=changes if ticket_read else None)
                 else:
                     with self._finding_observation():
-                        plan = self._declaration_reading(ids, tip, approved)
+                        plan = self._declaration_reading(ids, tip, check)
             else:
                 plan, reading = reading, None
             validate(plan)
@@ -11226,18 +12009,29 @@ class Ledger:
                     raise moved_tip()
                 changed_ids = tuple(item.finding.finding_id for item in changed)
                 anchors: Mapping[str, str]
-                if tip is None:
-                    current, anchors = self._proposal_declarations(changed_ids, at, approved)
+                # Refill writes do not change the revision. A supplied reading has no revision.
+                if revision is not None and self.revision() == revision:
+                    if any(approved(path) != answer for path, answer in decisions.items()):
+                        raise ChangedBeforeLock("the proposal decisions changed during follow; rerun")
+                    current = DeclarationReading(at, changed)
+                    anchors = {}
+                elif tip is None or ticket_read:
+                    current, anchors = self._proposal_declarations(
+                        changed_ids, at, approved, changes=changes,
+                        renamed=tuple(item.finding for item in renames) if ticket_read else ())
                 else:
                     current = self._declaration_reading(changed_ids, tip, approved)
                     anchors = {}
                 validate(current)
                 if current.outcomes != changed:
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
-                affected = {finding.build_ticket.ticket
-                            for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
-                            if isinstance(finding.build_ticket, BuildTicket)}
-                reservations = {id: self.open_ticket_reservation(ticket) for id in sorted(affected)
+                if changes:
+                    affected = tuple(map(text, json_list(changes.pop("reservations"))))
+                else:
+                    affected = tuple(sorted({finding.build_ticket.ticket
+                                             for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
+                                             if isinstance(finding.build_ticket, BuildTicket)}))
+                reservations = {id: self.open_ticket_reservation(ticket) for id in affected
                                 if (ticket := self._ticket(id))["state"] in ("assigned", "checkpointed")}
                 now = _now()
 
@@ -11246,7 +12040,9 @@ class Ledger:
                         return anchors[finding.finding_id]
                     return self._coordinate_commit(finding)
 
-                if self._ticket_source is style_config.ReaderSource.RUST:
+                if changes:
+                    self._apply_rust_ticket("follow", {"revision": self.revision(), "recorded_at": now, "tip": at, **changes})
+                elif self._ticket_source is style_config.ReaderSource.RUST:
                     def relocation(original: HeldFinding, path: str, line: int) -> dict[str, object]:
                         return {"identity": original.finding_id, "path": path, "line": line, "from_path": original.path,
                                 "from_line": original.line, "from_commit": coordinate_commit(original)}
@@ -11286,12 +12082,77 @@ class Ledger:
         with self.on_demand_tip_facts():
             return retry_on_change(attempt)
 
+    def _rust_marks(self, writer: style_reader.TicketWriter, operation: str, inputs: dict[str, object]) -> dict[str, object]:
+        """Read and apply the marks under one write lock."""
+        with self._connection:
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            reply = json_object(_decision(writer, "finding-marks", {operation: inputs}))
+            now = _now()
+            for effect in json_list(reply["effects"]):
+                self._write_build_change(now, json_object(effect))
+            return reply
+
+    def _rust_build(self, operation: str, inputs: dict[str, object]) -> dict[str, object]:
+        """Commit the checked effects together. A blocked rename keeps its evidence on refusal."""
+        writer = self._ticket_writer
+        if writer is None:
+            raise LedgerError("the build reader needs the ticket extension")
+
+        def attempt() -> dict[str, object]:
+            try:
+                selected = json_object(_decision(writer, "build-inputs", {operation: inputs}))
+            except LedgerError:
+                # The command checks the merge before it checks the finding names.
+                if operation == "mark_built_at_merge":
+                    merge = text(inputs["merge"])
+                    try:
+                        commit = _git(self.repo, "rev-parse", "--verify", f"{merge}^{{commit}}")
+                    except CheckCouldNotRun as error:
+                        raise LedgerError(f"{merge}: no such commit") from error
+                    tip = self.synced_commit()
+                    if not self._is_ancestor(commit, tip):
+                        raise LedgerError(f"{merge} is not on the synced branch at {tip[:7]}")
+                raise
+            if "effects" in selected:
+                return selected
+            reply = self._ticket_read("build_proof", inputs=selected)
+            if reply.get("status") == "binding_proof":
+                policy = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
+                reply = self._ticket_read("build", decision={operation: {**inputs, "policy": policy}})
+            effects = [json_object(item) for item in json_list(reply["effects"])]
+            ids: list[str] = []
+            for effect in effects:
+                row = json_object(next(iter(effect.values())))
+                ids.append(text(row["identity"]))
+
+            def rows() -> tuple[HeldFindingRow, ...]:
+                return self._held_rows("WHERE h.finding_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+
+            findings = rows() if ids else ()
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                if (reply["revision"] != self.revision()
+                        or (ids and (len(findings) != len(ids) or rows() != findings))):
+                    raise ChangedBeforeLock("the findings changed before the build update")
+                now = _now()
+                for effect in effects:
+                    self._write_build_change(now, effect)
+            if "refusal" in reply:
+                raise LedgerError(text(reply["refusal"]))
+            return reply
+
+        return retry_on_change(attempt)
+
     def mark_built(self, finding_id: str) -> None:
         """Mark a filed finding built after a person checked that its change is in the code.
 
         The finding needs a merged build ticket, and a rename must be applied at that ticket's checkpoint.
         The git check runs before the write lock; if the finding or its ticket change before the lock, it starts again.
         """
+
+        if self._ticket_snapshot_available():
+            _ = self._rust_build("mark_built", {"id": finding_id})
+            return
 
         def merged_build_ticket(finding: HeldFinding) -> TicketRecord:
             """The finding's merged build ticket; refuses a finding that is not filed or has none."""
@@ -11338,6 +12199,10 @@ class Ledger:
 
     def mark_unbuilt(self, names: tuple[str, ...], reading: ReadByPerson) -> tuple[str, ...]:
         """Release filed findings from merged proposal tickets after a person finds their changes absent."""
+        if self._ticket_writer is not None:
+            reply = self._rust_marks(self._ticket_writer, "mark_unbuilt", {"names": names, "by": reading.by})
+            effect, = json_list(reply["effects"])
+            return tuple(map(text, json_list(json_object(json_object(effect)["unbuilt"])["identities"])))
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             findings = self.named_held(names)
@@ -11352,10 +12217,6 @@ class Ledger:
                 if ticket["state"] != "merged" or ticket["kind"] != "proposal":
                     raise LedgerError(f"{finding.finding_id}: no merged build ticket")
             now = _now()
-            if self._ticket_source is style_config.ReaderSource.RUST:
-                identities = tuple(item.finding_id for item in findings)
-                self._write_build_change(now, {"unbuilt": {"identities": identities, "person": reading.by}})
-                return identities
             _ = self._connection.executemany(
                 "UPDATE held_findings SET build_ticket='',person_read_by=?,updated_at=? WHERE finding_id=?",
                 [(reading.by, now, finding.finding_id) for finding in findings],
@@ -11373,6 +12234,17 @@ class Ledger:
         The git work runs before the write lock. If the synced tip or a row that decides a finding changes before the
         lock, it starts again.
         """
+        if self._ticket_snapshot_available():
+            reply = self._rust_build("mark_built_at_merge", {
+                "names": names, "merge": merge, "by": reading.by if isinstance(reading, ReadByPerson) else None,
+            })
+            completed: list[BuiltAtMerge] = []
+            for effect in map(json_object, json_list(reply["effects"])):
+                row = json_object(effect["built"])
+                person = text(row["person"])
+                completed.append(BuiltAtMerge(text(row["identity"]), text(reply["commit"]),
+                                              ReadByPerson(person) if person else NotReadByPerson()))
+            return tuple(completed)
         try:
             commit = _git(self.repo, "rev-parse", "--verify", f"{merge}^{{commit}}")
         except CheckCouldNotRun as error:
@@ -11451,12 +12323,19 @@ class Ledger:
 
     def _refuse_open_build_ticket(self, finding: HeldFinding) -> None:
         if isinstance(finding.build_ticket, BuildTicket):
+            if self._ticket_writer is not None:
+                _ = _decision(self._ticket_writer, "finding-open-build", finding.finding_id, finding.build_ticket.ticket)
+                return
             ticket = self._ticket(finding.build_ticket.ticket)
             _refuse_open_ticket(finding.finding_id, ticket["id"], ticket["state"])
 
     def _linked_tickets(self, finding: HeldFinding) -> tuple[LinkedTicket, ...]:
         """The tickets that built or hold the finding: its build ticket and each ticket whose finding ids list it."""
         build_ticket = finding.build_ticket.ticket if isinstance(finding.build_ticket, BuildTicket) else ""
+        if self._ticket_writer is not None:
+            rows = json_list(_decision(self._ticket_writer, "finding-links", finding.finding_id, build_ticket))
+            return tuple((text(ticket), cast(TicketState, text(state)), text(checkpoint))
+                         for ticket, state, checkpoint in map(json_list, rows))
         return tuple(cast(list[LinkedTicket], self._connection.execute(
             "SELECT id,state,checkpoint FROM tickets "
             + "WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id",
@@ -11593,6 +12472,11 @@ class Ledger:
         refilings maps each finding to who found the change not in the code: the applied check, or a person.
         A person's reading stays on the row after later changes.
         """
+        if self._ticket_writer is not None and refilings:
+            _ = self._rust_marks(self._ticket_writer, "return_to_filed", {
+                identity: item.by if isinstance(item, ReadByPerson) else None for identity, item in refilings.items()
+            })
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
@@ -11600,10 +12484,6 @@ class Ledger:
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
                 reading = refilings[finding_id]
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    person = {"by": reading.by} if isinstance(reading, ReadByPerson) else "preserve"
-                    self._write_build_change(now, {"refile": {"identity": finding_id, "person": person}})
-                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET state='filed',build_ticket='',built_at='',updated_at=? WHERE finding_id=?", (now, finding_id),
                 )
@@ -11614,15 +12494,15 @@ class Ledger:
 
     def record_person_applied(self, readings: Mapping[str, ReadByPerson]) -> None:
         """Record each person who read the code and found the change of a built finding in it; the findings stay built."""
+        if self._ticket_writer is not None and readings:
+            _ = self._rust_marks(self._ticket_writer, "record_person_applied", {identity: item.by for identity, item in readings.items()})
+            return
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             now = _now()
             for finding_id in sorted(readings):
                 if not isinstance(self._held(finding_id).state, Built):
                     raise LedgerError(f"{finding_id}: finding is not built")
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    self._write_build_change(now, {"confirm": {"identity": finding_id, "person": readings[finding_id].by}})
-                    continue
                 _ = self._connection.execute(
                     "UPDATE held_findings SET person_read_by=?,updated_at=? WHERE finding_id=?",
                     (readings[finding_id].by, now, finding_id),
@@ -11736,21 +12616,32 @@ class Ledger:
         return self.summary_of(self.rule_counts(WholeRepository()))
 
     def summary_of(self, repository_counts: tuple[RuleCounts, ...]) -> StyleLedgerSummary:
+        if self._ticket_writer is not None:
+            counts = [(r.tier, r.current, r.stale, r.open, r.awaiting_merge) for r in repository_counts]
+            data, done, size, unknown, percent, stale = cast(
+                tuple[tuple[int, int, str | None, str, str], int, int, int, float, int],
+                _decision(self._ticket_writer, "summary", counts, [rule.tier for rule in self._catalog]))
+            proposals, count, oldest, stamp, tip = data
+            waiting = PendingHandoffs(count, datetime.fromisoformat(oldest)) if oldest is not None else NoPendingHandoffs()
+            return StyleLedgerSummary(done, size, unknown, percent, stale, proposals, waiting,
+                                      datetime.fromisoformat(stamp), self._tip(tip).commit)
         progress = tuple(rule for rule in repository_counts if rule.tier in ("A", "B", "C", "D"))
         total = sum(rule.total for rule in repository_counts)
         waiting_rows = self.pending_handoffs()
         waiting = PendingHandoffs(len(waiting_rows), datetime.fromisoformat(waiting_rows[0]["created_at"])) if waiting_rows else NoPendingHandoffs()
         proposals = cast(tuple[int], self._connection.execute("SELECT COUNT(DISTINCT proposal) FROM held_findings WHERE state='filed'").fetchone())[0]
+        synced_at = self.synced_at()
+        commit = self._synced_tip().commit
         return StyleLedgerSummary(
             sum(rule.complete for rule in progress), len(progress), sum(rule.tier == "unclassified" for rule in self._catalog),
             100.0 * sum(rule.current for rule in repository_counts) / total if total else 0.0,
-            sum(rule.stale for rule in repository_counts), proposals, waiting, self.synced_at(), self._synced_tip().commit,
+            sum(rule.stale for rule in repository_counts), proposals, waiting, synced_at, commit,
         )
 
     def _refresh_sites(self, tip: RepositoryTip) -> None:
         before = self._connection.total_changes
         try:
-            self._refresh_candidate_sites(tip)
+            retry_on_change(lambda: self._refresh_candidate_sites(tip))
         finally:
             self._refill_changes += self._connection.total_changes - before
 
@@ -11760,31 +12651,48 @@ class Ledger:
             if (rule.tier in ("B", "D") and rule.candidates is not None)
             or (rule.tier == "B" and rule.pre_filter is not None)
         ]
-        markers = cast(list[tuple[str, str]], self._connection.execute(
-            "SELECT rule,rule_blob FROM listed_rules WHERE tip=?", (tip.commit,),
-        ).fetchall())
-        if not definitions and not markers:
-            return
         checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
         catalog = json.dumps((str(checkout.resolve()), str(style_rules.NATE_STYLE_DIR.resolve())))
         pins = tuple(sorted((rule.rule_id, rule.blob) for rule in definitions))
         tool = regex_tool_identity() if any(rule.candidates is not None and rule.candidates.kind == "regex"
                                              for rule in definitions) else ""
         observation = ListedSiteObservation(tip.commit, catalog, pins, tool)
-        if self._listed_site_observation == observation and set(markers) == set(pins):
-            return
-        if set(markers) == set(pins) and isinstance(self._listed_site_observation, UnobservedListedSites):
-            indexed = cast(tuple[int] | None, self._connection.execute(
-                "SELECT 1 FROM refill_candidates WHERE catalog=? LIMIT 1", (catalog,)).fetchone())
-            if indexed is None:
-                # Keep a legacy successful listed view until its tip or rule inputs change.
-                self._listed_site_observation = observation
+        if self._ticket_writer is not None:
+            previous = self._listed_site_observation
+            retained = _decision(self._ticket_writer, "listing", asdict(observation),
+                                 asdict(previous) if isinstance(previous, ListedSiteObservation) else None)
+            if retained is not None:
+                if retained == "legacy":
+                    self._listed_site_observation = observation
                 return
+        else:
+            markers = cast(list[tuple[str, str]], self._connection.execute(
+                "SELECT rule,rule_blob FROM listed_rules WHERE tip=?", (tip.commit,),
+            ).fetchall())
+            if not definitions and not markers:
+                return
+            if self._listed_site_observation == observation and set(markers) == set(pins):
+                return
+            if set(markers) == set(pins) and isinstance(self._listed_site_observation, UnobservedListedSites):
+                indexed = cast(tuple[int] | None, self._connection.execute(
+                    "SELECT 1 FROM refill_candidates WHERE catalog=? LIMIT 1", (catalog,)).fetchone())
+                if indexed is None:
+                    # Keep a legacy successful listed view until its tip or rule inputs change.
+                    self._listed_site_observation = observation
+                    return
         if self._membership_source == style_config.ReaderSource.RUST:
             started = time.monotonic()
-            listed = self._rust_listed_sites(tip, checkout, pins)
+            revision = self.revision() if self._ticket_snapshot_available() else None
+            listed = self._rust_listed_sites(tip, checkout, observation)
             rust_seconds = time.monotonic() - started
             with self._connection:
+                if revision is not None:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if revision != self.revision():
+                        raise ChangedBeforeLock("the listed rules changed during refresh")
+                if listed is None:
+                    self._listed_site_observation = observation
+                    return
                 self._store_listed_sites(tip, definitions, listed)
             self._listed_site_observation = observation
             self._compare_listed_sites(tip, definitions, catalog, listed, rust_seconds)
@@ -11878,8 +12786,26 @@ class Ledger:
             _ = log.write(line)
 
     def _rust_listed_sites(self, tip: RepositoryTip, checkout: Path,
-                           pins: tuple[tuple[str, str], ...]) -> set[ListedSite]:
-        """Take every listing rule's sites from `cargo style sites --all` at the tip that Python resolved."""
+                           observation: ListedSiteObservation) -> set[ListedSite] | None:
+        """Read the sites at the given tip. Keep the previous listing if the inputs match."""
+        pins = observation.pins
+        if self._ticket_snapshot_available():
+            previous = self._listed_site_observation
+            reply = self._ticket_read("candidates", decision={"refresh_candidate_sites": {
+                "checkout": str(checkout), "current": asdict(observation),
+                "previous": asdict(previous) if isinstance(previous, ListedSiteObservation) else None,
+            }})
+            if reply["revision"] != self.revision():
+                raise ChangedBeforeLock("the listed rules changed during refresh")
+            if reply["status"] in ("matching", "legacy", "empty"):
+                return None
+            listing = json_object(reply["listing"])
+            if listing["tip"] != tip.commit or listing["pins"] != [list(pin) for pin in pins]:
+                raise ChangedBeforeLock("the listed rules changed during refresh")
+            sites: set[ListedSite] = set()
+            for rule, _, path, line, source in map(json_list, json_list(listing["sites"])):
+                sites.add(ListedSite(text(rule), text(path), tip.crate(text(path)), number(line), text(source)))
+            return sites
         try:
             listed = style_reader.read_listed_rules(self.repo, self.database, checkout, tip.commit)
         except style_reader.ReaderError as error:
@@ -11915,7 +12841,25 @@ class Ledger:
              for site in ordered],
         )
 
+    def _rust_site_groups(self, rules: Sequence[str], tip: RepositoryTip) -> dict[str, list[ListedSite]]:
+        def read() -> dict[str, list[ListedSite]]:
+            reply = self._ticket_read("candidates", decision={"listed_sites": {"tip": tip.commit, "rules": rules}})
+            if reply["revision"] != self.revision():
+                raise ChangedBeforeLock("the listed sites changed during the read")
+            groups: dict[str, list[ListedSite]] = {rule: [] for rule in rules}
+            for rule, path, crate, line, source in map(json_list, json_list(reply["sites"])):
+                groups[text(rule)].append(ListedSite(text(rule), text(path), text(crate), number(line), text(source)))
+            return groups
+
+        return retry_on_change(read)
+
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
+        if self._ticket_snapshot_available():
+            return tuple(self._rust_site_groups((rule,), tip)[rule])
+        if self._ticket_writer is not None:
+            sites = json_list(_decision(self._ticket_writer, "listed-sites", rule, tip.commit))
+            return tuple(ListedSite(rule, text(path), tip.crate(text(path)), number(line), text(source))
+                         for path, line, source in map(json_list, sites))
         rows = cast(list[tuple[str, int, str]], self._connection.execute(
             "SELECT path,line,text FROM listed_sites WHERE rule=? AND tip=? ORDER BY path,line,text",
             (rule, tip.commit),
@@ -12534,6 +13478,11 @@ class Ledger:
                 fingerprint, sorted((name, entry.mode, entry.kind, entry.object) for name, entry in entries.items())))
         return self._cell_scope_identities[key]
 
+    @staticmethod
+    def _cell_inputs(cells: JudgmentCells, rule: Rule, path: str, tip: RepositoryTip, crate: str) -> tuple[object, ...]:
+        return (cells.facts.object_store, rule.rule_id, rule.blob, rule.judgment_identity,
+                rule.tier, rule.family, _cell_scope(rule, path, tip), path, crate, tip.blobs.get(path))
+
     def _maintained_judgment(self, cells: JudgmentCells, rule: Rule, path: str,
                              tip: RepositoryTip, crate: str, branch: str) -> tuple[CellState, str]:
         self._judgment_reads = set()
@@ -12541,9 +13490,7 @@ class Ledger:
             return self._synced_cell_ancestor(cells.facts, commit, tip.commit)
 
         reads = CellTipReads(ancestor)
-        scope = _cell_scope(rule, path, tip)
-        base = (cells.facts.object_store, rule.rule_id, rule.blob, rule.judgment_identity,
-                rule.tier, rule.family, scope, path, crate, tip.blobs.get(path))
+        base = self._cell_inputs(cells, rule, path, tip, crate)
 
         def identity(encoded: str) -> str | None:
             if not encoded:
@@ -12725,7 +13672,7 @@ class Ledger:
             self._flush_refill_writes()
 
     def _locked_judgments(self, writer: style_reader.TicketWriter, cells: JudgmentCells, component: Rule,
-                          paths: list[tuple[str, str]]) -> Iterator[tuple[Cell, str]]:
+                          tip: RepositoryTip, paths: list[tuple[str, str]]) -> Iterator[tuple[Cell, str]]:
         """Read each component on the connection that owns the selection."""
         if not paths:
             return
@@ -12738,7 +13685,9 @@ class Ledger:
         for (path, member), (state, verdict), row in zip(paths, states, rows, strict=True):
             cell = Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state)
             cells.used.add((cell.rule, path))
-            publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or ""})
+            base = self._cell_inputs(cells, _judgment_rule(component, path), path, tip, member)
+            publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or "",
+                                 "base": cell_identity(base)})
         if cells.facts.rust:
             _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
                                  cells.facts.catalog, publications)
@@ -12802,7 +13751,7 @@ class Ledger:
             for component, members in self._locked_members(self._ticket_writer, tip, rule_id, crate):
                 observed_rules.append(component.rule_id)
                 if component.tier != "A":
-                    yield from self._locked_judgments(self._ticket_writer, maintained, component, members)
+                    yield from self._locked_judgments(self._ticket_writer, maintained, component, tip, members)
                     continue
                 tool = cast(LintTool, style_rules.parse_frontmatter(component.path)["mechanism"][0])
                 if tool not in lint_tools:
@@ -12814,16 +13763,19 @@ class Ledger:
                 for (path, owner), state in zip(members, cast(list[CellState], states["lint_states"]), strict=True):
                     verdict = ""
                     if self._maintain_judgments:
-                        identity = cell_identity((tool, lint.run, state, component.blob, component.judgment_identity,
+                        lint_identity = cell_identity((tool, lint.run, state, component.blob, component.judgment_identity,
                                                   facts.object_store, tip.blobs.get(path), owner, component.family))
                         state, verdict = maintained.result(
-                            component.rule_id, path, lambda _: identity, self._judgment_objects_available,
+                            component.rule_id, path, lambda _: lint_identity, self._judgment_objects_available,
                             lambda: (state, verdict), lambda: CellDependencies((("lint_tool", tool, ""),)),
                             crate=owner, family=component.family, tier=component.tier)
                     yield Cell(component.rule_id, path, owner, "A", component.family, state), verdict
             if self._maintain_judgments:
                 maintained.finish(observed_rules, crate, all_rules=rule_id is None)
             return
+        listed_rules = [item.rule_id for item in self._catalog if item.tier in ("B", "D")
+                        and (rule_id is None or item.rule_id == base_rule(rule_id))]
+        groups = self._rust_site_groups(listed_rules, tip) if listed_rules and self._ticket_snapshot_available() else None
         for definition in self._catalog:
             if rule_id is not None and definition.rule_id != base_rule(rule_id):
                 continue
@@ -12831,7 +13783,10 @@ class Ledger:
                 continue
             files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
                      or _under(path, definition.reach.crate_dir.as_posix())]
-            sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
+            if groups is not None:
+                sites = tuple(groups.get(definition.rule_id, ()))
+            else:
+                sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
             if definition.tier == "B":
                 paths = sorted({site.path for site in sites})
             elif definition.tier == "D":
@@ -12962,14 +13917,44 @@ class LedgerLocation:
     common_directory: Path | UnresolvedGitCommonDirectory = field(default=_UNRESOLVED_GIT_COMMON_DIRECTORY, compare=False)
 
 
+# The tables that save a run or phase folder while a ticket waits for a later step, each with its query.
+_SAVED_RUN_PATHS = (
+    (frozenset({"tickets"}), "SELECT id,reservation_session_dir FROM tickets WHERE reservation_session_dir!=''"),
+    (frozenset({"ticket_publications"}), "SELECT ticket,session_dir FROM ticket_publications WHERE session_dir!=''"),
+    (frozenset({"pending_ticket_drops"}),
+     "SELECT ticket,run FROM pending_ticket_drops UNION SELECT ticket,phase_run FROM pending_ticket_drops"),
+    (frozenset({"ticket_berth_claims", "ticket_berth_claim_work"}),
+     "SELECT c.ticket,w.directory FROM ticket_berth_claims c JOIN ticket_berth_claim_work w USING(reservation) WHERE c.released=0"),
+)
+
+
+def _state_directory() -> Path:
+    return Path(os.environ.get("STYLE_LEDGER_STATE_DIR", str(Path.home() / ".local/state/style"))).expanduser()
+
+
 def ledger_location(repo: Path) -> LedgerLocation:
     repo = repo.expanduser().resolve()
     root, common_directory = _git(repo, "rev-parse", "--path-format=absolute",
                                  "--show-toplevel", "--git-common-dir").splitlines()
     repo, common = Path(root), Path(common_directory)
     main_repo = common.parent
-    state = Path(os.environ.get("STYLE_LEDGER_STATE_DIR", str(Path.home() / ".local/state/style"))).expanduser()
-    return LedgerLocation(repo, state / main_repo.name / "ledger.sqlite", common)
+    return LedgerLocation(repo, _state_directory() / main_repo.name / "ledger.sqlite", common)
+
+
+def tickets_naming_run(run: Path) -> list[str]:
+    """List the tickets of every ledger that save a path in this run folder for a later step."""
+    inside = f"{run}/"
+    tickets: set[str] = set()
+    for database in sorted(_state_directory().glob("*/ledger.sqlite")):
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=BUSY_TIMEOUT_SECONDS)) as connection:
+            tables = {name for (name,) in cast(list[tuple[str]], connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table'").fetchall())}
+            for needed, query in _SAVED_RUN_PATHS:
+                if needed <= tables:
+                    rows = cast(list[tuple[str, str]], connection.execute(query).fetchall())
+                    tickets.update(ticket for ticket, path in rows if f"{path}/".startswith(inside))
+    return sorted(tickets)
 
 
 def open_ledger(repo: Path, *, access: LedgerAccess = LedgerAccess.READ_WRITE,
@@ -13208,7 +14193,17 @@ def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO
     from scripts.lib import build_folders
 
     location = ledger_location(repo)
-    with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-ledger-preview-")) as directory:
+    repository = location.database.parent.name
+    capture = build_folders.unit_folder(repository, f"{repository}-style") / "ledger-capture"
+    tool = "style-ledger-preview"
+    with build_folders.tool_folder(tool, capture) as directory:
+        # The maker stops at the first free name. Later numbers can still hold stopped previews.
+        for candidate in capture.glob(f"{tool}-*"):
+            if candidate != directory and candidate.name.removeprefix(f"{tool}-").isdecimal():
+                _ = build_folders.remove_build_folder(
+                    candidate, wait=False,
+                    prepare_locked=lambda lease: lease.owner_state() is build_folders.LeaseOwnerState.ENDED,
+                )
         database = directory / "ledger.sqlite"
         if location.database.exists():
             backup_ledger(location.database, database)
@@ -13653,8 +14648,7 @@ def main() -> None:
                     unfolded = ledger.unfold_test_files()
                     for item in unfolded.rules:
                         print(unfolded_line(item))
-                    print("unchanged" if isinstance(unfolded.backup, NoUnfoldBackup)
-                          else f"verified; deleted the backup {unfolded.backup}")
+                    print(unfolded.status)
                 elif args.action == "recheck-merged":
                     for item in ledger.recheck_merged_findings():
                         print(not_built_line(ledger.repo, item))

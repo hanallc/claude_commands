@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Iterator
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, nullcontext, redirect_stderr
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -298,6 +298,50 @@ class ForYouTests(unittest.TestCase):
                 self.assertIn('data-count="1" data-count-partial', markup)
                 self.assertNotIn(' data-count-confirmed', markup)
 
+    def test_unreadable_studio_item_keeps_every_card_and_names_the_item(self) -> None:
+        self.check_unreadable_studio_item(False)
+
+    def test_unreadable_item_of_an_old_question_keeps_every_card(self) -> None:
+        self.check_unreadable_studio_item(True)
+
+    def check_unreadable_studio_item(self, legacy: bool) -> None:
+        members, unit = self.refusal_members()
+        _ = self.add_action(f"access-{legacy}")
+        with legacy_question_store() if legacy else nullcontext(), patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        key = update_registration.staff_question_source_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        identity = f"L{route.destination.number}"
+        item_path = list_records.folder(route.destination.keeper) / f"{identity}.md"
+        before = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual(before.unavailable, ())
+        load = list_records.load
+
+        def damaged(keeper: staff.StaffId, name: str, *, sources: list[Path] | None = None) -> list_records.ListItem:
+            if name == identity:
+                raise list_records.ListError(f"{identity}: invalid List item: line 14 has no exchange id.")
+            return load(keeper, name, sources=sources)
+
+        with patch.object(list_records, "load", side_effect=damaged):
+            snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual([row.key for row in snapshot.open_rows], [row.key for row in before.open_rows])
+        source, = snapshot.unavailable
+        self.assertEqual(source.source, f"Studio: List item {identity} could not be read: line 14 has no exchange id")
+        self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
+            len(before.open_rows), (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
+        with patch.object(list_records, "load", side_effect=PermissionError(13, "Permission denied", str(item_path))):
+            source, = for_you.read(self.config, members=members, include_running_revision=False).unavailable
+        self.assertEqual(source.source, f"Studio: List item {identity} could not be read: Permission denied")
+        if legacy:
+            return
+        self.assertEqual(question.path, item_path)
+        _ = item_path.write_text("Damaged record.", encoding="utf-8")
+        snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertTrue(any(source.source.startswith(f"Studio: List item {identity} could not be read")
+                            for source in snapshot.unavailable), snapshot.unavailable)
+        self.assertEqual([row.title for row in snapshot.open_rows], ["Restore access"])
+
     def write_comparison(self, machines: str = "", due: str = "9999999999", *,
                          running_paths: dict[str, str] | None = None,
                          probes: dict[str, bool] | None = None, revision: str = "a" * 40) -> None:
@@ -478,6 +522,12 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
         self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
+    def review_card(self, row: for_you.ForYouRow) -> str:
+        members = staff.snapshot()
+        inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
+                                              {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
+        return review_page.details(for_you.review_item(row, members), inputs)
+
     def test_card_shows_the_original_request_time_in_the_users_zone(self) -> None:
         key = self.add_action()
         saved = replace(self.store.get(key), created_at="2026-11-19T01:00:00+00:00",
@@ -489,9 +539,12 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page.card(row)
 
         self.assertIn("<dt>Requested</dt>", markup)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(stamp, markup)
+        self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
 
     def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
+        _ = self.github_observation_folder()
         key = self.add_action("github-access")
         other = self.add_action("other")
         saved = self.store.get(key)
@@ -596,6 +649,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(snapshot.rows[0].reason, "Update the editor · Update the shell")
         self.assertEqual(snapshot.rows[0].created_at, "")
         self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(snapshot.rows[0]))
+        self.assertIn("<dt>Asked at</dt><dd>Not recorded</dd>", self.review_card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
 
     def test_completed_needs_leave_for_you_and_do_not_set_the_age(self) -> None:
@@ -617,6 +671,8 @@ class ForYouTests(unittest.TestCase):
                          ["Apply the oldest open request.", "Apply new settings."])
         self.assertEqual(row.requested_by, "Alice")
         self.assertEqual(row.created_at, oldest)
+        self.assertIn(f'<dt>Asked at</dt><dd><time datetime="{oldest}">Nov 18, 2026, 04:00 PST</time></dd>',
+                      self.review_card(row))
         self.assertEqual(for_you.review_item(row, staff.snapshot()).times.filed,
                          datetime.fromisoformat(oldest))
 
@@ -628,10 +684,7 @@ class ForYouTests(unittest.TestCase):
         del value["reason"]
         _ = source.write_text(json.dumps(value))
         row, = self.read().rows
-        members = staff.snapshot()
-        inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
-                                              {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
-        markup = review_page.details(for_you.review_item(row, members), inputs)
+        markup = self.review_card(row)
         self.assertIn("<h3>Why</h3>", markup)
         self.assertIn('<span class="rebuild-secondary">No reason given</span>', markup)
         self.assertIn("Let you see when the &lt;toolchain&gt; test fails.", markup)
@@ -682,7 +735,9 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual([request.created_at for request in row.requests],
                          ["2026-11-19T01:00:00+00:00", "2026-11-19T00:00:00-02:00"])
         markup = for_you_page.card(row)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(stamp, markup)
+        self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
         self.assertEqual(markup.count("<time "), 1)
 
     def test_damaged_open_record_keeps_valid_requests_and_marks_the_count(self) -> None:

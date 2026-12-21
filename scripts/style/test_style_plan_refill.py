@@ -44,7 +44,7 @@ class StylePlanTests(StylePlanFixture):
                                  phase_reservation.AWAITING_FIRST_TOUCH)
                 self.assertEqual((phase / phase_reservation.FILES_FILE).read_text().splitlines(), list(authorized))
                 self.assertEqual(Path(args[args.index("--paths") + 1]).read_text().splitlines(), list(authorized))
-            return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, f"{phase}\n" if "work-folder" in args else "", "")
 
         with (mock.patch.object(subprocess, "run", side_effect=command) as run_command,
               mock.patch.object(shutil, "which", return_value="/fixture/bin/cargo-berth"),

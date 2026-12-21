@@ -1,6 +1,6 @@
 """Read a rule result from the ticket command."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 import atexit
 from contextlib import ExitStack, contextmanager
 import threading
@@ -17,7 +17,7 @@ _setup: ContextVar[subprocess.Popen[str] | None] = ContextVar("repository_setup"
 
 
 @contextmanager
-def _stream(*, shared: bool = False) -> Iterator[subprocess.Popen[str]]:
+def _stream(*, shared: bool = False) -> Generator[subprocess.Popen[str]]:
     with style_reader.TicketWriter.command_reader() as binary, subprocess.Popen([str(binary), "ticket-work"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as process:
         assert process.stdin is not None
@@ -31,7 +31,7 @@ def _stream(*, shared: bool = False) -> Iterator[subprocess.Popen[str]]:
 
 
 @contextmanager
-def session() -> Iterator[None]:
+def session() -> Generator[None]:
     """Share one ticket reader across the operations of one command."""
     if _setup.get() is not None:
         yield
@@ -83,7 +83,7 @@ def _exchange(process: subprocess.Popen[str], request: str) -> str:
     assert process.stdin is not None and process.stdout is not None
     try:
         print(request, file=process.stdin, flush=True)
-        output = process.stdout.readline()
+        output = cast(str, process.stdout.readline())
     except OSError as error:
         raise style_reader.ReaderError(str(error)) from error
     if not output:

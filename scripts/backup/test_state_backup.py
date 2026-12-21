@@ -35,6 +35,7 @@ from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, 
 from scripts.backup.state_backup_test_support import submit_recovery_fixture
 from scripts.direct import pass_record, phase_reservation, progress_history
 from scripts.herdr import pane_reader, herdr, worker_panes
+from scripts.lib import session_folder
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.atomic_file import AtomicPublicationFailed, prepared_replacement
 from scripts.production import showrunners, staff
@@ -688,12 +689,12 @@ os.execvp("mv", sys.argv)
 
     def recorder_fixture(self, run: Path, unit: staff.StaffRow, reviewer: staff.StaffRow, key: pass_record.AssignmentRecoveryKey,
                          source: bool, recorded: pass_record.AssignmentDeliveryState) -> None:
-        run.mkdir()
-        order = run / "phases/3/work-order.md"
+        run.mkdir(parents=True)
+        stage = phase_reservation.phase_directory(run, "3")
+        order = stage / "work-order.md"
         phase: dict[str, object] = {"id": "3", "instance_id": key.phase_instance, "work_order_file": str(order)}
         fields: dict[str, object] = {"run_id": key.run_id, "owner_staff_id": unit.id, "open_phases": [phase]}
         if source:
-            stage = run / "phases" / "3"
             stage.mkdir(parents=True)
             prompt, next_prompt, partial, final_diff, ready, reply = (
                 stage / name for name in ("prompt", "next prompt", "partial.diff", "final.diff", "ready", "reply.md"))
@@ -748,6 +749,28 @@ os.execvp("mv", sys.argv)
         selectors = [argument for row in rows for argument in ("--member", row.id)]
         run = self.fork_peer if fork else self.command_line
         return run("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
+
+    def test_peer_restore_keeps_the_work_folders_of_a_unit(self) -> None:
+        self.use_private_recovery_config()
+        _, _, unit, reviewer = rows = self.staff_for_recovery("codex")
+        unit = replace(unit, worktree=staff.PresentWorktree("natedev", self.root / "checkout"))
+        _ = self.save_recovery_staff((*rows[:2], unit, reviewer))
+        instance = str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, f"{instance}-2")
+        self.env[session_folder.ROOT_ENV] = str(self.root / "session")
+        self.enterContext(patch.dict(os.environ, {session_folder.ROOT_ENV: self.env[session_folder.ROOT_ENV]}))
+        source, target = (self.root / "session" / name / session_folder.UNIT for name in ("source", "target"))
+        self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        self.recorder_fixture(target, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
+        work = source.parent / "task-3"
+        result = self.export_fixture(source, (*rows[:2], unit, reviewer), str(work / "work-order.md"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        shutil.rmtree(work)
+        restored = self.command_line("peer-restore", str(self.peer_archive(1)), "--into", str(target),
+                                     "--completion-id", key.completion_id)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual((target.parent / "task-3/final.diff").read_bytes(), b"final diff bytes\n")
+        self.assertFalse((target / "task-3").exists())
 
     def test_peer_restore_preserves_final_review_bytes_for_both_native_families(self) -> None:
         self.use_private_recovery_config()
