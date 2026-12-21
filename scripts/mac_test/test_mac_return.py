@@ -10,7 +10,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import cast
@@ -21,10 +20,9 @@ from scripts.build_queue import admission_protocol as wire, admission_service as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct import runner_result
 from scripts.lib import build_folders, test_hang_guard
-from scripts.lib.fork_test_support import GroupStreams, forked_main
-from scripts.mac_test import claim_state, eligibility, mac_test, offload, test_offload_probe
+from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.offload_test_commands import write_shell
-from scripts.mac_test.offload_test_support import RemoteClaimRecord
+from scripts.mac_test.offload_test_support import ClaimChild, RemoteClaimRecord, claim_action
 from scripts.mac_test.mac_return_test_support import MacReturnFixture
 
 
@@ -35,21 +33,9 @@ class _ReconnectProcesses:
         return cast(object, getattr(subprocess, name))
 
     def Popen(self, arguments: Sequence[str], **options: object) -> object:
-        script = Path(mac_test.__file__)
-        launcher = (str(script.parents[1] / "lib/py"), str(script))
-        if (tuple(arguments[:3]) not in ((*launcher, "claim"), (*launcher, "release"))
-                or threading.active_count() != 1):
+        if claim_action(arguments) is None or threading.active_count() != 1:
             return cast(Callable[..., object], subprocess.Popen)(arguments, **options)
-
-        assert options["stdout"] == options["stderr"] == subprocess.PIPE
-        assert options.get("stdin") is None and options.get("env") is None
-        with open(0, encoding="utf-8", closefd=False) as stdin:
-            stdout = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
-            stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
-            streams = GroupStreams(stdin, stdout, stderr, cast(tuple[int, ...], options.get("pass_fds", ())))
-            leader = forked_main(mac_test.main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
-        return test_offload_probe._ClaimChild(  # pyright: ignore[reportPrivateUsage]
-            leader, stdout, stderr, options.get("text") is True)
+        return ClaimChild.fork(arguments, options)
 
 
 class MacReturnTests(MacReturnFixture):
