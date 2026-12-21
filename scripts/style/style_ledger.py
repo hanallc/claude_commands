@@ -9407,7 +9407,10 @@ class Ledger:
                             (item.finding.finding_id, item.verdict.rule_blob))
             return plan
 
-        plan = retry_on_change(attempt)
+        # Read the catalog again under the lock through the same process.
+        share = self._ticket_snapshot_available() and not self._rule_checkouts
+        with _rule_request.session() if share else nullcontext():
+            plan = retry_on_change(attempt)
         if self._has_berth_table("pending_ticket_drops"):
             pending = cast(list[tuple[str]], self._connection.execute(
                 "SELECT ticket FROM pending_ticket_drops ORDER BY ticket").fetchall())
