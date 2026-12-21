@@ -1844,6 +1844,10 @@ class CheckpointRestamps:
     carried: tuple[CarriedVerdict, ...]
 
 
+class _StyleTipRestamps(CheckpointRestamps):
+    """The style branch points to the checkpoint that supplied the verdicts."""
+
+
 @dataclass(frozen=True)
 class NoRestamps:
     """The move carries no verdict: it reaches no checkpoint, or the ticket's start is not under it."""
@@ -6562,7 +6566,8 @@ class Ledger:
 
         def attempt() -> TicketMergeResult:
             snapshot = target == "assigned" and self._ticket_snapshot_available()
-            revision = self.revision() if snapshot else None
+            planning = target == "checkpointed" and self._ticket_snapshot_available()
+            revision = self.revision() if snapshot or planning else None
             ticket = self._ticket(id)
             predecessors.clear()
             if arrived(ticket):
@@ -6581,7 +6586,13 @@ class Ledger:
                         raise LedgerError(f"{id}: checkpoint {checkpoint[:7]} is not on {style_branch or 'the style branch'}")
             restamps = self.checkpoint_restamps(ticket, checkpoint) if target in ("checkpointed", "merged") else NoRestamps()
             actual = _NO_CHECKPOINT_EDITS
-            if target == "checkpointed":
+            prepared = None
+            if (planning and self._ticket_writer is not None
+                    and isinstance(restamps, _StyleTipRestamps)):
+                saved = _decision(self._ticket_writer, "reservation-at-tip", id)
+                if isinstance(saved, str):
+                    prepared = self._decode_reservation(saved)
+            if target == "checkpointed" and prepared is None:
                 plan = self.open_ticket_reservation(ticket)
                 base = ticket["base"] or plan.base
                 if checkpoint != base:
@@ -6594,11 +6605,8 @@ class Ledger:
             carry = self.binding_carry_forward(ticket, checkpoint) if building else BindingCarryForward()
             not_built: list[FindingNotBuilt] = []
             holder_release_pending = ""
-            prepared = None
             assignment_error = None
-            if snapshot or (target == "checkpointed" and self._ticket_snapshot_available()):
-                if revision is None:
-                    revision = self.revision()
+            if snapshot or (planning and prepared is None):
                 if target == "assigned":
                     try:
                         prepared = self.check_assignment_paths(ticket, branch)
@@ -7192,10 +7200,13 @@ class Ledger:
                        "file": row.declared_scope == DeclaredInputScope.FILE,
                        "reads": row.reads.paths if isinstance(row.reads, ReadFiles) else None}
                       for row in latest if row.judgment_id in selected]
-            result = self._ticket_coverage(checkpoint={"commit": checkpoint, "family": ticket["family"], "judgments": inputs})
+            branch = self._style_branch_name() if ticket["state"] == "assigned" and ticket["kind"] in ("read", "listed") else ""
+            result = self._ticket_coverage(checkpoint={"commit": checkpoint, "family": ticket["family"],
+                                                       "judgments": inputs, "branch": branch})
             rows = cast(list[tuple[int, str, str]], result["carried"])
-            return CheckpointRestamps(latest, removals, tuple(CarriedVerdict(identity, CellInputScope(scope), digest)
-                                                             for identity, scope, digest in rows))
+            proof = _StyleTipRestamps if result["at_style_tip"] is True else CheckpointRestamps
+            return proof(latest, removals, tuple(CarriedVerdict(identity, CellInputScope(scope), digest)
+                                                 for identity, scope, digest in rows))
         self._catalog = self._load_rules()
         tip = self._tip(checkpoint)
         own_commits = set(_git(self.repo, "rev-list", "--first-parent", checkpoint, "^" + ticket["base"]).splitlines())
@@ -12932,6 +12943,9 @@ class Ledger:
 
     def unclassified_rules(self) -> tuple[str, ...]:
         self._catalog = self._load_rules()
+        return self._unclassified_rules()
+
+    def _unclassified_rules(self) -> tuple[str, ...]:
         return tuple(rule.rule_id for rule in self._catalog if rule.tier == "unclassified")
 
     def _rule(self, rule_id: str) -> Rule:
@@ -13595,13 +13609,20 @@ class Ledger:
         def attempt() -> dict[str, object]:
             revision = self.selection_revision()
             workspace = None
+            global_root = str(style_rules.NATE_STYLE_DIR.resolve())
             if "coverage" in selection and self._ticket_writer is not None and revision is not None:
                 tip = self._tip(self.synced_commit(), facts=TipFacts.ON_DEMAND)
-                workspace = _decision(self._ticket_writer, "coverage", {"workspace": tip.tree})
+                coverage = style_reader.json_object(selection["coverage"])
+                roots = [global_root, str(checkout)] if coverage["rule"] is None and coverage["member"] is None else None
+                workspace = cast(dict[str, object] | None, _decision(
+                    self._ticket_writer, "coverage", {"workspace": [tip.tree, roots]}))
             try:
-                reply = _rule_request.read("ticket_coverage", repo=str(self.repo), ledger=str(self.database),
-                                           checkout=str(checkout), global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
-                                           selection=selection, workspace=workspace)
+                if workspace is not None and "report" in workspace:
+                    reply = style_reader.json_object(workspace["report"])
+                else:
+                    reply = _rule_request.read("ticket_coverage", repo=str(self.repo), ledger=str(self.database),
+                                               checkout=str(checkout), global_root=global_root,
+                                               selection=selection, workspace=workspace)
             except (OSError, ValueError, style_reader.ReaderError) as error:
                 raise LedgerError(str(error)) from error
             if "git_failure" in reply:
@@ -13903,13 +13924,14 @@ class Ledger:
     def status(self, rule: str | None = None, scope: CoverageScope = _WHOLE_REPOSITORY, as_json: bool = False) -> None:
         if as_json:
             coverage = tuple(self.cells(rule, _crate_filter(scope)))
-            unclassified = self.unclassified_rules()
+            unclassified = self._unclassified_rules()
             print(json.dumps({"cells": [asdict(cell) for cell in coverage], "unclassified_rules": unclassified}, sort_keys=True))
         else:
             rows = self._rule_counts(scope, rule)
-            repository_rows = self.rule_counts(scope) if rule or isinstance(scope, CrateCoverage) else rows
+            # A component needs the parent rule's completion state in the same scope.
+            repository_rows = self.rule_counts(scope) if rule else rows
             complete = {row.rule_id: row.complete for row in repository_rows}
-            unclassified = self.unclassified_rules()
+            unclassified = self._unclassified_rules()
             if unclassified:
                 print(f"unclassified: {len(unclassified)} rules — pull nate_style")
             print("rule\tcurrent\tstale\topen\tawaiting merge\theld\tdone")

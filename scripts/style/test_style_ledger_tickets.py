@@ -440,6 +440,21 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_empty_catalog(self) -> None:
+        self._use_reader_protocol()
+        self.set_tip(self.initial_tip)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              closing(style_ledger.open_ledger(self.repo)) as ledger):
+            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as read:
+                self.assertEqual(ledger.rule_counts(style_ledger.WholeRepository()), ())
+                read.assert_not_called()
+            rule = self.rule("added")
+            counts, = ledger.rule_counts(style_ledger.WholeRepository())
+            self.assertEqual(counts.rule_id, rule)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown rule"):
+                _ = tuple(ledger.cells(rule="missing"))
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_summary(self) -> None:
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip, "main")
@@ -1058,6 +1073,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
         self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_crate_status(self) -> None:
+        self._use_reader_protocol()
+        _ = self.rule("crate-status", "tier: A\nmechanism: clippy\n")
+        self.set_tip(self.initial_tip)
+        with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+              closing(style_ledger.open_ledger(self.repo)) as ledger,
+              mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(ledger)),
+              mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as read):
+            result = self.cli("status", "--crate", "crates/alpha")
+            self.assertIn("crate-status", result.stdout)
+            self.assertEqual([call.args[0] for call in read.call_args_list], ["ticket_coverage"])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_coverage_cli(self) -> None:
