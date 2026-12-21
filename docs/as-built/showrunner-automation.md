@@ -199,6 +199,7 @@ The move holds Git's `index.lock` from before Git writes the files until HEAD mo
 Git writes the new index to the private `waiting-rows.index`, which replaces the index after `update-ref` moves HEAD.
 So another process never reads a new index with an old HEAD, and a Git command or a lock-aware hook waits for the move.
 After a stop, recovery puts the private index in place when HEAD moved, or drops it, then removes the move's own lock.
+The showrunner fast-forward in `merge_checkpoint.py` and the gate rollback in `gate.py` use the same move, `scripts/lib/index_move.py`.
 Outside a merge, publication requests a Mac pull or queues it.
 A merge publishes waiting settings without contacting the Mac or queuing a pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
