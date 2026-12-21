@@ -117,6 +117,9 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
     """
     if request.identity.gate_targets is not None:
         return target_config.ANY_ELIGIBLE_TARGET
+    if request.constraints.command_kind == placement.HAND_MADE_KIND and isinstance(request.route, target_config.LocalRequired):
+        # hand_made sends a local route when its checks found that no other machine can take the run (L5798).
+        return request.route
     candidates = request.constraints.candidates
     if ("linux-only" in request.identity.facts and candidates
             and all(candidate.destination.provider == "local" for candidate in candidates)):

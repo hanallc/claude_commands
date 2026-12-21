@@ -648,6 +648,20 @@ class RealReadingTests(unittest.TestCase):
     def test_a_wrapper_install_never_gets_the_mac(self) -> None:
         self.assert_wrapper_step_stays_local("install", "install", "--path", ".")
 
+    def test_a_hand_made_run_that_only_natedev_can_take_never_gets_the_mac(self) -> None:
+        # The Mac is free and allowed, but hand_made found that it cannot take the run; the queue keeps natedev (L5798).
+        from scripts.production import hand_made
+
+        self.mac_on()
+        reason = "the first word /nix/store/fixture/bin/node is in no Mac program folder"
+        request = hand_made.placement_request(hand_made.Request(
+            "trial", ("natedev",), self.repository, ("node", "proof.mjs"), local_reason=reason), self.fixture.request())
+        self.assertEqual(self.refusals(request), [])
+        saved = self.fixture.server.placement_requests[request.episode]
+        self.assertEqual(saved.route, target_config.LocalRequired(reason))
+        self.assertEqual({candidate.destination.target: candidate.eligibility for candidate in saved.constraints.candidates},
+                         {"mac": placement.FixedExclusion(reason), "natedev": placement.AllowedHost()})
+
     def test_a_step_the_queue_cannot_read_is_refused(self) -> None:
         request = self.step()
         unreadable = REFUSAL_HEAD + "The queue cannot read this step's configuration: {}, and the caller is the unit verify."
@@ -1350,6 +1364,10 @@ class RequestFieldTests(unittest.TestCase):
             "a tree write the command does not prove": (
                 case.request(names=None, facts=("tree-write",), command=("cargo", "build")), target_config.ANY_ELIGIBLE_TARGET),
             "macos": (case.request(names=None, facts=("macos",)), target_config.MAC_ONLY),
+            "a hand made run's local route": (
+                replace(case.request(names=None, route=target_config.LocalRequired("the Mac cannot take the run")),
+                        constraints=replace(case.request(names=None).constraints, command_kind=placement.HAND_MADE_KIND)),
+                target_config.LocalRequired("the Mac cannot take the run")),
             "a gate": (case.request(names=("natedev",), route=target_config.LocalRequired("requires local files")),
                        target_config.ANY_ELIGIBLE_TARGET),
         }

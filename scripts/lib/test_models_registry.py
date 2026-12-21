@@ -793,7 +793,7 @@ mac.hosts=mac-fixture.local
                 patch.object(fcntl, "flock", observe_lock), ThreadPoolExecutor(max_workers=1) as executor:
             def start_save(checkout: Path, rows: waiting_rows.WaitingRows,
                            environment: dict[str, str] | None = None) -> None:
-                if environment is None:
+                if environment is not None and environment["GIT_INDEX_FILE"].endswith("/waiting-rows.index"):
                     saves.append(executor.submit(save))
                     self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
                     self.assertTrue(blocked.is_set(), "The Save acquired the lock during the move")
