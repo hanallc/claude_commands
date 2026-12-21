@@ -3416,22 +3416,32 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yields(self) -> None:
-        _, named, _ = self.yield_proposal(
-            (self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"),
-            companions=((self.sources[1], "type", "u8", "u16"),),
-        )
-        ledger = self.ledger()
-
         def yield_path(copy: style_ledger.Ledger) -> None:
-            self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
+            with copy._finding_observation() if files else nullcontext():
+                if files:
+                    self.assertNotIn(self.sources[3], copy.files_naming(copy.synced_commit(), "path", ("*.rs", "*.md")))
+                self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
+                if files:
+                    self.assertNotIn(self.sources[3], copy.open_ticket_reservation(copy.ticket_get("7001")).paths, copy.database)
             self.assertEqual(copy.ticket_yield("7001", self.sources[2]), ())
 
         def yield_named(copy: style_ledger.Ledger) -> None:
             self.assertEqual(copy.ticket_yield_findings("7001", (named,)), (style_ledger.YieldedFinding(named, "named"),))
             self.assertEqual(copy.ticket_yield_findings("7001", (named,)), ())
 
-        self.compare_ticket_writers(ledger, ("yield-path", "reservation"), yield_path)
-        self.compare_ticket_writers(ledger, ("yield-findings", "reservation"), yield_named)
+        for kept, files in (
+            ((self.sources[0], "type", "u8", "u16"), {}),
+            ((self.sources[0], "rename", "a::path", "a::route"), {self.sources[3]: "// épath\n"}),
+        ):
+            with self.subTest(kept=kept):
+                self.setUp()
+                _, named, _ = self.yield_proposal(
+                    kept, (self.sources[2], "type", "u8", "u16"), files,
+                    companions=((self.sources[1], "type", "u8", "u16"),),
+                )
+                ledger = self.ledger()
+                self.compare_ticket_writers(ledger, ("yield-path", "reservation"), yield_path)
+                self.compare_ticket_writers(ledger, ("yield-findings", "reservation"), yield_named)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_widen_cli(self) -> None:
