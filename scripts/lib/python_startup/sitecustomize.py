@@ -604,8 +604,6 @@ def _message_guard() -> _MessageGuard:
     # A child can select a partial checkout. Load the guard beside this hook.
     from importlib import import_module
 
-    from typing import cast
-
     previous = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
@@ -613,7 +611,11 @@ def _message_guard() -> _MessageGuard:
             module = import_module("scripts.lib.python_startup.message_guard_test_support")
         except ModuleNotFoundError:
             module = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
-        return cast("_MessageGuard", module)
+        if TYPE_CHECKING:
+            from typing import cast
+
+            return cast("_MessageGuard", module)
+        return module
     finally:
         sys.dont_write_bytecode = previous
 

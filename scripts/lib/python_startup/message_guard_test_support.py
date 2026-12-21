@@ -4,11 +4,12 @@ from __future__ import annotations
 import os
 import pwd
 import sys
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import cast
+from importlib.machinery import ModuleSpec, PathFinder
+from types import ModuleType
 
 _MAC = os.uname().sysname == "Darwin"
 _WRITE = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC | os.O_CREAT
@@ -145,6 +146,8 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
     elif event == "sqlite3.connect":
         database = args[0]
         if isinstance(database, (str, bytes, os.PathLike)):
+            from typing import cast
+
             path = os.fsdecode(cast(str | bytes | os.PathLike[str] | os.PathLike[bytes], database))
             if path.startswith("file:"):
                 from urllib.parse import unquote, urlsplit
@@ -226,14 +229,37 @@ def _guard_link_options() -> None:
     wrap(os.utime)
 
 
+class _SubprocessBoundary:
+    """Keep subprocess and its dependencies out of commands that start no children."""
+
+    def find_spec(self, name: str, path: Sequence[str] | None, target: ModuleType | None = None, /) -> ModuleSpec | None:
+        if name != "subprocess":
+            return None
+        spec = PathFinder.find_spec(name, path, target)
+        loader = spec.loader if spec is not None else None
+        if loader is not None:
+            load = loader.exec_module
+
+            def exec_module(module: ModuleType) -> None:
+                sys.meta_path.remove(self)
+                load(module)
+                _guard_test_children()
+
+            vars(loader)["exec_module"] = exec_module
+        return spec
+
+
 def _guard_test_children() -> None:
     # A test can replace the environment and keep only its run folder.
     import subprocess
     from inspect import signature
+    from typing import cast
 
     initialize = cast(Callable[..., None], subprocess.Popen.__init__)
     position = tuple(signature(initialize).parameters).index("env") - 1
-    hook = os.path.dirname(os.path.realpath(__file__))
+    directory = os.path.dirname(os.path.realpath(__file__))
+    alias = os.path.join(os.path.dirname(directory), "session_python_startup")
+    hook = alias if os.path.isdir(alias) else directory
 
     @wraps(initialize)
     def launch(self: object, *args: object, **options: object) -> None:
@@ -267,7 +293,10 @@ def install() -> None:
     sys.addaudithook(_audit)
     _guard_creates()
     _guard_link_options()
-    _guard_test_children()
+    if "subprocess" in sys.modules:
+        _guard_test_children()
+    else:
+        sys.meta_path.insert(0, _SubprocessBoundary())
     if os.open in os.supports_dir_fd:
         os.open = _open_at
         os.supports_dir_fd.add(_open_at)
