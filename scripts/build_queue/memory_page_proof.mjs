@@ -2793,13 +2793,16 @@ try {
             const outside = await evaluate(`(async () => {
               await refreshKill();
               const control = document.querySelector('[data-kill-ref="${outsideRef}"] .kill-run');
+              control.focus();
+              const pid = document.querySelector('#kill-tip:not([hidden]) dd span')?.textContent;
+              const copy = !!document.querySelector('#kill-tip .copy-pid svg');
               control.click();
               const dialog = document.querySelector('#kill-dialog');
               const box = dialog.getBoundingClientRect();
               const table = document.querySelector('#outside-queue table').getBoundingClientRect();
               const unit = dialog.querySelector('#kill-name strong [data-color-text="role.unit-director"]');
               return {icons:document.querySelectorAll('#outside-queue .kill-run').length, icon:control.innerHTML,
-                pid:control.closest('.outside-pid')?.firstChild.textContent,
+                pid, copy, last:control.closest('td') === control.closest('tr').lastElementChild,
                 label:control.getAttribute('aria-label'), fields:[...dialog.querySelectorAll('dd')].map(field => field.textContent),
                 unit:unit?.textContent, unitWeight:unit ? getComputedStyle(unit).fontWeight : '',
                 labels:[...dialog.querySelectorAll('dt')].map(label => label.textContent),
@@ -2808,7 +2811,7 @@ try {
                 belowTable:box.top >= table.bottom, fits:box.top >= 0 && box.bottom <= innerHeight,
                 preview:document.querySelector('#kill-message').textContent, submit:document.querySelector('#kill-submit').textContent};
             })()`);
-            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',label:'Kill this run',
+            assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',copy:true,last:true,label:'Kill this run',
               fields:['queue · gate.py','8102 and its child processes','5m','test, a worker of queue'],
               unit:'queue',unitWeight:'700',
               labels:['Run','Pid','Age','Started by'],warning:killWarning(outsideRow.owner),wordsLabel:killWordsLabel,
@@ -2901,7 +2904,7 @@ try {
               const rows = latest.outside_queue.map(row => ({...row,kill_ref:undefined}));
               renderReading({...latest,outside_queue:rows});
               const row = document.querySelector('.outside-queue-row');
-              return {label:row.querySelector('.outside-pid').title, icon:!!row.querySelector('.kill-run')};
+              return {label:row.querySelector('td.kill').title, icon:!!row.querySelector('.kill-run')};
             })()`);
             assert.deepEqual(unavailable,{label:'Kill is not available for this run yet',icon:false});
             console.log(JSON.stringify({pass:true,proof:'Kill control'}));
@@ -2920,10 +2923,11 @@ try {
                 && limits.nextElementSibling === targets && targets.nextElementSibling === memory,
               followsRunning:section.previousElementSibling?.matches('.running-card'),
               nextCard:section.nextElementSibling?.id,
-              headers:Array.from(section.querySelectorAll('thead th:not(.row-action)'), cell => cell.textContent),
+              headers:Array.from(section.querySelectorAll('thead th:not(.row-action, .kill)'), cell => cell.textContent),
+              pids:Array.from(section.querySelectorAll('.outside-queue-row > .row-action + .kill:last-child'), cell => cell.dataset.pid ?? '—'),
               actions:section.querySelectorAll('.outside-queue-row > .row-action > .row-add').length,
               rows:Array.from(section.querySelectorAll('.outside-queue-row'), row => ({
-                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action)'), cell => cell.textContent),
+                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action, .kill)'), cell => cell.textContent),
                 color:row.querySelector('[data-color-text]')?.getAttribute('data-color-text'),
               })),
               emptyText:section.querySelector('#outside-queue-rows').textContent,
@@ -2936,7 +2940,7 @@ try {
           };
           servedReading = readings.outside_first;
           await navigate('memory_live.html');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[4]), ['—', '—']);
+          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[3]), ['—', '—']);
           servedReading = readings.outside_queue;
           await navigate('memory_live.html', false);
           const result = await inspectOutside();
@@ -2946,12 +2950,13 @@ try {
             'Build limits must follow the pressure pill and precede Target availability and memory.');
           assert.equal(result.followsRunning, true, 'Tests outside the queue must follow Running.');
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
-          assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.headers, ['Command', 'Owner', 'Age', 'Current CPU', 'CPU total']);
+          assert.deepEqual(result.pids, ['8112', '8102']);
           assert.equal(result.actions, result.rows.length, 'List 595: each run outside the queue has a New item button.');
           assert.deepEqual(result.rows, [
-            {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
+            {cells:['verify_cache_test.py', 'builds', '5m', '25%', '153 s'],
               color:'role.showrunner'},
-            {cells:['gate.py', 'queue · test', '8102', '5m', '75%', '139 s'],
+            {cells:['gate.py', 'queue · test', '5m', '75%', '139 s'],
               color:'role.unit-director'},
           ]);
           assert.equal(await evaluate(`(() => {
@@ -2969,7 +2974,7 @@ try {
           servedReading = {...readings.outside_queue, outside_queue:readings.outside_queue.outside_queue
             .filter(row => row.pid !== 8102)};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells[2]), ['8112']);
+          assert.deepEqual((await inspectOutside()).pids, ['8112']);
           servedReading = readings.outside_empty;
           await evaluate('pageRefresh.refresh(true)');
           const empty = await inspectOutside();
@@ -2981,8 +2986,10 @@ try {
             {command:'missing_pid.py', owner:'builds', cpu_seconds:139},
           ]};
           await evaluate('pageRefresh.refresh(true)');
-          assert.deepEqual((await inspectOutside()).rows.map(row => row.cells.slice(2)),
-            [['8112', '—', '—', '153 s'], ['—', '—', '—', '139 s']]);
+          const older = await inspectOutside();
+          assert.deepEqual(older.pids, ['8112', '—']);
+          assert.deepEqual(older.rows.map(row => row.cells.slice(2)),
+            [['—', '—', '153 s'], ['—', '—', '139 s']]);
           if (outsideQueueProof) {
             if (beforePage) {
               servedReading = readings.outside_queue;
@@ -4836,7 +4843,7 @@ try {
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m 52s/);
+        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m(?!\s+\d+s)/);
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -5038,12 +5045,12 @@ try {
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
         assert.deepEqual([result.count,result.missing,result.runCount,result.rawRows], [18,'no record',84,196]);
         assert.deepEqual(result.zero, ['$0.00','Billed, not final']);
-        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m 34s','~$0.02']);
+        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m','~$0.02']);
         assert.equal(result.hanaTime, '21s');
         assert.equal(result.hanaPerRun, '—');
-        assert.equal(result.totalTime, '29h 39m 45s');
-        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m 55s']);
-        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m 55s'));
+        assert.equal(result.totalTime, '1d 5h');
+        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m']);
+        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m'));
         assert.deepEqual(result.regions, ['us-east-1','us-west-2']);
         assert.deepEqual(result.machines, ['c7i.8xlarge','m7a.8xlarge']);
         assert.deepEqual(result.units, ['report','Unit not recorded']);
