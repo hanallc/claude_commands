@@ -1030,7 +1030,8 @@ Otherwise it closes the pane. The pass record stays, and a later restore resumes
 For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
 Each outcome line goes to `pane_end.log` in the launch record folder.
 Herdr upkeep applies the same check to each launched pane that shows no agent, so a missed close is corrected on the next upkeep run.
-A pane with no launch record stays open.
+The sweep also closes, at its shell, an ended probe pane and a pane with no launch record whose label is the `agent_name` of a staff owner and a worker; a failed start leaves that label.
+Any other pane with no launch record stays open.
 Restore reopens workers with active dispatches, and the unit's own workers in the restart record.
 When no restart is active, a unit's restore resumes those workers and removes their restart entries.
 Idle workers stay closed until their next assign.

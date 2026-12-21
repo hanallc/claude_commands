@@ -4,6 +4,7 @@ The pane shell starts this in the background after the agent command returns.
 An account move or a restart holds the worker lock and starts the next agent in the same pane, so that pane stays.
 Each outcome goes to pane_end.log in the launch record folder.
 Herdr upkeep runs sweep, which applies the same check to each pane with no agent (List 3003).
+The sweep also closes an ended probe pane, and a pane with no launch record whose label proves a failed worker start.
 """
 from __future__ import annotations
 try:
@@ -24,22 +25,56 @@ from scripts.accounts import moves
 from scripts.agents import shutdown_record
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import conf
+from scripts.lib.probe_session import PROBE_ENV
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.whoami import quota_state
 
 
-def _close_consultation(session: str, pane: str, terminal: str, label: str) -> str:
-    """Close a consultation pane at its shell. Its launcher may have stopped before its own close."""
+def _close_at_shell(session: str, pane: str, terminal: str, label: str | None, what: str) -> str:
+    """Close a pane at its shell. A label of None accepts any pane label."""
     client = herdr.Herdr(session)
     row = client.pane_row(pane)
-    if isinstance(row, pane_reader.NoPane) or row.get("label") != label or terminal and row.get("terminal_id") != terminal:
-        return "kept: the pane does not hold this consultation"
+    if (isinstance(row, pane_reader.NoPane) or label is not None and row.get("label") != label
+            or terminal and row.get("terminal_id") != terminal):
+        return f"kept: the pane does not hold this {what}"
     if not isinstance(client.pane_activity(pane), herdr.PaneAtShell):
-        return "kept: the consultation pane has foreground work"
+        return f"kept: the {what} pane has foreground work"
     if client.close_retained_pane(pane, terminal=str(row.get("terminal_id", ""))):
         return "closed"
     return "kept: the pane close is unproved"
+
+
+def _close_consultation(session: str, pane: str, terminal: str, label: str) -> str:
+    """Close a consultation pane at its shell. Its launcher may have stopped before its own close."""
+    return _close_at_shell(session, pane, terminal, label, "consultation")
+
+
+def close_unrecorded(session: str, pane: str, terminal: str, label: str, *, lock_seconds: float) -> str:
+    """Close a pane with no launch record when its label proves a failed worker start (List 3003).
+
+    The launcher labels a worker pane with agent_name(owner, worker) before the agent starts.
+    A failed start leaves that label on a pane with no launch record.
+    A pane with any other label, or with no label, stays.
+    """
+    record = staff.snapshot()
+    owners = [row for row in record.rows if base_kind(row.kind) != "worker" and row.name
+              and label.startswith(f"{row.name}-") and len(label) > len(row.name) + 1]
+    if not owners:
+        return "kept: the pane has no launch record"
+    owner = max(owners, key=lambda row: len(row.name))
+    worker = next((row for row in record.children(owner.id, "worker")
+                   if worker_panes.agent_name(owner, row.name) == label), None)
+    if worker is None:
+        return _close_at_shell(session, pane, terminal, label, "failed start")
+    name = staff.WorkerName.parse(worker.name)
+    with worker_panes.worker_lock(owner.id, name, deadline=time.monotonic() + lock_seconds) as hold:
+        if isinstance(hold, worker_panes.Kept):
+            return f"kept: {hold.blocker}"
+        state = worker_panes.observe_worker(owner.id, worker, staff.snapshot())
+        if getattr(state, "pane", None) == pane:
+            return "kept: the worker holds this pane"
+        return _close_at_shell(session, pane, terminal, label, "failed start")
 
 
 def close_ended(session: str, pane: str, terminal: str, *, lock_seconds: float) -> str:
@@ -52,6 +87,8 @@ def close_ended(session: str, pane: str, terminal: str, *, lock_seconds: float) 
         return _close_consultation(session, pane, terminal, entry.get("name", ""))
     reference = entry.get("staff_id") or entry.get("session_id") or ""
     row = record.by_member_reference(reference) if reference else None
+    if row is None and entry.get("environment", {}).get(PROBE_ENV):
+        return _close_at_shell(session, pane, terminal, None, "probe")
     if row is None or base_kind(row.kind) != "worker":
         return "kept: the pane holds no worker"
     parent = record.parent_of(row)
@@ -91,9 +128,12 @@ def sweep(session: str) -> list[str]:
     closed: list[str] = []
     for row in client.listed("pane"):
         pane = str(row.get("pane_id", ""))
-        if row.get("agent") is not None or pane not in entries:
+        if row.get("agent") is not None:
             continue
-        if close_ended(session, pane, str(row.get("terminal_id", "")), lock_seconds=seconds) == "closed":
+        terminal = str(row.get("terminal_id", ""))
+        outcome = (close_ended(session, pane, terminal, lock_seconds=seconds) if pane in entries
+                   else close_unrecorded(session, pane, terminal, str(row.get("label") or ""), lock_seconds=seconds))
+        if outcome == "closed":
             closed.append(f"pane {pane}: closed")
     return closed
 
