@@ -6536,7 +6536,10 @@ class Ledger:
         """Save the owner's run in the transaction that drops the ticket."""
         if not ticket["branch"]:
             return
-        owner = self.staff_resolver().record.by_id(staff.StaffId(ticket["unit"]))
+        self._queue_drop_owner(ticket["id"], ticket["unit"])
+
+    def _queue_drop_owner(self, identity: str, unit: str) -> None:
+        owner = self.staff_resolver().record.by_id(staff.StaffId(unit))
         run = str(owner.run.path) if owner is not None and isinstance(owner.run, staff.OpenRun) else ""
         self._write_row(
             "berth-drops-table",
@@ -6548,7 +6551,7 @@ class Ledger:
         self._write_row(
             "berth-queue-drop",
             "INSERT OR IGNORE INTO pending_ticket_drops(ticket,run) VALUES (?,?)",
-            (ticket["id"], run),
+            (identity, run),
         )
 
     def _drop_ticket_phases(self, ticket: TicketRecord) -> None:
@@ -8856,14 +8859,13 @@ class Ledger:
                               for item, row in zip(findings[:len(removed)], removed, strict=True))
             kept = tuple(KeptForBuild(item, reason(row), text(row["ticket"]))
                          for item, row in zip(findings[len(removed):], protected, strict=True))
-            cancelled = tuple(self._ticket(text(identity)) for identity in json_list(reply["cancelled"]))
             changes: list[RuleGenerationChange] = []
             previous = json_object(reply["previous_blobs"])
             for row in map(json_object, json_list(reply["generations"])):
                 rule = text(row["rule"])
                 changes.append(RuleGenerationChange(rule, text(previous[rule]), number(row["generation"]),
                                                     text(row["current_blob"]), tuple(map(number, json_list(row["fresh_judgments"])))))
-            return Withdrawal(withdrawn, kept), cancelled, tuple(changes)
+            return Withdrawal(withdrawn, kept), (), tuple(changes)
 
         def attempt() -> Withdrawal:
             rust = (self._ticket_snapshot_available() and not self._rule_checkouts
@@ -8873,7 +8875,9 @@ class Ledger:
             if reply is not None and json_object(reply["observed"])["ledger_revision"] != {"revision": revision}:
                 raise ChangedBeforeLock("the ledger changed during withdrawal")
             plan, cancelled, generations = read(reply)
-            if not plan.withdrawn and not cancelled and not generations:
+            identities = (tuple(map(text, json_list(reply["cancelled"]))) if reply is not None
+                          else tuple(ticket["id"] for ticket in cancelled))
+            if not plan.withdrawn and not identities and not generations:
                 return plan
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -8883,12 +8887,19 @@ class Ledger:
                 elif read(None) != (plan, cancelled, generations):
                     raise ChangedBeforeLock("the findings or tickets changed while they were withdrawn; rerun")
                 now = _now()
-                for ticket in cancelled:
-                    self._check_publication_mutation(ticket["id"])
-                    self._queue_ticket_drop(ticket)
+                if reply is not None:
+                    owners = json_object(reply["drop_owners"])
+                    for identity in identities:
+                        self._check_publication_mutation(identity)
+                        if identity in owners:
+                            self._queue_drop_owner(identity, text(owners[identity]))
+                else:
+                    for ticket in cancelled:
+                        self._check_publication_mutation(ticket["id"])
+                        self._queue_ticket_drop(ticket)
                 if self._ticket_source is style_config.ReaderSource.RUST:
                     self._apply_rust_ticket("withdraw-superseded", {
-                        "revision": self.revision(), "recorded_at": now, "cancelled": [ticket["id"] for ticket in cancelled],
+                        "revision": self.revision(), "recorded_at": now, "cancelled": identities,
                         "generations": [{"rule": change.rule, "generation": change.generation,
                                          "current_blob": change.current_blob, "fresh_judgments": change.fresh_judgments}
                                         for change in generations],
