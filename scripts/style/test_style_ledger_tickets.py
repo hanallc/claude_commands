@@ -1277,6 +1277,28 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.assertEqual(results[0], results[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_name_domain(self) -> None:
+        seed, _, _, _, tip = self.checkpointed_decision_ticket()
+        results: list[tuple[str, ...]] = []
+        pages: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            before = self.ledger_contents(copy)
+            for _ in range(2):
+                for name in ("New", "Outcome", "Out", "absent_name"):
+                    results.append(copy.files_naming(tip, name))
+                pages.append(self._held_output(copy))
+            self.assertEqual(self.ledger_contents(copy), before)
+            self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(tip))
+            copy.tip_done(tip)
+
+        self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
+        self.assertTrue(results[0])
+        self.assertEqual(results[2], ())
+        self.assertEqual(results[:8], results[8:])
+        self.assertEqual(pages[:2], pages[2:])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_rename_batch(self) -> None:
         seed, _, _, ids, commit = self.checkpointed_decision_ticket()
         replies: list[dict[str, approved_renames.AppliedCheck]] = []

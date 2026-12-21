@@ -8960,14 +8960,32 @@ class Ledger:
         """Build each search inventory once and store it as one object group."""
         domain = self._search_domains.get((commit, pathspecs))
         if domain is None:
-            tip = self._tip(commit)
             paths: dict[str, list[str]] = {}
-            for path, entry in sorted(tip.entries.items()):
-                if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
-                    paths.setdefault(entry.object, []).append(path)
+            if (self._ticket_snapshot_available() and not self._maintaining_findings and self._follow_words is None
+                    and pathspecs in (("*.rs",), ("*.rs", "*.md"))):
+                reply = self._ticket_read("name_domain", commit=commit,
+                                          files="rust" if len(pathspecs) == 1 else "rust_and_markdown")
+                resolved = text(reply["commit"])
+                for pair in json_list(reply["paths"]):
+                    path, blob = map(text, json_list(pair))
+                    paths.setdefault(blob, []).append(path)
+                word_class = style_reader.NameWordClass.ASCII
+                for blob, words in json_object(reply["words"]).items():
+                    if words is None:
+                        self._reader_missing_blobs.add(blob)
+                    else:
+                        for word in map(text, json_list(words)):
+                            self._reader_word_blobs.setdefault((word_class, word), set()).add(blob)
+                    self._reader_indexed_blobs.add((word_class, blob))
+            else:
+                tip = self._tip(commit)
+                resolved = tip.commit
+                for path, entry in sorted(tip.entries.items()):
+                    if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
+                        paths.setdefault(entry.object, []).append(path)
             blobs = tuple(paths)
             group = (refill_findings.OBJECT_GROUP_PREFIX + "search:"
-                     + input_identity((tip.commit, pathspecs, SEARCH_DOMAIN_VERSION)))
+                     + input_identity((resolved, pathspecs, SEARCH_DOMAIN_VERSION)))
             domain = SearchDomain(group, blobs, frozenset(blobs), {blob: tuple(names) for blob, names in paths.items()})
             self._search_domains[(commit, pathspecs)] = domain
         if self._maintaining_findings:
