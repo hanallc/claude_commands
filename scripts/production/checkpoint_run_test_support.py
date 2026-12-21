@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,10 +41,10 @@ from scripts.herdr import pane_launch
 from scripts.lib import (
     build_folders, code_pin, conf, conf_reads, copy_record, file_lock, folder_publication, main_push_lock,
     names as runtime_names,
-    process_group, step_report, unit_runs,
+    build_steps, process_group, process_supervisor, step_report, unit_runs,
 )
 from scripts.lib.checkout_test_support import copy_test_runner, write_stdlib_tool
-from scripts.lib.fork_test_support import GroupStreams, forked_main
+from scripts.lib.fork_test_support import ForkLeader, GroupStreams, forked_main
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_supervisor import run as managed_run
@@ -933,11 +933,19 @@ os.execv(shim, [shim, "-c", {FIXTURE_GATE_RUNNER!r}, "--repo", checkout, *sys.ar
 '''
 
 
-def fixture_cli(*arguments: str) -> list[str]:
+def fixture_cli(*arguments: str, real_gate: bool = False) -> list[str]:
     launcher = f"""import sys
 sys.path.insert(0, {str(REPOSITORY)!r})
 from scripts.production import fast_track
-raise SystemExit(fast_track.main())
+"""
+    if real_gate:
+        launcher += "raise SystemExit(fast_track.main())"
+    else:
+        # The concurrent restore case starts its second CLI outside FastTrackFixture.command.
+        launcher += """
+from scripts.production.checkpoint_run_test_support import fork_fast_checks
+with fork_fast_checks():
+    raise SystemExit(fast_track.main())
 """
     return [sys.executable, "-IB", "-c", launcher, *arguments]
 
@@ -959,6 +967,120 @@ if Path(sys.argv[0]).name == "fast_track.py" and sys.argv[1:2] == ["check-gate"]
     if reason.exists():
         fixture.enter_context(patch.object(first_step, "gate_targets", side_effect=first_step.FirstStepRefused(reason.read_text())))
 '''
+
+
+class ForkedCheck(ForkLeader):
+    """Keep the leader until the fixture can stop the rest of its group."""
+
+    @contextmanager
+    def exit_watch(self) -> Generator[Callable[[float], None]]:
+        if self.returncode is None:
+            with process_group.watch_process_exit(self.pid, self.args) as watch:
+                yield watch
+        else:
+            yield lambda timeout: None
+
+    @override
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            with self.exit_watch() as watch:
+                watch(float("inf") if timeout is None else timeout)
+            self.send_group_signal(signal.SIGKILL)
+            return super().wait(float("inf"))
+        return self.returncode
+
+    def poll(self) -> int | None:
+        with suppress(subprocess.TimeoutExpired):
+            return self.wait(0)
+        return None
+
+    def send_signal(self, signum: int) -> None:
+        if self.returncode is None:
+            with suppress(ProcessLookupError):
+                os.kill(self.pid, signum)
+
+    def send_group_signal(self, signum: int) -> None:
+        if self.returncode is None:
+            with suppress(ProcessLookupError):
+                process_group.send_process_group(self.pid, signum)
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+    def stop(self, grace: float) -> None:
+        self.send_group_signal(signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired):
+            _ = self.wait(grace)
+        self.close()
+
+    def close(self) -> None:
+        if self.returncode is None:
+            self.send_group_signal(signal.SIGKILL)
+            _ = self.wait(TEST_HANG_GUARD_SECS)
+
+
+def run_fixture_gate() -> None:
+    os.chdir(REPOSITORY)
+    exec(FIXTURE_GATE_RUNNER, {"__name__": "__main__"})
+
+
+def run_fixture_check() -> int:
+    # A fork leaves the test command in procfs. Supply the actual check arguments for this PID only.
+    owner = os.getpid()
+    argv = sys.argv.copy()
+    read = build_steps.process_arguments
+
+    def arguments(process: Path) -> list[str]:
+        return argv if process.name == str(owner) else read(process)
+
+    with patch.object(build_steps, "process_arguments", arguments):
+        startup: dict[str, object] = {"__name__": "sitecustomize"}
+        exec(CHECK_FIXTURE_STARTUP, startup)
+        with cast(ExitStack, startup["fixture"]):
+            return fast_track.main()
+
+
+def fork_check(main: Callable[[], int | None], argv: Sequence[str], folder: Path,
+               environment: Mapping[str, str], descriptors: tuple[int, ...]) -> ForkedCheck:
+    def child() -> int | None:
+        _reset_publisher()
+        _restore_bindings(_GATE_BINDINGS)
+        with production_paths(os.environ):
+            return Context().run(main)
+
+    # invoke_cli captures Python output in memory. The real commands inherit descriptors 0, 1 and 2.
+    with (open(0, closefd=False) as stdin, open(1, "w", closefd=False) as stdout,
+          open(2, "w", closefd=False) as stderr):
+        streams = GroupStreams(stdin, stdout, stderr, descriptors)
+        leader = forked_main(child, argv, environment, folder, group=streams)
+    return ForkedCheck(leader.pid, leader.args)
+
+
+@contextmanager
+def fork_fast_checks() -> Generator[None]:
+    for name in ("aws_target.cloud_gate", "aws_target.cloud_gate_run", "build_queue.admission_client",
+                 "build_queue.admission_wire", "build_queue.placement", "production.gate_modules", "test_times.gate_record"):
+        _ = importlib.import_module("scripts." + name)
+    launch = process_supervisor.launch
+
+    def start(command: Sequence[str], **options: object) -> object:
+        words = list(command)
+        if words[:3] == [str(REPOSITORY / "scripts/lib/py"), str(COMMAND), "check-gate"]:
+            main, argv, folder = run_fixture_check, words[1:], Path.cwd()
+        elif words[:3] == ["./scripts/lib/py", "scripts/production/gate.py", "--tests-only"] and (
+                copies.PREPARED_GATE_FD in cast(Mapping[str, str], options.get("env", {}))):
+            folder = cast(Path, options["cwd"])
+            main, argv = run_fixture_gate, ["-c", "--repo", str(folder), *words[2:]]
+        else:
+            return cast(Callable[..., object], launch)(command, **options)
+        return fork_check(main, argv, folder, cast(Mapping[str, str], options["env"]),
+                          cast(tuple[int, ...], options["pass_fds"]))
+
+    with patch.object(process_supervisor, "launch", start):
+        yield
 
 
 CHECK_PROBE = '''import fcntl
@@ -1314,7 +1436,7 @@ enabled.mac-linux=off
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         if process_boundary_for_case(self):
-            return managed_run(fixture_cli(*arguments), cwd=self.unit, env=self.env,
+            return managed_run(fixture_cli(*arguments, real_gate=True), cwd=self.unit, env=self.env,
                                timeout=TEST_HANG_GUARD_SECS)
         if (self.control / "stop-git").exists():
             return self.interrupted_command(arguments)
@@ -1353,7 +1475,7 @@ enabled.mac-linux=off
         """Run the CLI with the fixture environment and real Git commands."""
         args = list(arguments)
         routed = self.git_shim.routed() if self.git_shim is not None else nullcontext()
-        with LauncherHangGuard("fast-track CLI").protect(), routed:
+        with LauncherHangGuard("fast-track CLI").protect(), routed, fork_fast_checks():
             return invoke_cli(fast_track, lambda: fast_track.main(args), args, self.env, self.unit)
 
     def fast_track(self, *paths: str) -> subprocess.CompletedProcess[str]:
