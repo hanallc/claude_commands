@@ -1729,7 +1729,7 @@ ReleaseWaitEntry = TypedDict("ReleaseWaitEntry", {
 def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
                      inbox_ns: int | None = None, summary: str = "") -> None:
     global _lost_release_rows
-    # A busy message lock can cause the wait. Only take the log lock here.
+    # A busy message state lock can cause the wait. Append without taking that lock.
     at = release_clock()
     if deadline is not None and deadline <= at.timestamp():
         deadline = None
@@ -2474,7 +2474,7 @@ def batch_event(directory: Path, key: str, event: str, recipient: str, *,
                         _ = journal.rename(archive / (uuid4().hex + ".jsonl"))
                 postmaster.prune_batch_events(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        with journal.open("ab", buffering=0) as current:
+        with journal.open("a+b", buffering=0) as current:
             # A rotation can move the open file before this writer takes the shared lock.
             fcntl.flock(current, fcntl.LOCK_SH | fcntl.LOCK_NB)
             if not os.path.samestat(os.fstat(current.fileno()), journal.stat()):

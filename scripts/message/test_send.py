@@ -3924,6 +3924,33 @@ class SendTests(SendFixture):
             _ = postmaster.status(self.root)
         self.assertIn("today: via relay=1; postmaster stale=1", output.getvalue().splitlines())
 
+    def test_socket_recovery_reads_a_failed_result_after_a_short_write(self) -> None:
+        at = send.now()
+        write = os.write
+        for order in ("after", "during"):
+            key = f"socket-recovery:{order}"
+            send.append_record(self.root / "socket-recovery-attempts.jsonl",
+                               send.SocketRecoveryAttempt(key=key, time=at.isoformat()), durable=True)
+            message = send.Message("recipient", "fixture", "Reply", "Try again.", key)
+            result = send.Result("failed", "Relay unavailable.")
+            first = True
+
+            def short_write(descriptor: int, data: bytes) -> int:
+                nonlocal first
+                if not first:
+                    return write(descriptor, data)
+                first = False
+                count = write(descriptor, data[:7])
+                if order == "during":
+                    send.log(message, result, at)
+                return count
+
+            with mock.patch.object(os, "write", new=short_write), redirect_stderr(io.StringIO()):
+                send.log_release_wait("recipient", None, "Request", None, inbox_ns=time.time_ns())
+            if order == "after":
+                send.log(message, result, at)
+            self.assertEqual(send.socket_reply_outcomes()[key], send.SocketReplyOutcome.FAILED)
+
     def test_an_interrupted_socket_drain_retries_without_duplicate_or_lost_messages(self) -> None:
         self.session("verify-session", "verify")
         at = send.now()

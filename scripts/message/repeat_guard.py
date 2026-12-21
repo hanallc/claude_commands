@@ -565,15 +565,27 @@ def record_event(root: Path, attempt: Attempt, outcome: str) -> None:
 
 
 def write_jsonl_row(descriptor: int, entry: object) -> None:
-    """Write one complete row in one call on a descriptor with O_APPEND."""
+    """Append one row. A short write can leave a fragment before another writer's row."""
     row = (json.dumps(entry) + "\n").encode("utf-8")
-    if os.write(descriptor, row) != len(row):
-        raise OSError("Incomplete write to the message log")
+    while True:
+        written = start = end = 0
+        while written < len(row):
+            count = os.write(descriptor, row[written:])
+            if not count:
+                raise OSError("Incomplete write to the message log")
+            # Each open file has its own offset. Other writers cannot advance it.
+            end = os.lseek(descriptor, 0, os.SEEK_CUR)
+            if not written:
+                start = end - count
+            written += count
+        # Retry on a fresh line if this row followed a fragment or another writer split it.
+        if end - start == len(row) and (start == 0 or os.pread(descriptor, 1, start - 1) == b"\n"):
+            return
 
 
 def append_jsonl(path: Path, entry: object, *, durable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("ab", buffering=0) as handle:
+    with path.open("a+b", buffering=0) as handle:
         write_jsonl_row(handle.fileno(), entry)
         if durable:
             os.fsync(handle.fileno())
