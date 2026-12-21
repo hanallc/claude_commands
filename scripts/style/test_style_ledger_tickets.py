@@ -703,24 +703,35 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refill_counts(self) -> None:
         _ = self.rule("counts")
-        self.set_tip(self.initial_tip)
+        self._compare_counts(self.initial_tip, (*self.sources, self.sources[0]))
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_mixed_counts(self) -> None:
+        self.write("mixed.txt", "a\r\nb\x1c\x1d\x1e\x85\u2028\u2029last")
+        tip = self.commit("Add all line separators")
+        _ = self.rule("mixed")
+        self._compare_counts(tip, (*self.sources, "mixed.txt", self.sources[0]), prime="mixed.txt")
+
+    def _compare_counts(self, tip: str, paths: tuple[str, ...], *, prime: str = "") -> None:
+        self.set_tip(tip)
         seed = self.ledger()
         replies: list[list[tuple[int, str, str]]] = []
-        paths = (*self.sources, self.sources[0])
         expected = {path: len((self.repo / path).read_text().splitlines()) for path in paths}
 
         def exercise(copy: style_ledger.Ledger) -> None:
-            copy.tip_done(self.initial_tip)
+            copy.tip_done(tip)
+            if prime:
+                self.assertEqual(copy.line_counts(tip, (prime,)), {prime: 8})
             replies.append([])
 
             def count() -> None:
                 with copy.selection_write(), copy.selection_effect():
-                    _ = copy.line_counts(self.initial_tip, paths)
+                    _ = copy.line_counts(tip, paths)
 
             self._check_writer_rollback(copy, "INSERT ON refill_objects", count)
             with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
                 for _ in range(2):
-                    self.assertEqual(copy.line_counts(self.initial_tip, paths), expected)
+                    self.assertEqual(copy.line_counts(tip, paths), expected)
                     result = self.cli("status", "--json")
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
 
