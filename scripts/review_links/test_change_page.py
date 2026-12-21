@@ -1328,12 +1328,11 @@ class ChangePageTests(unittest.TestCase):
                     with patch.object(change_page, "alert_delivery_failures") as alert:
                         change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
                         change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
-                    alert.assert_called_once()
-                    sender.assert_not_called()
+                    alert.assert_not_called()
                 else:
                     change_page.deliver(delivery, status)
-                    sender.assert_called_once()
-                    self.assertEqual(sender.call_args.kwargs.get("review_ask"), reference)
+                sender.assert_called_once()
+                self.assertEqual(sender.call_args.kwargs.get("review_ask"), reference)
             page = status.metadata_page(delivery.page)
             assert isinstance(page, change_page.UserQuestionPage)
             self.assertEqual(page.saved.get("review_ask"), reference)
