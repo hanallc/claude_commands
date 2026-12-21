@@ -280,6 +280,29 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("base", "reservation") + insert + tables + insert * 2, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_summary(self) -> None:
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        replies: list[style_ledger.StyleLedgerSummary] = []
+        outputs: list[tuple[int, str, str]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "INSERT ON handoffs", lambda: copy.handoff_add(self.initial_tip))
+            copy.handoff_add(self.initial_tip)
+            copy.handoff_add(self.initial_tip)
+            replies.append(copy.summary())
+            self.assertEqual(replies[-1], copy.summary())
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                result = self.cli("status")
+                self.assertEqual(result.returncode, 0)
+                outputs.append((result.returncode, result.stdout, result.stderr))
+
+        self.compare_ticket_writers(ledger, ("handoff",) * 3, exercise)
+        self.assertEqual(replies[0], replies[1])
+        self.assertEqual(outputs[0], outputs[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_status(self) -> None:
         seed = self.ledger()
         style_ledger.record_refill(self.repo, "names", "saved")
