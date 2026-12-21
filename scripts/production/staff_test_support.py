@@ -27,10 +27,10 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, redire
 from io import IOBase
 from datetime import UTC, datetime
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from types import CodeType
-from typing import IO, Literal, TextIO, TypedDict, cast, override
+from typing import TYPE_CHECKING, IO, Literal, Protocol, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
@@ -47,6 +47,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import member_launch, pane_record, remote, staff_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production.development_roles import base_kind, staff_kind
+
+if TYPE_CHECKING:
+    from scripts.message import send
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
@@ -704,6 +707,8 @@ def isolated_staff_file(path: Path, environment: dict[str, str], *, private_mode
                 _ = contexts.enter_context(mock.patch.object(
                     module, "RECORD_DIR", Path(environment["HERDR_PANE_RECORD_DIR"]),
                 ))
+        if _PRIVATE_STAFF_FILE.get() is None:
+            _ = contexts.enter_context(isolated_unread_requests(path.parent))
         _ = contexts.callback(_PRIVATE_STAFF_FILE.reset, _PRIVATE_STAFF_FILE.set(path.resolve()))
         yield
 
@@ -1205,21 +1210,92 @@ class SharedStaffOwner:
         self.lifetime.close()
 
 
+# A nested fixture replaces the outer guard until its own cleanup.
+_release_inbox = review_hold.release_inbox
+_release_request = review_hold.release_request
+
+
+@contextmanager
+def guard_release_paths(root: Path, failures: list[str]) -> Generator[None]:
+    """Check the folder before mkdir and the request before publication."""
+
+    def check(path: Path) -> None:
+        if not path.resolve().is_relative_to(root.resolve()):
+            failures.append(f"Unsafe release path {path}")
+            raise AssertionError(failures[-1])
+
+    def checked_inbox() -> Path:
+        check(review_hold.message_state_directory() / "releases")
+        folder = _release_inbox()
+        check(folder)
+        return folder
+
+    def checked_request(command: list[str]) -> tuple[Path, str]:
+        path, payload = _release_request(command)
+        check(path)
+        return path, payload
+
+    with (mock.patch.object(review_hold, "release_inbox", checked_inbox),
+          mock.patch.object(review_hold, "release_request", checked_request)):
+        yield
+
+
+@contextmanager
+def isolated_unread_requests(root: Path) -> Generator[None]:
+    """Keep inherited message state out of fixtures that only select a staff file."""
+    inherited = review_hold.message_state_directory()
+    failures: list[str] = []
+
+    def save(identity: staff.StaffId, previous: staff.StaffId, host: str = "") -> None:
+        directory = review_hold.message_state_directory()
+        private = _PRIVATE_STAFF_FILE.get()
+        target = private.parent if private and directory.resolve().is_relative_to(private.parent) else root
+        if directory == inherited and not directory.resolve().is_relative_to(target.resolve()):
+            directory = root / "state/message"
+        with (mock.patch.object(review_hold, "message_state_directory", return_value=directory),
+              guard_release_paths(target, failures)):
+            save_unread_request(identity, previous, host)
+
+    with mock.patch.object(review_hold, "request_unread_delivery", save):
+        yield
+    # Staff catches errors after a commit. Fail the fixture at cleanup too.
+    if failures:
+        raise AssertionError(failures[0])
+
+
+class _NoticeWriter(Protocol):
+    def __call__(self, target: str, sender: str, body: str, reason: str, receipt: str, *,
+                 print_archive: bool = True) -> send.Result: ...
+
+
+@cache
+def _notice_writer() -> _NoticeWriter:
+    from scripts.message import send
+
+    return send.save_failed_message
+
+
 def guard_unread_notices(test: unittest.TestCase, root: Path) -> None:
     """Refuse a notice before it can write outside the test folder."""
     from scripts.message import send
 
-    save = send.save_failed_message
+    save = _notice_writer()
+    failures: list[str] = []
 
     def checked(target: str, sender: str, body: str, reason: str, receipt: str, *,
                 print_archive: bool = True) -> send.Result:
         for path in (send.STATE, review_hold.message_state_directory(), review_hold.release_log_directory(), Path.home()):
             if not path.resolve().is_relative_to(root.resolve()):
-                # Staff catches errors after a commit. Fail the test at cleanup too.
-                test.addCleanup(test.fail, f"Unsafe unread notice path {path}")
-                raise AssertionError(f"Unsafe unread notice path {path}")
+                failures.append(f"Unsafe unread notice path {path}")
+                raise AssertionError(failures[-1])
         return save(target, sender, body, reason, receipt, print_archive=print_archive)
 
+    def check_failures() -> None:
+        if failures:
+            test.fail(failures[0])
+
+    test.addCleanup(check_failures)
+    _ = test.enterContext(guard_release_paths(root, failures))
     _ = test.enterContext(mock.patch.object(send, "save_failed_message", checked))
 
 
@@ -1291,10 +1367,7 @@ class StaffTestCase(unittest.TestCase):
         }, clear=True)))
         _ = os.environ.pop("CLAUDE_PYTHON", None)
         _ = self.enterContext(isolated_staff_file(self.staff_file, {}, private_model_config=self.private_model_config))
-        from scripts.message import send
-
-        _ = self.enterContext(mock.patch.object(send, "STATE", review_hold.message_state_directory()))
-        guard_unread_notices(self, self.root)
+        self.bind_message_state()
         owner_lock = self.enterContext((review_hold.release_inbox() / "owner").open("a"))
         fcntl.flock(owner_lock, fcntl.LOCK_EX)
         _ = self.enterContext(self.machine("natedev"))
@@ -1302,6 +1375,12 @@ class StaffTestCase(unittest.TestCase):
         # A session change starts a detached send worker for unread messages. The worker outlives the test
         # and writes into the test folder after its removal, so the fixture saves the request and starts no worker.
         _ = self.enterContext(mock.patch.object(review_hold, "request_unread_delivery", side_effect=save_unread_request))
+
+    def bind_message_state(self) -> None:
+        from scripts.message import send
+
+        _ = self.enterContext(mock.patch.object(send, "STATE", review_hold.message_state_directory()))
+        guard_unread_notices(self, self.root)
 
     @property
     def source_root(self) -> Path:

@@ -59,6 +59,7 @@ from scripts.production.staff_test_support import duty_holder_fixture, fixture_r
 
 
 RELAY = send.relay
+REQUEST_UNREAD_DELIVERY = review_hold.request_unread_delivery
 
 
 def setUpModule() -> None:
@@ -415,6 +416,8 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         (self.root / "config").mkdir()
         _ = write_send_config(self.root / "config/send.conf", "")
         guard_unread_notices(self, self.root)
+        # Send tests exercise the real request in their own guarded inbox.
+        _ = self.enterContext(mock.patch.object(review_hold, "request_unread_delivery", REQUEST_UNREAD_DELIVERY))
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=""))
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))

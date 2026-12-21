@@ -210,9 +210,9 @@ class DetachedRunsTests(unittest.TestCase):
         fixture = set_up_fixture(self.stack.callback, StaffTestCase())
         _, self.unit, _ = fixture.tree()
         self.unit = staff.set_worktree(self.unit.id, staff.PresentWorktree("natedev", self.root), expected=self.unit.worktree)
+        # Keep the staff fixture's private XDG_STATE_HOME for session changes.
         self.stack.enter_context(patch.dict(os.environ, {
             "HOME": str(self.root),
-            "XDG_STATE_HOME": str(self.root / "state"),
             "UNIT_RUN_DIR": str(self.session),
             "AGENT_NOTES_DIR": str(self.root / "notes"),
         }))

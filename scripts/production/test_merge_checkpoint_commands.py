@@ -190,6 +190,15 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         self.assertEqual(self.git("merge-base", checkpoint, tip), checkpoint)
         self.assertEqual(self.git("merge-base", main, tip), main)
 
+        readme = "crates/alpha/README.md"
+        commit = self.checkpoint(readme, "# Alpha\n")
+        for commands in ((), (checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS,)):
+            row = cast(merge_checkpoint.MergeRequest, mock.Mock(
+                production=mock.Mock(checkout=self.checkout), kind=merge_checkpoint.CodeCheckpoint(),
+                commit=commit, merge_tests=commands))
+            selection = merge_checkpoint.checkpoint_test_selection(((row, f"{commit}^"),))
+            self.assertEqual(selection, (frozenset(), (row,)) if commands else (frozenset({readme}), ()))
+
     def test_markdown_outside_plan_and_as_built_folders_runs_merge_tests(self) -> None:
         _ = self.checkpoint("docs/plans/alpha.md", "# Plan\n")
         checkpoint = self.checkpoint("CLAUDE.md", "# Instructions\n")
@@ -273,6 +282,7 @@ class MergeCheckpointTests(CheckpointMergeFixture):
     def test_outside_daily_limit_refuses_merge_tests_without_gate_before_the_merge(self) -> None:
         sha = self.checkpoint()
         for line, detail in (("- **Merge tests:** `checkpoint-test`", "Merge tests entry `checkpoint-test` is not gate.py"),
+                             ("- **Merge tests:** changed crates and their dependents", "uses verify.sh"),
                              ("- **Merge tests:** —", "this production has none")):
             with self.subTest(line=line):
                 self.production_doc(merge_tests_line=line)
@@ -294,6 +304,18 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 self.assertEqual(result.process.returncode, 1)
                 self.assert_stopped_before_merge(result, "failed", f"Merge tests entry `{entry}`")
                 self.assertIn(detail, result.process.stdout)
+
+    def test_merge_test_rule_precedes_commands_and_needs_no_program(self) -> None:
+        rule = checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS
+        for value, expected in (
+            ("changed crates and their dependents", (rule,)),
+            ("`python3 -V`, changed crates and their dependents (ignore `missing`)", (rule, ("python3", "-V"))),
+            ("`echo changed crates and their dependents` (changed crates and their dependents)",
+             (("echo", "changed", "crates", "and", "their", "dependents"),)),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(merge_checkpoint.parse_merge_tests([f"- **Merge tests:** {value}"], self.checkout),
+                                 expected)
 
     def test_merge_tests_expand_home_and_variables(self) -> None:
         """The commands run with no shell, so ~ and $VAR are expanded before they run."""

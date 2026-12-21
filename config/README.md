@@ -128,6 +128,11 @@ Each row states its reason and its lifetime. The test fails on a stale row.
 `scripts/production/fixture_conf_keys.py` lists the config key reads that a branch breaks.
 It refuses a branch that removes a key that the same source on main still reads.
 
+## workflow.conf
+
+`scripts/production/workflow.py` reads the shown words for List states, marks and types.
+No page or tool uses the reader yet.
+
 ## accounts.conf
 
 `trust.folders` lists the folders to trust in Claude homes.
