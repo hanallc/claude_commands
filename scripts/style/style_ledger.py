@@ -11969,10 +11969,12 @@ class Ledger:
         if listed:
             self._refresh_sites(self._synced_tip())
         reach = definition.reach.crate_dir.as_posix() if isinstance(definition.reach, MemberReach) else "."
+        requested = set(paths)
+        requested.update(reads or ())
         return cast(list[str], _decision(writer, "record-inputs", {
             "rule": definition.rule_id, "scope": definition.input_scope, "tier": definition.tier,
             "reach": reach, "paths": paths, "commit": tip.commit, "crates": tip.crate_dirs,
-            "rust": tip.rust_files, "files": tuple(tip.blobs) if reads is not None or definition.tier == "B" else (),
+            "rust": tip.rust_files, "files": sorted(requested.intersection(tip.blobs)),
             "listed": listed, "declared": declared, "verdict": verdict, "reads": reads,
         }))
 
