@@ -2899,9 +2899,9 @@ SIX_KEY = "hooks/test_session_start_ste.py"
 A_KEY = "hooks/test_session_start_temp_root.py"
 B_KEY = "hooks/test_staff_hold.py"
 SIX_MODULES = (
-    "message/test_send.py", "direct/test_verify_doc_checkout.py", "direct/test_assign_launcher.py",
-    "production/test_merge_checkpoint_rerun_publication.py", "review_links/test_list_page_changes.py",
-    "aws_target/test_real_aws_cli.py",
+    "review_links/test_list_page.py", "review_links/test_list_page_changes.py",
+    "review_links/test_list_page_schedule.py", "aws_target/test_gate_box.py",
+    "review_links/test_list_page_rows.py", "build_queue/test_memory_feed_render.py",
 )
 
 
