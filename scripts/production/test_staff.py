@@ -50,7 +50,7 @@ from scripts.production.staff_test_support import (
     previous_main_staff_store,
 )
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.python_startup.message_guard_test_support import protect_fixture
+from scripts.lib.python_startup.message_guard_test_support import check_failures, protect_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 
@@ -100,6 +100,62 @@ class UnreadRequestIsolationTests(unittest.TestCase):
         self.assertIn("Unsafe", result.stderr)
         self.assertIn(str(self.outside), result.stderr)
         self.assertIn("caller", result.stderr)
+
+    def test_importing_send_keeps_the_guard_for_a_grandchild(self) -> None:
+        self.check_child_write("""import os, sys
+from scripts.message import send
+os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[1]])
+""", self.outside)
+        self.assertFalse(self.outside.exists())
+
+    def test_remove_and_rename_check_the_link_location(self) -> None:
+        self.outside.mkdir()
+        target = self.private / "target"
+        target.touch()
+        for operation in ("unlink", "rename"):
+            with self.subTest(operation=operation):
+                private = self.private / operation
+                live = self.outside / operation
+                live.symlink_to(target)
+                private.symlink_to(live)
+                with protect_fixture(str(self.outside)):
+                    if operation == "rename":
+                        _ = private.rename(self.private / "moved")
+                    else:
+                        private.unlink()
+                with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"), protect_fixture(str(self.outside)):
+                    if operation == "rename":
+                        _ = live.rename(private)
+                    else:
+                        live.unlink()
+                self.assertTrue(live.is_symlink())
+                self.assertFalse(private.is_symlink())
+
+    def test_child_cannot_create_a_fifo_or_node_in_live_state(self) -> None:
+        self.outside.mkdir()
+        for operation in ("mkfifo", "mknod"):
+            if hasattr(os, operation):
+                with self.subTest(operation=operation):
+                    path = self.outside / operation
+                    self.check_child_write(f"import os, sys; os.{operation}(sys.argv[1])", path)
+                    self.assertFalse(path.exists())
+
+    def test_parent_reports_a_refusal_that_a_child_catches(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        environment = startup_environment()
+        environment["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
+        result = subprocess.run([sys.executable, "-c", """import sys
+try:
+    open(sys.argv[1], "w").close()
+except AssertionError:
+    print("caught")
+""", str(self.outside)], env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "caught")
+        self.assertFalse(self.outside.exists())
+        with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+            check_failures()
 
     def test_failed_direct_release_cannot_append_to_the_live_log(self) -> None:
         self.check_child_write("""import sys
