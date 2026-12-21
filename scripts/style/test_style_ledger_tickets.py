@@ -1266,6 +1266,32 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.compare_ticket_writers(ledger, ("handoff",) * 5, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_staff_references(self) -> None:
+        first, second = self.fixed_style_units()
+        seed = self.ledger()
+        rule = self.rule("read")
+        for ticket, member in (("1", first), ("2", second), ("3", first)):
+            seed.ticket_add(ticket, str(member.id), "read", "names", ".", list(self.sources[:2]), [rule])
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET unit=? WHERE id='1'", (first.current_session,))
+            _ = db.execute("UPDATE tickets SET unit=? WHERE id='2'", (second.name,))
+        replies: list[list[tuple[int, str, str]]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> None:
+            self._check_writer_rollback(copy, "UPDATE ON ticket_counter", copy.migrate_staff_ids)
+            replies.append([])
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                for _ in range(2):
+                    result = self.cli("migrate-staff-ids")
+                    replies[-1].append((result.returncode, result.stdout.replace(str(copy.database), "ledger"), result.stderr))
+            self.assertEqual(replies[-1], [(0, "ledger\n", ""), (0, "unchanged\n", "")])
+            self.assertEqual([copy.ticket_get(key)["unit"] for key in ("1", "2", "3")],
+                             [str(first.id), str(second.id), str(first.id)])
+
+        self.compare_ticket_writers(seed, ("migrate-staff",) * 2, exercise)
+        self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_staff_cli(self) -> None:
         first, second = self.fixed_style_units()
         seed = self.ledger()

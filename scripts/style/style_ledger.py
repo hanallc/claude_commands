@@ -4525,6 +4525,7 @@ class Ledger:
         resolver = self.staff_resolver()
         common = self.git_common_directory(self.repo)
         holders: list[staff.StaffRow] = []
+        candidates: list[tuple[str, str, str]] = []
         for row in resolver.record.find(kind="showrunner"):
             if not isinstance(row.doc, staff.LiveDoc) or row.doc.machine != remote.local_machine():
                 continue
@@ -4535,8 +4536,13 @@ class Ledger:
                 kind = production_field(document.path.read_text().splitlines(), "Kind")
             except Refusal:
                 continue
-            if kind == "style" and self.git_common_directory(document.path.parent) == common:
+            if self._ticket_writer is not None:
+                root = str(self.git_common_directory(document.path.parent)) if kind == "style" else ""
+                candidates.append((str(row.id), kind, root))
+            elif kind == "style" and self.git_common_directory(document.path.parent) == common:
                 holders.append(row)
+        if self._ticket_writer is not None:
+            return self.unit_row(text(_decision(self._ticket_writer, "staff-bulk", str(common), candidates)))
         if len(holders) != 1:
             raise LedgerError("the style production's showrunner ownership is unavailable or ambiguous")
         return holders[0]
@@ -4551,23 +4557,48 @@ class Ledger:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             return self._migrate_staff_ids(references, stop_after_first)
 
+    def _staff_owners(self, writer: style_reader.TicketWriter, record: staff.StaffSnapshot, report: bool) -> dict[str, str]:
+        from scripts.production import unit_names
+
+        members = [{"id": row.id, "session": row.current_session, "name": row.name, "kind": row.kind,
+                    "legacy": row.awaits_legacy_removal} for row in record.rows]
+        choices = cast(list[tuple[str, str, str]], _decision(writer, "staff-owners", members))
+        owners: dict[str, str] = {}
+        for reference, status, identity in choices:
+            if status == "owner":
+                owners[reference] = identity
+                continue
+            if status in ("bulk", "missing", "ambiguous"):
+                _ = unit_names.name(reference)
+            try:
+                if status == "bulk":
+                    owners[reference] = str(self.bulk_holder().id)
+                    continue
+                if status == "ambiguous":
+                    raise LedgerError(f"{reference}: no unique staff entry")
+                raise LedgerError(f"{reference}: staff ticket ownership is unavailable")
+            except (LedgerError, staff.StaffUnreadable) as error:
+                owners[reference] = reference
+                if report:
+                    print(f"anomaly: {reference}: " + " ".join(str(error).splitlines()))
+        return owners
+
     def _migration_owners(self, *, report: bool = True) -> dict[str, str]:
         """Resolve proven legacy owners and keep unavailable owner text unchanged."""
         record = self.staff_resolver().record
         owners: dict[str, str] = {}
         writer = self._ticket_writer
         if writer is not None:
-            references = dict(cast(list[tuple[str, bool]], _decision(writer, "staff-references")))
-        else:
-            rows = cast(list[tuple[str, int, int]], self._connection.execute(
-                "SELECT t.unit,count(*),count(b.ticket) FROM tickets t "
-                + "LEFT JOIN ticket_batch_owners b ON b.ticket=t.id GROUP BY t.unit",
-            ).fetchall())
-            references = {reference: count == batched for reference, count, batched in rows}
-            for table in ("sync_waits", "rule_candidates"):
-                for (reference,) in cast(list[tuple[str]], self._connection.execute(
-                        f'SELECT DISTINCT unit FROM "{table}"').fetchall()):
-                    _ = references.setdefault(reference, False)
+            return self._staff_owners(writer, record, report)
+        rows = cast(list[tuple[str, int, int]], self._connection.execute(
+            "SELECT t.unit,count(*),count(b.ticket) FROM tickets t "
+            + "LEFT JOIN ticket_batch_owners b ON b.ticket=t.id GROUP BY t.unit",
+        ).fetchall())
+        references = {reference: count == batched for reference, count, batched in rows}
+        for table in ("sync_waits", "rule_candidates"):
+            for (reference,) in cast(list[tuple[str]], self._connection.execute(
+                    f'SELECT DISTINCT unit FROM "{table}"').fetchall()):
+                _ = references.setdefault(reference, False)
         for reference, bulk_label in references.items():
             row = record.by_member_reference(reference)
             try:
@@ -4576,17 +4607,13 @@ class Ledger:
                     row = found.row if isinstance(found, session_staff.MemberFound) else None
                 if row is None and bulk_label:
                     row = self.bulk_holder()
-                if writer is None and (row is None or row.kind not in ("unit", "showrunner")):
+                if row is None or row.kind not in ("unit", "showrunner"):
                     raise LedgerError(f"{reference}: staff ticket ownership is unavailable")
             except (LedgerError, staff.StaffUnreadable) as error:
                 reason: str | None = str(error)
             else:
                 reason = None
-            if writer is not None:
-                owners[reference], reason = cast(tuple[str, str | None], _decision(
-                    writer, "staff-owner", reference, row.kind if row else "", str(row.id) if row else "", reason))
-            else:
-                owners[reference] = str(row.id) if row and reason is None else reference
+            owners[reference] = str(row.id) if row and reason is None else reference
             if report and reason is not None:
                 print(f"anomaly: {reference}: " + " ".join(reason.splitlines()))
         return owners
@@ -4596,11 +4623,13 @@ class Ledger:
         self._staff_resolver = None
         writer = self._ticket_writer
         updates: list[tuple[str, str]] = []
+        phases: list[tuple[str, str]] = []
+        revision = 0
         if writer is not None:
-            tickets = cast(list[tuple[str, str]], _decision(writer, "staff-tickets"))
             owners = self._migration_owners()
-            changed, pairs, updates, number = cast(tuple[bool, list[tuple[str, str]], list[tuple[str, str]], str],
-                                                   _decision(writer, "staff-plan", tickets, owners))
+            changed, pairs, updates, number, tickets, revision, phases = cast(
+                tuple[bool, list[tuple[str, str]], list[tuple[str, str]], str, list[tuple[str, str]], int, list[tuple[str, str]]],
+                _decision(writer, "staff-plan", owners))
             highest = int(number)
             if not changed:
                 return ()
@@ -4634,9 +4663,11 @@ class Ledger:
         if identities:
             from scripts.direct import phase_reservation
 
-            for session_dir, phase in cast(list[tuple[str, str]], self._connection.execute(
+            if writer is None:
+                phases = cast(list[tuple[str, str]], self._connection.execute(
                     "SELECT DISTINCT reservation_session_dir,reservation_phase FROM tickets "
-                    + "WHERE reservation_session_dir!=''").fetchall()):
+                    + "WHERE reservation_session_dir!=''").fetchall())
+            for session_dir, phase in phases:
                 path = phase_reservation.phase_directory(Path(session_dir), phase) / phase_reservation.STATE_FILE
                 if path.exists():
                     paths.add(path)
@@ -4709,7 +4740,7 @@ class Ledger:
                 if highest > 2**63 - 1:
                     raise OverflowError("Python int too large to convert to SQLite INTEGER")
                 self._apply_rust_ticket("migrate-staff", {
-                    "revision": self.revision(), "owners": list(owners.items()), "identities": list(identities.items()),
+                    "revision": revision, "owners": list(owners.items()), "identities": list(identities.items()),
                     "batches": updates, "highest": highest,
                 })
                 return (*changes, str(self.database))
