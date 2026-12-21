@@ -27,13 +27,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import Context
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread, local
-from typing import Literal, Never, cast, final, override
+from typing import ClassVar, Literal, Never, TextIO, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -670,6 +670,39 @@ NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
 def saved_move_progress() -> moves.MoveProgress:
     path, = (moves.store_file().parent / "move-progress").glob("*.json")
     return moves.read_tracked_move(path.stem).progress
+
+
+CLAUDE_LOGINS = {label: f"{label}@example.invalid" for label in ("claude2", "claude3", "claude4")}
+
+
+@cache
+def launch_account_files() -> tuple[tuple[Path, bytes], ...]:
+    """Keep the account notes and identities that contain no fixture paths."""
+    unittest.addModuleCleanup(launch_account_files.cache_clear)
+    with tempfile.TemporaryDirectory() as folder:
+        home = Path(folder)
+        notes = home / "notes"
+        with (patch.dict(os.environ, {"HOME": folder, "AGENT_NOTES_DIR": str(notes)}),
+              patch.object(accounts, "accounts_home", return_value=home)):
+            for label, login in CLAUDE_LOGINS.items():
+                create_staff_launch_claude_account(label, login)
+            write_codex_account(home / ".codex1", notes, "codex1")
+        return tuple((path.relative_to(home), path.read_bytes())
+                     for path in (home / ".claude.json", home / ".codex1/auth.json", *notes.iterdir()))
+
+
+def install_launch_accounts(root: Path) -> None:
+    for relative, content in launch_account_files():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_bytes(content)
+    for label, login in CLAUDE_LOGINS.items():
+        home = root / f".{label}"
+        home.mkdir(mode=0o700)
+        atomic_file.write_text_atomic(home / ".claude.json", json.dumps({
+            "oauthAccount": {"emailAddress": login},
+            "projects": {str(root): {"hasTrustDialogAccepted": True}},
+        }), new_file_mode=0o600)
 
 
 @final
@@ -3614,14 +3647,7 @@ class StopResumeTests(unittest.TestCase):
         write_staff_launch_accounts(self.root, claude="claude3")
         if profile_switch:
             self.set_test_accounts()
-        for label in ("claude2", "claude3", "claude4"):
-            login = f"{label}@example.invalid"
-            create_staff_launch_claude_account(label, login)
-            atomic_file.write_text_atomic(self.root / f".{label}/.claude.json", json.dumps({
-                "oauthAccount": {"emailAddress": login},
-                "projects": {str(self.root): {"hasTrustDialogAccepted": True}},
-            }))
-        write_codex_account(self.root / ".codex1", self.root / "notes", "codex1")
+        install_launch_accounts(self.root)
         sessions.sessions_dir().mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         read_local_staff = staff.local_snapshot
@@ -11036,6 +11062,111 @@ class FreshJobStopTests(StaffTestCase):
         self.assertEqual(usage.outcome, collect.JobUsageOutcome.INTERRUPTED)
 
 
+HOLDER_CODE = """
+import signal
+import sys
+from contextlib import ExitStack
+from scripts.accounts import moves
+from scripts.agents import shutdown_record
+from scripts.production import staff
+
+if sys.argv[-1] == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+row = sys.argv[2]
+operation = (shutdown_record.active_operation() if sys.argv[1].startswith("restart")
+             else open(sys.argv[-1], sys.argv[1]) if sys.argv[1] in ("rb", "a+b")
+             else staff.slot_operation(moves.native_row_key(row), row))
+with operation as activity, ExitStack() as locks:
+    if isinstance(activity, shutdown_record.RestartActivity):
+        if sys.argv[1] == "restart-slot":
+            locks.enter_context(staff.slot_operation(row, row))
+        else:
+            activity.claim_rows([row])
+            if sys.argv[1] == "restart-released":
+                activity.release_rows([row])
+    print("ready", flush=True)
+    signal.pause()
+"""
+
+
+# Only this interpreter forks. The test can run a watcher thread.
+HOLDER_SERVER = r"""
+import json, os, signal, socket, subprocess, sys
+from contextlib import suppress
+from pathlib import Path
+from scripts.accounts import moves
+from scripts.agents import shutdown_record
+from scripts.production import staff
+from scripts.lib.fork_test_support import GroupStreams, forked_main
+
+source = sys.argv[1]
+def run():
+    exec(source, {"__name__": "__main__"})
+
+children = {}
+with socket.socket(fileno=0) as server:
+    try:
+        while True:
+            packet, descriptors, flags, _ = socket.recv_fds(server, 262144, 1)
+            if not packet:
+                break
+            assert not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            action, *args = json.loads(packet)
+            if action == "start":
+                argv, env, cwd = args
+                fd, = descriptors
+                with open(os.devnull) as empty, os.fdopen(fd, "w") as output, os.fdopen(os.dup(2), "w") as errors:
+                    child = forked_main(run, argv, env, Path(cwd), group=GroupStreams(empty, output, errors, ()))
+                children[child.pid] = child
+                result = child.pid
+            else:
+                pid, timeout = args
+                child = children[pid]
+                try:
+                    result = child.wait(timeout)
+                except subprocess.TimeoutExpired:
+                    result = None
+                else:
+                    del children[pid]
+            server.sendall(json.dumps(result).encode())
+    finally:
+        for child in children.values():
+            with suppress(ProcessLookupError):
+                os.kill(child.pid, signal.SIGKILL)
+            child.wait(5)
+"""
+
+
+@dataclass
+class ForkedHolder:
+    channel: socket.socket
+    pid: int
+    stdout: TextIO
+    returncode: int | None = None
+
+    def poll(self, timeout: float = 0) -> int | None:
+        if self.returncode is None:
+            self.channel.sendall(json.dumps(["wait", self.pid, timeout]).encode())
+            self.returncode = cast(int | None, json.loads(self.channel.recv(64)))
+        return self.returncode
+
+    def wait(self, timeout: float) -> int:
+        code = self.poll(timeout)
+        if code is None:
+            raise subprocess.TimeoutExpired("holder", timeout)
+        return code
+
+    def send_signal(self, sig: int) -> None:
+        if self.returncode is None:
+            os.kill(self.pid, sig)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+
+type Holder = subprocess.Popen[str] | ForkedHolder
+
+
 class MoveNowTests(unittest.TestCase):
     """A move stops and moves each session at once; a move by hand wins over an automatic move on the row."""
     moved: list[list[str]] = []
@@ -12105,41 +12236,41 @@ class MoveNowTests(unittest.TestCase):
         _ = holder.enter_context(staff.session_operation(session, native_key=moves.native_row_key(session)))
         return holder
 
+    holder_channel: ClassVar[socket.socket]
+
+    @classmethod
+    def holder_server(cls, checkout: Path, env: dict[str, str]) -> socket.socket:
+        if not hasattr(cls, "holder_channel"):
+            channel, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            with server:
+                _ = cls.enterClassContext(subprocess.Popen(
+                    [sys.executable, "-c", HOLDER_SERVER, HOLDER_CODE], cwd=checkout, env=env, stdin=server.fileno()))
+            channel.settimeout(5)
+            cls.holder_channel = cls.enterClassContext(channel)
+            cls.addClassCleanup(delattr, cls, "holder_channel")
+        return cls.holder_channel
+
     @contextmanager
     def hung_operation(self, command: str, *, row: str = "alpha",
-                       ignore_term: bool = False) -> Generator[subprocess.Popen[str]]:
-        code = """
-import signal
-import sys
-from contextlib import ExitStack
-from scripts.accounts import moves
-from scripts.agents import shutdown_record
-from scripts.production import staff
-
-if sys.argv[-1] == "ignore":
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-row = sys.argv[2]
-operation = (shutdown_record.active_operation() if sys.argv[1].startswith("restart")
-             else open(sys.argv[-1], sys.argv[1]) if sys.argv[1] in ("rb", "a+b")
-             else staff.slot_operation(moves.native_row_key(row), row))
-with operation as activity, ExitStack() as locks:
-    if isinstance(activity, shutdown_record.RestartActivity):
-        if sys.argv[1] == "restart-slot":
-            locks.enter_context(staff.slot_operation(row, row))
-        else:
-            activity.claim_rows([row])
-            if sys.argv[1] == "restart-released":
-                activity.release_rows([row])
-    print("ready", flush=True)
-    signal.pause()
-"""
+                       ignore_term: bool = False, cold: bool = False) -> Generator[Holder]:
         checkout = Path(__file__).resolve().parents[2]
         env = dict(os.environ)
         env.update(SHUTDOWN_STATE_DIR=str(self.root / "shutdown"), VERIFY_PROC_ROOT="/proc")
         slot = self.root / "rows" / f"{moves.native_row_key('alpha')}.lock"
         argument = str(slot) if command in ("rb", "a+b") else "ignore" if ignore_term else ""
-        with subprocess.Popen([sys.executable, "-c", code, command, row, argument],
-                              cwd=checkout, env=env, stdout=subprocess.PIPE, text=True) as child:
+        with ExitStack() as stack:
+            child: Holder
+            if cold or command not in ("resume", "restart"):
+                child = stack.enter_context(subprocess.Popen([sys.executable, "-c", HOLDER_CODE, command, row, argument],
+                                           cwd=checkout, env=env, stdout=subprocess.PIPE, text=True))
+            else:
+                channel = self.holder_server(checkout, env)
+                source, output = os.pipe()
+                stream = stack.enter_context(os.fdopen(source))
+                with os.fdopen(output, "w"):
+                    request = ["start", ["-c", command, row, argument], env, str(checkout)]
+                    _ = socket.send_fds(channel, [json.dumps(request).encode()], [output])
+                child = ForkedHolder(channel, int(channel.recv(64)), stream)
             try:
                 assert child.stdout is not None
                 ready, _, _ = select.select([child.stdout], [], [], 5)
@@ -12235,7 +12366,7 @@ with operation as activity, ExitStack() as locks:
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_a_hand_move_uses_the_kernel_lock_when_the_holder_record_is_stale(self) -> None:
-        with (self.hung_operation("resume") as child, self.hung_operation("a+b") as waiter,
+        with (self.hung_operation("resume", cold=True) as child, self.hung_operation("a+b") as waiter,
               self.hung_operation("rb") as reader):
             slot = self.root / "rows" / f"{moves.native_row_key('alpha')}.lock"
             _ = slot.write_text(json.dumps({"pid": 2147483647, "start": "gone", "command": "restart"}))
@@ -12332,7 +12463,7 @@ with operation as activity, ExitStack() as locks:
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_a_hand_move_preserves_a_restart_of_a_different_row(self) -> None:
         row = self.restart_row()
-        with (self.hung_operation("restart", row="beta") as child,
+        with (self.hung_operation("restart", row="beta", cold=True) as child,
               patch.object(signal, "pidfd_send_signal") as send):
             shutdown_record.save([row.id, "beta"])
             result = self.move_at_the_limit(row.id)
@@ -12559,7 +12690,7 @@ with operation as activity, ExitStack() as locks:
         checked = Event()
         number = conf.ConfigRead.number
         end_all = lock_holder.end_all
-        children: list[subprocess.Popen[str]] = []
+        children: list[Holder] = []
         proofs: list[lock_holder.ProvedLockHolder] = []
 
         def seconds(settings: conf.ConfigRead, key: str) -> float:
