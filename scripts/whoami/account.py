@@ -130,7 +130,8 @@ def _default_claude_config_dir() -> Path:
 # file's path. A named account's `projects` is a link into the default
 # directory, so its sessions are pointed at the memory under that directory.
 MEMORY_BASE_VARIABLE = "CLAUDE_CODE_REMOTE_MEMORY_DIR"
-NAMED_ACCOUNT_VARIABLES = ("CLAUDE_CONFIG_DIR", MEMORY_BASE_VARIABLE)
+ACCOUNT_DIALOG_VARIABLE = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+NAMED_ACCOUNT_VARIABLES = ("CLAUDE_CONFIG_DIR", MEMORY_BASE_VARIABLE, ACCOUNT_DIALOG_VARIABLE)
 
 
 def named_account_environment(config_dir: Path) -> dict[str, str]:
@@ -138,6 +139,7 @@ def named_account_environment(config_dir: Path) -> dict[str, str]:
     return {
         "CLAUDE_CONFIG_DIR": claude_config_value(config_dir),
         MEMORY_BASE_VARIABLE: str(_default_claude_config_dir()),
+        ACCOUNT_DIALOG_VARIABLE: "1",
     }
 
 
