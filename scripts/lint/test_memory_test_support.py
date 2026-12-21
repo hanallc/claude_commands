@@ -47,12 +47,12 @@ class ConfigFixtureTests(unittest.TestCase):
     def test_copy_uses_the_word_pin_in_place_of_the_live_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "mac_test.conf"
-            _ = source.write_text("# one of: on, off\noffload=off\noffload=off # duplicate\n")
+            source = root / "build_targets.conf"
+            _ = source.write_text("# one of: on, off\nenabled.mac=off\nenabled.mac=off # duplicate\n")
             fixture = copy_config_file_fixture(source, root / "fixture.conf")
-            self.assertIn("# one of: on, off\noffload=on\n", fixture.read_text())
-            self.assertNotIn("offload=off", fixture.read_text())
-            self.assertEqual(conf.read(fixture).text("offload"), "on")
+            self.assertIn("# one of: on, off\nenabled.mac=on\n", fixture.read_text())
+            self.assertNotIn("enabled.mac=off", fixture.read_text())
+            self.assertEqual(conf.read(fixture).text("enabled.mac"), "on")
 
     def test_copy_applies_fixture_settings_to_nested_config_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -60,13 +60,13 @@ class ConfigFixtureTests(unittest.TestCase):
             templates = root / "templates"
             nested = templates / "subdir" / "child"
             nested.mkdir(parents=True)
-            _ = (nested / "mac_test.conf").write_text(
-                "# one of: on, off\noffload=off\nunpinned=live\n# whole: 1..\ncount=3\n")
+            _ = (nested / "build_targets.conf").write_text(
+                "# one of: on, off\nenabled.mac=off\nunpinned=live\n# whole: 1..\ncount=3\n")
             _ = (nested / "note.txt").write_text("unpinned=live\n")
 
             fixture = copy_config_fixture(templates, root / "fixtures") / nested.relative_to(templates)
-            settings = conf.read(fixture / "mac_test.conf")
-            self.assertEqual(settings.text("offload"), "on")
+            settings = conf.read(fixture / "build_targets.conf")
+            self.assertEqual(settings.text("enabled.mac"), "on")
             self.assertEqual(settings.whole("count"), 4)
             with self.assertRaisesRegex(conf.Unusable, "key is missing"):
                 _ = settings.text("unpinned")
@@ -326,10 +326,10 @@ class ConfigFixtureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "private-mac.conf"
             _ = path.write_text("host=private-host\n")
-            _ = write_config_fixture(path, "offload=on\n", template="mac_test")
+            _ = write_config_fixture(path, "linux_only.hana=sample\n", template="mac_test")
             text = path.read_text()
         self.assertIn("host=private-host\n", text)
-        self.assertIn("offload=on\n", text)
+        self.assertIn("linux_only.hana=sample\n", text)
         self.assertIn("leftover_timeout_s=", text)
 
     def test_existing_and_explicit_limits_follow_their_values(self) -> None:
@@ -337,7 +337,7 @@ class ConfigFixtureTests(unittest.TestCase):
             path = Path(directory) / "aws_target.conf"
             _ = path.write_text("# range: 0..\nfixed_usd_per_month=0\n")
             _ = write_config_fixture(path, "kinds=test,doc\n# whole: 0..\nslots=0\n")
-            _ = write_config_fixture(path, "offload=on\n")
+            _ = write_config_fixture(path, "instance_type=m7a.4xlarge\n")
             text = path.read_text()
         self.assertIn("# range: 0..\nfixed_usd_per_month=0\n", text)
         self.assertIn("# whole: 0..\nslots=0\n", text)

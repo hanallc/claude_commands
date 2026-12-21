@@ -1,6 +1,7 @@
-# Unit and showrunner rename
+# Unit, showrunner, and producer rename
 
-`agents rename OLD NEW` renames a unit, showrunner, or worker.
+`agents rename OLD NEW` renames a unit, showrunner, producer, or worker.
+See "Producer rename" for the producer steps.
 The staff record supplies the current name, parent, document, worktree, and native session.
 The command keeps the staff ID.
 It repairs displays through the row's current native session.
@@ -119,6 +120,31 @@ The old checkout path is absent after a successful move.
 On failure, the command restores the checkout, project folders, and records.
 The command then resumes the session in the old folder.
 The command reports the records it restores.
+
+## Producer rename
+
+`agents rename OLD NEW` on a producer moves its document folder `<producer_folder_root>/OLD` to `<producer_folder_root>/NEW`.
+A document folder with another name stays in place.
+The command refuses the List producer, a remote producer, a pending admission, and a destination that exists.
+
+1. Write the rename journal with the folders, the live state, and one notice key.
+2. Stop the native session through the shared restart code.
+3. Rename the Claude transcript and session temp folders to the project name for the new folder.
+4. Move the document folder with one rename.
+5. Publish the new document and worktree paths through `staff.set_doc` and `staff.set_worktree`.
+6. Change the staff name through `staff.rename`. The row keeps the old name as a former name.
+7. Repair the session and display names.
+8. Start the same conversation in the new folder if it was live.
+9. Send the renamed session one list: the tracked `~/.claude` files that hold the old name as a whole word, and the tracked vault files that link to the old folder by its full path or its vault path.
+10. Send each live session one "OLD is now NEW" message with the notice key.
+
+When the producer runs the command in its own session, the stop in step 2 would end that command.
+So that session writes the journal, starts the same command in a detached process through `stop_resume.detach`, and prints the log path.
+The detached process has no session id, and it does steps 2 to 10.
+Every step uses moves only, so the conversation files keep the same bytes.
+Run the same command again after an interruption. The journal and the folders show the steps that remain.
+The renamed session corrects the listed files in its own commit. The command changes no file text.
+`vault_save.py` reads the producer folders from the staff document paths, so a moved folder keeps its media rules.
 
 ## Workers
 

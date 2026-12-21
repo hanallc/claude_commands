@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 from scripts.console_text import check as console_text
+from scripts.notify import review
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import conf
@@ -273,38 +274,69 @@ def report_candidates(night: str, lines: list[str]) -> list[Candidate]:
     return [proposal, *(item_candidate(night, scope, kind, text) for kind, text in items)]
 
 
+def _recorded_index(candidate: Candidate, lines: list[str]) -> int | None:
+    complete = re.compile(re.escape(candidate.head)
+                          + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
+                          + r"(?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
+    return next((index for index, line in enumerate(lines) if complete.fullmatch(line)), None)
+
+
 def record(report: Path) -> int:
     lines = read_lines(report)
-    candidates = report_candidates(report.parent.name, lines)
-    if not candidates:
+    entries_to_save = report_candidates(report.parent.name, lines)
+    if not entries_to_save:
         print(f"candidates: {report} has no `# <title>` and `**Target:**` to record", file=sys.stderr)
         return 1
     identity = staff.caller_identity()
-    caller = staff.snapshot().by_current_session(identity) if identity else None
+    members = staff.snapshot()
+    caller = members.by_current_session(identity) if identity else None
     by = caller.id if caller is not None and caller.kind == "unit" else ""
     ledger = state_root() / "ledger.md"
     try:
+        known = read_lines(ledger)
+        reviewed: list[tuple[Candidate, review.QuestionKey]] = []
+        reasons: list[str] = []
+        for index, candidate in enumerate(entries_to_save):
+            if _recorded_index(candidate, known) is not None:
+                continue
+            console_text.require((candidate.title, candidate.scope, candidate.gain_text),
+                                 "efficiency candidate")
+            key = console_text.draft_key("nightly-candidate", str(ledger.resolve()), str(report.resolve()), str(index))
+            draft = f"{candidate.scope}\n\n{candidate.gain_text}".strip()
+            outcome = console_text.check(draft, "efficiency candidate", key=key, title=candidate.title)
+            if reason := console_text.refusal_reason(outcome, "efficiency candidate"):
+                reasons.append(f"{candidate.title}: {reason}")
+            else:
+                reviewed.append((candidate._replace(by=by), key))
+        if reasons:
+            raise ValueError("\n".join(reasons))
         with efficiency_reviews.ledger_lock(ledger):
             known = read_lines(ledger)
             new: list[str] = []
-            for candidate in candidates:
-                candidate = candidate._replace(by=by)
-                # The outcome follows the heading and its optional tags.
-                complete_record = re.compile(re.escape(candidate.head)
-                                             + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — (?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
-                if any(complete_record.fullmatch(line) is not None for line in known):
+            for candidate, _ in reviewed:
+                if _recorded_index(candidate, known) is not None:
                     continue
-                console_text.require((candidate.title, candidate.scope, candidate.gain_text),
-                                     "efficiency candidate")
-                # A stopped append can leave just the heading or part of its final state.
-                known = [line for line in known if not candidate.line.startswith(line) or not line]
-                known.append(candidate.line)
+                # Keep the positions of the previously saved ledger lines.
+                incomplete = next((index for index, line in enumerate(known)
+                                   if line and candidate.line.startswith(line)), None)
+                if incomplete is None:
+                    known.append(candidate.line)
+                else:
+                    known[incomplete] = candidate.line
                 new.append(candidate.line)
-            if not new:
-                print("nothing new to record")
-            else:
+            if new:
                 print("\n".join(new), flush=True)
                 write_text_atomic(ledger, "\n".join(known) + "\n")
+            indexes = [index for candidate in entries_to_save if
+                       (index := _recorded_index(candidate, known)) is not None]
+            decision_items = import_module(DECISION_ITEMS)
+            file_rows = cast(Callable[[Path, list[int], list[str], staff.StaffSnapshot], None],
+                             decision_items.file_efficiencies)
+            file_rows(ledger, indexes, known, members)
+            if not new:
+                print("nothing new to record")
+            for _, key in reviewed:
+                console_text.clear_refusal(key)
             open_candidates = ordered(known)
             write_note(table(open_candidates) if open_candidates else "no open candidates")
     except (ValueError, OSError) as error:
@@ -328,23 +360,26 @@ class OutcomeRefused(ValueError):
 
 
 def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
-    """Write one candidate's outcome on its own ledger line; E<n> is the line's number.
+    """Save the outcome and close its List item when the outcome is final."""
+    def save() -> tuple[bool, str]:
+        return record_ledger_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
 
-    A final outcome also closes the line's List item. Returns whether the line changed, and the line.
-    """
-    changed, line = _write_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
-    if state != "deferred":
-        close_line = cast(Callable[[Path, int, str], None], import_module(DECISION_ITEMS).close_ledger_line)
-        found = EFFICIENCY_ID.match(identity)
-        assert found is not None
-        close_line(ledger, int(found["number"]) - 1, line)
-    return changed, line
+    if state == "deferred":
+        return save()
+    found = EFFICIENCY_ID.match(identity)
+    assert found is not None
+    close_line = cast(Callable[[Path, int, Callable[[], tuple[bool, str]]], tuple[bool, str]],
+                      import_module(DECISION_ITEMS).close_ledger_line)
+    return close_line(ledger, int(found["number"]) - 1, save)
 
 
-def _write_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
+def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path, *,
+                          waiting_why: str = "") -> tuple[bool, str]:
+    """Save the ledger outcome and return whether the line changed, and the line."""
     reason = review_events.require_waiting_why(waiting_why) if state == "deferred" else ""
     found = EFFICIENCY_ID.match(identity)
     assert found is not None
+    key = console_text.draft_key("nightly-deferral", str(ledger.resolve()), found["number"])
     with efficiency_reviews.ledger_lock(ledger):
         lines = read_lines(ledger)
         index = int(found["number"]) - 1
@@ -352,11 +387,14 @@ def _write_outcome(identity: str, state: str, applied: str, ledger: Path, *, wai
         words = outcome_words(state, applied, now().astimezone(user_zone()).strftime("%Y-%m-%d"))
         unchanged = line.endswith(" — " + words)
         if not unchanged and open_candidate(line) is None:
-            raise OutcomeRefused(f"E{index + 1} is not an open candidate in {ledger}")
+            if not line:
+                raise OutcomeRefused(f"No candidate at that position in {ledger}")
+            raise OutcomeRefused(f"This candidate is no longer open: {line}")
         if reason:
-            console_text.require(reason, "efficiency candidate", refusal=OutcomeRefused)
+            console_text.require(reason, "efficiency candidate", identity=key, refusal=OutcomeRefused)
             _ = efficiency_reviews.record(ledger, f"E{found['number']}", "Deferred: " + reason, review_events.KeepMark(),
                                           who="filer", waiting_why=reason)
+            console_text.clear_refusal(key)
         if unchanged:
             return False, line
         lines[index] = OPEN_END.sub(" — " + words, lines[index])
@@ -380,7 +418,7 @@ def outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_wh
     except (ValueError, OSError) as error:
         print(f"candidates: {error}", file=sys.stderr)
         return 1
-    print(f"E{found['number']}: {line}" if changed else f"E{found['number']} unchanged: {line}")
+    print(line if changed else f"unchanged: {line}")
     return 0
 
 

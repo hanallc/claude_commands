@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
@@ -37,6 +38,7 @@ from scripts.lib import inotify
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 if TYPE_CHECKING:
     from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
@@ -49,6 +51,7 @@ _REACHABLE_SSH_STUB = b'''#!/bin/sh
 for command do :; done
 case "$command" in
     *'mac_queue_run.py hold-offload-folder '*) exec "${0%/*}/fixed-folder-holder" "$command" ;;
+    *'select_leftovers()'*"printf 'leftovers=%s\\nrc=0\\n'"*) printf 'leftovers=0\\nrc=0\\n'; exit 0 ;;
 esac
 printf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"
 '''
@@ -66,6 +69,38 @@ _, _, _, machine, repository, unit, record = shlex.split(sys.argv[1])
 with patch.object(remote, "this_machine", return_value="mac"):
     sys.exit(mac_queue_worker.hold_offload_folder(machine, repository, unit, Path(record)))
 '''
+
+
+def fake_mac_berth_install(test: unittest.TestCase) -> None:
+    """Return a successful install for the private admission service."""
+    from scripts.mac_test import offload
+
+    _ = test.enterContext(mock.patch.object(offload, "refresh_cargo_berth", return_value=""))
+
+
+def start_berth_install_on_fake_mac_answer(server: service.AdmissionServer) -> None:
+    """Start the install when the private provider reports an available Mac."""
+    from scripts.build_queue import admission_service as service, placement
+    from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
+
+    probe = server.host_probe
+
+    def read(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+        evidence = probe(key)
+        if (key.destination.provider == "mac" and key.destination.target == "mac"
+                and isinstance(evidence, placement.FreshHostEvidence)
+                and isinstance(evidence.eligibility, placement.AllowedHost)
+                and server.mac_berth_return is not None):
+            configuration = service.ProviderConfiguration()
+            target = configuration.target("mac", key.settings)
+            if isinstance(target, target_config.SshTarget):
+                settings = eligibility.probe_settings(configuration.read(target.settings),
+                                                      configuration.read("build_targets"))
+                server._start_mac_berth_install(settings, claude_head="fixture")  # pyright: ignore[reportPrivateUsage]
+        return evidence
+
+    server.host_probe = read
 
 
 def drop_released_mac_claim(reader: service.HostEvidenceReader, claim: placement.ProviderClaimReference) -> None:
@@ -398,27 +433,17 @@ if arguments[:1] == ["metadata"]:
 if arguments[:2] == ["nextest", "--version"]:
     raise SystemExit(0)
 if arguments[:2] == ["nextest", "run"] and os.environ.get("TEST_CARGO_HOLD") == "1":
-    # A natedev step still compiling: a cargo line, then a wait for
-    # cargo-release (tests start) or SIGTERM (a Mac copy won).
-    import signal
-    import time
-
+    # Hold Cargo in compilation until the test releases it or Verify stops it.
     root = Path(os.environ["TEST_RUNNER_STATE"])
-
-    def stop(signal_number: int, _frame: object) -> None:
-        # Publish by rename: verify.sh can end the call before this handler ends.
-        (root / "cargo-stopped.new").write_text(str(signal_number), encoding="utf-8")
-        os.replace(root / "cargo-stopped.new", root / "cargo-stopped")
-        raise SystemExit(128 + signal_number)
-
-    signal.signal(signal.SIGTERM, stop)
     print("   Compiling sample v0.1.0", flush=True)
-    (root / "cargo-compiling").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    (root / "cargo-compiling.new").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    os.replace(root / "cargo-compiling.new", root / "cargo-compiling")
     with open(Path(os.environ["TEST_WAIT_HELPER"]).resolve().parents[2] / "scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
     from scripts.direct.wait_for_test_state import wait_for_file
     wait_for_file(root / "cargo-release")
     if os.environ.get("TEST_CARGO_STARTING", "1") == "1":
         print("     Starting 1 test", flush=True)
+    (root / "cargo-finished").touch()
 if arguments[:2] == ["nextest", "run"]:
     raise SystemExit(int(os.environ.get("TEST_LOCAL_STATUS", "0")))
 raise SystemExit(0)
@@ -447,6 +472,11 @@ fi
 if [ "$#" = 3 ] && [ "$1:$2:$3" = '+nightly:fmt:--version' ]; then
     printf 'cargo fixture 1.0\n'
     exit 0
+fi
+if [ "${TEST_CARGO_LINT_PROOF:-}" = 1 ]; then
+    case "${1:-}" in
+        mend|clippy) python_reply "$@" ;;
+    esac
 fi
 if [ "${1:-}:${2:-}" = nextest:run ] && [ "${TEST_CARGO_HOLD:-}" = 1 ]; then
     python_reply "$@"
@@ -921,11 +951,20 @@ fi
 '''
 
 
-# verify invokes this hook through Python; replace its process with the shell
-# sleep stand-in so both entry paths share the same event and interval records.
+# verify runs this check through Python; replace its process with the shell sleep stand-in,
+# which sleeps the poll interval and then wakes the call (exit 0), so both entry paths share one record.
 ROUTING_WAIT_STUB = r'''import os
+os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], os.environ.get("BUILD_TARGETS_POLL_S", "15")])
+'''
+
+
+MAC_GIVE_BACK_STUB = f'''
 import sys
-os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:]])
+
+if sys.argv[1:2] == ["give-back"]:
+    import runpy
+
+    runpy.run_path({str(VERIFY.parent.parent / "mac_test/mac_test.py")!r}, run_name="__main__")
 '''
 
 
@@ -936,10 +975,9 @@ os.execv("/bin/sh", ["sh", os.environ["TEST_ROUTING_SLEEP_SCRIPT"], *sys.argv[1:
 # TEST_FREE_NOW_FREE=1 answers free always, so each routing pass tries a claim
 # that may still decline. Each call's words after the settings path go to
 # free-now-roots.
-FREE_NOW_STUB = r'''
+FREE_NOW_STUB = MAC_GIVE_BACK_STUB + r'''
 import os
 from pathlib import Path
-import sys
 
 root = Path(os.environ["TEST_RUNNER_STATE"])
 with (root / "free-now-roots").open("a") as output:
@@ -1093,8 +1131,10 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.root.mkdir()
             self.build_fixture()
         self.addCleanup(self.assert_nothing_outlives)
+        fake_mac_berth_install(self)
         admission = caller_admission(self, self.root, self.environment)
-        admission.configure(waiting_pass_seconds=0.25)
+        # A loaded gate host can hold one queue answer past the live 0.5 s; a slow answer is not this fixture's subject (List 2628).
+        admission.configure(waiting_pass_seconds=0.25, query_timeout_seconds=5)
 
         def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
             self.provider_observations.append(key)
@@ -1151,7 +1191,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                 settings = self.root / configured.get("settings." + destination.target, "mac_test.conf")
                 values = dict(line.split("=", 1) for line in settings.read_text().splitlines()
                               if "=" in line and not line.lstrip().startswith("#"))
-                if values.get("offload") == "off":
+                if configured.get("enabled." + destination.target) == "off":
                     eligibility = placement.TemporaryExclusion("off")
                 elif ((backoff := provider_directory / "unreachable_until").exists()
                       and float(backoff.read_text()) > time.time()):
@@ -1179,6 +1219,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
 
         admission.server.host_probe = provider
         _ = caller_provider_controls(self, admission)
+        start_berth_install_on_fake_mac_answer(admission.server)
         handle_request = admission.server.handle_request
 
         def refresh_after_release(request: wire.Request,
@@ -1296,10 +1337,12 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         _ = write_config_fixture(self.root / "lint.conf")
         _ = write_config_fixture(self.root / "mac_test.conf")
         settings = self.root / "mac settings.conf"
-        _ = write_config_fixture(settings, f"offload=on\nlinux_only.{self.root.name}=\n", template="mac_test")
+        _ = write_config_fixture(settings, f"linux_only.{self.root.name}=\n", template="mac_test")
         config = self.root / "build_targets.conf"
-        _ = config.write_text("targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\n"
-                              + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
+        _ = write_config_fixture(config, "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\n"
+            + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
+            + f"lanes.mac.{self.root.name.lower()}=1\nlanes.natedev.{self.root.name.lower()}=99\n"
+            + UNREACHABLE_WAIT_FIXTURE)
         metadata: CargoMetadata = {
             "workspace_root": str(self.root),
             "workspace_members": ["sample-id"],
@@ -1361,6 +1404,8 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "", "BUILD_TARGETS_NOW": "",
             "BUILD_TARGETS_POLL_S": "0.25",
             "LINT_CONFIG_READER": str(reader),
+            # A lint step would start the real floor sweep over host folders such as /tmp; no test here checks it.
+            "LINT_SKIP_SWEEP": "1",
             "CONF_DIR": str(reader.parent),
             "UNIT_RUN_DIR": str(self.board),
             "UNIT_TEAM_ROLE": "test",
@@ -1417,10 +1462,12 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         settings = self.root / ("linux.conf" if target == "peer" else "mac settings.conf")
         with mock.patch.dict(os.environ, self.environment, clear=True):
             args = offload.parser().parse_args(["run", "--repo-root", str(self.root),
-                "--package", "sample", "--settings", str(settings), "--target", target,
+                "--package", "sample", "--settings", str(settings),
                 "--verb", verb, "--kind", kind, "--call-id", f"fixture-{os.getpid()}-{target}-{verb}",
                 "--result", str(path.with_suffix(".result"))],
                 namespace=offload.CliArguments())
+            # No caller word names a machine (L2602 part a); the fixture sets the machine of its assignment.
+            args.target = "" if target == "mac" else target
             request = offload.submit_direct_placement(offload.request_from_arguments(args), time.time(),
                                                        eligibility.read_config(settings))
             assert isinstance(request.placement, offload.AssignedOffloadRequest)
@@ -1441,6 +1488,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             library.symlink_to(VERIFY.parent.parent / "lib", target_is_directory=True)
         functions = shell_functions(VERIFY,
             "collect_child", "remove_tool_folder", "verify_helper", "exec_verify_live_python",
+            "first_free_fd", "finish_hana_gpu_cost",
             "try_mac_test", "find_mac_runner_pid", "forward_mac_runner_signal", "target_for_settings", "target_platform",
             "release_token", "stop_token_renewer",
             "step_state", "publish_step_state", "lint_code_files", "tree_key", "set_verdict_keys", "after_tree_change",
@@ -1449,8 +1497,10 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "collect_hold_wait", "collect_routing_wait", "phase_wait_start", "phase_wait_holder_flags", "phase_wait_finish", "phase_wait_finish_all",
             "finish_hold_wait", "release_wait_claim", "step_can_retry", "remote_step_kind",
             "placement_once", "placement_failed", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
+            "announce_routing_hold_wait",
+            "placement_wait_stamp", "placement_wait_clock", "wait_placement_step", "placement_wait_sleep",
             "route_compiling_step", "sync_token_state",
-            "pinned_target_refuse", "record_token_wait", "renew_token", "start_token_renewer",
+            "pinned_target_refuse", "record_token_wait", "renew_token", "wait_for_token_renewal", "start_token_renewer",
             "try_reserved_target", "mac_only_refuse",
             "route_test", "check_routing_hold")
         functions += shell_functions(VERIFY.parent.parent / "lint/invoke.sh", "buildlog_now")
@@ -1466,7 +1516,6 @@ VERIFY_START_DIR=$TEST_REAL_DIRECT
 CMD=test PKG=sample ARGS=(sample) NEXTEST_ARGS=(-p sample --no-tests=warn)
 FILTER_RUN=${TEST_DIRECT_FILTER:-0}
 if [[ "$FILTER_RUN" == 1 ]]; then ARGS+=(--filter alpha); NEXTEST_ARGS+=(--filter-expr 'test(alpha)'); fi
-GATE_METADATA=$TEST_METADATA
 TREE_WATCH_SCRIPT=$TEST_REAL_DIRECT/tree_watch.py
 BUILD_FOLDERS_SCRIPT=$TEST_REAL_DIRECT/../lib/build_folders.py
 BUILDLOG_RECORD=$HOME/.claude/scripts/buildlog/record.py
@@ -1474,6 +1523,8 @@ BUILDLOG_CALL_ID=direct-$$
 export BUILDLOG_CALL_ID BUILDLOG_CALLER=verify
 HOLD_WAIT_DIR=$TEST_RUNNER_STATE/hold
 mkdir -p "$HOLD_WAIT_DIR"
+GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"
+printf '%s\n' "$TEST_METADATA" > "$GATE_METADATA_FILE"
 : > "$HOLD_WAIT_DIR/remote-step-kinds"
 BUILDLOG_HOLD_WAIT_FILE=$HOLD_WAIT_DIR/seconds
 ROUTING_WAIT_STARTED="" PHASE_WAIT_SESSION="" PHASE_RESOURCE_WAIT=""
@@ -1548,8 +1599,10 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
     def start_verify(
         self, *arguments: str, extra: dict[str, str] | None = None
     ) -> ManagedProcess[str]:
+        arguments, pin = machine_pin(arguments)
+        extra = {**pin, **(extra or {})}
         command = self.prepare_verify(*arguments, extra=extra)
-        environment = {**self.environment, **(extra or {})}
+        environment = {**self.environment, **extra}
         # Mark the verify workload and its descendants.
         runner_state = environment.pop("TEST_RUNNER_STATE")
         return self.enterContext(launch_process(
@@ -1635,7 +1688,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
                                  "TEST_REAL_TARGETS": str(VERIFY.parent.parent / "build_targets" / "build_targets.py")})
         with self.hold_environment():
             holders = Path(self.environment["BUILD_HOLD_DIR"])
-            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone())
+            _ = build_hold.start_hold(holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             cycle = build_hold.read_cycle()
             assert not isinstance(cycle, build_hold.NoCycle)
             return self.root / "release" / cycle["id"] / "cycle.json"
@@ -1720,14 +1773,15 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             self.fail(f"processes outlived the test:\n{commands}")
 
     def start_routing(self, reason: str = "busy", *, pause_retry: bool = False,
-                      step_sleep: bool = False, once: Path | None = None) -> ManagedProcess[str]:
+                      step_sleep: bool = False, once: Path | None = None,
+                      arguments: tuple[str, ...] = (), holder: str = "other tests") -> ManagedProcess[str]:
         real_sleep = shutil.which("sleep")
         assert real_sleep is not None
-        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", extra={
+        process = self.start_verify("test", "sample", "--filter", "alpha", "--no-cache", *arguments, extra={
             **({"TEST_FREE_NOW_ONCE": str(once)} if once else {}),
             "TEST_PROVIDER_ROUTE_POLL_GATES": "1", "TEST_REAL_SLEEP": real_sleep,
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
-            "TEST_RUNNER_BUSY_REASON": reason, "TEST_PAUSE_ROUTING_SLEEP": "1",
+            "TEST_RUNNER_BUSY_REASON": reason, "TEST_RUNNER_HOLDER": holder, "TEST_PAUSE_ROUTING_SLEEP": "1",
             "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1", "TEST_ROUTE_SLEEP_AFTER_RUNNER": "1",
             "TEST_RUNNER_PAUSE_RETRY": "1" if pause_retry else "0",
             "TEST_STEP_ROUTING_SLEEP": "1" if step_sleep else "0",
@@ -1750,11 +1804,10 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         _ = (self.runner_state / f"continue-sleep-{step}").write_text("continue\n")
         self.wait_for_path(self.runner_state / f"routing-sleep-{step + 1}")
 
-    def natedev_stop_signal(self) -> str:
-        """Read the signal that stopped the natedev cargo; its handler can end after verify.sh exits."""
-        stopped = self.runner_state / "cargo-stopped"
-        self.wait_until(stopped.exists, "the natedev cargo stop record", directory=self.runner_state)
-        return stopped.read_text()
+    def assert_natedev_cargo_stopped(self, cargo_fd: int) -> None:
+        readable, _, _ = select.select([cargo_fd], [], [], TEST_HANG_GUARD_SECS)
+        self.assertTrue(readable, "Cargo is still running after the Mac won")
+        self.assertFalse((self.runner_state / "cargo-finished").exists())
 
     def wait_until(self, condition: Callable[[], bool], what: str,
                    processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]] = (),
@@ -1943,7 +1996,7 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             with self.hold_environment():
                 _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]),
                     build_hold.HolderIdentity("hana", "hana"), "render checks",
-                    build_hold.NoReleaseEta(), datetime.now().astimezone())
+                    build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
             _ = meminfo.write_text("MemAvailable: 67108864 kB\n")
         episode = self.runner_episode()
         if wait_kind in ("hold", "first_hold"):
@@ -1986,11 +2039,13 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
         for event in self.runner_events()[1:]:
             self.assertNotIn("--last-decline", event["args"])
 
-    def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int]:
-        """Start a call the busy Mac sends to natedev, where its step compiles
-        until cargo-release; return it with the pid of the Mac copy it starts."""
-        from scripts.build_queue import admission_protocol as wire, admission_service as service
+    def start_copy_call(self, *words: str, copy: dict[str, str]) -> tuple[ManagedProcess[str], int, int]:
+        """Keep the Mac busy until Cargo publishes its start record.
+
+        Return the Verify process, the Mac copy PID, and the Cargo pidfd.
+        """
         from scripts.build_queue.admission_test_support import caller_admission
+        from scripts.lib.process_group import open_descendant_pidfd
         from scripts.mac_test import claim_state
 
         admission = caller_admission(self, self.root, self.environment)
@@ -2017,29 +2072,23 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
             busy_released = True
 
         self.addCleanup(release_busy)
-        previous = admission.server.handle_request
-
-        def release_after_local_grant(request: wire.Request,
-                connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
-            replies = previous(request, connection)
-            if any(isinstance(reply, wire.LocalPlacementGranted) for reply in replies):
-                release_busy()
-                _ = (self.runner_state / "mac-free").write_text("free\n")
-            return replies
-
-        _ = self.enterContext(mock.patch.object(admission.server, "handle_request", side_effect=release_after_local_grant))
         process = self.start_verify("test", "sample", *words, "--no-cache", extra={
+            **copy,
             "TEST_RUNNER_BUSY_UNTIL": str(self.runner_state / "mac-free"),
-            "TEST_CARGO_HOLD": "1", **copy})
+            "TEST_CARGO_HOLD": "1"})
         self.addCleanup(self.stop_verify, process)
-        started = self.runner_state / "copy-started"
-        self.wait_for_path(self.runner_state / "cargo-compiling", (process,))
+        cargo_started = self.runner_state / "cargo-compiling"
+        self.wait_until(cargo_started.is_file,
+                        "the natedev Cargo start record", (process,), directory=self.runner_state)
+        cargo_fd = open_descendant_pidfd(int(cargo_started.read_text(encoding="utf-8")))
+        self.addCleanup(os.close, cargo_fd)
         release_busy()
         _ = (self.runner_state / "mac-free").write_text("free\n")
-        self.wait_for_path(started, (process,))
-        self.assertTrue((self.runner_state / "cargo-compiling").exists())
+        copy_started = self.runner_state / "copy-started"
+        self.wait_until(copy_started.is_file,
+                        "the Mac copy start record", (process,), directory=self.runner_state)
         self.assertEqual(len(self.runner_events()), 0)
-        return process, int(started.read_text(encoding="utf-8"))
+        return process, int(copy_started.read_text(encoding="utf-8")), cargo_fd
 
     def wait_for_reaped(self, pid: int, processes: Sequence[subprocess.Popen[str] | ManagedProcess[str]]) -> None:
         # Only the watcher collects its copy, and it reads the copy's result

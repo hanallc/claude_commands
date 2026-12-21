@@ -18,14 +18,17 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from types import SimpleNamespace
 
 
+from scripts.herdr import foreground_test_support
 from scripts.lib.helper_tree_test_support import copy_helpers
 
 from scripts.production import staff, fake_unit_host
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, StaffTestCase, isolated_source_readers
+from scripts.production.staff_test_support import (
+    fixture_member, fixture_runtime_id, StaffTestCase, isolated_source_readers, write_staff_launch_accounts,
+)
 from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.herdr import fake_herdr
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.agents import pane_record, remote
 from scripts.message import sessions
 from scripts.message import sessions as stop_sessions
@@ -43,7 +46,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
 # The real reader, kept at import. A test module imports this file before it patches Herdr.panes.
 READ_HERDR_PANES = herdr.Herdr.panes
 NATIVE_PANE_CLIENT = herdr.Herdr
-NATIVE_PROCESS_ENVIRONMENT = herdr.process_environment
+NATIVE_PROCESS_ENVIRONMENT = pane_reader.process_environment
 
 
 class RenameDisplays:
@@ -95,20 +98,22 @@ class RenameDisplays:
     @contextmanager
     def installed(self) -> Generator[None]:
         """Replace backend reads and writes, and retain the real retitle behavior."""
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
-        with (mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}),
-              mock.patch.object(herdr.Herdr, "panes", READ_HERDR_PANES),
-              mock.patch.object(herdr.Herdr, "listed", side_effect=self.listed),
-              mock.patch.object(herdr.Herdr, "run", side_effect=self.run),
-              mock.patch.object(herdr.Herdr, "result", side_effect=self.result),
-              mock.patch.object(herdr, "run_program", side_effect=self.native_result),
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(self.row.current_session) if self.backend == "codex" else
-                  herdr.EnvironmentThread(self.row.current_session), "probe-generation", {})),
+        with (tempfile.TemporaryDirectory(prefix="rename-proc-") as proc,
+              mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN, "HERDR_PROC": proc}),
+              mock.patch.object(pane_reader.HerdrReader, "panes", READ_HERDR_PANES),
+              mock.patch.object(pane_reader.HerdrReader, "listed", side_effect=self.listed),
+              mock.patch.object(pane_reader.HerdrReader, "run", side_effect=self.run),
+              mock.patch.object(pane_reader.HerdrReader, "result", side_effect=self.result),
+              mock.patch.object(pane_reader, "run_program", side_effect=self.native_result),
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(self.row.current_session) if self.backend == "codex" else
+                  pane_reader.EnvironmentThread(self.row.current_session), "probe-generation", {})),
               mock.patch.object(herdr, "_LayoutLock"),
               mock.patch.object(herdr.Herdr, "order_tabs", return_value=False),
               mock.patch.object(herdr.Herdr, "save_layout")):
+            foreground_test_support.write_argv(Path(proc), 998041, [self.backend], parent=998040)
             yield
 
 
@@ -146,10 +151,10 @@ class FolderMoveBackend:
         with mock.patch.object(client, "result", side_effect=self.result):
             return client.scan_row_panes(record, panes)
 
-    def pane_row(self, pane: str) -> herdr.PaneIdentity | herdr.NoPane:
-        return next((row for row in self.panes() if row["pane_id"] == pane), herdr.NoPane(pane))
+    def pane_row(self, pane: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
+        return next((row for row in self.panes() if row["pane_id"] == pane), pane_reader.NoPane(pane))
 
-    def panes(self) -> list[herdr.PaneIdentity]:
+    def panes(self) -> list[pane_reader.PaneIdentity]:
         return [
             {"pane_id": "w1:p1", "terminal_id": "kept-terminal", "workspace_id": "w1",
              "label": "kept-name", "session_id": self.fixture.owner.current_session if self.live else None},
@@ -201,8 +206,8 @@ class FolderMoveBackend:
         self.fixture.assertEqual((pane, terminal), ("w1:p1", "kept-terminal"))
         self.fixture.assertFalse(self.live, "a live session must not start again")
         self.fixture.assertEqual(self.agents(), [])
-        self.fixture.assertEqual(command[0], "eval")
-        words = shlex.split(command[1])
+        self.fixture.assertEqual(command[0], ".")
+        words = shlex.split(Path(command[1]).read_text(encoding="utf-8"))
         self.cwd = Path(words[words.index("cd") + 2])
         self.fixture.assertTrue(self.cwd.is_dir())
         self.publish_process_state()
@@ -210,8 +215,9 @@ class FolderMoveBackend:
     def start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
+                    restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                     ) -> herdr.PromptSubmissionNotRequired:
-        _ = publication
+        _ = (publication, restart_pane)
         self.fixture.assertFalse(self.live, "a live session must not start again")
         self.fixture.assertEqual((name, pane, kind), (self.fixture.owner.name, "w1:p1", self.kind))
         self.fixture.assertIn(self.fixture.owner.current_session, agent_arguments)
@@ -361,19 +367,19 @@ class FolderMoveFixture(StaffTestCase):
             backend.live = False
             backend.publish_process_state()
 
-        def process_place(pid: int) -> herdr.HerdrPlace | herdr.NotInHerdr:
+        def process_place(pid: int) -> herdr.HerdrPlace | pane_reader.NotInHerdr:
             return (herdr.HerdrPlace(backend.session, "w1:p1")
-                    if backend.live and pid == backend.pid else herdr.NotInHerdr())
+                    if backend.live and pid == backend.pid else pane_reader.NotInHerdr())
 
         for target, attribute, replacement in (
             (herdr, "Herdr", mock.Mock(return_value=backend)),
             (herdr, "shared_session", mock.Mock(return_value="agents")),
             (pane_record, "seed", mock.Mock(return_value=0)),
             (herdr, "herdr_processes", backend.observed_processes),
-            (herdr, "herdr_places", lambda: {backend.pid: herdr.HerdrPlace(backend.session, "w1:p1")}
+            (pane_reader, "herdr_places", lambda: {backend.pid: herdr.HerdrPlace(backend.session, "w1:p1")}
              if backend.live else {}),
-            (herdr, "herdr_place_of", process_place),
-            (herdr, "process_environment", backend.environment),
+            (pane_reader, "herdr_place_of", process_place),
+            (pane_reader, "process_environment", backend.environment),
             (sessions, "session_liveness", session_liveness),
             (sessions, "process_liveness", process_liveness),
             (sessions, "process_start", mock.Mock(return_value="fixture-start")),
@@ -543,8 +549,10 @@ class ProductionRenameFixture(StaffTestCase):
     def build_fixture(self) -> None:
         for path in (self.home, self.checkout, self.notifier, self.worktrees):
             path.mkdir(parents=True)
+        write_staff_launch_accounts(self.home)
         _ = copy_helpers(self.home)
         (self.root / "state/sessions").mkdir(parents=True)
+        foreground_test_support.write_argv(self.root / "proc", 998041, ["claude"], parent=998040)
         self.write(self.root / "herdr-responses.json",
                    json.dumps({"default": {"stdout": '{"sessions": []}', "code": 0},
                                "--session agents pane list": {"stdout": '{"result": {"panes": []}}', "code": 0}}))

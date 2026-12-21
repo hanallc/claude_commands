@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from datetime import datetime
 from pathlib import Path
 from typing import cast
+from unittest import mock
 
+from scripts.build_queue import admission_wire as wire, placement
+from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.verify_hold_wait_test_support import (
     StepObservation,
+    VERIFY_WAITING,
     VerifyHoldWaitFixture,
     WaitObservation,
     grant_call,
     read_cycle_file,
 )
+from scripts.lib.build_folders_test_support import tool_folders
+from scripts.lib.test_hang_guard import LauncherHangGuard
 
 
 class VerifyHoldWaitTests(VerifyHoldWaitFixture):
@@ -32,6 +39,44 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.assertGreater(float(observed["total"]), 0)
         self.assertAlmostEqual(float(observed["total"]), sum(float(value) for value in observed["waits"]), places=5)
         self.assertFalse(Path(observed["directory"]).exists())
+        self.assertEqual(len(self.fixture.local_runs()), 1)
+
+    def test_hold_between_steps_is_announced_during_placement_evidence_wait(self) -> None:
+        self.hold_after_first_step()
+        admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
+        read_host = admission.server.host_probe
+        missing = "fixture withheld the local reading during the hold"
+        waiting = threading.Event()
+
+        def read_host_during_hold(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            evidence = read_host(key)
+            if (key.destination.provider == "local" and isinstance(evidence, placement.FreshHostEvidence)
+                    and evidence.eligibility == placement.TemporaryExclusion("blocked")):
+                return placement.HostEvidenceUnavailable(key, evidence.observed_at, missing)
+            return evidence
+
+        def observe_reply(reply: wire.Reply) -> wire.Reply:
+            if (isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.PlacementEvidenceWait)
+                    and any(candidate.eligibility == placement.EvidenceNeeded(missing)
+                            for candidate in reply.eligibility)):
+                waiting.set()
+            return reply
+
+        _ = self.enterContext(mock.patch.object(admission.server, "host_probe", read_host_during_hold))
+        _ = self.enterContext(mock.patch.object(admission.server, "reply_filter", observe_reply))
+        process = self.start("final")
+        LauncherHangGuard(self.id()).event(waiting)
+        folder, = tool_folders(self.fixture.root / "tmp", "verify", pid=process.pid)
+        diagnostic = (folder / "routing-diagnostic").read_text()
+        self.assertIn("held by hana for between steps", diagnostic)
+        print(f"PlacementEvidenceWait while Verify records {diagnostic.strip()}", flush=True)
+
+        self.wait_for_call(process)
+        self.assertEqual(self.fixture.local_runs(), [])
+        grant_call(self.cycle_file)
+        code, output = self.finish(process)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count(VERIFY_WAITING), 1, output)
         self.assertEqual(len(self.fixture.local_runs()), 1)
 
     def test_release_frees_every_step(self) -> None:

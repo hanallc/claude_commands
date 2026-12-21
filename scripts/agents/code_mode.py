@@ -4,11 +4,14 @@ from __future__ import annotations
 import json
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import cast
 
+from scripts.production.development_roles import base_kind
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
@@ -56,27 +59,118 @@ def transcript_mode(path: Path) -> staff.CodeMode | staff.NoCodeMode | Transcrip
     return mode
 
 
+@dataclass(frozen=True)
+class CodeModeSwitch:
+    """The ordinary transcript that the new session takes over."""
+
+    transcript: Path
+
+
+class ResumeConversation(Enum):
+    CURRENT = "resume the existing conversation"
+
+
+@dataclass(frozen=True)
+class TakeoverSourcePane:
+    """The retained pane publication from before the switch."""
+
+    server: str
+    pane: str
+    terminal: str
+    written_at: str
+
+
+class NoTakeoverSourcePane(Enum):
+    CURRENT = "no proved source pane to retire"
+
+
+@dataclass(frozen=True)
+class PendingDirectorOpening:
+    """The new session and its opening prompt until delivery is proved."""
+
+    path: Path
+    session: staff.StaffId
+    home: Path
+    text: str
+    since: datetime
+    source: staff.StaffId
+    source_pane: TakeoverSourcePane | NoTakeoverSourcePane = NoTakeoverSourcePane.CURRENT
+
+    def confirm(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+
+class DirectorOpeningDelivery(Enum):
+    COMPLETE = "no takeover prompt is pending"
+
+
+def _saved_transcript(session: str, homes: Sequence[Path]) -> Path | None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+        return None
+    for home in dict.fromkeys((*homes, *config_dirs())):
+        paths = transcript_paths(home / "projects", f"*/{session}.jsonl")
+        if paths:
+            return max(paths, key=lambda candidate: candidate.stat().st_mtime_ns)
+    return None
+
+
+def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown
+               ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
+    """Convert only a marked director with a proved ordinary transcript."""
+    if not isinstance(row.code_mode, staff.CodeMode) or base_kind(row.kind) not in ("unit", "showrunner"):
+        return ResumeConversation.CURRENT
+    try:
+        path = _saved_transcript(row.current_session, (home.path,) if isinstance(home, staff.SessionHome) else ())
+    except OSError as error:
+        return TranscriptUnavailable(str(error))
+    if path is None:
+        return TranscriptUnavailable(f"no transcript for {row.current_session}")
+    mode = transcript_mode(path)
+    if isinstance(mode, TranscriptUnavailable):
+        return TranscriptUnavailable(f"{path}: {mode.reason}")
+    return CodeModeSwitch(path) if isinstance(mode, staff.NoCodeMode) else ResumeConversation.CURRENT
+
+
+def fresh_arguments(arguments: Sequence[str]) -> list[str]:
+    """Remove options that select another Claude conversation or name."""
+    valued = {"--resume", "-r", "--session-id", "--remote-control", "-n", "--name"}
+    kept: list[str] = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--":
+            break
+        index += 1
+        option, equals, _value = argument.partition("=")
+        if option in valued:
+            if not equals and index < len(arguments) and not arguments[index].startswith("-"):
+                index += 1
+        elif option not in {"--continue", "-c", "--fork-session"}:
+            kept.append(argument)
+    return kept
+
+
+def live_mode(row: staff.StaffRow | None, environment: Mapping[str, str]) -> staff.CodeMode | staff.NoCodeMode:
+    """Use the staff setting or the launch environment of a live session, with no transcript read."""
+    if row is not None and isinstance(row.code_mode, staff.CodeMode):
+        return row.code_mode
+    return staff.CodeMode() if environment.get(CODE_MODE_ENV) == "1" else staff.NoCodeMode()
+
+
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
     """Use the staff setting, the saved environment, or the transcript."""
-    if row is not None and isinstance(row.code_mode, staff.CodeMode):
-        return row.code_mode
-    if CODE_MODE_ENV in saved:
-        return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else staff.NoCodeMode()
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
-        return staff.NoCodeMode()
+    if (row is not None and isinstance(row.code_mode, staff.CodeMode)) or CODE_MODE_ENV in saved:
+        return live_mode(row, saved)
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()
     try:
-        for home in dict.fromkeys((*staff_home, *homes, *config_dirs())):
-            paths = transcript_paths(home / "projects", f"*/{session}.jsonl")
-            if paths:
-                path = max(paths, key=lambda candidate: candidate.stat().st_mtime_ns)
-                mode = transcript_mode(path)
-                if not isinstance(mode, TranscriptUnavailable):
-                    return mode
-                print(f"anomaly: {session}: Code Mode transcript {path}: {' '.join(mode.reason.splitlines())}",
-                      file=sys.stderr)
-                return staff.NoCodeMode()
+        path = _saved_transcript(session, (*staff_home, *homes))
+        if path is not None:
+            mode = transcript_mode(path)
+            if not isinstance(mode, TranscriptUnavailable):
+                return mode
+            print(f"anomaly: {session}: Code Mode transcript {path}: {' '.join(mode.reason.splitlines())}",
+                  file=sys.stderr)
     except OSError as error:
         print(f"anomaly: {session}: Code Mode transcript: {' '.join(str(error).splitlines())}", file=sys.stderr)
     return staff.NoCodeMode()

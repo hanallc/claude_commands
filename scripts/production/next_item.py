@@ -2,7 +2,7 @@
 """The one item /next shows from the four lists the user works through, and moving an item to the end.
 
     next_item.py show [--production NAME] [--kind change|proposal|efficiency|question] [--order urgent|oldest|newest] [--all-below]
-    next_item.py show --id C1535|sdlc/C1535 [--production NAME]
+    next_item.py show --id C1535|<list>/C1535 [--production NAME]
     next_item.py move-to-end --kind change|proposal|efficiency|question [--production NAME] [--all-below]
 
 `show` prints the item's kind on the first line, then the item as its list prints it, and pins it
@@ -155,12 +155,13 @@ def show_change(value: str, production: str) -> str:
         target = change_review.resolve_row(value, production=production)
         row = next((row for row in change_review.review_rows(target.path) if row["#"] == target.row), None)
         if row is None:
-            return f"{value} is on no review list"
+            return "The change is not on a review list."
         if row.get("Verdict"):
-            return f"{value} has its verdict: {row['Verdict']}"
-        return f"{CHANGE}\n{change_review.describe(row | {'#': change_review.row_display_id(target.path, target.row)})}"
+            return f"{change_review.change_heading(row)} has its verdict: {row['Verdict']}"
+        reply = change_review.with_reply_row(change_review.describe(row), change_review.row_display_id(target.path, target.row))
+        return f"{CHANGE}\n{reply}"
     except change_review.RowNotListed:
-        return f"{value} is on no review list"
+        return "The change is not on a review list."
     except (change_review.ChangeReviewError, OSError) as error:
         raise NextError(f"{CHANGE}: {error}") from None
 
@@ -171,14 +172,17 @@ def move_to_end(kind: str, production: Path | None, below: bool = False, *, key:
     queue = (change_queue(_doc(production), below, prepared=prepared)
              if kind == CHANGE and not isinstance(prepared, ReadChangeLists)
              else read_queue(kind, production, below))
-    present = {entry.key for entry in queue.entries}
+    present = {entry.key: entry.item for entry in queue.entries}
     if key and key not in present:
-        raise NextError(f"no {kind} with key {key} is waiting")
+        raise NextError(f"The selected {kind} is not waiting.")
     key = key or urgency.pinned(queue.name)
     if not key or key not in present:
         raise NextError(f"no {kind} that /next showed is waiting; show one first")
     urgency.move_to_end(queue.name, key, datetime.now(user_zone()).replace(tzinfo=None))
-    return f"{kind}: moved {key} to the end"
+    if kind == CHANGE:
+        heading = present[key].partition("\n")[0]
+        return f"{kind}: moved {heading} to the end"
+    return f"{kind}: moved to the end"
 
 
 def main(arguments: list[str]) -> int:

@@ -38,12 +38,14 @@ class VerifySshTargetsTests(VerifySshTargetsFixture):
         self.enable_mac()
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text()
-                                + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n")
+                                + "kind.mac2=ssh\nplatform.mac2=macos\nsettings.mac2=mac2.conf\n"
+                                + "enabled.mac2=on\nlanes.mac2.case=1\n")
         _ = write_config_fixture(self.root / "mac2.conf", (self.root / "mac_test.conf").read_text(),
                                  template="mac_test")
         self.write_executable(self.runner, self.runner.read_text().replace(
             'if mode == "probe-leftovers":', 'if mode == "probe-failed":'))
         self.assign_mac_before_other_readings()
+        doc_support.install_verify_answers(self.home)
         first_wait, wait_environment = self.first_wait()
         result = self.verify("test", "sample", "--no-cache", extra={
             "TEST_SSH_MODES": '{"mac":"probe-failed"}', **wait_environment})
@@ -203,7 +205,7 @@ class SshResultBoundaryTests(unittest.TestCase):
                 self.assertEqual(destination.read_text(), f"mac={outcome}\nreason=\nseconds=4.500000\n")
 
 
-class VerifyMacStagedDocTests(doc_support.VerifyDocFixture):
+class VerifyMacStagedDocTests(doc_support.PrivateVerifyDocFixture):
     @override
     def start_admission(self) -> None:
         super().start_admission()
@@ -251,7 +253,8 @@ elif words[0] not in ("release-wait", "register-local", "check-local"):
         self.environment["TEST_MAC_DOC_RUN"] = str(self.root / "mac-doc-run")
         self.environment["TEST_PINNED_DOC"] = "1" if pinned else "0"
         runner_source = runner.read_text().replace('words = sys.argv[1:]', '''words = sys.argv[1:]
-assert words[words.index("--target") + 1] == "mac"
+# The runner takes no --target: a direct call runs on the Mac (L2602 part a).
+assert "--target" not in words
 Path(os.environ["TEST_MAC_DOC_RUN"]).touch()''')
         self.executable(runner, runner_source)
         staged = self.repo / "alpha/src/lib.rs"

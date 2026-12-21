@@ -60,9 +60,9 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ''')
 
-    def start_helper(self) -> subprocess.Popen[bytes]:
+    def start_helper(self, directory: Path | None = None) -> subprocess.Popen[bytes]:
         process = subprocess.Popen([sys.executable, str(DIRECT / "verify_helper.py")],
-                                   env=verify_test_environment(),
+                                   env=verify_test_environment(), cwd=directory,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.stop_helper, process)
         return process
@@ -209,6 +209,60 @@ def main():
         self.assertEqual(self.request(process, "first", "", "update"), (0, dict(value="old"), ""))
         self.assertEqual(self.request(process, "second", "", "read"), (0, dict(value="new"), ""))
 
+    def test_a_call_that_removes_the_start_folder_keeps_the_helper_ready(self) -> None:
+        # Verify can start the helper inside a lint copy, and return-copy removes that copy.
+        start = self.root / "lint-copy"
+        start.mkdir()
+        remover = self.root / "remove_folder.py"
+        _ = remover.write_text("import json, shutil, sys\ndef main():\n    shutil.rmtree(sys.argv[1])\n"
+                               + "    print(json.dumps(dict(removed=sys.argv[1])))\n    return 0\n")
+        process = self.start_helper(start)
+        assert process.stdin is not None
+        _ = process.stdin.write(self.encode("remove", "", str(start), directory=start, program=remover))
+        process.stdin.flush()
+        self.assertEqual(self.reply(process)[:2], (0, dict(removed=str(start))))
+        self.assertFalse(start.exists())
+        status, output, _ = self.request(process, "after", "")
+        self.assertEqual((status, output["value"], output["pid"]), (0, "after", process.pid))
+
+    def test_a_helper_that_stops_during_a_call_names_it_and_does_not_run_it_again(self) -> None:
+        # A second run of a call that changed state fails, and its error hides the first error.
+        _ = self.program.write_text('''import os, signal, sys
+def main():
+    with open(__file__ + ".calls", "a") as calls:
+        calls.write(sys.argv[1] + "\\n")
+    if sys.argv[1] == "die":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if sys.argv[1] == "raise":
+        def first_failure():
+            raise RuntimeError("the first failure")
+        sys.modules["__main__"].keep_for_cleanup = first_failure
+    return 0
+if __name__ == "__main__":
+    raise SystemExit(main())
+''')
+        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + r'''
+VERIFY_START_DIR=$1; PY=$2
+verify_helper --start
+verify_helper "$3" "$4" && exit 9
+status=$?
+verify_helper "$3" after || exit 8
+exit "$status"
+'''
+        calls = self.program.with_suffix(".py.calls")
+        for mode, first_error in (("die", ""), ("raise", "RuntimeError: the first failure")):
+            with self.subTest(mode=mode):
+                calls.unlink(missing_ok=True)
+                result = subprocess.run(["bash", "-c", script, "helper-test", str(DIRECT), sys.executable,
+                                         str(self.program), mode], env=verify_test_environment(),
+                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"verify.sh: the Python helper stopped during fixture.py {mode}; "
+                              + "the call was not run again\n", result.stderr)
+                self.assertIn(first_error, result.stderr)
+                # The helper is gone, so it never got the next call, and that call runs in its own process.
+                self.assertEqual(calls.read_text(), f"{mode}\nafter\n")
+
     def test_two_requests_in_one_write_each_get_a_reply(self) -> None:
         process = self.start_helper()
         assert process.stdin is not None
@@ -287,9 +341,7 @@ export -f fixture_function
 env -0 > "$4/environment"
 env() { return 91; }
 verify_helper "$3"
-compgen() { return 1; }
-verify_helper_environment='caller array name' verify_helper "$3" > "$4/env-without-compgen"
-unset -f compgen
+verify_helper_environment='caller array name' verify_helper "$3" > "$4/shadowed-environment"
 (unset VERIFY_HELPER_INPUT input entry; verify_helper "$3") > "$4/fallback-environment"
 FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
 '''
@@ -308,8 +360,8 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
         helper_expected = {name: value for name, value in expected.items()
                            if name not in ("BASH_FUNC_fixture_function%%", "inherited-key")}
         self.assertEqual(actual, helper_expected)
-        without_compgen = cast(dict[str, str], json.loads((self.root / "env-without-compgen").read_text()))
-        self.assertEqual(without_compgen, {**helper_expected, "verify_helper_environment": "caller array name"})
+        shadowed = cast(dict[str, str], json.loads((self.root / "shadowed-environment").read_text()))
+        self.assertEqual(shadowed, {**helper_expected, "verify_helper_environment": "caller array name"})
         fallback = cast(dict[str, str], json.loads((self.root / "fallback-environment").read_text()))
         self.assertEqual(fallback.pop("FIXTURE_EXECUTION"), "local")
         _ = fallback.pop("_", None)
@@ -327,7 +379,6 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
 set -e
 VERIFY_START_DIR=$1; PY=$2
 verify_helper --start
-compgen() { return 1; }
 verify_helper "$3" pid
 for status in 1 0; do
     PATH="$4:$PATH" VALUE=caller FIXTURE_STREAM_EXIT="$status" verify_helper --stdin "$3" "$status" <<< 'fixture input'
@@ -443,6 +494,48 @@ fi
                     self.assertEqual((result.returncode, result.stdout), (9, "shell:argument\n"))
                 else:
                     self.assertEqual((result.returncode, result.stdout), (128 + int(signal.Signals["SIG" + mode]), ""))
+
+    def test_restart_closes_the_killed_helpers_terminal_status(self) -> None:
+        script = shell_functions(DIRECT / "verify.sh", "stop_verify_helper", "restart_verify_helper") + r'''
+set -eu
+verify_helper() { [[ "$1" == --start ]]; }
+unset VERIFY_EXIT_STDERR_FD
+coproc STATUS_HELPER {
+    if [[ -t 2 ]]; then
+        printf 'waiting for mac: busy' >&2
+    else
+        printf 'waiting for mac: busy\n' >&2
+    fi
+    printf 'ready\n'
+    read -r unused
+}
+VERIFY_HELPER_PID=$STATUS_HELPER_PID
+read -r ready <&"${STATUS_HELPER[0]}"
+[[ "$ready" == ready ]]
+if [[ "$1" == replay ]]; then
+    exec 74>&2 2>"$2"
+    VERIFY_EXIT_STDERR_FD=74
+fi
+restart_verify_helper
+printf 'next diagnostic\n' >&2
+if [[ "$1" == replay ]]; then cat -- "$2" >&74; fi
+'''
+        for mode in ("pipe", "terminal", "replay"):
+            with self.subTest(mode=mode):
+                command = ["bash", "-c", script, "helper-test", mode, str(self.root / "diagnostics")]
+                if mode == "pipe":
+                    result = subprocess.run(command, env=verify_test_environment(), stderr=subprocess.PIPE,
+                                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"waiting for mac: busy\nnext diagnostic\n")
+                    continue
+                master, slave = os.openpty()
+                with os.fdopen(master, "rb") as terminal, os.fdopen(slave, "wb") as stderr:
+                    result = subprocess.run(command, env=verify_test_environment(), stderr=stderr,
+                                            check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(terminal.readline(), b"waiting for mac: busy\r\n")
+                    self.assertEqual(terminal.readline(), b"next diagnostic\r\n")
 
     def test_a_group_signal_leaves_the_helper_running(self) -> None:
         script = shell_functions(DIRECT / "verify.sh", "verify_helper") + '''

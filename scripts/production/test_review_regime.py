@@ -72,15 +72,14 @@ class ReviewRegimeTests(unittest.TestCase):
         row = review_regime.read_rows()[0]
         self.assertEqual((row.ux_findings, row.code_findings, row.review_minutes), (2, 3, 14))
         report = self.report()
-        self.assertNotIn("simplify", report)
         self.assertIn("| UX reviewer findings per phase (mean) | - | - | 2.0 |", report)
         self.assertIn("| code findings per phase (mean) | - | - | 3.0 |", report)
 
-    def test_old_simplify_fields_do_not_change_the_known_review_values(self) -> None:
+    def test_old_unknown_fields_do_not_change_the_known_review_values(self) -> None:
         _ = self.add("--unit", "dashboard", "--plan", FIRST_PLAN, "--phase", "1",
                      "--ux-findings", "2", "--code-findings", "3", "--review-minutes", "14")
         record = cast(dict[str, object], json.loads(self.ledger.read_text()))
-        record.update({"simplify_findings": 5, "simplify_minutes": 2.5})
+        record.update({"old_findings": 5, "old_minutes": 2.5})
         _ = self.ledger.write_text(json.dumps(record) + "\n")
 
         rows = review_regime.read_rows()
@@ -89,7 +88,7 @@ class ReviewRegimeTests(unittest.TestCase):
                          [("dashboard", FIRST_PLAN, "1", 2, 3, 14)])
         report = self.report()
         self.assertIn("| code findings per phase (mean) | - | - | 3.0 |", report)
-        self.assertNotIn("simplify", report)
+        self.assertNotIn("| old_findings", report)
 
     def test_each_review_minute_field_reads_numbers_and_skips_other_values(self) -> None:
         _ = self.add("--unit", "dashboard", "--plan", FIRST_PLAN, "--phase", "1")

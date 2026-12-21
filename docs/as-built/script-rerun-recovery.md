@@ -14,14 +14,16 @@ Release, skill sync, exclusion, ranking and Rust scaffolding commands resume fro
 It completes changelog edits and commits before the lock hold.
 Other base branches take no main push lock.
 
-Messages, run records, unit retirement and held design roles also finish on a rerun after a stop.
+A rerun can finish message delivery, run updates, unit retirement and document jobs after a stop.
 
 - `scripts/message/send.py`: an emergency attempt saves its owner pid and process start before delivery. Only a gone or replaced owner releases the claim; a live owner or an unknown result keeps it. An undelivered emergency releases its claim, so only delivery starts the live window. `accept_sent` saves the clearing record with the acceptance. `pending` prints under the queue lock before it removes queue files. `template_fix_notice` starts its child before it publishes the daily stamp.
 - `scripts/direct/progress_history.py`: `_start_phase` saves the event intent, and `_finish_phase_start` repairs a missing `phase_started`. `record_turn_wait` saves the declaration before the wait event. `record_turn_wait` and `finish_turn_wait` share the marker lookup `_turn_waits_for_marker`.
 - Native worker cleanup retains staff identity and dispatch history.
   The [worker lifecycle](long-lived-workers.md#retirement-and-resume) defines cleanup, closed panes, and later assignment.
-- `scripts/astra/astra_roles.py`: `ExecProcess` saves the process identity through `process_start`. `scripts/astra/astra_work.py`: `create_text_atomic` writes the whole brief, and an identical retry succeeds.
-- `scripts/astra/design_roles.py`: creation keeps `not_started` apart from `outcome_unknown` and never starts a second thread. Rebind and checkout moves finish through `_finish_rebind`, and `end` finishes through `_finish_end`. `unbind_run` compares run folders as paths.
+- `scripts/astra/astra_work.py` saves the brief and input revisions for each job.
+- `scripts/production/document_job.py` checks the saved launch before it retries a request.
+  An uncertain launch stays pending.
+  A completed request returns the saved result.
 
 `scripts/lib/stop_injection_test_support.py` provides `stop_once`, the one stop helper for these tests. A test that stops a sender in its own process must also end the owner: `PrivateSenderAcceptance.end_owner` in `scripts/buildlog/mac_idle_test_support.py` does this. `process_start` reads `VERIFY_PROC_ROOT` on Linux, so a sender fixture that sets it must give owner facts.
 

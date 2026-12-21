@@ -53,7 +53,7 @@ def require_current_waiting(item: review_items.ReviewItem) -> None:
         line = lines[index] if 0 <= index < len(lines) else ''
         same_record = line == source.line
         review = efficiency_reviews.read(source.path).get(identity, efficiency_reviews.EfficiencyReview())
-        state = review_items.efficiency_state(line.partition(' — ')[2], review)
+        state = review_items.efficiency_state(review_items.split_efficiency_line(line)[2], review)
     if state != review_items.ReviewState.WAITING:
         raise NoOpenQuestion('The item is not Waiting.')
     if not same_record:
@@ -83,12 +83,12 @@ def _prepare_content_check(item: review_items.ReviewItem) -> Callable[[], None]:
     return check
 
 
-def prepare_answer(item: review_items.ReviewItem, words: str, who: str) -> Callable[[], bool]:
+def prepare_answer(item: review_items.ReviewItem, who: str) -> Callable[[str], bool]:
     """Capture the unnumbered proposal before review and return the function that saves the answer."""
     check_content = _prepare_content_check(item)
-    line = 'Answer: '+words
 
-    def save() -> bool:
+    def save(words: str) -> bool:
+        line = 'Answer: '+words
         if stored_mark(item) != ReviewMark.WAITING:
             if item.log and item.log[-1].words == line:
                 return False

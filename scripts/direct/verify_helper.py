@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import ExitStack
-import contextvars
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
-import hashlib
 import importlib.util
 import inspect
 import os
@@ -18,7 +16,6 @@ import site
 import stat
 import sys
 import sysconfig
-import tempfile
 import time
 import traceback
 from types import FrameType, ModuleType
@@ -29,6 +26,8 @@ PARENT_CHECK_INTERVAL_SECONDS = 1
 # One request carries the caller's whole environment, so a large read takes it in a few calls.
 READ_SIZE = 65536
 PR_SET_PDEATHSIG = 1
+# The helper waits here between calls. A call can remove the folder that the helper started in.
+HELPER_DIRECTORY = "/"
 # A top-level main marks a program that the helper runs inside the helper process.
 TOP_LEVEL_MAIN = re.compile(rb"^def main\(", re.MULTILINE)
 
@@ -186,6 +185,8 @@ def load_program(path: str) -> LoadedProgram | SeparateProcess:
     # A text search costs far less than a parse of each program at each run.
     if TOP_LEVEL_MAIN.search(Path(path).read_bytes()) is None:
         return SeparateProcess()
+    import hashlib
+
     name = "verify_helper_" + hashlib.sha256(os.fsencode(path)).hexdigest()
     specification = importlib.util.spec_from_file_location(name, path)
     if specification is None or specification.loader is None:
@@ -209,8 +210,11 @@ def replace_environment(values: dict[str, str]) -> None:
 
 
 def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProcess]) -> tuple[str, str, str]:
+    import contextvars
+    import tempfile
+
     environment = os.environ.copy()
-    arguments, directory, search = sys.argv, os.getcwd(), sys.path[:]
+    arguments, search = sys.argv, sys.path[:]
     streams = sys.stdin, sys.stdout, sys.stderr
     temporary_parent = tempfile.tempdir
     status = "fallback"
@@ -276,7 +280,7 @@ def run_call(call: HelperCall, programs: dict[str, LoadedProgram | SeparateProce
                 os.close(descriptor)
             sys.stdin, sys.stdout, sys.stderr = streams
             sys.argv, sys.path[:] = arguments, search
-            os.chdir(directory)
+            os.chdir(HELPER_DIRECTORY)
             replace_environment(environment)
             tempfile.tempdir = temporary_parent
             keep_for_cleanup()
@@ -335,9 +339,10 @@ def main() -> int:
             _ = target.write("verify_helper.py\t0\t0\n")
     parent = os.getppid()
     stop_when_parent_exits(parent)
+    os.chdir(HELPER_DIRECTORY)
     keep_for_cleanup()
     programs: dict[str, LoadedProgram | SeparateProcess] = {}
-    sources = LoadedSources()
+    sources: LoadedSources | None = None
     with os.fdopen(os.dup(0), "rb", buffering=0) as source, os.fdopen(os.dup(1), "wb") as reply:
         reader = FieldReader(source.fileno())
         while True:
@@ -350,9 +355,22 @@ def main() -> int:
                 call = read_call(reader)
             except EOFError:
                 break
+            if sources is None:
+                sources = LoadedSources()
             sources.refresh(programs)
             started = time.time_ns()
-            result = run_call(call, programs)
+            try:
+                result = run_call(call, programs)
+            except Exception:
+                # The call can have run, and the helper state is not known. Report the error and stop.
+                # Close the request pipe first, so that verify.sh runs each later call in its own process.
+                source.close()
+                with suppress(OSError):
+                    os.close(0)
+                _ = reply.write(b"".join(os.fsencode(value) + b"\0"
+                                         for value in ("stopped", "", traceback.format_exc())))
+                reply.flush()
+                break
             sources.record(started)
             _ = reply.write(b"".join(os.fsencode(value) + b"\0" for value in result))
             reply.flush()

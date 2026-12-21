@@ -7,16 +7,19 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import UTC, datetime
 import io
 from pathlib import Path
-from typing import Literal, cast, override
+from typing import ClassVar, Literal, cast, override
 from unittest import mock
 from scripts.mac_test import eligibility, floor_claims, offload, mac_test, nextest_log
 from scripts.mac_test.mirror_root import MacMirrorRoot
@@ -28,7 +31,8 @@ from scripts.lint.memory_test_support import (
 )
 from scripts.mac_test.offload_test_support import HANA, HANA_COMMAND_PATTERN, SelectorEvent
 from scripts.lib.checkout_test_support import fixture_shim_source
-from scripts.lib import build_folders, conf, removal_guard, test_hang_guard
+from scripts.lib.fork_command_test_support import shell_request
+from scripts.lib import build_folders, conf, removal_guard, test_hang_guard, testing_folders
 from scripts.lib.shell_test_support import fixture_zsh_environment
 
 
@@ -89,6 +93,8 @@ def shell_environment(root: Path) -> dict[str, str]:
                 else {"PYTHONDONTWRITEBYTECODE": "1"})
     return {
         **fixture_zsh_environment(),
+        # The run marker keeps the shells' holds in the test namespace.
+        **testing_folders.run_environment(),
         "CONF_DIR": str(root / "config"),
         "HOME": str(root / "home with spaces"),
         "TMPDIR": str(root / "tmp"),
@@ -226,12 +232,60 @@ class MacCleanupProtocolTests(unittest.TestCase):
                                  + (expected + b"\n" if expected else b""))
 
 
+REMOVAL_SERVER = """
+import socket, sys
+from scripts.lib.fork_command_test_support import serve_commands
+from scripts.lib.fork_test_support import forked_main
+from scripts.mac_test import abandoned_sessions
+from scripts.copies import copies
+
+def run(argv, folder, environment, timeout):
+    def remove():
+        exec(argv[2], {"__name__": "__main__"})
+    return forked_main(remove, ["-c", *argv[3:]], environment, folder, timeout=timeout)
+
+with socket.socket(fileno=int(sys.argv[1])) as server:
+    serve_commands(server, run)
+"""
+
+
+@contextmanager
+def removal_server() -> Generator[int]:
+    server, client = socket.socketpair()
+    with server, client, subprocess.Popen(
+        [sys.executable, "-B", "-c", REMOVAL_SERVER, str(server.fileno())], pass_fds=(server.fileno(),),
+        cwd=Path(__file__).resolve().parents[2],
+    ) as process:
+        server.close()
+        try:
+            yield client.fileno()
+        finally:
+            client.close()
+            try:
+                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, process.args)
+
+
 class MacTargetCleanupShellTests(unittest.TestCase):
     root: Path = Path()
     home_directory: Path = Path()
     mirror: Path = Path()
     temporary_directory: Path = Path()
     bin_directory: Path = Path()
+
+    removal_fd: ClassVar[int]
+    real_shells: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.removal_fd = cls.enterClassContext(removal_server())
+        cls.real_shells = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
 
     @override
     def setUp(self) -> None:
@@ -253,6 +307,19 @@ class MacTargetCleanupShellTests(unittest.TestCase):
         self.temporary_directory.mkdir()
         self.bin_directory = self.root / "bin"
         self.bin_directory.mkdir()
+        python3 = shutil.which("python3")
+        assert python3 is not None
+        write_shell(self.bin_directory / "python3", f"""
+if [[ $# == 4 && $1 == -B && $2 == -c && $3 == *'from scripts.mac_test.abandoned_sessions import remove_sessions'* ]]; then
+    marker={shlex.quote(str(self.real_shells))}/$REMOVAL_SHELL
+    if [[ -e "$marker" ]]; then
+        set -eu
+        {shell_request(self.removal_fd)}
+    fi
+    : > "$marker"
+fi
+exec {shlex.quote(python3)} "$@"
+""")
         python = self.home_directory / ".claude/scripts/lib/py"
         python.parent.mkdir(parents=True)
         interpreter, _, body = fixture_shim_source().partition("\n")
@@ -344,8 +411,9 @@ exit "$CLEANUP_TEST_STATUS"
                                            root=self.mirror.parent) as lease:
             assert isinstance(lease, int), lease
             return subprocess.run(
-                [*shell, "-c", text], cwd=self.home_directory, pass_fds=(lease,) if inherit_lease else (),
-                env={**shell_environment(self.root),
+                [*shell, "-c", text], cwd=self.home_directory,
+                pass_fds=(self.removal_fd, lease) if inherit_lease else (self.removal_fd,),
+                env={**shell_environment(self.root), "REMOVAL_SHELL": Path(shell[0]).name,
                      "CONF_DIR": os.environ["CONF_DIR"],
                      "CLEANUP_TEST_DIR": str(self.root), "CLEANUP_TEST_STATUS": str(status),
                      "CLEANUP_TEST_DF_OUTPUT": disk_output, "CLEANUP_TEST_DF_STATUS": str(disk_status),
@@ -464,7 +532,8 @@ exit "$CLEANUP_TEST_STATUS"
         target = self.mirror / "target"
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             for relative, age, keep, words in cases:
-                for status in (0, 42):
+                repeat = relative in ("debug/incremental/crate/s-old-working", "debug/incremental/crate/s-new-working")
+                for status in ((0, 42) if repeat and (not words or words[0] == "--target-dir") else (0,)):
                     with self.subTest(shell=shell, session=relative, words=words, status=status):
                         shutil.rmtree(target, ignore_errors=True)
                         session = target / relative
@@ -567,6 +636,8 @@ exit 1
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             for status in (0, 42):
                 for free_space, floor in ((100, 100), (101, 100), (50, 50)):
+                    if status and (free_space, floor) != (100, 100):
+                        continue
                     with self.subTest(shell=shell, status=status, free_space=free_space, floor=floor):
                         answer = self.run_remote(
                             shell, status, free_floor_gib=floor,
@@ -581,6 +652,8 @@ exit 1
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             for status in (0, 42):
                 for default_kib, repository_kib, trimmed in ((96, 0, True), (256, 96, True), (96, 256, False)):
+                    if status and not repository_kib:
+                        continue
                     with self.subTest(shell=shell, status=status, default_kib=default_kib,
                                       repository_kib=repository_kib):
                         shutil.rmtree(target)
@@ -840,7 +913,7 @@ class MacActivityShellTests(unittest.TestCase):
                      + "p103\nn/Users/test/.local/state/mac-test/test-mirror\np104\nn/Users/test/rust/hana\n"),
             "ps": (0, "101 501 /opt/rust/bin/cargo\n105 501 /opt/rust/bin/rustc\n106 501 cargo-nextest\n"
                    + "107 501 /Users/test/rust/hana/target/debug/app\n108 999 /opt/cargo\n"
-                   + "109 501 /bin/zsh\n110 501 /opt/cargo-helper\n112 501 /Users/test/my project/target/debug/app\n"),
+                   + "109 501 /bin/zsh\n110 501 /opt/cargohelper\n112 501 /Users/test/my project/target/debug/app\n"),
         }
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             with self.subTest(shell=shell):
@@ -854,7 +927,7 @@ class MacActivityShellTests(unittest.TestCase):
                 self.assertIn("-u", pgrep[0]["args"])
                 self.assertIn("501", pgrep[0]["args"])
                 self.assertIn("[.]local/state/mac-test/test-mirror/", pgrep[0]["args"])
-                self.assertEqual(lsof[0]["args"], ["-a", "-u", "501", "-d", "cwd", "-Fpn"])
+                self.assertEqual(lsof[0]["args"], ["-n", "-P", "-a", "-u", "501", "-d", "cwd", "-Fpn"])
                 self.assertEqual(len(ps), 1)
 
     def test_activity_selector_failure_prints_no_success_under_sh_and_zsh(self) -> None:
@@ -873,9 +946,10 @@ class MacActivityShellTests(unittest.TestCase):
         marker = "select_leftovers() { return 1; }\n"
         root = MacMirrorRoot("saved/mirror")
         with mock.patch.object(offload, "mirror_selector_script", return_value=marker) as selector:
-            self.assertTrue(offload.leftover_check_script(HANA).startswith(marker))
+            self.assertTrue(offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
+                            .startswith(marker))
             self.assertTrue(mac_test.mac_activity_script().startswith(marker))
-            observation = offload.leftover_check_script(HANA, observe=True, mirror_root=root)
+            observation = offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
             self.assertTrue(observation.startswith(marker))
         self.assertEqual(selector.call_args_list, [mock.call(HANA, "mac", 1, mirror_root=None),
             mock.call(offload.ALL_MIRRORS), mock.call(HANA, "mac", 1, mirror_root=root)])

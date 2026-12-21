@@ -12,12 +12,13 @@ from unittest.mock import patch
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import sessions
 from scripts.production import showrunners, staff
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 
 
 class SessionPathTests(unittest.TestCase):
     def test_readers_observe_changed_home_and_override_without_a_reload(self) -> None:
         with tempfile.TemporaryDirectory() as directory, isolated_staff_file(Path(directory) / "staff.json", {}):
+            _ = fixture_list_producer()
             root = Path(directory)
             owner = fixture_member("producer", name="initial")
             for name in ("first", "second"):

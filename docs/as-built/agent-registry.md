@@ -1,7 +1,6 @@
 # Model registry
 
 Codex code reviews use the unit's persistent `review` and `review2` workers through `assign.sh --role review`.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Pool maintenance paths do not dispatch new reviews.
 
 ## What it is
@@ -16,26 +15,25 @@ The registry gives each task one source for its launch settings.
 
 ### Registry schema
 
-`config/models.conf` is the shared registry.
-Its INI-style sections hold assignments, task rows, catalogs, family aliases, and options.
-`#` starts a comment, including a trailing row comment.
+`config/models.conf` stores role profiles, role settings, and model catalogs.
 
-```ini
-[assignments]                 # <function>=<family>; optional <function>.<subtask>=<family>
-direct=codex
+Use `role` for a default, `role.name` for a named instance, and `worker.staff-id` for a staff worker.
+Encode each name component. Use one literal slash between a namesake unit's parent and name.
+Use one or two `family:model:effort` entries in each model row.
+Separate entries with a comma and use each family once. The first entry is active.
+An empty effort uses the native client default.
+A family switch puts the saved entry for that family first.
+A switch with a new model keeps the old entry for the other family.
 
-[direct.codex]              # [<function>.<family>] — <subtask>=<agent>[:<effort>]
-impl=sol:high
-review=sol:high
+Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
+The resolver checks the named row, then the role default.
+For a worker, it checks the staff ID, the kind, then the worker default.
+The worker kinds are implement, test, fix, and review.
+With no tier row, Codex uses its native setting.
 
-[codex.agents]                # [<family>.agents] — <agent>=<comma-separated valid efforts>
-gpt-5.6-sol=low,medium,high,xhigh,max,ultra
-
-[direct.options]            # [<function>.options] — launch flags, not agent rows
-codex_service_tier=fast
-```
-
-`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker.
+The Accounts Roles editor writes the role window through the shared registry writer.
+The editor rejects malformed section headers and invalid window rows before it writes.
+The new value takes effect at the next session start.
 `scripts/lib/autocompact.py` validates a token count from 100k to 1M.
 A valid count adds `--autocompact <tokens>` to the launch.
 Shell reviews use the worker key from the launch configuration.
@@ -51,27 +49,39 @@ An invalid role key or an invalid value for the launched role prints one `anomal
 An invalid role value leaves the window to Claude.
 
 ```ini
+[roles]
+producer=claude:fable:medium, codex:astra:medium
+showrunner=claude:opus:high, codex:sol:high
+unit=claude:opus:medium
+message_review.reviewer=claude:opus:medium
+worker=codex:sol:high, claude:opus:high
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
+
 [compact_windows]
-producer=300000
+producer=383000
+showrunner=283800
+unit=283800
+
+[service_tiers]
+worker.test=flex
 ```
 
-Options sections hold launch flags instead of agent rows.
-`[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
-It can also set `claude_account` and `claude_account.<subtask>`: the Claude launch account, `workers` (the default) or `caller`. `agent_exec.sh` runs a `caller` task on the caller's own account; `[direct.options] claude_account.simplify=caller` keeps the /simplify review there.
-The editor excludes options sections from family enumeration.
+`message_review.reviewer` sets the model and effort for message review.
+Without the row, the message reviewer uses Opus at medium effort.
 
-A family is `codex` or `claude`.
-An agent is a model within that family.
-A function names a consumer; a task has exactly two segments, `<function>.<subtask>`.
+In `cli.conf`, `<tool>.family` selects the active family for each tool with model rows.
 
-A function normally has complete task sets for both families.
-A single-family function stays pinned to that family.
-A global family change keeps pinned functions and prints their names.
-A direct change to an unsupported family refuses without writing.
+The `claude_account` launch option selects the Claude account for a task.
+Use `claude_account.<subtask>` for a task override.
+The default is `workers`. A `caller` task uses the caller's account.
+
+A function names a consumer. A task has the form `<function>.<subtask>`.
+A family change keeps each role that lacks a model entry for that family.
 
 | Function | Sub-tasks |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review`, plus the Claude `simplify` task |
+| `direct` | `impl`, `test`, `fix`, `review` |
 | `cli` | `merge_branch`, `interactive` |
 | `production` | `director` |
 | `design_roles` | `designer`, `reviewer` |
@@ -80,7 +90,6 @@ A direct change to an unsupported family refuses without writing.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
 The Claude catalog and family aliases are hand-maintained. Each `[claude.families]` value is the family word itself (`fable=fable`).
 A Claude launch turns that word into the newest model of the family; see [Claude family resolution](#claude-family-resolution).
-`production` has only a Claude set. `design_roles` has only a Codex set.
 
 ### Registry publication
 
@@ -126,6 +135,33 @@ Local integration uses fast-forward only.
 A successful push with failed local reconciliation reports both facts.
 Catalog publication adds models and efforts and advances family targets.
 It never deletes catalog rows or moves family targets backwards.
+
+### Pilot profile rows
+
+A test unit can start with its own profile: `add_unit.py --production <test parent> <unit> --profile <family:model:effort> --account <number>`.
+Only a test unit under a test parent can publish a pilot row (`models_registry.publish_pilot_profile`). A live unit or parent is refused.
+A unique unit name uses the bare key `unit.<name>` (`models_registry.py:872-879`).
+The start saves a launch intent with the rows it expects. Publication replays the row only when those rows still match, then commits only `config/models.conf` to main.
+The start fills `profile_commit` in the launch intent from the publication receipt (`add_unit.read_pilot_approval`). While a merge holds main, publication is pending, and the same start command is run again.
+`add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
+Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
+
+Live proof, 2026-12-17 (List item L2399, item 1716 Phase 7):
+
+| Fact | Value |
+| --- | --- |
+| Pilot unit | `i1716-p7-codex`, staff `01a2837f-421d-7b62-8708-d61f273ce60c`, Codex `gpt-6.3-astra` xhigh, account codex1 |
+| Control unit | `i1716-p7-claude`, staff `ec7ba396-f182-45ae-b6ff-9ed8743b61e9`, no profile (Claude `unit` default) |
+| Merge unit | `i1716-p7-merge`, staff `2a3b6baa-9106-4fd7-b15c-16c12a6c02c8`, idle |
+| Worker | `i1716-p7-codex-review`, staff `01a28386-f9ea-79b1-b36b-bf49c30125c6` |
+| Test showrunner and producer | `i1716-pilot-showrunner` (`082c4575-3e0e-441a-bfe8-c216af1bca46`), `i1716-pilot-producer` (`1ef4167e-9eb8-4dbe-b758-e6bf8c2060ef`) |
+| Publication commit | `71976ecec6d2fc6b5937705f5fe4a0605d71131e`: adds only `unit.i1716-p7-codex=codex:astra:xhigh` |
+| Removal commit | `507803d4e5db29edeb9c3978cb3ea34a483b29a0`: deletes only that row, made by the pilot retire |
+| Assignment | `i1716-p7-a1`, dispatch `c33dbc7e-db98-4800-b01e-1644effbb7a6`, correct result, parent acknowledge exit 0 |
+| Settings lists | The resolved settings of every role were equal before the publication and after it, except the pilot key (1930 rows each) |
+| Retire | All test rows retired; staff has no test row; main has no `i1716` row |
+
+The List Go (L2399 A2) was closed in the tab, a final state, so `the_list.py go-result` does not apply. The result is recorded on L2399.
 
 ### Configuration lifetimes
 
@@ -214,18 +250,15 @@ An empty effort or tier omits its corresponding flag.
 The resolver applies these rules:
 
 1. Split the task into two nonempty segments.
-2. Select the exact-task assignment before the function assignment.
-3. Read the task row from `<function>.<family>`.
-4. Resolve a model alias through the family catalog.
+2. Select the role's model entry. A worker checks its staff ID, pass, and default in that order.
+3. For a CLI tool, read its family and model from `cli.conf`.
+4. Resolve the model alias through the family catalog.
 5. Validate the model and effort against `<family>.agents`.
-6. Select the task-specific service tier before the function tier.
+6. Read the role tier or the CLI tool tier for Codex.
 
-A trailing colon with no effort is invalid.
-A model with an empty effort catalog accepts only a bare model name.
-A row edit leaves the active family unchanged.
+An empty effort uses the native client default.
 
-Codex tiers are `fast`, `flex`, `default`, or `pace`.
-`pace` uses the recent `codex_pacer.py` value and defaults to `default` when unavailable or older than ten minutes.
+Codex tiers are `fast`, `flex`, or `default`.
 An absent tier inherits `service_tier` from the Codex config.
 Claude rows have no service tier.
 
@@ -246,18 +279,18 @@ Sourcing the file defines functions without reading or synchronizing the registr
 | `agents_resolve_print <task>` | Prints task, family, agent, effort, and tier. |
 | `agents_list_assignments [filter]` | Lists each active task once and reports invalid rows. |
 | `agents_list_function <function>` | Lists both family sets and marks active rows. |
-| `agents_set_assignment <function> <family>` | Validates the target set and changes its assignment. |
-| `agents_set_all_assignments <family>` | Changes supported assignments and keeps pinned functions. |
-| `agents_set_model <agent> [function]` | Changes supported sets to the model while preserving valid efforts. |
-| `agents_set_row <task> <agent>[:<effort>]` | Changes the row in the model's family, without changing its assignment. |
-| `agents_set_service_tier <tier> [function or task]` | Changes tier options; `inherit` removes the selected override. |
+| `agents_set_assignment <function> <family>` | Selects an existing family entry for each role in the function. For `cli`, saves eligible tool families in `cli.conf`. |
+| `agents_set_all_assignments <family>` | Selects existing family entries across roles and leaves CLI choices in effect. |
+| `agents_set_model <agent> [function]` | Changes role models and preserves valid efforts. |
+| `agents_set_row <task> <agent>[:<effort>]` | Selects a role model or edits the CLI model for its family. |
+| `agents_set_service_tier <tier> [function or task]` | Saves a role or CLI tier. `inherit` removes the selected override. |
 | `agents_codex_args` | Emits model, optional effort, and optional service-tier flags. |
 | `agents_claude_args` | Emits model and optional effort flags. |
 
 The editor validates the complete requested change before publication.
 Ambiguous model names and missing task sets produce errors.
-A function-wide tier change removes narrower task-tier overrides.
-`AGENT_KEPT_FUNCTIONS` reports pinned functions that a global edit preserved.
+`AGENT_KEPT_ROLE_NOTICES` reports roles that lack an entry for the selected family.
+The CLI family command reports tools that it keeps on their current family.
 
 The argument emitters produce one space-separated line for `read -r -a`.
 Callers do not evaluate that line as shell code.
@@ -299,13 +332,16 @@ An executable invocation runs `assign_gate.py` before dispatch.
 `assign.sh` is the worker launch entry point.
 `assign.py` submits assignments through native worker panes.
 Live displays read staff membership and pane evidence.
+Only test roles use the recorded owner for delivery to a fixed staff ID.
+The fixed staff ID resolves to the current native address and owner generation.
+Live roles keep their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 
-`design_roles.py` uses `worker.py add`, `assign`, and `end` for held Astra roles.
-These roles keep their staff row and current session in a pane.
-Held roles receive messages through `send.py`.
-An ad hoc Astra review starts through `assign.sh --target consultation-pane --operation astra-review`.
+Producers, showrunners and unit directors start fresh document jobs through `assign.sh --role designer` or `assign.sh --role reviewer`.
+`/astra_review` starts a fresh read-only review for these callers.
+The caller can recover the result with `/astra_review --retry <run folder>`.
+An unregistered caller can use a standalone consultation.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
@@ -317,7 +353,6 @@ If the row wait times out, the launcher names the row and its holder when availa
 Both locks release before dispatch.
 Each reviewer uses its own worker lock through submission.
 Reviews can run in parallel after submission.
-The reviewer's role hold stays active until completion. After a failed close, the staff row remains the record of the reviewer.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 
@@ -365,38 +400,61 @@ No-mode `shell` reads and `store` bypass the gate, so synchronization cannot cal
 | None | Lists active assignments and usage. |
 | `skills` | Lists function names. |
 | `<function>` | Lists both family sets. |
-| `<family>` | Changes supported function assignments. |
+| `<family>` | Selects the family for roles with a matching entry. |
 | `<agent>` | Changes supported model rows and keeps their efforts. |
 | `<function> <family or agent>` | Changes one function. |
 | `<function>.<subtask> <agent>[:<effort>]` | Changes one task row. |
 | A tier, alone or after a function or task | Changes the matching service-tier override. |
 
-The output names preserved pinned functions and marks inactive rows.
+The output lists roles that keep their family and marks inactive entries.
 Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
-`agents set-model ROLE MODEL [EFFORT]` saves a role default and checks the role's live sessions on both hosts.
+`agents set-model ROLE MODEL [EFFORT]` saves a role default.
+`agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
+The next designer or reviewer job uses the selected profile.
+An active job keeps its launch profile.
+
+`--dry-run` prints a preview without changes.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+The command checks the role's live sessions on both hosts when it applies a live update.
+It sends model and effort commands during a turn or while idle.
 The command never clears composer text.
 It reports each session with unsent text by name so Nate can repair it.
 This narrows spec 6a item 3.
 Herdr cannot read and clear the composer in one step.
 A clear can erase a user keystroke.
 
-The command checks the conversation and terminal immediately before reading the composer.
-If the composer is empty, the command submits the input.
-A keystroke between the check and submission can join the input.
+The command checks the visible composer before it verifies the conversation and terminal.
+It reads the composer again before submission and refuses a draft.
+A keystroke between the final read and submission can join the input.
+The command reads the footer from the active terminal screen for both harnesses.
 For Codex, the command checks new transcript entries for mixed input.
 It reads complete rollout records after the offset it saved before submission.
 The latest settings event for the selected thread must match the requested model and effort.
 After a match, the command waits one polling interval.
-It checks the conversation and terminal again, then reads the rollout again from the saved offset.
-The final read must show a match and no new user prompt.
+It reads the footer and checks the conversation and terminal again.
+It then reads the rollout again from the saved offset.
+The footer must show the requested model and effort.
+For Codex, enable Model with Reasoning in the status line.
+The final rollout read must show a match and no new user prompt.
 It reports an unconfirmed change if the evidence conflicts or is missing at the deadline.
 Codex records no command text with a settings change.
 A keystroke in the short window that Codex does not record as a user prompt is not detected.
 An example is an appended valid option such as `--speed=standard`.
 A full check needs a change inside Codex. The showrunner accepted this limit.
-For Claude, the command requires the exact prompt in the pane history.
+For Claude, the command reads the live footer after submission.
+It waits for the requested model after `/model`.
+It waits for the requested model and effort after `/effort`.
+Both checks use the same pane deadline.
+The command reports an unconfirmed change if the footer does not match by the deadline.
+A failed update fails only its own session. The command then checks that session again.
+A session that is proved stopped is not a failure. It uses the new default at its next start.
+A live or unknown session keeps its failure.
 The command prints `100 percent` only after the default save and all required pane updates succeed.
 
 ### Consumers
@@ -421,7 +479,7 @@ The command prints `100 percent` only after the default save and all required pa
 - An empty effort omits the effort flag. A trailing colon with no effort is invalid.
 - Catalog entries with no effort values admit only a bare model name.
 - A family switch validates every target row before publication. A single-family function stays pinned.
-- A row edit changes the model and effort without changing the active family.
+- A row edit makes the selected model's family active and keeps the other family entry.
 - A service-tier edit changes no family or model. An absent tier inherits the Codex config.
 - Editor validation and transformation use one exact base. Locked replay preserves concurrent unrelated edits.
 - Shell output uses safe quoting. Dotted keys use literal comparisons.

@@ -14,7 +14,7 @@ from typing import cast
 from unittest import mock
 from unittest.mock import patch
 
-from scripts.lib import atomic_file, conf, git_exclude
+from scripts.lib import atomic_file, build_folders, conf, git_exclude
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_exclude import ExcludeRefused
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -585,6 +585,15 @@ class UnitConfigTests(UnitConfigFixture):
         row = staff.snapshot().by_id(self.unit)
         assert row is not None
         _ = staff.set_worktree(row.id, staff.RemovedWorktree("natedev", removed), expected=row.worktree)
+        value = replace(self.config(), retired=self.retirement())
+        _ = config.write_parked(self.unit, value)
+        result = check_format(binary, self.parked, self.worktree, defaults=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(config.read_parked(self.unit), value)
+        aligned = check_format(binary, self.parked, self.worktree)
+        self.assertNotEqual(aligned.returncode, 0, "The fixture must distinguish repository formatting from defaults.")
+
+        saved = replace(value, formatting=config.repository_formatting(self.worktree))
         tools = self.root / "lease-taplo"
         tools.mkdir()
         log = self.root / "taplo-lease"
@@ -605,16 +614,75 @@ fcntl.flock(inherited[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
 Path(""" + repr(str(log)) + """).write_text(build_folders.build_folder_state(folder))
 os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
 """)
-        value = replace(self.config(), retired=self.retirement())
         with patch.dict(os.environ, {"PATH": str(tools) + os.pathsep + os.environ.get("PATH", ""),
                                      "TMPDIR": str(self.root)}):
-            _ = config.write_parked(self.unit, value)
+            _ = config.write_parked(self.unit, saved)
         self.assertEqual(log.read_text(), "held")
-        result = check_format(binary, self.parked, self.worktree, defaults=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(config.read_parked(self.unit), value)
-        aligned = check_format(binary, self.parked, self.worktree)
-        self.assertNotEqual(aligned.returncode, 0, "The fixture must distinguish repository formatting from defaults.")
+
+    def test_taplo_output_and_temporary_folders(self) -> None:
+        _ = require_taplo(self)
+        settings = write_aligning_config(self.worktree)
+        saved = config.repository_formatting(self.worktree)
+        row = staff.snapshot().by_id(self.unit)
+        assert row is not None
+        removed = staff.RemovedWorktree("natedev", self.root / "removed-worktree")
+        _ = staff.set_worktree(row.id, removed, expected=row.worktree)
+        long_unit = replace(self.config(), responsibilities=(
+            "build-check", "build-report", "nightly-review", "release-check", "release-report",
+        ))
+        responsibilities = b"""responsibilities = [
+  "build-check",
+  "build-report",
+  "nightly-review",
+  "release-check",
+  "release-report",
+]
+"""
+        plain = b'plan = "docs/plans/worker.md"\nport = 8123\n' + responsibilities
+        aligned = b'plan             = "docs/plans/worker.md"\nport             = 8123\nresponsibilities = ["build-check", "nightly-review"]\n'
+        retired = b'\n[retired]\ndate = "2026-10-31"\nsession = "session-before-retire"\n'
+        saved_text = (plain + b'taplo_config = "[formatting]\\nalign_entries = true\\nreorder_keys = true\\n"\n'
+                      + b'\n[retired]\ndate    = "2026-10-31"\nsession = "session-before-retire"\n')
+        read_settings = config.repository_formatting
+
+        def change_after_read(path: Path) -> config.RepositoryTaploConfig | config.DefaultTaploConfig:
+            original = read_settings(path)
+            _ = settings.write_text("[formatting]\nalign_entries = false\n")
+            return original
+
+        for name, expected, folders in (
+            ("no file", plain, 0),
+            ("taplo.toml", aligned, 0),
+            (".taplo.toml", aligned, 0),
+            ("different", aligned, 1),
+            ("parked default", plain + retired, 0),
+            ("parked saved", saved_text, 1),
+        ):
+            with self.subTest(case=name):
+                unit = long_unit if name == "no file" or name.startswith("parked") else self.config()
+                settings.unlink(missing_ok=True)
+                if name in ("taplo.toml", ".taplo.toml", "different"):
+                    settings = write_aligning_config(self.worktree)
+                    if name == ".taplo.toml":
+                        settings = settings.rename(self.worktree / name)
+                with patch.object(build_folders, "tool_folder", wraps=build_folders.tool_folder) as calls:
+                    if name.startswith("parked"):
+                        formatting = saved if name == "parked saved" else config.DefaultTaploConfig()
+                        value = replace(unit, retired=self.retirement(), formatting=formatting)
+                        _ = config.write_parked(self.unit, value)
+                        output = self.parked
+                    else:
+                        reader = change_after_read if name == "different" else read_settings
+                        with patch.object(config, "repository_formatting", reader):
+                            _ = config.write(self.worktree, unit)
+                        output = self.source
+                self.assertEqual(output.read_bytes(), expected)
+                self.assertEqual(calls.call_count, folders)
+
+        with self.subTest(case="missing worktree"), patch.object(
+                build_folders, "tool_folder", wraps=build_folders.tool_folder) as calls:
+            self.assertTrue(config.needs_write(removed.path, long_unit))
+            calls.assert_not_called()
 
     def test_preview_read_keeps_abandoned_files_until_a_recovery_read(self) -> None:
         _ = config.write(self.worktree, self.config())

@@ -153,13 +153,13 @@ async function sendSaved() {
    type(__DISPLAY_WORDS__);
    document.querySelector('#new-item-title').tabIndex = -1;
    document.querySelector('#new-item-title').focus();
-   check(dialog.open && dialog.offsetWidth === Math.min(560, innerWidth - 32), 'Screenshot dialog width');
+   check(dialog.open && dialog.offsetWidth === Math.min(700, innerWidth - 32), 'Screenshot dialog width');
   } else {
    await open();
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
    check(document.activeElement.id === 'new-item-title' &&
          dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug is selected when the dialog opens.');
-   check(dialog.querySelectorAll('[name="kind"]').length === 7, 'Seven keyboard-selectable types are present.');
+   check(dialog.querySelectorAll('[name="kind"]').length === 8, 'Eight keyboard-selectable types are present.');
    check(!!recipient() && recipient().tabIndex === 0, 'To uses native keyboard-selectable radios.');
    check(send.disabled, 'Send needs words and a recipient.');
    dialog.querySelector('[name="include_page"]').click();
@@ -168,9 +168,25 @@ async function sendSaved() {
 
    const bounds = dialog.getBoundingClientRect();
    check(innerWidth === __WIDTH__, 'Firefox uses the requested viewport width.');
-   check(bounds.width === Math.min(560, innerWidth - 32), 'The dialog fits the viewport.');
+   check(bounds.width === Math.min(700, innerWidth - 32), 'The dialog fits the viewport.');
    check(Math.abs(bounds.left - (innerWidth - bounds.right)) < 1 &&
          Math.abs(bounds.top - (innerHeight - bounds.bottom)) < 1, 'The dialog is centered on both axes.');
+   const chips = [...dialog.querySelectorAll('.new-item-chip[data-kind]')];
+   const group = chips[0].parentElement.getBoundingClientRect();
+   const boxes = chips.map(chip => chip.getBoundingClientRect());
+   check(boxes[0].left === group.left && boxes.every(box => box.right <= group.right),
+         'The type icons fit and align at the left.');
+   check(boxes.every((box, index) => index === 0 || box.top !== boxes[index - 1].top ||
+         box.left - boxes[index - 1].right === 8), 'The type icons use 8 px gaps.');
+   check(innerWidth < 700 || boxes.every(box => box.top === boxes[0].top),
+         'The desktop dialog shows the type icons on one row.');
+   const typeTip = chip => getComputedStyle(chip, '::after').content;
+   const bug = chips[0].querySelector('input');
+   bug.focus();
+   check(bug.matches(':focus-visible') && typeTip(chips[0]).startsWith('"Bug"'),
+         'Keyboard focus shows the type name.');
+   textarea.focus();
+   check(typeTip(chips[0]) === 'none', 'The type name hides when focus moves away.');
    const details = dialog.querySelector('[data-sent-details]');
    check(details.getBoundingClientRect().top > textarea.getBoundingClientRect().bottom,
          'The page details follow the words.');
@@ -358,8 +374,9 @@ async function sendSaved() {
     check(to().length === 9 && to()[0].checked && to()[0].value === 'builds-staff', 'The page owner is selected.');
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
-    const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'The dialog has all seven types.');
+    const shown = [...dialog.querySelectorAll('.new-item-chip[data-kind]:not([hidden])')].map(chip => chip.title);
+    check(shown.join(',') === 'Bug,Enhancement,Feature,Investigation,Proposal,Question,Scheduled,Task',
+          'The dialog shows all eight types in alphabetical order.');
    }
    async function sendOwner() {
     selectType('investigation');
@@ -593,7 +610,7 @@ async function sendSaved() {
           'The new draft sends the changed kind and evidence under a new ID.');
    }
    restartScenario = true;
-   const alreadyFiled = 'This item was already filed as I9. Any change after that Send was not sent.';
+   const alreadyFiled = 'This item was already filed as “Keep these words after a restart.”. Any change after that Send was not sent.';
    {
     await openOwner();
     await whenShown(shot);
@@ -698,6 +715,11 @@ async function sendSaved() {
    check(dialog.querySelector('[data-recipients-loading]').hidden && send.disabled,
          'A failed request clears loading and leaves Send disabled.');
    dialog.querySelector('[data-cancel]').click();
+   // Both viewport tests use the same tab. Clear the practice draft before the next test.
+   await open({page:'list'});
+   check(textarea.value === 'A practice item.', 'Cancel keeps the practice draft.');
+   type('');
+   dialog.querySelector('[data-cancel]').click();
    window.fetch = originalFetch;
   }
  } catch (failure) {
@@ -727,8 +749,14 @@ OWNER_OPTIONS_PROBE = r"""
   buttons[0].click();
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
-  const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'All seven types appear in order.');
+  const types = [...dialog.querySelectorAll('input[name="kind"]')];
+  check(types.map(input => input.getAttribute('aria-label')).join(',') ===
+        'Bug,Enhancement,Feature,Investigation,Proposal,Question,Scheduled,Task', 'The types are in alphabetical order.');
+  check(types.every(input => {
+   const chip = input.closest('label');
+   return chip.title === input.getAttribute('aria-label') && !chip.textContent.trim() &&
+          chip.querySelector('svg[aria-hidden="true"]');
+  }), 'Each type has an icon, a tooltip, and a matching accessible name.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -786,33 +814,55 @@ OWNER_OPTIONS_PROBE = r"""
    words.value = 'Check the queue. Start Fri Jan 15 2027 13:00. Repeat Daily.';
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted;
+   let posted, release, started;
+   const originalWords = words.value;
    window.fetch = (path, options) => {
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
       posted = payload;
-      return Promise.resolve(Response.json({id:'L12', receipt:'Scheduled → cargo-liner. Producer: morty. List item 12.', readback:[
-       'Starts: Fri Jan 15 2027 13:00 PST (16:00 EST)', 'Repeats: Daily'
-      ]}));
+      started();
+      return new Promise(resolve => { release = resolve; });
      }
     }
     return sendResponse(path, options);
    };
-   const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-   send.click();
+   async function press(label) {
+    const request = new Promise(resolve => { started = resolve; });
+    check(send.textContent === label && !send.disabled, label + ' is available.');
+    send.click();
+    check(!dialog.open, label + ' closes Scheduled at the press.');
+    await request;
+    check(!dialog.open, 'Scheduled stays closed until the reply.');
+   }
+   for (const label of ['Send', 'Retry']) {
+    await press(label);
+    const finished = new Promise(resolve => {
+     const observer = new MutationObserver(() => {
+      if (send.form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
+     });
+     observer.observe(send.form, {attributes:true, attributeFilter:['aria-busy']});
+    });
+    const reason = label + ' failed.';
+    release(Response.json({error:reason}, {status:503}));
+    await finished;
+    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').textContent === reason,
+          label + ' restores the words and the reason.');
+   }
+   const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+   await press('Retry');
+   const receipt = 'Scheduled → cargo-liner. Producer: morty. List item 12.';
+   const readback = ['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'];
+   release(Response.json({id:'L12', receipt, readback}));
    await saved;
+   const toast = window.top.document.querySelector('[data-report-receipt]');
+   check(!dialog.open && toast?.textContent === [receipt, ...readback].join('\n') && !toast.querySelector('button'),
+         'Retry shows the receipt without a button when Undo is off.');
    check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
          'Scheduled Send has exactly the fields for a selected recipient.');
-   check(posted?.recipient_id === alternate.value && posted.words === words.value &&
+   check(posted?.recipient_id === alternate.value && posted.words === originalWords &&
          posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
-   check(!hidden(dialog.querySelector('[data-saved-controls]')) && scheduledInput.checked &&
-         dialog.querySelector('#new-item-saved').textContent.includes('Saved List item 12.') &&
-         dialog.querySelector('#new-item-saved').textContent.includes('Repeats: Daily'),
-         'The confirmation shows the saved List number, repeat, and selected type.');
-   check(dialog.querySelector('#new-item-saved').textContent.includes('Producer: morty.'),
-         'The confirmation names the mapped producer.');
   } else {
    dialog.querySelector('[data-kind="enhancement"] input').click();
    words.value = 'Show the next check in the row.';
@@ -964,7 +1014,8 @@ RESTORED_SEND_PROBE = r"""
     choices.querySelector('[data-' + scenario + '-capture]').click();
     await ready(() => choices.hidden && !send.disabled);
    }
-   const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
+   const saved = new Promise(resolve => document.addEventListener(
+    warning ? 'review-item-saved' : 'review-item-created', resolve, {once:true}));
    send.click();
    await saved;
    if (captureChoice) {
@@ -993,7 +1044,7 @@ RESTORED_SEND_PROBE = r"""
    if (warning) {
     const done = dialog.querySelector('[data-done]');
     const confirmation = dialog.querySelector('#new-item-saved');
-    check(confirmation.textContent === 'Saved I1.\nThe saved screenshot is missing or damaged.' &&
+    check(confirmation.textContent === 'Saved “Check the queue. Start Mon Nov 30 09:00.”.\nThe saved screenshot is missing or damaged.' &&
           !confirmation.hidden && document.activeElement === done && send.disabled,
           'A saved item with a missing screenshot displays a warning and asks for acknowledgment.');
     const stored = sessionStorage.getItem('console.new-item.submitted');
@@ -1704,10 +1755,17 @@ const outcome = __OUTCOME__, kind = __KIND__;
 const linked = kind === 'question';
 const held = '/send-hold/' + 'a'.repeat(24);
 const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/owner/I1'};
+const scheduled = kind === 'scheduled';
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
-if (report) saved.list_number = 17;
-if (outcome === 'report-receipt') Object.assign(saved, {list_owner:'builds', list_producer:'sdlc'});
+if (scheduled) Object.assign(saved, {
+ id:'L17', receipt:'Scheduled → builds. Producer: sdlc. List item 17.',
+ readback:['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'], notice_warning:'The notice failed.'
+});
+else if (report) saved.list_number = 17;
+if (outcome === 'report-receipt') Object.assign(saved, {
+ list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
+});
 const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
@@ -1816,8 +1874,8 @@ const type = text => {
    check(words.value === 'The first words.' && dialog.querySelector('[name="kind"]:checked')?.value === kind &&
          dialog.querySelector('[name="recipient_id"]:checked')?.value === 'chosen',
          'The dialog restores the type, recipient and words.');
-   check(image && dialog.querySelector('[data-previews] img')?.src === image, 'The dialog restores the pasted image.');
-   check(dialog.querySelector('[name="include_page"]').checked && !dialog.querySelector('[data-capture-slot]').hidden,
+   if (!scheduled) check(image && dialog.querySelector('[data-previews] img')?.src === image, 'The dialog restores the pasted image.');
+   if (!scheduled) check(dialog.querySelector('[name="include_page"]').checked && !dialog.querySelector('[data-capture-slot]').hidden,
          'The dialog restores the pending page capture.');
    check(!toast() && events.length === 0 && realSends === (undo ? 0 : 1),
          'The page sends no success event after Undo or failure.');
@@ -1841,11 +1899,19 @@ const type = text => {
                      'The Question uses the producer route and the Builds assignee.');
   }
   if (report) {
-   const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
+   const receipt = scheduled ? [saved.receipt, ...saved.readback, saved.notice_warning].join('\n')
+    : outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
+   const link = undoToast.querySelector('a');
+   const destination = link && new URL(link.href);
+   check(!scheduled && saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
+          link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
-   check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
+   check(getComputedStyle(undoToast.querySelector('span')).whiteSpace === 'pre-line', 'The receipt keeps line breaks.');
+   check(fade.effect.getTiming().duration === (scheduled ? 12000 : 3000), 'Each receipt line gets three seconds.');
    fade.finish();
    await until(() => !toast(), 'The List receipt did not fade.');
   } else check(!toast(), 'The Undo toast disappears.');
@@ -1910,7 +1976,10 @@ window.fetch = async (path, options) => {
   if (item.request_id) {
    posts.push(item);
    if (shippedUnsent && item.kind === 'scheduled') {
-    if (!restored.scheduled) throw new TypeError('The Scheduled reply was lost.');
+    if (!restored.scheduled) {
+     lostHold = hold;
+     throw new TypeError('The Scheduled reply was lost.');
+    }
     return Response.json({id:'L1'});
    }
    if (!restored && posts.length === 1) {
@@ -2000,15 +2069,14 @@ async function checkSeparateScheduledDraft() {
   sessionStorage.setItem(probeKey, JSON.stringify({...restored, scheduled:posts[0]}));
  } else {
   await waitForStep(() => send.textContent === 'Retry' && !send.disabled, 'The Scheduled Retry did not recover on reload.');
+  const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
   send.click();
-  await waitForStep(() => !dialog.querySelector('#new-item-saved').hidden, 'The Scheduled Retry did not show confirmation.');
-  check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) &&
-        dialog.querySelector('#new-item-saved').textContent.startsWith('Saved List item 1.'),
-        'Scheduled Retry uses the same Send and confirms the saved item.');
-  check(pending()?.id === restored.id, 'Scheduled confirmation keeps the shipped pointer.');
-  dialog.querySelector('[data-done]').click();
+  await created;
+  check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) && !dialog.open,
+        'Scheduled Retry uses the same Send and keeps the dialog closed.');
+  check(pending()?.id === restored.id, 'Scheduled Retry keeps the shipped pointer.');
   launch.click();
-  await waitForStep(recipientsReady, 'The native draft did not open after Scheduled confirmation.');
+  await waitForStep(recipientsReady, 'The native draft did not open after Scheduled Retry.');
   check(type.checked && words.value === 'Keep the first List Send.' &&
         dialog.querySelectorAll('[data-previews] img').length === 1, 'Scheduled Retry preserves the native words and image.');
   if (send.disabled) throw new Error('The native Send is disabled.');
@@ -2620,6 +2688,14 @@ class NewItemDialogTests(unittest.TestCase):
         self.check_assignee_choice("producer")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_reload_restores_unsent_fields_and_send_clears_them(self) -> None:
+        self.check_assignee_choice("edit-send")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_cancel_keeps_an_unsent_draft_across_reload(self) -> None:
+        self.check_assignee_choice("edit-cancel")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_none_assignee_survives_reload_and_retry(self) -> None:
         self.check_assignee_choice("retry")
 
@@ -2780,9 +2856,51 @@ const chooseChip = id => {
 (async () => {
  const failures = [];
  try {
-  trigger.click();
+  const editing = scenario.startsWith('edit-');
+  const reloaded = editing && sessionStorage.getItem('reload-edit');
+  if (!reloaded || scenario === 'edit-cancel') trigger.click();
   await observe(() => !route.hidden, 'The route did not open.');
   const [none, builds] = assignees();
+  if (editing) {
+   const fields = send.form.elements;
+   const text = '  Keep my draft.\nSecond line.  ';
+   if (!reloaded) {
+    dialog.querySelector('[name="kind"][value="enhancement"]').click();
+    dialog.querySelector('[name="recipient_id"][value="release"]').click();
+    choose(none);
+    dialog.querySelector('[name="mockup"][value="none"]').click();
+    if (fields.include_page.checked) fields.include_page.click();
+    words.value = text;
+    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+    if (scenario === 'edit-cancel') {
+     dialog.querySelector('[data-cancel]').click();
+     check(!dialog.open && !posts.length, 'Cancel must close the dialog without sending.');
+    }
+    sessionStorage.setItem('reload-edit', 'yes');
+    location.reload();
+    return;
+   }
+   check(dialog.open && !words.readOnly && words.value === text && !send.disabled, 'Restore the editable words.');
+   check(fields.kind.value === 'enhancement' && fields.mockup.value === 'none' && !fields.include_page.checked,
+         'Restore the type, mockup and screenshot choices.');
+   check(checked() === none && fields.recipient_id.value === 'release', 'Restore the producer and assignee.');
+   if (scenario === 'edit-send') {
+    const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+    send.click();
+    await created;
+    check(posts.length === 1 && posts[0].words === text, 'Send the restored words once.');
+   } else {
+    words.value = '';
+    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+    dialog.querySelector('[data-cancel]').click();
+    check(!posts.length, 'Cancel must send nothing.');
+   }
+   trigger.click();
+   await observe(() => !route.hidden, 'The fresh dialog did not open.');
+   check(!words.value && fields.kind.value === 'bug' && checked()?.value === 'builds', 'Open a fresh draft.');
+   await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+   return;
+  }
   if (recovering) {
    check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
    check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');
@@ -3240,15 +3358,28 @@ window.fetch = (path, options) => {
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_send_reports_when_only_the_review_item_is_saved(self) -> None:
+        self.check_list_send_without_row()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_list_send_shows_the_studio_receipt_with_or_without_an_attachment_warning(self) -> None:
+        self.check_list_send_without_row(studio=True)
+
+    def check_list_send_without_row(self, *, studio: bool = False) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        fixture = DialogFixture(temporary, reject_first_send=False, list_row_saved=False)
-        configuration = temporary / "config"
-        configuration.mkdir()
-        _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
         owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
         probe = r"""
 (async () => {
  const failures = [];
+ const destination = __STUDIO__ ? '/console/studio.html?report=investigation%2Fowner%2FI1' : '';
+ const warning = __WARNING__ ? 'The saved screenshot is missing or damaged.' : '';
+ const fetchHTTP = window.fetch;
+ if (destination) window.fetch = async (path, options) => {
+  const response = await fetchHTTP(path, options);
+  if (response.status !== 201 || !String(path).startsWith('/console/review/new-item')) return response;
+  const receipt = {...await response.json(), studio_report:destination};
+  if (warning) receipt.attachment_warning = warning;
+  return Response.json(receipt, {status:201});
+ };
  try {
   const dialog = document.querySelector('#review-new-item');
   const words = dialog.querySelector('textarea');
@@ -3280,10 +3411,21 @@ window.fetch = (path, options) => {
   send.click();
   await waitFor(() => send.form.getAttribute('aria-busy') === 'false');
   if (!dialog.open) failures.push('The dialog closed without showing the missing List row.');
-  if (!dialog.textContent.includes('Saved I1 in Review. No List row was filed.')) {
+  const confirmation = dialog.querySelector('[data-saved-confirmation]');
+  const place = destination ? 'Studio' : 'Review';
+  if (!confirmation.textContent.includes('Saved “Check the missing List row.” in '+place+'. No List row was filed.')) {
    failures.push('The result does not name the missing List row.');
   }
-  if (words.value || !send.disabled) failures.push('The dialog can send the saved words again.');
+  if (destination) {
+   const link = confirmation.querySelector('a');
+   const route = link && new URL(link.href);
+   if (route?.pathname !== '/console/' || route.searchParams.get('page') !== 'studio' ||
+       route.searchParams.get('at.studio') !== destination || link.textContent !== 'Open “Check the missing List row.” on Studio' ||
+       link.target !== '_top') failures.push('The confirmation lacks the Studio link.');
+  }
+  if (warning && (!confirmation.textContent.includes(warning) || !dialog.querySelector('[data-close]').hidden))
+   failures.push('The dialog does not require acknowledgment of the attachment warning.');
+  if ((!warning && words.value) || !send.disabled) failures.push('The dialog can send the saved words again.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -3291,12 +3433,23 @@ window.fetch = (path, options) => {
  parent.postMessage('finished', location.origin);
 })();
 """
-        page = fixture_page(1440, photo=False, script=probe).replace(
-            b'data-page-owner="builds"', b'data-page-owner="list"')
+        fixtures: dict[int, DialogFixture] = {}
+        pages: dict[int, bytes] = {}
+        for width, warning in ((1440, False), (1280, True)) if studio else ((1440, False),):
+            fixture = fixtures[width] = DialogFixture(temporary / str(width), reject_first_send=False,
+                                                       list_row_saved=False)
+            configuration = fixture.root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
+            script = probe.replace("__STUDIO__", json.dumps(studio)).replace("__WARNING__", json.dumps(warning))
+            pages[width] = fixture_page(width, photo=False, script=script).replace(
+                b'data-page-owner="builds"', b'data-page-owner="list"')
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
-            capture_dialogs({1440: fixture}, pages={1440: page})
-        self.assertEqual(fixture.results, [])
-        self.assertEqual(len(fixture.posts), 1)
+            capture_dialogs(fixtures, pages=pages)
+        for width, fixture in fixtures.items():
+            with self.subTest(width=width):
+                self.assertEqual(fixture.results, [])
+                self.assertEqual(len(fixture.posts), 1)
 
     def test_a_submission_with_a_lost_proof_reads_and_matches_no_token(self) -> None:
         fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,
@@ -3439,6 +3592,10 @@ window.fetch = (path, options) => {
     def test_a_retry_does_not_capture_another_page(self) -> None:
         self._check_capture_lifecycle("retry-other-page")
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
+    def test_cancel_after_a_refused_send_releases_the_capture(self) -> None:
+        self._check_capture_lifecycle("refused-cancel")
+
     def _check_capture_lifecycle(self, *outcomes: str) -> None:
         probe = r"""
 const failures = [], fetchHTTP = window.fetch;
@@ -3542,6 +3699,9 @@ window.fetch = async (path, options = {}) => {
  }
  sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
  if (sends.length === 1) {
+  if (outcome === 'refused-cancel') {
+   return Response.json({reason:'The title is too long.'},{status:400});
+  }
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
@@ -3692,6 +3852,14 @@ async function checkOtherPage() {
          sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
   }
+  if (outcome === 'refused-cancel') {
+   check(dialog.open && notice.textContent.includes('The title is too long.') && !words.readOnly,
+         'A fresh refusal restores the editable draft.');
+   close.click();
+   check(upload.aborted && discarded.includes(key), 'Cancel after a refusal discards the capture.');
+   checkReleased();
+   return;
+  }
   if (['lost','error-close'].includes(outcome)) {
    check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
          'A lost response locks Retry and keeps the capture.');
@@ -3821,7 +3989,7 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_opens_seven_types_and_selects_the_owner_from_all_recipients(self) -> None:
+    def test_owner_button_opens_eight_types_and_selects_the_owner_from_all_recipients(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         owner_probe = OWNER_OPTIONS_PROBE.replace("__SEND_SCHEDULED__", "true")
         probes = {1440: owner_probe, 390: owner_probe}
@@ -3848,6 +4016,13 @@ window.fetch = (path, options = {}) => {
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_non_list_send_closes_the_dialog_at_send(self) -> None:
         self.assert_held_send("success")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_scheduled_send_offers_undo_and_fades_after_each_receipt_line(self) -> None:
+        for outcome in ("undo", "report-receipt"):
+            with self.subTest(outcome=outcome):
+                probe = UNDO_PROBE.replace("__OUTCOME__", json.dumps(outcome)).replace("__KIND__", '"scheduled"')
+                self.assertEqual(firefox_probe_results(fixture_page(1440, photo=False, script=probe)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_send_shows_the_list_receipt_in_the_undo_message(self) -> None:
@@ -3960,13 +4135,13 @@ window.fetch = (path, options = {}) => {
         self.assertIn("18 GiB free for the next step · Queue cap 28 GiB", legacy)
         self.assertIn("Builds 10 GiB · Free RAM 30 GiB", legacy)
 
-    def test_render_mounts_one_dialog_with_seven_types(self) -> None:
+    def test_render_mounts_one_dialog_with_eight_types(self) -> None:
         markup = new_item_dialog.render()
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
-        self.assertEqual(markup.count('type="radio" name="kind"'), 7)
+        self.assertEqual(markup.count('type="radio" name="kind"'), 8)
         self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
-        self.assertEqual(markup.count('<span data-button-face>'), 9)
+        self.assertEqual(markup.count('<span data-button-face>'), 10)
         self.assertNotIn('data-kind="feedback"', markup)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
@@ -3998,7 +4173,8 @@ window.fetch = (path, options = {}) => {
         legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
-            with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
+            with patch.object(review_submissions, "_submission_fingerprints",
+                              return_value=review_submissions.SubmissionFingerprints(current=legacy_hash)):
                 saved = review_submissions.submit(request, members=members)
             receipt_path = review_submissions.image_folder(saved).parent / "receipt.json"
             receipt = receipt_path.read_bytes()

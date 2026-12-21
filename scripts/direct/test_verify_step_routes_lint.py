@@ -10,12 +10,12 @@ from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-class VerifyStepRoutesTests(VerifyStepRoutesFixture):
+class VerifyStepRoutesTests(StepSequenceFixture):
     def test_lint_formats_locally_and_judges_on_mac_without_fix_passes(self) -> None:
         result = self.run_verify("lint", "sample")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -31,7 +31,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assertFalse(any("mend" in words or "clippy" in words for words in local), local)
         self.assert_removed()
 
-    def test_refused_internal_mac_pin_returns_to_lint(self) -> None:
+    def test_refused_held_judgment_returns_to_lint(self) -> None:
         holder = Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other"
         holder.unlink()
         reader = Path(self.fixture.environment["LINT_CONFIG_READER"])
@@ -53,7 +53,9 @@ lint_config_enabled() {
         def refuse_judgment(request: wire.Request,
                             connection: service.Connection | service.NoConnection = service.NO_CONNECTION
                             ) -> list[wire.Reply]:
-            if isinstance(request, wire.PlacementRequest) and "--fail-on-warn" in request.constraints.command:
+            if (isinstance(request, wire.PlacementRequest)
+                    and "--fail-on-warn" in request.constraints.command
+                    and "--fix" not in request.constraints.command):
                 refused.append(request.constraints.selection)
                 holder.unlink()
                 return [wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
@@ -64,7 +66,8 @@ lint_config_enabled() {
             result = self.run_verify("lint", "sample", "--no-cache")
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertEqual(refused, [placement.PinnedHost("mac")])
+        # List 2602: a held natedev sends the judgment to the Mac; the queue proves the need from the hold.
+        self.assertEqual(refused, [placement.MacOnlyHost()])
         self.assertNotIn(reason, output)
         local = [event["args"] for event in self.fixture.cargo_events()]
         self.assertTrue(any(args[:1] == ["mend"] and "--fix" in args for args in local), local)

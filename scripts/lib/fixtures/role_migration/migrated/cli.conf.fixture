@@ -1,0 +1,52 @@
+# Settings for CLI tools. The full name of a key is cli.<key>.
+# A key is <tool>.<family>.<field> or <tool>.<setting>.
+
+# Model and effort for the merge task (alias: merge) on the codex family, as model or model:effort.
+# agent: codex
+merge_branch.codex.model=luna:high
+
+# Model and effort for an interactive terminal session (alias: code, REPL) on the codex family.
+# agent: codex
+interactive.codex.model=sol:high
+
+# Model and effort for the merge task on the claude family.
+# agent: claude
+merge_branch.claude.model=sonnet:high
+
+# Model and effort for an interactive terminal session on the claude family.
+# agent: claude
+interactive.claude.model=opus:max
+
+# Model and effort of the hand made command check (scripts/production/hand_made.py).
+# agent: claude
+hand_made.claude.model=opus:high
+
+# Role whose account runs the hand made check.
+# one of: units, showrunners, producers
+hand_made.claude.role=units
+
+# Seconds that one hand made check call can take before the run is refused.
+# range: 5e-324..
+hand_made.check_time_limit_seconds=90
+
+# Largest sum of program file bytes that the hand made check reads; more is refused.
+# whole: 1..
+hand_made.max_script_bytes=65536
+
+# Bytes of program output that the hand made check keeps for its offline review.
+# whole: 1..
+hand_made.output_tail_bytes=65536
+
+# Omit :effort from a model setting to use the native effort.
+
+# Family for the merge task.
+# one of: claude, codex
+merge_branch.family=codex
+
+# Family for interactive sessions.
+# one of: claude, codex
+interactive.family=codex
+
+# Family for the hand made check.
+# one of: claude, codex
+hand_made.family=claude

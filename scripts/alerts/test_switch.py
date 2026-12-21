@@ -72,7 +72,7 @@ class SwitchTests(unittest.TestCase):
 
     def test_main_exit_codes(self) -> None:
         self.write("4")
-        self.assertEqual(switch.main(["allowed", "4"]), 1)
+        self.assertEqual(switch.main(["allowed", "4"]), 3)
         self.assertEqual(switch.main(["allowed", "5"]), 0)
         with patch("sys.stderr"):
             self.assertEqual(switch.main(["allowed", "four"]), 2)

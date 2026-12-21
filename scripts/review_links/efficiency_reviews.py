@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.production import record_store
 from scripts.review_links import review_events
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewLog, ReviewMark, StoredReviewLog
 
@@ -35,6 +38,76 @@ class EfficiencyReview:
     waiting_why: str = ''
 
 
+EFFICIENCY_LINE = re.compile(r'^- \d{4}-\d\d-\d\d (?P<head>.*?) — (?P<status>.*)$')
+EFFICIENCY_OUTCOME = re.compile(
+    r' — (?=(?:proposed|deferred|accepted|declined|no proposal)\b'
+    + r'|(?:done|relayed)(?: \d{4}-\d\d-\d\d\b|$))')
+
+
+def split_efficiency_line(line: str) -> tuple[str, str, str]:
+    """Find the first outcome after the candidate title."""
+    match = EFFICIENCY_OUTCOME.search(line)
+    if match is None:
+        return line.partition(' — ')
+    return line[:match.start()], match[0], line[match.end():]
+
+
+class EfficiencyLedgerRow(NamedTuple):
+    line_number: int
+    offset: int
+    size: int
+    outcome: str
+
+
+EFFICIENCY_INDEX = 'efficiency-ledger-rows-v1'
+
+
+def _saved_efficiency_rows(path: Path, revision: record_store.FileStamp
+                          ) -> tuple[EfficiencyLedgerRow, ...] | record_store.ReviewSourceIndex:
+    saved = record_store.load_review_source_index(path, EFFICIENCY_INDEX, revision)
+    if isinstance(saved, record_store.ReviewSourceIndex):
+        return saved
+    rows: list[EfficiencyLedgerRow] = []
+    previous_index, previous_end = -1, 0
+    for row in saved:
+        if not isinstance(row, list) or len(cast(list[object], row)) != 4:
+            return record_store.ReviewSourceIndex.ABSENT
+        index, offset, size, outcome = cast(list[object], row)
+        if (not isinstance(index, int) or index <= previous_index or not isinstance(offset, int)
+                or not isinstance(size, int) or not 0 <= previous_end <= offset < offset + size <= revision[3]
+                or not isinstance(outcome, str)):
+            return record_store.ReviewSourceIndex.ABSENT
+        rows.append(EfficiencyLedgerRow(index, offset, size, outcome))
+        previous_index, previous_end = index, offset + size
+    return tuple(rows)
+
+
+@record_store.newest_revision
+def efficiency_ledger_index(path: Path, revision: record_store.FileStamp) -> tuple[EfficiencyLedgerRow, ...]:
+    """Index candidate rows and retain their original line numbers."""
+    saved = _saved_efficiency_rows(path, revision)
+    if isinstance(saved, tuple):
+        return saved
+    rows: list[EfficiencyLedgerRow] = []
+    offset = 0
+    index = 0
+    with path.open('rb') as source:
+        for data in source:
+            for line in data.decode('utf-8').splitlines(keepends=True):
+                size = len(line.encode('utf-8'))
+                words = line.splitlines()[0]
+                if EFFICIENCY_LINE.match(words):
+                    result = split_efficiency_line(words)[2]
+                    # The state rule needs only the outcome, without the explanation.
+                    outcome = result.split(maxsplit=1)[0] if result else ''
+                    rows.append(EfficiencyLedgerRow(index, offset, size, outcome))
+                offset += size
+                index += 1
+        if record_store.stat_stamp(os.fstat(source.fileno())) != revision or record_store.file_stamp(path) != revision:
+            raise record_store.ReviewSourceRevisionChanged(f'The ledger changed during indexing: {path}')
+    record_store.save_review_source_index(path, EFFICIENCY_INDEX, revision, rows)
+    return tuple(rows)
+
 def path(ledger: Path) -> Path:
     return ledger.with_name(ledger.stem+'.review.json')
 
@@ -43,7 +116,7 @@ _held_ledger_locks: ContextVar[frozenset[Path]] = ContextVar('held_ledger_locks'
 
 
 @contextmanager
-def ledger_lock(ledger: Path, *, check: Callable[[], object] | None = None) -> Generator[None]:
+def improvement_ledger_lock(ledger: Path, *, check: Callable[[], object] | None = None) -> Generator[None]:
     """Serialize ledger writes and check the revision under the lock."""
     lock = path(ledger).with_suffix('.lock').resolve()
     held = _held_ledger_locks.get()
@@ -57,6 +130,24 @@ def ledger_lock(ledger: Path, *, check: Callable[[], object] | None = None) -> G
         finally:
             _held_ledger_locks.reset(token)
 
+
+
+@contextmanager
+def ledger_lock(ledger: Path, *, check: Callable[[], object] | None = None) -> Generator[None]:
+    """Publish the index when an Efficiency writer changes the ledger."""
+    with improvement_ledger_lock(ledger, check=check):
+        try:
+            before = record_store.file_stamp(ledger)
+        except OSError:
+            before = record_store.MISSING_STAMP
+        yield
+        try:
+            revision = record_store.file_stamp(ledger)
+            if revision != before and revision != record_store.MISSING_STAMP:
+                _ = efficiency_ledger_index(ledger, revision)
+        except (OSError, UnicodeError):
+            # A ledger write can succeed when the index folder is unavailable.
+            pass
 
 def stored_reviews(target: Path) -> dict[str, object]:
     try:

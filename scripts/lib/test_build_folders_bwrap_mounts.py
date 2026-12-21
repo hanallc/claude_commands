@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -34,6 +35,114 @@ remove_after_parent_moves(Path(sys.argv[2]))
 """
 
 
+RUN_ANCESTOR_BIND = """
+from pathlib import Path
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+build, candidate, source = map(Path, sys.argv[2:])
+assert os.stat(build).st_dev == os.stat(candidate).st_dev
+assert os.path.samestat(source.stat(), candidate.parent.stat())
+with build_folders.use_build_root(build):
+    assert not build_folders.remove_build_folder(candidate)
+assert (candidate / "canary").read_text() == "keep"
+assert not candidate.with_suffix(".lock").exists()
+"""
+
+
+RUN_LEFTOVER_PAIR_BIND = """
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.copies import copies
+from scripts.lib import build_folders
+
+build, path, source = map(Path, sys.argv[2:])
+assert os.path.samestat(path.parent.stat(), source.stat())
+assert build.stat().st_dev == source.stat().st_dev
+copies.caller_copy_owner = lambda: copies.CopyRemover("unit", frozenset())
+with build_folders.use_build_root(build):
+    try:
+        copies.remove_numbered_copy(path)
+    except copies.CopyError as error:
+        assert "crosses a mount" in str(error), str(error)
+    else:
+        raise AssertionError("removal accepted a bind over the unit")
+assert path.with_suffix(".lock").is_file()
+assert build_folders.lease_path(path).is_file()
+"""
+
+
+RUN_GUEST_BIND = """
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+build, parent, source = map(Path, sys.argv[2:])
+status = source.stat()
+from scripts.lib.removal_guard import mount_id
+fd = os.open(parent, os.O_DIRECTORY)
+try:
+    mount = mount_id(fd)
+finally:
+    os.close(fd)
+root = build_folders.GuestRemovalRoot(parent, (status.st_dev, status.st_ino), mount)
+wrong = build_folders.GuestRemovalRoot(parent, (status.st_dev, status.st_ino + 1), mount)
+request = build_folders.GateSuiteFolder("g-", build_folders.ExplicitBuildParent(parent))
+with build_folders.use_build_root(build), build_folders.use_guest_removal_root(wrong):
+    try:
+        with build_folders.temporary_build_folder(request):
+            raise AssertionError("the launcher did not approve this inode")
+    except OSError:
+        pass
+assert not list(parent.glob("g-*"))
+with build_folders.use_build_root(build), build_folders.use_guest_removal_root(root):
+    with build_folders.temporary_build_folder(request) as suite:
+        (suite / "output").write_text("remove")
+    assert not suite.exists()
+    assert not build_folders.lease_path(suite).exists()
+    assert not build_folders.remove_build_folder(parent / "kept")
+assert (parent / "kept" / "nested" / "canary").read_text() == "keep"
+"""
+
+
+RUN_PRUNE_AND_STAGED_BINDS = """
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+build, parent, staged = map(Path, sys.argv[2:])
+assert os.stat(build).st_dev == os.stat(staged / "mounted").st_dev == os.stat(parent).st_dev
+with build_folders.use_build_root(build):
+    try:
+        build_folders.prune_test_runs_parents(
+            build_folders.NamedTestRunsParent(parent, build / "proof/unit/topic", "unit"))
+    except build_folders.RemovalTreeChanged:
+        pass
+    else:
+        raise AssertionError("pruning accepted a bind over the unit")
+    source = staged.with_name("original")
+    with build_folders.authorized_removal_parent(source) as authority:
+        info = staged.stat()
+        assert not build_folders.recover_staged_folder(
+            source, staged.name, info.st_dev, info.st_ino, parent=authority)
+assert parent.is_dir()
+assert (staged / "canary").read_text() == "keep"
+assert (staged / "mounted").read_text() == "mount"
+"""
+
+
 PROBE_MAC_MOUNT = """
 from pathlib import Path
 import sys
@@ -54,11 +163,11 @@ def remove_after_parent_moves(candidate: Path) -> None:
     guard = read_guard(candidate)
     parent = candidate.parent
     moved = parent.with_name("moved")
-    with build_folder_lock.folder_parent(candidate, parent, create=False) as directory:
+    with build_folders.authorized_removal_parent(candidate) as authorized:
         _ = parent.rename(moved)
         parent.mkdir()
         check_refusal(guard, moved / candidate.name, removal_guard.RefusalReason.MOUNT)
-        assert not build_folders.remove_build_folder(candidate, dir_fd=directory, repair_access=True)
+        assert not build_folders.remove_build_folder(candidate, parent=authorized, repair_access=True)
 
 
 @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires Linux or macOS")
@@ -474,6 +583,93 @@ class ToolFolderMountRemovalTests(ToolFolderRemovalFixture):
             self.assert_claim(result, "proof-2")
             self.assert_canary(keep)
             self.assert_canary(sandbox.host_path(candidate / "old" / "output"))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mount IDs")
+    def test_refuses_a_same_device_ancestor_bind(self) -> None:
+        sandbox = replace(self.sandbox(), mount=BuildMount.BIND_UNIT)
+        candidate = self.candidate(sandbox)
+        source = sandbox.host_path(Path("/tmp/bind-source"))
+        (source / candidate.name).mkdir(parents=True)
+        _ = (source / candidate.name / "canary").write_text("keep")
+        with mock.patch.object(RemovalSandbox, "bind_source", source):
+            result = sandbox.python("-c", RUN_ANCESTOR_BIND, str(LINUX_CHECKOUT),
+                                    str(sandbox.build), str(candidate), "/tmp/bind-source")
+        self.assert_child_ok(result)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mount IDs")
+    def test_leftover_pair_refuses_a_bind_over_its_unit(self) -> None:
+        sandbox = replace(self.sandbox(), mount=BuildMount.BIND_UNIT)
+        path = self.candidate(sandbox).with_name("topic")
+        source = sandbox.host_path(Path("/tmp/bind-source"))
+        source.mkdir()
+        (source / "topic.lock").touch()
+        lease = source / "topic.lease.json"
+        _ = lease.write_text(json.dumps({"unit": "unit"}))
+        with mock.patch.object(RemovalSandbox, "bind_source", source):
+            result = sandbox.python("-c", RUN_LEFTOVER_PAIR_BIND, str(LINUX_CHECKOUT),
+                                    str(sandbox.build), str(path), "/tmp/bind-source")
+        self.assert_child_ok(result)
+        self.assertTrue(lease.is_file())
+        self.assertTrue((source / "topic.lock").is_file())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mount IDs")
+    def test_guest_bind_removes_a_suite_but_keeps_a_nested_mount(self) -> None:
+        sandbox = replace(self.sandbox(), mount=BuildMount.BIND_UNIT)
+        candidate = self.candidate(sandbox)
+        source = sandbox.host_path(Path("/tmp/bind-source"))
+        (source / "kept/nested").mkdir(parents=True)
+        nested = sandbox.host_path(Path("/tmp/nested-source"))
+        nested.mkdir()
+        _ = (nested / "canary").write_text("keep")
+        run = subprocess.run
+
+        def bind_nested(command: list[str], *, text: bool, capture_output: bool, timeout: int,
+                        check: bool) -> subprocess.CompletedProcess[str]:
+            position = command.index("--chdir")
+            mount = ["--bind", str(nested), str(candidate.parent / "kept/nested")]
+            return run(command[:position] + mount + command[position:], text=text, capture_output=capture_output,
+                       timeout=timeout, check=check)
+
+        with (mock.patch.object(RemovalSandbox, "bind_source", source),
+              mock.patch.object(subprocess, "run", bind_nested)):
+            result = sandbox.python("-c", RUN_GUEST_BIND, str(LINUX_CHECKOUT),
+                                    str(sandbox.build), str(candidate.parent), "/tmp/bind-source")
+        self.assert_child_ok(result)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux mount IDs")
+    def test_pruning_and_saved_intent_keep_real_binds(self) -> None:
+        sandbox = self.sandbox()
+        parent = sandbox.build / "test-runs/proof/unit/topic"
+        staged = sandbox.build / "stages/.removing-123-0123456789abcdef"
+        other = sandbox.host_path(Path("/tmp/bound-unit"))
+        mount = sandbox.host_path(Path("/tmp/bound-file"))
+        (other / parent.name).mkdir(parents=True)
+        _ = mount.write_text("mount")
+        sandbox.host_path(parent).mkdir(parents=True)
+        local = sandbox.host_path(staged)
+        local.mkdir(parents=True)
+        _ = (local / "canary").write_text("keep")
+        (local / "mounted").touch()
+        with local.with_suffix(".lock").open("wb") as lock:
+            build_folder_lock.mark_lock(lock.fileno())
+        info = local.stat()
+        _ = build_folders.lease_path(local).write_text(json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+        run = subprocess.run
+
+        def bind(command: list[str], *, text: bool, capture_output: bool, timeout: int,
+                 check: bool) -> subprocess.CompletedProcess[str]:
+            position = command.index("--chdir")
+            mounts = ["--bind", str(other), str(parent.parent),
+                      "--bind", str(mount), str(staged / "mounted")]
+            return run(command[:position] + mounts + command[position:], text=text,
+                       capture_output=capture_output, timeout=timeout, check=check)
+
+        with mock.patch.object(subprocess, "run", bind):
+            result = sandbox.python("-c", RUN_PRUNE_AND_STAGED_BINDS, str(LINUX_CHECKOUT),
+                                    str(sandbox.build), str(parent), str(staged))
+        self.assert_child_ok(result)
+        self.assertTrue((other / parent.name).is_dir())
+        self.assertTrue((local / "canary").is_file())
 
     def test_keeps_a_bind_mount_after_the_removal_parent_moves(self) -> None:
         if sys.platform == "darwin":

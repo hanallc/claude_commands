@@ -102,8 +102,7 @@ ProgressState = TypedDict("ProgressState", {"pass": dict[str, OpenPass]})
 
 
 MODELS_REGISTRY = registry_text({
-    "assignments": ExactRows({"direct": "claude"}),
-    "direct.claude": {"review": "opus:high"},
+    "roles": ExactRows({"worker.review": "claude:opus:high"}),
 })
 
 
@@ -180,7 +179,7 @@ class ReviewLauncherFixture(LauncherFixture):
             _ = shutil.copy2(DIRECT_DIR.parent / "production" / name,
                              self.root / "scripts/production" / name)
         for directory, names in (("usage", ("agents_log.py",)),
-                                 ("herdr", ("place.py", "pane_launch.py")),
+                                 ("herdr", ("place.py", "pane_launch.py", "pane_env.py")),
                                  ("agents", ("remote.py",))):
             destination = self.root / "scripts" / directory
             destination.mkdir(exist_ok=True)

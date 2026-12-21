@@ -158,19 +158,39 @@ def copy_folder(path: Path) -> Path | None:
     return None
 
 
+def is_build_clone(folder: Path, *, removal: Registered | None = None) -> bool:
+    """Check the task record of a direct child of the build root."""
+    if folder.parent != build_root() or folder.is_symlink():
+        return False
+    record = read_record(folder / RECORD)
+    if isinstance(record, NotRegistered) and removal is not None:
+        record = removal
+    return (isinstance(record, Registered) and record.fields.get("test_hana_clone") is True
+            and record.fields.get("clone_path") == str(folder))
+
+
+def in_build_clone(path: Path) -> bool:
+    """Check the clone and all paths inside it."""
+    build = build_root()
+    return (path != build and path.is_relative_to(build)
+            and is_build_clone(build / path.relative_to(build).parts[0]))
+
+
 def record_path(folder: Path) -> Path | None:
     """Find the legacy task record for a copy."""
     folder = folder.resolve()
     if is_numbered_copy_path(folder):
         return None
-    if copy_folder(folder) == folder:
+    if copy_folder(folder) == folder or is_build_clone(folder):
         return folder / RECORD
     if folder.name == "checkout":
         path = folder.parent / TEMPORARY_GATE_RECORD
         record = read_record(path)
         if isinstance(record, Registered) and record.task.startswith("gate:"):
             return path
-    if folder.parent == root().resolve():
+    from scripts.lib.session_folder import in_session_folder
+
+    if folder.parent == root().resolve() or in_session_folder(folder):
         path = folder / RECORD
         record = read_record(path)
         if isinstance(record, Registered) and record.fields.get("test_hana_clone") is True:

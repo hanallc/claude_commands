@@ -37,7 +37,7 @@ review trial: ux <N> findings, code <N> findings, review-worker minutes <M>, ux 
 
 `scripts/production/merge_checkpoint.py` parses it with `review_numbers(line) -> ReviewTrial`.
 The checkpoint script passes the fields to `review_regime.py add`.
-The reader ignores unknown keys in old rows, including former simplify fields.
+The reader ignores unknown keys in old rows.
 
 `review_regime.Row` holds the unit, plan, phase, checkpoint, regime, times, holds, merge defects, findings, review minutes, and optional notes.
 The regime is `before`, `trial`, or `after`.

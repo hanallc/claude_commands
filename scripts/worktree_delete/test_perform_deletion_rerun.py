@@ -8,21 +8,26 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import remote as staff_remote
+from scripts.lib.fork_command_test_support import serve_commands, shell_request
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.production.test_production_doc import enrolled_document
-from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.py_floor_test_support import interpreter_cache_environment, seed_interpreter_cache
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.worktree import worktree_records, worktrees
+from scripts.worktree.worktree_lifecycle_test_support import forked_worktrees
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -213,6 +218,7 @@ class ProtectedDeletionTests(unittest.TestCase):
     root: Path = Path()
     scripts: Path = Path()
     nonce_dir: Path = Path()
+    command_fds: tuple[int, ...] = ()
 
     @override
     def setUp(self) -> None:
@@ -236,14 +242,46 @@ class ProtectedDeletionTests(unittest.TestCase):
         for name in ("lib", "worktree"):
             (self.scripts.parent / name).symlink_to(source.parent / name, target_is_directory=True)
 
+    def start_worktree_server(self) -> None:
+        """The shell commands run in sequence and inherit the same standard input."""
+        server, client = socket.socketpair()
+        children = self.enterContext(ForkChildren())
+        _ = self.enterContext(server)
+        _ = self.enterContext(client)
+        fd = client.fileno()
+        # Multiprocessing replaces standard input with /dev/null.
+        stdin = os.dup(0)
+        self.addCleanup(os.close, stdin)
+
+        def serve() -> int:
+            _ = os.dup2(stdin, 0)
+            sys.stdin = open(0, encoding="utf-8", closefd=False)
+            serve_commands(server, forked_worktrees)
+            return 0
+
+        reader = self.root / "worktree-command"
+        _ = reader.write_text(rf"""#!/bin/bash
+set -eu
+[[ "$1" == */worktree/worktrees.py ]] || exec {shlex.quote(sys.executable)} "$@"
+# Remove the startup path that lib/py adds for a new interpreter.
+if [[ "$PYTHONPATH" == *:* ]]; then export PYTHONPATH="${{PYTHONPATH#*:}}"; else unset PYTHONPATH; fi
+{shell_request(fd)}""")
+        reader.chmod(0o700)
+        _ = children.start(serve, close_fds=(fd,))
+        server.close()
+        self.command_fds = (fd,)
+        seed_interpreter_cache(self.root / "cache", reader)
+
     def preview(self, checkout: Path, worktree: Path | str) -> dict[str, object]:
         result = subprocess.run(["bash", str(self.scripts / "worktree_delete_validation.sh"), str(worktree)],
-                                cwd=checkout, capture_output=True, text=True, check=True)
+                                cwd=checkout, pass_fds=self.command_fds, timeout=TEST_HANG_GUARD_SECS,
+                                capture_output=True, text=True, check=True)
         return cast(dict[str, object], json.loads(result.stdout))
 
     def confirm(self, checkout: Path, preview_id: str) -> None:
         _ = subprocess.run(["bash", str(self.scripts / "record_confirmation.sh"), preview_id],
-                           cwd=checkout, capture_output=True, text=True, check=True)
+                           cwd=checkout, pass_fds=self.command_fds, timeout=TEST_HANG_GUARD_SECS,
+                           capture_output=True, text=True, check=True)
 
     def confirmed_preview(self, checkout: Path, worktree: Path | str) -> str:
         preview_id = cast(str, self.preview(checkout, worktree)["preview_id"])
@@ -318,6 +356,7 @@ class ProtectedDeletionTests(unittest.TestCase):
 
         def attempt(checkout: Path, worktree: Path, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(["bash", str(self.scripts / script), str(worktree), *arguments], cwd=checkout,
+                                  pass_fds=self.command_fds, timeout=TEST_HANG_GUARD_SECS,
                                   capture_output=True, text=True, check=False)
 
         pattern = ("for-each-ref", "--format=%(refname) %(objectname) %(symref)")
@@ -325,7 +364,12 @@ class ProtectedDeletionTests(unittest.TestCase):
         protected_refs = tuple(git(folder, *pattern) for folder in protected_repos)
         self.assertNotIn("refs/remotes/origin/HEAD", protected_refs[0])
         staff_file = self.root / "staff.json"
+        self.enterContext(patch.dict(os.environ, interpreter_cache_environment(self.root / "cache")))
+        _ = os.environ.pop("CLAUDE_PYTHON", None)
         for index, (case, confirmed, refusal) in enumerate(cases):
+            if index == 1:
+                # Keep the first complete case on the real interpreter.
+                self.start_worktree_server()
             with self.subTest(case=case, confirmed=confirmed), ExitStack() as restore:
                 _ = restore.callback(staff_file.write_bytes, staff_file.read_bytes())
                 _ = restore.callback(doc.write_bytes, doc.read_bytes())

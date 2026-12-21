@@ -35,6 +35,11 @@ class LiveUnit(NamedTuple):
             claude = owner.claude if isinstance(owner, unit_lookup.LabeledSession) else owner
             if isinstance(claude, unit_lookup.LiveClaude):
                 return claude.name
+            if (isinstance(owner, unit_lookup.LabeledSession)
+                    and isinstance(owner.process, session_staff.ProvedCodexPaneProcess)
+                    and isinstance(self.member, staff.StaffRow)
+                    and isinstance(self.member.ownership, staff.RecordedOwnership)):
+                return self.member.name
         return ""
 
 
@@ -109,6 +114,14 @@ def _with_status(production_name: str, every: unit_lookup.LabeledProductions, *,
         state = ("unknown" if isinstance(owner, session_staff.UnknownUnit)
                  else session_state.classify(member, activity, detached=detached))
         machine = staff.worktree_machine(row) if row is not None else ""
+        reach = every.staff_owners.get(production_name, {}).get(name)
+        if isinstance(reach, (staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved)) or (
+                isinstance(reach, staff.StaffOwner) and isinstance(owner, session_staff.UnknownUnit)):
+            observed = None
+        if isinstance(reach, (staff.OwnerFenced, staff.OwnerStopped)):
+            reach = reach.owner
+        if isinstance(reach, staff.StaffOwner):
+            machine = reach.host
         result.append(LiveUnit(name, observed, state, member, machine, owner, lifecycle))
     return result
 
@@ -156,7 +169,10 @@ def main(arguments: list[str]) -> int:
             case session_staff.ProvedLiveUnit():
                 running = "unknown"
             case session_staff.ProvedAbsentUnit():
-                running = "gone" if unit.session is None else "stopped"
+                stopped = (isinstance(unit.member, staff.StaffRow)
+                           and isinstance(unit.member.ownership, staff.RecordedOwnership)
+                           and isinstance(unit.member.exited, staff.Exited))
+                running = "stopped" if stopped or unit.session is not None else "gone"
             case session_staff.UnknownUnit():
                 running = "unknown"
         columns = (unit.unit, unit_lookup.place_text(unit.session.place) if unit.session is not None else "", running, unit.name)

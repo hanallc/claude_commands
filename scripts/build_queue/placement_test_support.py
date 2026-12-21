@@ -7,14 +7,13 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import subprocess
-import time
 from typing import cast, override
 from unittest import mock
 
-from scripts.aws_target import gate_dispatch, hana_placement as hana, ledger as aws_ledger
+from scripts.aws_target import gate_dispatch, ledger as aws_ledger
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, install_cost_settings
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
+from scripts.build_queue import admission_protocol as wire, admission_service as service
 from scripts.build_queue import execution_identity, mac_run, placement
 from scripts.build_queue.admission_test_support import AdmissionFixture, ObservedAdmissionServer
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER
@@ -25,7 +24,7 @@ from scripts.build_targets.target_config import PinnedTarget, mac_linux_end_proo
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
-from scripts.mac_test import claim_state, eligibility, mac_test, offload
+from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.claim_state import RepositoryScope, WholeMacScope
 
 
@@ -45,6 +44,7 @@ class PlacementFixture(AdmissionFixture):
     def __init__(self, *, private_child_starts: bool = False) -> None:
         self.provider_evidence: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
         super().__init__(private_child_starts=private_child_starts)
+        _ = write_config_fixture(self.root / "build_targets.conf", "lanes.mac.other=1\n")
 
     @override
     def read_provider(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
@@ -71,13 +71,30 @@ def placement_request(fixture: AdmissionFixture, *, session: placement.Submittin
     local = replace(local, run=wire.RunIdentity(local.owner.pid, local.owner.start_time))
     destination = placement.PlacementDestination("mac", "mac", "fixture-mac", scope)
     constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source-a"), ("cargo", "nextest", "run"), "hana", "hana", session,
-                                                 (placement.PlacementCandidate(destination),))
+                                                 (placement.PlacementCandidate(destination),), command_kind="test")
     owner = placement.SubmittingOwner(fixture.server.host, local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
                                  identity=local.identity, run=local.run,
                                  local=wire.LocalAdmissionContext(constraints.command, local.cwd, local.sidecar,
                                      local.call, local.test_width, local.fresh_test),
                                  code_version=local.code_version)
+
+
+def gate_names(names: tuple[str, ...]) -> placement.GateTargets:
+    """Gate targets with these names and no exclusion, as a test's configuration gives them (L2602 part a)."""
+    return placement.GateTargets(names, ())
+
+
+def with_route_fields(request: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
+    """The request with the fields that give the route: a Mac-only route claims macOS.
+
+    The queue builds the route from the facts field, never from the route the caller sends (List 2760).
+    A pin comes only from a producer permission, so a pinned route sends no field (L2602 part a).
+    """
+    identity = request.identity
+    if isinstance(route, target_config.MacOnly):
+        identity = replace(identity, facts=("macos",))
+    return replace(request, route=route, identity=identity)
 
 
 def mac_claim_request(fixture: AdmissionFixture) -> tuple[wire.PlacementRequest, Path]:
@@ -106,7 +123,7 @@ def local_candidate(fixture: AdmissionFixture) -> placement.PlacementCandidate:
 
 def mac_linux_fixture(fixture: AdmissionFixture, *, enabled: str = "on", registered: bool = True) -> Path:
     names = "mac-linux,natedev" if registered else "natedev"
-    _ = (fixture.root / "build_targets.conf").write_text(
+    _ = write_config_fixture(fixture.root / "build_targets.conf",
         f"targets={names}\nkind.natedev=local\nplatform.natedev=linux\n"
         + "kind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=mac_linux.conf\n"
         + f"enabled.mac-linux={enabled}\nunreachable_wait_seconds=600\n"
@@ -145,7 +162,7 @@ def publish_candidate(fixture: PlacementFixture, request: wire.PlacementRequest,
 
 def mac_linux_and_natedev_request(fixture: PlacementFixture, *, natedev: bool = True) -> wire.PlacementRequest:
     """Name the Mac Linux guest first and natedev second, as a named gate does."""
-    _ = (fixture.root / "build_targets.conf").write_text(
+    _ = write_config_fixture(fixture.root / "build_targets.conf",
         "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\nsettings.mac-linux=guest.conf\n"
         + "enabled.mac-linux=on\nkind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
     _ = write_config_fixture(fixture.root / "guest.conf", template="mac_test")
@@ -167,7 +184,7 @@ def register_scaler(fixture: PlacementFixture) -> placement.PlacementCandidate:
         + f"settings.{SCALER_TARGET_NAME}=cloud_gate.conf\n",
     )
     settings = fixture.root / "cloud_gate.conf"
-    _ = write_config_fixture(settings, "enabled=on\n")
+    _ = write_config_fixture(settings)
     return placement.PlacementCandidate(
         placement.PlacementDestination("scaler", SCALER_TARGET_NAME, SCALER_TARGET_NAME, WholeMacScope()),
         settings=placement.ExplicitProviderSettings(settings))
@@ -267,39 +284,6 @@ def write_guest_launch(fixture: PlacementFixture, claim: placement.ProviderClaim
         holder={"pid": holder.pid, "start": holder.start_time})
 
 
-def hana_policy_request(fixture: PlacementFixture) -> tuple[wire.PlacementRequest, hana.HanaControlTransport]:
-    repository = fixture.root / "hana"
-    repository.mkdir()
-    settings = fixture.root / "hana_aws.conf"
-    _ = write_config_fixture(settings, f"enabled=on\nrepository_identity={HANA_REPOSITORY}\n")
-    _ = (fixture.root / "build_targets.conf").write_text(
-        "targets=hana-aws\nkind.hana-aws=ssh\nplatform.hana-aws=linux\nsettings.hana-aws=hana_aws.conf\n"
-        + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
-    scope = RepositoryScope("hana", HANA_REPOSITORY)
-    destination = placement.PlacementDestination("ssh", "hana-aws", "aws-hana", scope, 1)
-    request = placement_request(fixture)
-    assert isinstance(request.profile, records.StepProfile)
-    request = replace(request, profile=replace(request.profile, step="check"), constraints=replace(
-        request.constraints, command=("cargo", "check"), command_kind="check", repository=str(repository),
-        candidates=(placement.PlacementCandidate(destination),)))
-    return request, hana.HanaControlTransport(settings, destination.host)
-
-
-def report_hana_refusal(fixture: PlacementFixture, transport: hana.HanaControlTransport,
-                        assignment: placement.PlacementAssignment, *, before_report: Callable[[], object]) -> None:
-    controller = offload.ProcessController()
-    request = offload.OffloadRequest(fixture.root / "hana", "hana", "call", offload.NO_RESULT_FILE, (),
-        owner="fixture-adapter", holder_session=claim_state.session_id(assignment.session), verb="check",
-        kind="check", target=assignment.destination.target, placement=offload.AssignedOffloadRequest(assignment))
-    with mock.patch.object(eligibility, "repository_identity",
-                           return_value=eligibility.KnownRepository("hana", HANA_REPOSITORY)):
-        refused = offload.run_hana_offload(controller, transport, request, time.monotonic())
-    assert isinstance(refused, offload.DeclinedMacRun) and (refused.reason, refused.detail) == ("off", "off"), refused
-    _ = before_report()
-    with fixture.serving():
-        offload.report_placement_result(controller, request, refused)
-
-
 def adopt_assignment(fixture: PlacementFixture, request: wire.PlacementRequest,
                      assignment: placement.PlacementAssignment) -> placement.ProviderClaimReference:
     destination = assignment.destination
@@ -359,11 +343,13 @@ def scoped_cargo_request(fixture: PlacementFixture, folder: placement.CargoFolde
 def aws_gate_request(fixture: PlacementFixture, *, enabled: bool = True, daily_room: bool = True
                      ) -> wire.PlacementRequest:
     """Prepare an AWS request and read the scaler's local evidence."""
+    # A spending limit refusal sends its notice at once; the fixture keeps the real sender from running.
+    _ = fixture.enter_context(mock.patch.object(aws_ledger, "send_limit_event", return_value=True))
     install_aws_fixture_settings(fixture.root)
     _ = write_config_fixture(fixture.root / "build_targets.conf",
         "targets=natedev,claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\n"
         + f"enabled.claude-aws={'on' if enabled else 'off'}\n")
-    _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
+    _ = write_config_fixture(fixture.root / "cloud_gate.conf")
     account = account_fixture_path(fixture.root)
     install_cost_settings(account)
     _ = write_config_fixture(account, "# range: 0..\ndaily_limit_usd=35\n")
@@ -405,6 +391,11 @@ class ManualEvidenceWorker(service.HostEvidenceWorker):
     @override
     def _read(self) -> None:
         return
+
+    def probe_key(self, key: placement.HostEvidenceKey) -> None:
+        with self.lock:
+            subscription = self.subscriptions[key]
+        _ = self._probe(key, subscription)
 
     def probe_mac_cycle(self) -> None:
         if not self._probe_mac_cycle(self.key):

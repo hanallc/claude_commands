@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from typing import override
 
 from scripts.direct.verify_dev_features_test_support import (
     DEV_ARGUMENTS, DevFeatureFixture, add_dev_features, parse_dev_features,
@@ -10,6 +11,11 @@ from scripts.direct.verify_dev_features_test_support import (
 
 
 class VerifyDevFeatureTests(DevFeatureFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment.update({"BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "STANDING"})
+
     def test_check_adds_repo_features_and_keeps_dependency_feature_names(self) -> None:
         add_dev_features(self.root)
         result = self.verify("check", "sample")

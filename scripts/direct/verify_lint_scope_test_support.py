@@ -12,6 +12,7 @@ from scripts.lib.py_floor_test_support import seed_interpreter_cache
 
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_pressure_reading
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import ClassVar, TypedDict, cast, override
 import unittest
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
+from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -223,6 +225,21 @@ exit 0
 '''
 
 
+def verify_class_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
+    """Keep bytecode beside the case folder until the class removes its temporary directory."""
+    child = {**environment, "PYTHONPYCACHEPREFIX": str(root.parent / "bytecode")}
+    _ = child.pop("PYTHONDONTWRITEBYTECODE", None)
+    return child
+
+
+def clear_verify_bytecode(path: Path, environment: dict[str, str]) -> None:
+    """A child mirrors the absolute source path under its private bytecode prefix."""
+    if prefix := environment.get("PYTHONPYCACHEPREFIX"):
+        source = path.absolute()
+        name = Path(importlib.util.cache_from_source(str(source))).name
+        (Path(prefix) / source.parent.relative_to(source.anchor) / name).unlink(missing_ok=True)
+
+
 class VerifyLintScopeFixture(unittest.TestCase):
     fixture_root: ClassVar[Path]
     fixture_seed: ClassVar[Path]
@@ -238,7 +255,7 @@ class VerifyLintScopeFixture(unittest.TestCase):
         builder.build_fixture()
         cls.fixture_root = builder.root
         cls.fixture_seed = directory / "seed"
-        cls.fixture_environment = builder.environment.copy()
+        cls.fixture_environment = verify_class_environment(cls.fixture_root, builder.environment)
         _ = shutil.copytree(builder.root, cls.fixture_seed, symlinks=True)
         shutil.rmtree(builder.root)
 
@@ -374,6 +391,7 @@ if __name__ == "__main__":
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
+        clear_verify_bytecode(path, self.environment)
 
     def write_shell(self, path: Path, source: str) -> None:
         _ = path.write_text("#!/bin/sh\n" + source, encoding="utf-8")
@@ -487,9 +505,10 @@ raise SystemExit(128 + signal if signal else result.returncode)
     ) -> subprocess.CompletedProcess[str]:
         self.events.unlink(missing_ok=True)
         self.taplo_events.unlink(missing_ok=True)
+        arguments, pin = machine_pin(arguments)
         return subprocess.run(
             ["bash", str(VERIFY), *arguments], cwd=cwd,
-            env={**self.environment, "TEST_TAPLO_STATUS": str(taplo_status)},
+            env={**self.environment, **pin, "TEST_TAPLO_STATUS": str(taplo_status)},
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
         )
 

@@ -85,6 +85,27 @@ class FileOnlyLabelTests(unittest.TestCase):
             self.assertEqual(labels[unit.current_session], unit_labels.UnitLabels(
                 "demo", "hana", "demo", unit_labels.OwnerRole.UNIT, unit_labels.Runner.UNIT_DIRECTOR))
 
+    def test_recorded_test_rows_have_no_live_role_labels(self) -> None:
+        from scripts.lib import unit_runs
+        from scripts.message import unit_labels
+
+        showrunner = staff.StaffRow(staff.StaffId("test-showrunner"), "test_showrunner", "test-show", staff.StaffRoot(),
+                                    current_session=staff.StaffId("test-show-session"))
+        unit = staff.StaffRow(staff.StaffId("test-unit"), "test_unit", "test-unit", staff.ReportsTo(showrunner.id),
+                              current_session=staff.StaffId("test-unit-session"), unit_type=staff.UnitDetails("direct"))
+        worker = staff.StaffRow(staff.StaffId("test-worker"), "test_worker", "test-worker", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("test-worker-session"))
+        members = staff.StaffSnapshot((showrunner, unit, worker))
+        with (mock.patch.object(unit_labels, "newest_sessions", return_value=[]),
+              mock.patch.object(staff, "snapshot", return_value=members)):
+            found = unit_labels.unit_labels_for([row.current_session for row in members.rows], {})
+        self.assertEqual(found, {row.current_session: unit_labels.UnitLabels(row.name) for row in members.rows})
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: unit.id}))
+            self.assertEqual(unit_labels.stopped_run_place(run, members),
+                             unit_labels.RunPlace(unit_labels.NoDirector(), unit_labels.NoShowrunner(), ""))
+
     def test_docless_holder_labels_stay_silent_across_repeated_reads(self) -> None:
         from scripts.message import unit_labels
         from scripts.production.staff_test_support import fixture_member, isolated_staff_file

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import time
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast, override
@@ -21,6 +23,9 @@ from unittest import mock
 import unittest
 
 
+from scripts.mac_test import command_capture
+from scripts.build_queue import admission_state
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_targets import build_targets
@@ -73,6 +78,29 @@ def pacific_zone() -> Generator[None, None, None]:
 def setUpModule() -> None:
     cache_home = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory(prefix="targets-cache-")))
     _ = cast(object, unittest.enterModuleContext(mock.patch.dict(os.environ, interpreter_cache_environment(cache_home))))
+
+
+class HanaGpuCommandTests(unittest.TestCase):
+    def test_legacy_machine_flags_do_not_pin_the_assignment(self) -> None:
+        from scripts.aws_target.daily_limit import OutsideDailyLimit
+        from scripts.aws_target.gate_pin import NO_PIN
+        from scripts.build_queue import admission_wire as wire, execution_identity
+
+        assignment = placement.PlacementAssignment("episode", "attempt",
+            placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", claim_state.WHOLE_MAC),
+            execution_identity.SourceKeyKnown("fixture-source"),
+            placement.SubmittingOwner("fixture-local", 123, "fixture-start"), NoOwningSession(), 0)
+        argv = ["build_targets.py", "run-hana-gpu", "--assignment-file", "assignment", "--repo-root", "/fixture/hana",
+                "--package", "hana", "--result-file", "result", "--box-type", "g6.2xlarge", "--region=eu-south-1",
+                "--outside-daily-limit", "fixture approval", "--", "cargo", "nextest"]
+
+        with (mock.patch.object(sys, "argv", argv),
+              mock.patch.object(wire, "read_assignment", return_value=wire.Assignment(assignment)),
+              mock.patch("scripts.aws_target.hana_placement_adapter.run_gpu_assignment", return_value=0) as run):
+            self.assertEqual(build_targets.main(), 0)
+
+        run.assert_called_once_with(assignment, Path("/fixture/hana"), "hana", ("cargo", "nextest"), Path("result"),
+                                    kind="test", pin=NO_PIN, daily_limit=OutsideDailyLimit("fixture approval"))
 
 
 class FolderInvocationTests(NotificationGuardedTestCase):
@@ -396,29 +424,6 @@ class StatusTests(IsolatedBuildTargetTest):
         _ = self.enterContext(mock.patch.object(targets, "utc_now", return_value=NOW))
         _ = self.enterContext(mock.patch.object(roster, "unit_labels_for", return_value={}))
 
-    def test_hana_status_and_eligibility_report_a_resource_hold_as_busy(self) -> None:
-        from scripts.aws_target import hana_box, hana_placement
-        from scripts.aws_target.controller_lock import HanaCommandAccess, hana_command_lock
-
-        target = target_config.SshTarget('hana-aws', 'linux', self.root / 'hana.conf')
-        _ = target.settings.write_text('execution_transport=hana-control\nhost=fixture-hana\n')
-        controller = hana_box.HanaController(self.root / 'aws', self.root / 'account.conf', target.settings,
-            hana_box.ProviderNotInstalled())
-        controller.register(hana_box.DeploymentIdentity('deployment', 'instance', 'spot', 'us-east-2'))
-        policy = hana_placement.EnabledHanaRoute('fixture/hana', ('check',), 1, 30)
-        with (mock.patch.object(hana_placement, 'controller_for', return_value=controller),
-                mock.patch.object(hana_placement, 'fixed_policy', return_value=policy),
-                mock.patch.object(controller, 'image_is_current', return_value=True),
-                ThreadPoolExecutor(max_workers=1) as worker):
-            with hana_command_lock(controller.directory) as access:
-                self.assertIs(access, HanaCommandAccess.ACQUIRED)
-                status = worker.submit(build_targets.target_state, target)
-                self.assertEqual(status.result(timeout=5), targets.Unreachable('Hana is busy or recovering'))
-                eligible = worker.submit(build_targets.ssh_target_eligibility, target, self.root, 'hana',
-                    'check', target_config.ANY_ELIGIBLE_TARGET)
-                self.assertEqual(eligible.result(timeout=5), target_config.ExcludedTarget(target, 'busy'))
-            self.assertEqual(build_targets.target_state(target), targets.Free())
-
     def capture_status(self, probe: bool = False) -> tuple[int, str, str]:
         output = io.StringIO()
         errors = io.StringIO()
@@ -426,27 +431,47 @@ class StatusTests(IsolatedBuildTargetTest):
             code = build_targets.command_status(probe)
         return code, output.getvalue(), errors.getvalue()
 
-    def test_status_names_the_stale_hana_image_once(self) -> None:
-        from scripts.aws_target import hana_box, hana_placement
+    def test_status_names_a_guest_slot_held_without_a_claim_file(self) -> None:
+        from scripts.build_queue import admission_protocol as wire, admission_records as records
+        from scripts.build_queue.execution_identity import SourceKeyKnown, attempt_key
 
-        workload = self.root / 'hana_aws.conf'
-        _ = workload.write_text('execution_transport=hana-control\nhost=aws-hana\n')
-        target = target_config.SshTarget('hana-aws', 'linux', workload)
-        controller = hana_box.HanaController(self.root / 'state', self.root / 'account.conf', workload,
-            hana_box.ProviderNotInstalled())
-        controller.register(hana_box.DeploymentIdentity('fixture', 'fixture', 'fixture', 'fixture'))
-        with (mock.patch.object(build_targets, 'read_targets', return_value=[target]),
-                mock.patch.object(hana_placement, 'controller_for', return_value=controller)):
-            status, output, errors = self.capture_status()
-        self.assertEqual((status, errors), (0, ''))
-        self.assertEqual(output, f'hana-aws: unreachable — {hana_box.HANA_IMAGE_STALE}\n')
+        _ = (self.root / "guest.conf").write_text("ssh.hops=test-mac linux-guest\nguest.user=fixture-user\n")
+        config = self.write_config(
+            "targets=mac,fixture-guest\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "kind.fixture-guest=ssh\nplatform.fixture-guest=linux\nsettings.fixture-guest=guest.conf\n")
+        destination = placement.PlacementDestination(
+            "ssh", "fixture-guest", "fixture-guest", claim_state.RepositoryScope("claude"), slot=1)
+        source = SourceKeyKnown("fixture-source")
+        owner = placement.SubmittingOwner("fixture-local", 123, "fixture-start")
+        session = NoOwningSession()
+        timestamp = SINCE.timestamp()
+        assignment = placement.PlacementAssignment("07983b58-episode", "attempt", destination, source, owner, session, timestamp)
+        constraints = placement.PlacementConstraints(source, ("test",), "devtools", "", session,
+                                                      (placement.PlacementCandidate(destination),))
+        profile = records.StepProfile("devtools", "test", "tree", records.ExpectedPeak(1, "measured", 5))
+        request = wire.PlacementRequest(assignment.episode, owner, timestamp, profile, constraints,
+                                        wire.Identity("", "", "test", "tree", what="devtools: test named"))
+        key = attempt_key(assignment.episode, assignment.attempt)
+        row_id = hashlib.sha256(key.encode()).hexdigest()[:8]
+        saved = records.SavedPlacementAssignment(assignment, permission=placement.PermissionConsumed(timestamp))
+        state = admission_state.ServiceState({}, {}, {}, records.ReadyToStart(),
+            placement_requests={assignment.episode: request}, assignments={key: saved})
+        path = store.root() / "admission" / "state.json"
+        path.parent.mkdir(parents=True)
+        _ = path.write_text(wire.encode_record(state))
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+            self.assertEqual(self.capture_status(), (
+                0, f"mac: free\nfixture-guest: busy · devtools: test named [{row_id}] since 13:05 PDT\n", ""))
+            state.assignments[key] = replace(saved, state=placement.ClosedAssignment("lost"))
+            _ = path.write_text(wire.encode_record(state))
+            self.assertEqual(self.capture_status(), (0, "mac: free\nfixture-guest: free\n", ""))
 
     def test_mac_idle_alert_prints_first_with_red_only_on_a_terminal(self) -> None:
         _ = write_idle_alert(self.root / "mac-idle", NOW.timestamp())
         _ = write_live_mac_state(self.mac_state, block=True)
         config = self.write_config("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         expected = ("MAC BLOCKED by research since 13:50 (P15 F11 L0 run): 7 steps wait for the Mac, "
-                    "idle 10 min; /build:mac unblock clears it.")
+                    "idle 10 min; /build:mac unblock clears it. | nate's words: not recorded")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}), \
              mock.patch.object(time, "time", return_value=NOW.timestamp()):
             for terminal in (False, True):
@@ -615,6 +640,15 @@ class StatusTests(IsolatedBuildTargetTest):
                  mock.patch.object(process_identity, "process_start", return_value=start):
                 self.assertEqual(self.capture_status(), (0, f"mac: free · {KEPT_HANA}\nnatedev: free\n", ""))
             self.assertEqual(path.read_bytes(), before)
+
+    def test_status_names_the_mirror_busy_backoff_and_end_time(self) -> None:
+        config = self.write_config("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+            path = eligibility.mirror_busy_path("fixture/hana")
+            _ = path.write_text(str((NOW + timedelta(minutes=10)).timestamp()))
+            _ = eligibility.mirror_busy_path("expired").write_text(str(NOW.timestamp()))
+            self.assertEqual(self.capture_status(),
+                             (0, "mac: busy for fixture/hana until 14:10\n", ""))
 
     def test_free_status_lists_each_kept_claim_without_changing_them(self) -> None:
         config = self.write_config("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n")
@@ -822,7 +856,8 @@ class StatusTests(IsolatedBuildTargetTest):
     def test_command_uses_config_order_and_recorded_hold(self) -> None:
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+            + "enabled.natedev=on\nlanes.natedev.hana=99\n"
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\n"
         )
         self.write_block()
         with mock.patch.dict(os.environ, {"CONF_DIR": str(Path(config).parent)}):
@@ -864,6 +899,34 @@ class StatusTests(IsolatedBuildTargetTest):
                     with redirect_stdout(output), redirect_stderr(errors):
                         code = build_targets.main()
         self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, FIXTURE_STATUS, ""))
+
+    def test_legacy_failed_probe_expires_and_the_mac_switch_takes_precedence(self) -> None:
+        from scripts.build_queue import limits_view
+
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
+        mark = self.mac_state / "failed_probe"
+        _ = mark.write_text("failed\n")
+        now = NOW.timestamp()
+        for enabled, until, state, status in (
+                ("on", now + 1, "Unreachable", "unreachable — failed probe"),
+                ("off", now + 1, "off", "off"),
+                ("off", now, "off", "off"),
+                ("on", now, "On", "free")):
+            with self.subTest(enabled=enabled, until=until), mock.patch.object(time, "time", return_value=now):
+                _ = self.write_config(
+                    "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
+                    + f"enabled.mac={enabled}\nkind.natedev=local\nplatform.natedev=linux\n")
+                _ = (self.mac_state / "unreachable_until").write_text(str(until))
+                expected = (0, f"mac: {status}\nnatedev: free\n", "")
+                self.assertEqual(self.capture_status(), expected)
+                if enabled == "off":
+                    with mock.patch.object(offload, "probe_reachability", side_effect=AssertionError("Mac is off")):
+                        self.assertEqual(self.capture_status(probe=True), expected)
+                self.assertEqual(limits_view.mac_state(targets.target_snapshots(), timezone.utc), state)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(mac_test.command_target_status(mac_test.state_paths("mac")), 0)
+                self.assertEqual(output.getvalue(), status.replace(" — ", ": ") + "\n")
+        self.assertEqual(mark.read_text(), "failed\n")
 
     def test_failed_mac_probe_becomes_unreachable_status(self) -> None:
         calls: list[str] = []
@@ -915,12 +978,94 @@ class StatusTests(IsolatedBuildTargetTest):
                                 targets.Held("hana", "render checks", SINCE, targets.ExpiresAt(END),
                                              targets.HolderSession("hana-session")),
                             )
-        reader.assert_called_once_with(self.settings)
+        reader.assert_called_once_with(self.settings, target="mac")
         self.assertEqual(calls, [config])
         self.assertEqual(block.read_bytes(), before)
 
 
 class EligibleCommandTests(IsolatedBuildTargetTest):
+    def test_refused_cleanup_returns_the_exact_claim_when_cleanup_cannot_finish(self) -> None:
+        target = target_config.SshTarget("mac", "macos", self.settings)
+        args = build_targets.CliArguments()
+        args.repo_root, args.pid = str(self.root), 42
+        path = self.mac_state / "run.json"
+        paths = mac_test.StatePaths(self.mac_state, "mac", platform="macos")
+        record: claim_state.RemoteJobClaim = {
+            "claim_id": "claim", "episode": "episode", "attempt": "attempt", "submitting_session": "",
+            "remote_host": "test-mac", "pid": 41, "proc_start": "ended-owner",
+            "what": "check", "worktree": args.repo_root, "since": "2026-11-17T11:00:00+00:00",
+        }
+        connection = eligibility.SshConnectionSettings("test-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
+
+        def start(pid: int) -> process_identity.ProcessStart:
+            return process_identity.Started("cleanup-owner") if pid == args.pid else process_identity.Gone()
+
+        for checked in (offload.LeftoversRemain(1), offload.LeftoversEnded(),
+                        copies.BusyRemoteMirror("fixture busy mirror"), OSError("fixture SSH error")):
+            with self.subTest(checked=checked):
+                mac_test.write_json(path, record)
+
+                def check(*_args: object, **_kwargs: object) -> offload.LeftoverCheckResult:
+                    taken, = mac_test.read_claims(paths)
+                    self.assertEqual(taken.record["pid"], args.pid)
+                    if isinstance(checked, (OSError, copies.BusyRemoteMirror)):
+                        raise checked
+                    return checked
+
+                with (mock.patch.object(mac_test, "state_paths", return_value=paths),
+                      mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.WHOLE_MAC),
+                      mock.patch.object(process_identity, "process_start", side_effect=start),
+                      mock.patch.object(eligibility, "read_connection_settings", return_value=connection),
+                      mock.patch.object(offload, "mac_cleanup_lease", return_value=nullcontext()),
+                      mock.patch.object(offload, "check_leftovers", side_effect=check),
+                      mock.patch.object(mac_test, "command_release", return_value=12),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                    build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
+
+                given, = mac_test.read_claims(paths)
+                self.assertEqual((given.record["pid"], given.record["proc_start"]), (41, "ended-owner"))
+                self.assertEqual(claim_state.claim_identity(given.record), claim_state.claim_identity(record))
+
+    def test_reserve_continues_when_another_call_returns_the_claim(self) -> None:
+        target = target_config.SshTarget("mac", "macos", self.settings)
+        args = build_targets.CliArguments()
+        args.repo_root, args.pid, args.kind = str(self.root), 42, "check"
+        args.reservation_file = str(self.root / "reservation")
+        paths = mac_test.StatePaths(self.mac_state, "mac", platform="macos")
+        record: claim_state.RemoteJobClaim = {
+            "claim_id": "claim", "episode": "episode", "attempt": "attempt", "submitting_session": "",
+            "remote_host": "test-mac", "pid": args.pid, "proc_start": "cleanup-owner", "cleanup_pending": True,
+            "cleanup_previous_pid": 41, "cleanup_previous_proc_start": "ended-owner",
+            "what": "check", "worktree": args.repo_root, "since": SINCE.isoformat(),
+        }
+        mac_test.write_json(paths.run, record)
+        give_back = mac_test.CliArguments()
+        give_back.pid = args.pid
+        give_back.claim_id, give_back.episode, give_back.attempt = "claim", "episode", "attempt"
+        return_claim = mac_test.command_give_back
+        connection = eligibility.SshConnectionSettings("test-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
+
+        def take_lease(*_args: object) -> nullcontext[None]:
+            self.assertEqual(return_claim(give_back, paths), 0)
+            return nullcontext()
+
+        with (mock.patch.object(build_targets, "read_targets", return_value=(target,)),
+              mock.patch.object(build_targets, "ssh_target_config", return_value=target_config.ExcludedTarget(target, "repo")),
+              mock.patch.object(mac_test, "state_paths", return_value=paths),
+              mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.WHOLE_MAC),
+              mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("cleanup-owner")),
+              mock.patch.object(eligibility, "read_connection_settings", return_value=connection),
+              mock.patch.object(offload, "mac_cleanup_lease", side_effect=take_lease),
+              mock.patch.object(mac_test, "command_give_back", wraps=return_claim) as give_back_again,
+              mock.patch.object(offload, "check_leftovers") as check,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(build_targets.command_reserve(args), 1)
+
+        give_back_again.assert_not_called()
+        check.assert_not_called()
+        returned, = mac_test.read_claims(paths)
+        self.assertEqual((returned.record["pid"], returned.record["proc_start"]), (41, "ended-owner"))
+
     def test_refused_mac_cleanup_uses_the_exact_saved_checkout(self) -> None:
         target = target_config.SshTarget("mac", "macos", self.settings)
         args = build_targets.CliArguments()
@@ -939,6 +1084,7 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
               mock.patch.object(mac_test, "read_claims", return_value=(claim,)),
               mock.patch.object(mac_test, "read_run", return_value=record),
               mock.patch.object(mac_test, "take_over_kept_claim", return_value=mac_test.ClaimFinished(13, ())),
+              mock.patch.object(mac_test, "command_give_back", return_value=0),
               mock.patch.object(mac_test, "command_release") as release,
               mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("cleanup-owner")),
               mock.patch.object(eligibility, "read_connection_settings", return_value=connection),
@@ -947,7 +1093,8 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         saved = offload.fixed_folder_record(claim_state.claim_identity(record), "mac", "hana")
-        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved)
+        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved,
+                                        identity=claim_state.claim_identity(record))
         release.assert_not_called()
 
     def test_refused_target_cleanup_keeps_relative_legacy_claim(self) -> None:
@@ -983,6 +1130,7 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
                                         ("", ["--local", "Linux filesystem required"], "Linux filesystem required")):
             with self.subTest(reason=reason):
                 _ = write_config_fixture(self.settings, settings, template="mac_test")
+                _ = write_config_fixture(config, f"lanes.mac.hana={0 if reason == 'repo' else 1}\n")
                 if "linux_only.hana=" not in settings:
                     _ = self.settings.write_text("\n".join(line for line in self.settings.read_text().splitlines()
                         if not line.startswith("linux_only.hana=")) + "\n")
@@ -998,12 +1146,18 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
 
 class StepKindEligibilityTests(IsolatedBuildTargetTest):
     @override
+    def write_config(self, content: str, name: str = "build_targets.conf") -> Path:
+        path = self.root / name
+        _ = write_config_fixture(path, content)
+        return path
+
+    @override
     def setUp(self) -> None:
         super().setUp()
         config = self.write_config(
             "targets=mac,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
-        _ = write_config_fixture(self.settings, "offload=on\nlinux_only.hana=linux-part\nfree_floor_gib=60\n", template="mac_test")
+        _ = write_config_fixture(self.settings, "linux_only.hana=linux-part\nfree_floor_gib=60\n", template="mac_test")
         _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\nexclude=["crates/excluded"]\n')
         for directory, name in (("portable", "portable"), ("excluded", "linux-part")):
             member = self.root / "crates" / directory
@@ -1031,7 +1185,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
     def kind_answer(self, kind: str, package: str = "", free_gib: float = 60) -> str:
         return self.kind_output(kind, package, free_gib).splitlines()[0] + "\n"
 
-    def floor_answer(self, after: float, result: offload.CapturedCommandResult) -> tuple[str, str]:
+    def floor_answer(self, after: float, result: command_capture.CapturedCommandResult) -> tuple[str, str]:
         output, errors = io.StringIO(), io.StringIO()
         with (mock.patch.object(offload, "probe_mac", side_effect=[
                   offload.ProbeSnapshot(59, "fake-mac"), offload.ProbeSnapshot(after, "fake-mac")]),
@@ -1048,21 +1202,21 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                 if background:
                     with ThreadPoolExecutor(max_workers=1) as worker:
                         output, errors = worker.submit(
-                            self.floor_answer, 60, offload.CommandOutput(0, "", "")).result(timeout=30)
+                            self.floor_answer, 60, offload.CommandOutput(0, "rc=0\n", "")).result(timeout=30)
                 else:
-                    output, errors = self.floor_answer(60, offload.CommandOutput(0, "", ""))
+                    output, errors = self.floor_answer(60, offload.CommandOutput(0, "rc=0\n", ""))
                 self.assertEqual(output.splitlines()[0], "any_target")
                 self.assertIn("mac\teligible\t-", output)
                 self.assertEqual(errors, "")
 
     def test_floor_sweep_shortfall_keeps_the_disk_route(self) -> None:
-        output, _ = self.floor_answer(59, offload.CommandOutput(0, "", ""))
+        output, _ = self.floor_answer(59, offload.CommandOutput(0, "rc=0\n", ""))
         self.assertEqual(output.splitlines()[0], "any_target")
         self.assertIn("mac\texcluded\tdisk", output)
 
     def test_floor_sweep_failure_keeps_the_disk_route_and_names_the_cause(self) -> None:
-        for result, cause in ((offload.CommandOutput(7, "", "disk busy"), "status 7: disk busy"),
-                              (offload.COMMAND_TIMED_OUT, "timed out")):
+        for result, cause in ((offload.CommandOutput(0, "rc=7\n", "disk busy"), "status 7: disk busy"),
+                              (command_capture.COMMAND_TIMED_OUT, "timed out")):
             for free_gib, route in ((59, "mac\texcluded\tdisk"), (200, "mac\teligible\t-")):
                 with self.subTest(cause=cause, free_gib=free_gib):
                     output, errors = self.floor_answer(free_gib, result)
@@ -1072,10 +1226,10 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
 
     def test_kind_table_keeps_target_order_settings_and_each_mac_decision(self) -> None:
         other_settings = self.settings.with_name("other.conf")
-        _ = write_config_fixture(other_settings, "offload=off\nlinux_only.hana=\n", template="mac_test")
+        _ = write_config_fixture(other_settings, "linux_only.hana=\n", template="mac_test")
         _ = self.write_config(
             "targets=natedev,other,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "kind.other=ssh\nplatform.other=macos\nsettings.other=other.conf\n"
+            + "kind.other=ssh\nplatform.other=macos\nsettings.other=other.conf\nenabled.other=off\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
         self.assertEqual(self.kind_output("check"),
                          "any_target\nnatedev\teligible\t-\t-\t-\n"
@@ -1128,7 +1282,7 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                                          placement.AllowedHost() if allowed else placement.FixedExclusion("linux_only"))
 
     def test_constraints_list_the_mac_targets_that_need_a_natedev_followup(self) -> None:
-        _ = write_config_fixture(self.settings, "offload=on\nlinux_only.cargo-liner=cargo-tonnage\n", template="mac_test")
+        _ = write_config_fixture(self.settings, "linux_only.cargo-liner=cargo-tonnage\n", template="mac_test")
         _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\n')
         _ = (self.root / "crates/excluded/Cargo.toml").write_text('[package]\nname="cargo-tonnage"\nversion="0.1.0"\n')
         mirror = fixture_mac_mirror(self.root, "cargo-liner", "https://fixture.invalid/cargo-liner")
@@ -1188,6 +1342,27 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                 mac, = (candidate for candidate in constraints.candidates if candidate.destination.target == "mac")
                 self.assertEqual(mac.eligibility, expected)
 
+    def test_a_waiting_step_reads_the_repository_policy_again(self) -> None:
+        # List 2602: the request keeps the places; the queue reads their fixed eligibility again at each pass.
+        _ = self.enterContext(mock.patch.object(
+            claim_state, "mac_repository_identity",
+            return_value=fixture_mac_mirror(self.root, ".claude", "https://fixture.invalid/.claude")))
+        constraints = build_targets.fixed_placement_constraints(
+            self.root, "portable", "doc", ("cargo", "doc"), NoOwningSession(), "fixed-source", selection=ROUTED)
+        mac, = (candidate for candidate in constraints.candidates if candidate.destination.target == "mac")
+        self.assertEqual(mac.eligibility, placement.FixedExclusion("offload_exclude"))
+        _ = self.settings.write_text("".join(line for line in self.settings.read_text().splitlines(keepends=True)
+                                             if not line.startswith("offload_exclude..claude=")))
+        self.assertEqual(build_targets.current_fixed_eligibility(constraints, target_config.ANY_ELIGIBLE_TARGET)["mac"],
+                         placement.AllowedHost())
+        self.assertEqual(build_targets.current_fixed_eligibility(replace(constraints, repository="hana"),
+                                                                 target_config.ANY_ELIGIBLE_TARGET), {})
+        # The queue builds the route from the fields (List 2760): a local route is a step fact or a tree write,
+        # so the Mac stays excluded, even when the reason reads the same as a configuration reason.
+        configured_local = target_config.LocalRequired("offload_exclude")
+        self.assertEqual(build_targets.current_fixed_eligibility(constraints, configured_local)["mac"],
+                         placement.FixedExclusion(configured_local.reason))
+
     def test_copy_folder_names_keep_the_repository_linux_only_policy(self) -> None:
         # A prepared or merged copy is a shared clone in a folder that is not named for the repository.
         # setUp sets linux_only.hana=linux-part; the copy must read that policy, not one for its folder name.
@@ -1238,7 +1413,8 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
         self.assertEqual(self.kind_answer("check", free_gib=59), "any_target\n")
         offload.write_backoff(time.time() + 60)
         self.assertEqual(self.kind_answer("doc"), "any_target\n")
-        _ = write_config_fixture(self.settings, "offload=off\nlinux_only.hana=\n", template="mac_test")
+        _ = write_config_fixture(self.settings, "linux_only.hana=\n", template="mac_test")
+        _ = write_config_fixture(self.settings.with_name("build_targets.conf"), "enabled.mac=off\n")
         self.assertEqual(self.kind_answer("lint"), "any_target\n")
 
     def test_temporary_mac_exclusions_keep_the_leave_route_available(self) -> None:
@@ -1331,7 +1507,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
         _ = self.enterContext(mock.patch.object(build_targets, "wait_clock", return_value=NOW))
 
     def begin_hold(self) -> None:
-        _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), NOW)
+        _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
 
     def release_hold(self, _seconds: float) -> None:
         self.sleeps += 1
@@ -1657,7 +1833,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_launch_is_admitted_without_changing_hold_or_release(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW)
+                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
         cycle = build_hold.read_cycle()
         assert not isinstance(cycle, build_hold.NoCycle)
         cycle_file = self.root / "release" / cycle["id"] / "cycle.json"
@@ -1681,7 +1857,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_another_session_launch_is_refused_by_the_session_hold(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW)
+                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
         self.assertEqual(self.check_launch("other-session"), (
             10, "natedev is held by hana for render checks; launch after the release.\n", "",
         ))
@@ -1693,11 +1869,11 @@ class WaitLocalTests(IsolatedBuildTargetTest):
             _ = (directory / "stat").write_text(f"{pid} (gate) " + " ".join(fields))
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
                                   "render checks", build_hold.NoReleaseEta(), NOW,
-                                  keep=(build_hold.ProcessIdentity(10, "1000"),
+                                  words=fixture_hold_words(), keep=(build_hold.ProcessIdentity(10, "1000"),
                                         build_hold.ProcessIdentity(50, "4999")))
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("kept-session", "peer"),
                                   "peer checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1),
-                                  keep=(build_hold.ProcessIdentity(10, "1000"),
+                                  words=fixture_hold_words(), keep=(build_hold.ProcessIdentity(10, "1000"),
                                         build_hold.ProcessIdentity(40, "4000"),
                                         build_hold.ProcessIdentity(50, "4999")))
         for pid, session, owns_hold, admitted in (
@@ -1711,7 +1887,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
         ):
             if owns_hold:
                 _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity(session, "caller"),
-                                          "caller checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1))
+                                          "caller checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1), words=fixture_hold_words())
             with self.subTest(caller_pid=pid, session=session, owns_hold=owns_hold), \
                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}), \
                  mock.patch.object(build_hold, "PROC_ROOT", proc), \
@@ -1732,9 +1908,9 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_launch_is_refused_when_another_hold_is_in_force(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW)
+                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("other-session", "research"),
-                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1))
+                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1), words=fixture_hold_words())
         self.assertEqual(self.check_launch("holder-session"), (
             10, "natedev is held by research for timing; launch after the release.\n", "",
         ))
@@ -1747,7 +1923,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                 for offset, session in enumerate(sessions):
                     _ = build_hold.start_hold(
                         self.holders, build_hold.HolderIdentity(session, session),
-                        f"{session} checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=offset))
+                        f"{session} checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=offset), words=fixture_hold_words())
                 others = tuple(session for session in sessions if session != owner)
                 try:
                     with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": owner}):
@@ -1783,7 +1959,8 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                             if others and not owner:
                                 send.assert_called_once_with(session_send.send_argv(
                                     "--to", "session:peer", "--text",
-                                    "verify.sh: build has no session; waits on peer hold for peer checks."),
+                                    "verify.sh: build has no session; waits on peer hold for peer checks.",
+                                    urgent=False),
                                     capture_output=True, text=True, errors="replace", timeout=30)
                             else:
                                 send.assert_not_called()
@@ -1810,7 +1987,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_verify_passes_its_own_hold_without_queueing(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW)
+                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
         with mock.patch.object(build_targets, "wait_sleep", side_effect=AssertionError("The holder must not wait")), \
              mock.patch.object(build_hold, "register_wait", wraps=build_hold.register_wait) as register:
             self.assertEqual(self.verify_calls("holder-session"), (0, 0, 0))
@@ -1820,9 +1997,9 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_verify_waits_while_another_hold_is_in_force(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW)
+                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("other-session", "research"),
-                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1))
+                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1), words=fixture_hold_words())
 
         def other_releases(_seconds: float) -> None:
             self.sleeps += 1
@@ -1899,7 +2076,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                     self.assertEqual(errors.count(line), 1)
                     if label != "unreadable-timeout":
                         send.assert_called_once_with(sender if program else session_send.send_argv(
-                            "--to", "session:hana", "--text", line),
+                            "--to", "session:hana", "--text", line, urgent=False),
                                                      capture_output=True, text=True, errors="replace", timeout=timeout)
 
 
