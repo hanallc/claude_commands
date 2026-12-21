@@ -106,7 +106,6 @@ def exec_fixture_cargo_mend(flag: str) -> None:
 
 
 CARGO_STUB = r'''
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -177,7 +176,6 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
 
 
 TAPLO_STUB = r'''
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -410,7 +408,6 @@ if __name__ == "__main__":
                 results = self.root / TAPLO_RESULTS_FILE
                 _ = results.write_bytes(b"")
                 source = f"executable = {executable!r}\nresults = {str(results)!r}\n" + r'''
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
