@@ -720,6 +720,25 @@ class Deployment:
             with ledger_writer(self.directory) if writes_ledger else nullcontext():
                 yield
 
+    def use_public_clone(self) -> bool:
+        """Select the public clone for new gates."""
+        from scripts.aws_target import cloud_gate
+
+        with self._require_account_stack('use-public-clone'):
+            path = self.directory / 'gate-deployment.json'
+            try:
+                manifest = remote.read_record(path)
+            except FileNotFoundError:
+                print('use-public-clone: no gate deployment', file=sys.stderr)
+                return False
+            if 'source_tool_paths' not in manifest:
+                print('Gates already use the public clone.')
+                return True
+            del manifest['source_tool_paths']
+            cloud_gate.save(path, manifest)
+            print('Gates now use the public clone. The next gate takes the public clone.')
+            return True
+
     def cpu_gate_image(self, result: Path, *, approve_resources: bool = False) -> bool:
         """Register the built CPU gate image in Ohio."""
         from scripts.aws_target import aws_trial, cloud_gate
@@ -2798,7 +2817,7 @@ def main() -> int:
         with step('aws-trial', 'running the trial', settings_path):
             return aws_trial.main(sys.argv[2:], settings_path, target_config.ssh_target_state_directory('aws'))
     parser = argparse.ArgumentParser(description=__doc__, epilog=aws_test_identity.CONSOLE_SETUP)
-    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'gate-image', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export', 'remove-hana-snapshots'),
+    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'retire-gate-regions', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'use-public-clone', 'prepare', 'gate-image', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export', 'remove-hana-snapshots'),
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
@@ -2858,6 +2877,8 @@ def main() -> int:
             else:
                 plan_identity.command_down(args.settings, approve_destroy=args.approve_destroy)
             return 0
+        if args.command == 'use-public-clone':
+            return 0 if deploy.use_public_clone() else 1
         if args.command == 'quota-status':
             try:
                 return 0 if deploy.quota_status() else 1
