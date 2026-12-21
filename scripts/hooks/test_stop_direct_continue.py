@@ -7,6 +7,7 @@ from scripts.lib.test_models_registry import write_registry
 import json
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import cast
 from unittest import mock
+from scripts.hooks.test_berth_hook import HookParent
 from scripts.production import staff
 from scripts.agents import remote
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -33,6 +35,9 @@ HOOK = Path(__file__).with_name("stop-direct-continue.py")
 # One bytecode folder serves every hook start in this module. A fresh copy has no
 # bytecode, so without it each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="stop-direct-bytecode-")
+STOP = HookParent(str(HOOK), "scripts.hooks.context_usage", "scripts.hooks.conversation_pause", "scripts.direct.progress_history",
+                  "scripts.lint.ended_work", "scripts.production.unit_queue", "scripts.agents.detached_runs",
+                  "scripts.message.send")
 SESSION = fixture_runtime_id("fixture-director")
 # A 200k window reserves 33k for compaction and 25k for the handoff.
 THRESHOLD = 142_000
@@ -112,16 +117,12 @@ class DirectorStopFixture:
         finally:
             _ = supervisor.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def call(self, **fields: object) -> subprocess.CompletedProcess[str]:
+    def call(self, *, real: bool = False, **fields: object) -> subprocess.CompletedProcess[str]:
         payload: dict[str, object] = {
             "session_id": SESSION, "transcript_path": str(self.transcript),
             "background_tasks": [], **fields,
         }
-        return subprocess.run(
-            [sys.executable, str(HOOK)], input=json.dumps(payload), text=True,
-            capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-            env=self.environment, cwd=self.root,
-        )
+        return STOP.call(HOOK, payload, self.environment, self.root, real=real)
 
     def call_with_mocked_reads(self) -> subprocess.CompletedProcess[str]:
         from scripts.message import send
@@ -148,8 +149,10 @@ class DirectorStopFixture:
 
 @contextmanager
 def director_stop_fixture() -> Generator[DirectorStopFixture]:
-    with tempfile.TemporaryDirectory(prefix="stop-hook-") as temporary:
-        root = Path(temporary)
+    # Imports retain absolute paths under HOME. Give each case a new directory at the same path.
+    root = Path(BYTECODE.name) / "case"
+    root.mkdir()
+    try:
         run = root / "unit" / "run"
         run.mkdir(parents=True)
         history = root / "history" / "run.jsonl"
@@ -187,6 +190,8 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         fixture = DirectorStopFixture(root, run, root / "staff.json", root / "transcript.jsonl", environment)
         fixture.write_usage(160_000)
         yield fixture
+    finally:
+        shutil.rmtree(root)
 
 
 class DirectorStopTests(unittest.TestCase):
@@ -281,16 +286,16 @@ class DirectorStopTests(unittest.TestCase):
             with fixture.live_runner(staff.StaffId(SESSION)):
                 for status in ("The runner is live.", "The runner has no result yet."):
                     with self.subTest(status=status):
-                        self.assert_allowed(fixture.call(last_assistant_message=status))
+                        self.assert_allowed(fixture.call(real=True, last_assistant_message=status))
                         self.assertFalse((fixture.run / "compaction_wake_line").exists())
-            self.assert_allowed(fixture.call(last_assistant_message="The merge runner stopped."))
+            self.assert_allowed(fixture.call(real=True, last_assistant_message="The merge runner stopped."))
 
     def test_merge_unit_with_a_worker_runner_still_gets_a_wake(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.set_unit_type("merge")
             worker_id = fixture.add_worker()
             with fixture.live_runner(worker_id):
-                result = fixture.call()
+                result = fixture.call(real=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("/unit:merge run active", result.stderr)
 
@@ -306,11 +311,11 @@ class DirectorStopTests(unittest.TestCase):
                     else:
                         worker_id = fixture.add_worker()
                         with fixture.live_runner(worker_id):
-                            result = fixture.call()
+                            result = fixture.call(real=True)
                         self.assertEqual(result.returncode, 2)
                         self.assertIn("/unit:merge run active", result.stderr)
                         continue
-                    result = fixture.call()
+                    result = fixture.call(real=True)
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("/unit:merge run active", result.stderr)
 
@@ -323,7 +328,7 @@ class DirectorStopTests(unittest.TestCase):
             damaged = runs / "000-damaged.json"
             _ = damaged.write_text("{", encoding="utf-8")
             with fixture.live_runner(worker_id):
-                result = fixture.call()
+                result = fixture.call(real=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("/unit:merge run active", result.stderr)
             self.assertEqual(sum(line.startswith("anomaly:") for line in result.stderr.splitlines()), 1)
@@ -335,7 +340,7 @@ class DirectorStopTests(unittest.TestCase):
             with fixture.live_runner(staff.StaffId(SESSION)):
                 damaged = fixture.run / "detached_runs/000-damaged.json"
                 _ = damaged.write_text("{", encoding="utf-8")
-                result = fixture.call()
+                result = fixture.call(real=True)
             self.assertEqual((result.returncode, result.stdout), (0, ""))
             self.assertEqual(len(result.stderr.splitlines()), 1)
             self.assertIn("anomaly:", result.stderr)
@@ -528,10 +533,10 @@ class DirectorStopTests(unittest.TestCase):
             _ = record.write_text(json.dumps({"run_id": "land", "status": "running", "staff_id": SESSION,
                                               "worker": "fixture-director", "pid": supervisor.pid}))
             try:
-                self.assert_allowed(fixture.call(last_assistant_message="— holding: waiting on the land run"))
+                self.assert_allowed(fixture.call(real=True, last_assistant_message="— holding: waiting on the land run"))
             finally:
                 _ = supervisor.communicate(timeout=TEST_HANG_GUARD_SECS)
-            self.assert_blocked(fixture.call(last_assistant_message="— holding: waiting on the land run"))
+            self.assert_blocked(fixture.call(real=True, last_assistant_message="— holding: waiting on the land run"))
 
     def assert_blocked(self, result: subprocess.CompletedProcess[str]) -> None:
         self.assertEqual((result.returncode, result.stdout), (2, ""))
@@ -569,7 +574,7 @@ class DirectorStopTests(unittest.TestCase):
     def test_handoff_threshold_blocks_without_a_wake_source(self) -> None:
         with director_stop_fixture() as fixture:
             fixture.write_usage(THRESHOLD)
-            self.assert_blocked(fixture.call())
+            self.assert_blocked(fixture.call(real=True))
 
     def test_context_below_handoff_threshold_allows_stop(self) -> None:
         with director_stop_fixture() as fixture:
@@ -661,6 +666,7 @@ class DirectorStopTests(unittest.TestCase):
 
 
 def tearDownModule() -> None:
+    STOP.resources.close()
     BYTECODE.cleanup()
 
 

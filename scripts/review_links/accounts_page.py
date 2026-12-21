@@ -630,7 +630,7 @@ NOT_RUNNING_STATES: tuple[Literal["paused", "exited"], ...] = ("paused", "exited
 BUSY_LINE_HEADING = "busy, last 24 h"
 ROLE_COLUMNS = (
     *(accounts.BoardColumn(key=key, heading=key, align="left")
-      for key in ("role", "", BUSY_LINE_HEADING, "account", "next")),
+      for key in ("role", "", BUSY_LINE_HEADING, "account")),
     *(accounts.BoardColumn(key=key, heading=key, align="right") for key in ROLE_COUNT_COLUMNS),
 )
 MAX_CONTEXT_COLUMN = accounts.BoardColumn(key="max context", heading="max context", align="right")
@@ -1479,7 +1479,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     icon = page_frame.icon_svg("triangle-alert") if all_text else ""
     for role in role_names:
         if role in no_capacity:
-            values.append({"role": role.casefold(), "account": None, "next": _next_sort_value("unselected"),
+            values.append({"role": role.casefold(), "account": None,
                            **{key: 0 for key in ROLE_COUNT_COLUMNS}})
             placements.append([accounts.AccountRowPlacement(index=len(rows), details=True)])
             role_span = [accounts.board_role_span(role, colors)]
@@ -1489,16 +1489,13 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
             rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                         + _cell(_busy_line(role, color.css if isinstance(color, account_colors.AccountColor) else "", samples,
                                            reading.checked_at, reading.zone), "left busy-cell")
-                        + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
+                        + _cell('<span class="next-muted">no capacity</span>')
                         + zero + "</tr>")
             continue
         assignments = groups.get(role, [])
         selected_assignment = next((item for item in assignments if role in selected[item[0]]), None)
         role_span = (selected_assignment or assignments[0])[1]["cells"]["roles"][:1] if assignments else [
             accounts.board_role_span(role, colors)]
-        move = (_line_next_move(selected_assignment[1], facts[selected_assignment[0]], reading.first_next_moves)
-                if selected_assignment else "unselected")
-        next_text = DASH if move == "unselected" else _next_text(move, labels, reading.zone)
         if role in development_roles.TEST_KINDS:
             families = {facts[label].tool for label, _ in assignments}
             routed = sorted(label for family in ("claude", "codex")
@@ -1527,7 +1524,6 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                                    icon, show_breakdown=show_breakdown)
         code_mode = code_mode_names[role]
         values.append({"role": role.casefold(), "account": account_value,
-                       "next": _next_sort_value(move),
                        **{key: _role_count_total(assignments, key) for key in ROLE_ACTIVITY_COLUMNS},
                        CODE_MODE_COLUMN: len(code_mode)})
         color = account_colors.account_color(role_span[0].get("color", ""))
@@ -1536,7 +1532,7 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
                     + _cell(_busy_line(role, line_color, samples, reading.checked_at, reading.zone), "left busy-cell")
-                    + _cell(name) + _cell(next_text, "left next-cell") + count_cells
+                    + _cell(name) + count_cells
                     + _role_code_mode_cell(role, code_mode) + "</tr>")
         for label, line in sorted(other_accounts, key=_role_assignment_order):
             account_span = labels[label].copy()
@@ -1547,12 +1543,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                                        show_breakdown=line["cells"]["total"][0]["text"] == "unknown")
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
             rows.append("<tr>" + _cell("") * 2 + (_cell("", "right") if context_column else "")
-                        + _cell("") + _cell(_spans([account_span]))
-                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells
+                        + _cell("") + _cell(_spans([account_span])) + count_cells
                         + _cell("", "right") + "</tr>")
     cells = total["cells"]
     left_out = [assignment for role in no_capacity for assignment in groups.get(role, [])]
-    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * (5 if context_column else 4)
+    rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * (4 if context_column else 3)
                 + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
                                 + (_not_running_slot("role-not-running-total", all_text, icon)
                                    if key == "total" else ""), "right")

@@ -39,7 +39,7 @@ from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import file_lock, folder_publication, session_folder
+from scripts.lib import file_lock, folder_publication, operation_deadline, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
 from scripts.message import review_hold, send
@@ -59,11 +59,11 @@ from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply,
 from scripts.message import roster
 from scripts.message import sessions
 from scripts.accounts import accounts, role_map
-from scripts.agents import remote, shutdown
+from scripts.agents import remote, shutdown, worker_lifecycle
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.accounts.home_test_support import scratch_accounts_config
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.whoami import usage_store
 from scripts.message.send_test_support import (
     INIT, OK, REAL_CHECKED_CONVERSATION, REAL_CURRENT_CLAUDE_RECORD, REAL_RELAY, RELAY_FIXTURE_TARGET,
@@ -2027,7 +2027,11 @@ class SendTests(SendFixture):
         _ = transcript.write_text(relay_transcript(send.agent_text(first, via_relay=True), at + timedelta(seconds=1)))
         rows = send.read_queue(send.queue_for("session:recipient"))
         with mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
-            self.assertEqual([send.relay_transcript_received(row["initial_receipt"]) for row in rows], [True, False])
+            received: list[bool | None] = []
+            for row in rows:
+                assert "initial_receipt" in row
+                received.append(send.relay_transcript_received(row["initial_receipt"]))
+            self.assertEqual(received, [True, False])
 
     def test_two_old_receipts_cannot_share_one_transcript_entry(self) -> None:
         self.session("recipient", "Recipient")
@@ -2043,7 +2047,7 @@ class SendTests(SendFixture):
         with (mock.patch.object(sessions, "transcript_locations", return_value=[transcript]),
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_delay_notice"),
-              mock.patch.object(send, "_send_kept", return_value=send.Result("sent", "accepted")) as retry):
+              mock.patch.object(send, "send_kept", return_value=send.Result("sent", "accepted")) as retry):
             self.assertEqual(send.deliver_kept(address), 0)
             self.assertEqual(send.deliver_kept(address), 0)
         self.assertEqual(retry.call_count, 2)
@@ -2093,12 +2097,12 @@ class SendTests(SendFixture):
         for path in (watch, result, claim):
             os.utime(path, (clock.time(), clock.time()))
         clock.elapsed += 601
-        postmaster._collect(root)
+        postmaster.collect_expired_files(root)
         self.assertTrue(watch.exists() and result.exists() and claim.exists())
         self.assertTrue(send.check_postmaster_result(identity))
         self.assertEqual(self.log()[-1]["outcome"], "sent")
         self.assertFalse(watch.exists())
-        postmaster._collect(root)
+        postmaster.collect_expired_files(root)
         self.assertFalse(result.exists() or claim.exists())
 
     def test_missing_postmaster_watch_is_not_a_completed_check(self) -> None:
@@ -2115,8 +2119,15 @@ class SendTests(SendFixture):
         archive = transcript.with_suffix(".jsonl.zst")
         _ = archive.write_bytes(b"archive")
         with (mock.patch.object(sessions, "transcript_locations", return_value=[archive, transcript]),
-              mock.patch.object(send.transcripts, "open_transcript", side_effect=AssertionError("archive decode"))):
+              mock.patch.object(transcripts, "open_transcript", side_effect=AssertionError("archive decode"))):
             self.assertFalse(send.relay_transcript_received(receipt))
+            tag = uuid4().hex
+            group = send.Message("recipient", "send.py", "", f"Reports.\n\nBatch receipt: {tag}", None,
+                                 delivery_id=tag, kept_batch_text=True)
+            receipt = send.relay_body_receipt(group, "recipient", at.isoformat())
+            body = send.agent_text(group, via_relay=True)
+            _ = transcript.write_text(relay_transcript(body, at + timedelta(seconds=2)))
+            self.assertTrue(send.relay_transcript_received(receipt))
 
     def test_busy_notice_lock_gives_the_notice_to_the_reader_without_delaying_delivery(self) -> None:
         self.session("recipient", "Recipient")
@@ -2177,7 +2188,7 @@ class SendTests(SendFixture):
             result = self.relay(message, timeout)
             if message.to.endswith("writer.sock"):
                 return send.Result("sent", "accepted")
-            timer.return_value = send.worker_lifecycle.effective_deadline()
+            timer.return_value = worker_lifecycle.effective_deadline()
             return result
 
         with (mock.patch.object(review_hold, "request_kept_delivery"),
@@ -2203,17 +2214,17 @@ class SendTests(SendFixture):
         self.session("writer", "Writer")
         identity = staff.StaffId("session:recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "socket timeout")
-        original = send._send_kept
+        original = send.send_kept
 
         def retry(entry: send.QueuedMessage, receipt: str) -> send.Result:
             result = original(entry, receipt)
-            timer.return_value = send.worker_lifecycle.effective_deadline() - 0.01
+            timer.return_value = worker_lifecycle.effective_deadline() - 0.01
             return result
 
         notice = send.send_delay_notice
 
         def notify(*args: str, **kwargs: bool) -> None:
-            if send.operation_deadline.remaining() < 1:
+            if operation_deadline.remaining() < 1:
                 raise TimeoutError("No time for the sender notice.")
             notice(*args, **kwargs)
 
@@ -2224,7 +2235,7 @@ class SendTests(SendFixture):
               redirect_stderr(io.StringIO())):
             self.assertEqual(self.send("--to", identity, "--from", "session:writer", "--text", "Report.").outcome, "kept")
             with (mock.patch.object(time, "monotonic", return_value=time.monotonic()) as timer,
-                  mock.patch.object(send, "_send_kept", side_effect=retry),
+                  mock.patch.object(send, "send_kept", side_effect=retry),
                   mock.patch.object(send, "send_delay_notice", side_effect=notify)):
                 send.release_kept(identity, {})
             self.assertEqual(len(self.relayed), 2)
@@ -2246,13 +2257,15 @@ class SendTests(SendFixture):
         from scripts.production import worker_admission
 
         def read(_line: bytes) -> None:
-            timer.return_value += 0.1
+            nonlocal elapsed
+            elapsed += 0.1
 
         with (mock.patch.object(review_hold, "request_kept_delivery"),
               mock.patch.object(sessions, "transcript_locations", return_value=[transcript])):
             self.assertEqual(self.send("--to", "session:recipient", "--from", "session:writer", "--text", "Report.").outcome, "kept")
             self.outcome = send.Result("sent", "accepted")
-            with (mock.patch.object(time, "monotonic", return_value=time.monotonic()) as timer,
+            elapsed = time.monotonic()
+            with (mock.patch.object(time, "monotonic", new=lambda: elapsed),
                   mock.patch.object(worker_admission, "transcript_record", side_effect=read) as scan):
                 send.release_kept(staff.StaffId("session:recipient"), {})
                 self.assertGreater(scan.call_count, 0)
@@ -2303,10 +2316,12 @@ class SendTests(SendFixture):
         with (mock.patch.object(send, "current_director_hold", return_value=mock.Mock(spec=review_hold.DirectorPauseHold)),
               mock.patch.object(send, "send", return_value=send.Result("refused", "gone")) as notice,
               mock.patch.object(send, "now", return_value=at) as clock):
+            current = at
             for _ in range(10):
                 _ = send.deliver_kept(member.id)
                 _ = send.next_kept_notice(notices)
-                clock.return_value += timedelta(seconds=review_hold.batch_retry_seconds())
+                current += timedelta(seconds=review_hold.batch_retry_seconds())
+                clock.return_value = current
         notice.assert_called_once()
         self.assertEqual(notices, {})
         self.assertEqual(len(send.read_queue(send.queue_path(owner))), 1)
@@ -2347,7 +2362,7 @@ class SendTests(SendFixture):
                 self.assertIn(fault, send.pending("staff:id-1"))
                 for path in root.glob("*/*.json"):
                     os.utime(path, (clock.time() - 601, clock.time() - 601))
-                postmaster._collect(root)
+                postmaster.collect_expired_files(root)
                 for folder in ("claimed", "results"):
                     self.assertFalse((root / folder / (watch.stem + ".json")).exists())
 
@@ -3202,6 +3217,25 @@ class SendTests(SendFixture):
         self.assertTrue({"via", "postmaster", "seconds"}.isdisjoint(self.log()[-1]))
         self.assertEqual(self.relayed, [])
 
+    def test_a_contender_cannot_use_the_previous_delivery_lock(self) -> None:
+        message = send.Message("recipient", "sender", "", "Update", "report")
+        with ExitStack() as owner:
+            self.assertTrue(owner.enter_context(send.delivery_turn(message)))
+            with send.delivery_turn(message) as acquired:
+                self.assertFalse(acquired)
+
+            # The contender opens the file before the owner finishes and takes the lock after it finishes.
+            flock = fcntl.flock
+
+            def finish_before_lock(stream: TextIO, operation: int) -> None:
+                owner.close()
+                flock(stream, operation)
+
+            with mock.patch.object(fcntl, "flock", new=finish_before_lock), send.delivery_turn(message) as stale:
+                self.assertFalse(stale)
+            with send.delivery_turn(message) as successor:
+                self.assertTrue(successor)
+
     def test_repeat_window_is_per_key_and_recipient(self) -> None:
         self.session("other", "other")
         self.assertEqual(self.send("--key", "k", "--repeat-minutes", "30", "--text", "one").outcome, "sent")
@@ -3214,6 +3248,9 @@ class SendTests(SendFixture):
             self.assertEqual(self.send("--key", "k", "--repeat-minutes", "30", "--text", "four").outcome, "sent")
         self.assertEqual([entry["outcome"] for entry in self.log()], ["sent", "skipped", "sent", "sent"])
         self.assertEqual(set(self.claims("k")), {"staff:bogus", "staff:other"})
+        self.assertEqual(self.send("--key", "report", "--recipient-key", "stable-recipient",
+                                   "--repeat-minutes", "30", "--text", "Report ready.").outcome, "sent")
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
 
     def test_legacy_direct_relay_reclaims_a_stopped_sender(self) -> None:
         pid = os.getpid()
@@ -3742,7 +3779,7 @@ class SendTests(SendFixture):
         owner = staff.StaffId("session:original")
         row, = send.read_queue(send.queue_for(owner))
         self.assertTrue(row.get("socket_reply"))
-        with (mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "refused")) as attempt,
+        with (mock.patch.object(send, "send_kept", return_value=send.Result("failed", "refused")) as attempt,
               mock.patch.object(review_hold, "start_kept_delivery") as start):
             self.assertEqual([send.deliver_kept(owner) for _ in range(4)], [3] * 4)
             self.assertEqual(send.delivery_copies([send.kept_attempt_key(row)], owner), 0)
@@ -5157,7 +5194,7 @@ class SendTests(SendFixture):
               mock.patch.object(send, "send_delay_notice", side_effect=accept_notice) as notice,
               mock.patch.object(selectors.DefaultSelector, "select", side_effect=advance) as select, redirect_stderr(io.StringIO())):
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with mock.patch.object(send, "_send_kept", return_value=send.Result("retry", "busy")) as attempt:
+            with mock.patch.object(send, "send_kept", return_value=send.Result("retry", "busy")) as attempt:
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
                 attempt.assert_called_once()
                 notice.assert_called_once()
@@ -5250,7 +5287,7 @@ class SendTests(SendFixture):
         retries: dict[staff.StaffId, float] = {}
         at = send.now()
         with (mock.patch.object(send, "now", return_value=at) as clock, redirect_stderr(io.StringIO()),
-              mock.patch.object(send, "_send_kept", side_effect=[send.Result("failed", "busy")] * 7
+              mock.patch.object(send, "send_kept", side_effect=[send.Result("failed", "busy")] * 7
                                 + [send.Result("retry", "busy"), send.Result("pending", "busy"), OSError("busy")]) as attempt):
             for step in range(10):
                 send.release_kept(member.id, retries)
@@ -5938,6 +5975,201 @@ class SendTests(SendFixture):
             self.assertEqual([item.text for item in self.relayed], [body])
             self.assertEqual(send.read_queue(send.queue_path("session-recipient")), [])
 
+    def test_session_change_delivers_peer_messages_after_transcript_damage(self) -> None:
+        folder = review_hold.release_inbox()
+        current = str(uuid4())
+        self.session(current, "Reader")
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            runner = fixture_member("showrunner", name="runner")
+            reader = fixture_member("unit", name="reader", parent=runner.id,
+                                    worktree=staff.PresentWorktree("natedev", self.root))
+            source = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/private" / f"{reader.current_session}.jsonl"
+            source.parent.mkdir(parents=True)
+            with source.open("w") as stream:
+                for title, suffix in (("Question", f" · Delivery ID: {uuid4().hex}"),
+                                      ("Group", f"\nDetails.\n\nBatch receipt: {uuid4().hex}"),
+                                      ("Announcement", ""), ("Read", ""), ("Attached", "")):
+                    text = (f'<cross-session-message from-name="relay/Writer">\n{title}\nSender native id: unavailable'
+                            f'\nShown sender: Writer\nSent: 09:12 +07{suffix}\n</cross-session-message>')
+                    print(json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}), file=stream)
+                    if title == "Question":
+                        print('{"type":"queue-operation","operation":"enqueue",', file=stream)
+                        print(json.dumps({"type": "queue-operation", "operation": "dequeue"}), file=stream)
+                    if title == "Read":
+                        print(json.dumps({"type": "user", "message": {"content": text}}), file=stream)
+                    if title == "Attached":
+                        print(json.dumps({"type": "attachment", "attachment": {"type": "queued_command",
+                                                                              "prompt": text}}), file=stream)
+            with redirect_stdout(io.StringIO()) as result:
+                self.assertEqual(staff.main(["update-current-session", reader.current_session, current, "--json"]), 0)
+            self.staff_rows[current] = staff.StaffRow.from_json(json.loads(result.getvalue()))
+            with redirect_stderr(io.StringIO()) as errors:
+                _ = send.drain_release_requests(folder)
+            self.assertIn(f"{source}:2", errors.getvalue())
+            for _ in range(3):
+                _ = send.drain_release_requests(folder)
+            addresses = {"uds:" + row["messagingSocketPath"]: "session:" + row["sessionId"]
+                         for row in sessions.live_sessions()}
+            self.assertEqual([(message.summary, addresses[message.to]) for message in self.relayed],
+                             [(title, f"session:{current}") for title in ("Question", "Group", "Announcement")])
+
+    def test_release_retries_an_incomplete_search_and_reports_a_missing_transcript(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        self.session("recipient", "Reader")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        with (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = staff.native_id(str(uuid4()))
+            review_hold.request_unread_delivery(member.id, previous)
+            source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            projects = self.root / ".claude2/projects"
+            projects.parent.mkdir()
+            projects.symlink_to(projects)
+            with redirect_stderr(io.StringIO()) as errors:
+                for _ in range(5):
+                    _ = send.drain_release_requests(folder)
+            projects.unlink()
+            source = projects / "private" / source.name
+            source.parent.mkdir(parents=True)
+            text = ('<cross-session-message from-name="relay/Writer">\nRecovered\nSender native id: unavailable'
+                    f'\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n</cross-session-message>')
+            write_text_atomic(source, json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+            _ = send.drain_release_requests(folder)
+            _ = send.drain_release_requests(folder)
+            with self.subTest(case="incomplete search"):
+                self.assertEqual([m.summary for m in self.relayed], ["Recovered"])
+            with self.subTest(case="repeated failure"):
+                self.assertEqual(errors.getvalue().count(str(projects)), 1)
+            missing = staff.native_id(str(uuid4()))
+            review_hold.request_unread_delivery(member.id, missing)
+            with redirect_stderr(io.StringIO()) as report:
+                for _ in range(3):
+                    _ = send.drain_release_requests(folder)
+            pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertEqual([missing in item["text"] for item in pending], [True], report.getvalue())
+
+    def test_release_reads_late_messages_after_the_previous_process_exits(self) -> None:
+        previous = str(uuid4())
+        self.session("recipient", "Reader")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+
+        def append(title: str) -> str:
+            text = (f'<cross-session-message from-name="relay/Writer">\n{title}\nSender native id: unavailable'
+                    f'\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n</cross-session-message>')
+            with source.open("a") as stream:
+                print(json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}), file=stream)
+            return text
+
+        with (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(member.id, staff.native_id(previous))
+            def register(child: subprocess.Popen[bytes]) -> None:
+                write_text_atomic(self.root / "sessions" / f"{child.pid}.json", json.dumps({
+                    "pid": child.pid, "procStart": sessions.process_start(child.pid), "sessionId": previous,
+                    "name": "Old", "updatedAt": 1, "messagingSocketPath": str(self.root / "old.sock")}))
+
+            with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as second:
+                with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as first:
+                    register(first)
+                    early = append("Early")
+                    _ = send.drain_release_requests(folder)
+                    register(second)
+                _ = send.drain_release_requests(folder)
+                self.assertEqual([m.summary for m in self.relayed], ["Early"])
+                write_text_atomic(source.with_name("recipient.jsonl"),
+                                  json.dumps({"type": "user", "message": {"content": early}}))
+                _ = append("Late")
+                _ = send.drain_release_requests(folder)
+                self.assertEqual(send.read_queue(send.queue_path(send.staff_queue_key(member.id))), [])
+            _ = send.drain_release_requests(folder)
+            _ = send.drain_release_requests(folder)
+            self.assertIn("Late", [m.summary for m in self.relayed])
+
+    def test_release_recovers_only_unread_peer_messages_for_the_current_session(self) -> None:
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        previous = str(uuid4())
+        project = self.root / ".claude/projects/private"
+        project.mkdir(parents=True)
+        old, current = project / f"{previous}.jsonl", project / f"{member.current_session}.jsonl"
+
+        def peer(text: str) -> str:
+            return (f'<cross-session-message from-name="relay/Writer" from-mode="auto">\n{text}\n'
+                    f'Sender native id: unavailable\nShown sender: Writer\nSent: 09:12 +07 · Delivery ID: {uuid4().hex}\n'
+                    'Details.\n</cross-session-message>')
+
+        consumed, absorbed, popped, first, copied, second, queued = map(
+            peer, ("Read", "Absorbed", "Popped", "First", "Copied", "Second", "Queued"))
+        legacy_copy = copied.replace("\nSent: 09:12 +07", "")
+        with old.open("w") as stream:
+            print(json.dumps({"type": "user", "message": {"content": consumed}}), file=stream)
+            for operation, content in (("enqueue", consumed), ("dequeue", ""), ("enqueue", first),
+                                       ("enqueue", absorbed), ("remove", absorbed), ("enqueue", "Timer"),
+                                       ("enqueue", popped), ("popAll", popped), ("enqueue", queued),
+                                       ("enqueue", copied), ("enqueue", second)):
+                event = {"type": "queue-operation", "operation": operation}
+                if content:
+                    event["content"] = content
+                if operation == "remove":
+                    event["reason"] = "absorbed_mid_turn"
+                print(json.dumps(event), file=stream)
+        write_text_atomic(current, json.dumps({"type": "attachment", "attachment": {"type": "queued_command", "prompt": queued}}) + "\n"
+                          + json.dumps({"type": "user", "message": {"content": legacy_copy}}) + "\n"
+                          + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": queued}))
+        folder = review_hold.release_inbox()
+        request, payload = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
+        write_text_atomic(request, payload)
+
+        unlink = Path.unlink
+
+        def interrupt(path: Path, missing_ok: bool = False) -> None:
+            if path == request:
+                raise InterruptedError("The worker stopped before removal.")
+            unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            with mock.patch.object(Path, "unlink", interrupt):
+                _ = send.drain_release_requests(folder)
+            mailbox = send.queue_path(send.staff_queue_key(member.id))
+            self.assertEqual([item["summary"] for item in send.read_queue(mailbox)], ["First", "Second"])
+            self.assertIn(first.splitlines()[4], send.queued_text(send.read_queue(mailbox)))
+            self.assertEqual(request.read_text(), payload)
+            _ = send.drain_release_requests(folder)
+            for _ in range(2):
+                _ = send.deliver_kept(member.id)
+        self.assertEqual([(message.sender, send.agent_text(message, via_relay=True)) for message in self.relayed],
+                         [("Writer", body.split("\n", 1)[1].rsplit("\n", 1)[0]) for body in (first, second)])
+
+        def group(receipt: str) -> str:
+            return ('<cross-session-message from-name="relay/send.py" from-mode="auto">\n1. Writer\n'
+                    'Sender native id: unavailable\nShown sender: send.py\nSent: 09:12 +07\n'
+                    '   Sender native id: session:one\n   First report.\n2. Reader\n'
+                    '   Sender native id: session:two\n   Second report.\n\n'
+                    f'Batch receipt: {receipt}\n</cross-session-message>')
+
+        batch, duplicate = group(uuid4().hex), group(uuid4().hex)
+        write_text_atomic(old, "".join(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                                   "content": body}) + "\n" for body in (batch, duplicate)))
+        write_text_atomic(current, json.dumps({"type": "user", "message": {"content": duplicate}}))
+        write_text_atomic(request, payload)
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            _ = send.drain_release_requests(folder)
+            pending = send.queued_text(send.read_queue(mailbox))
+            group_text = "1. Writer\n" + batch.split("Sent: 09:12 +07\n", 1)[1].rsplit("\n", 1)[0]
+            self.assertTrue(pending.endswith(group_text), pending)
+            self.assertEqual([line.strip().removeprefix("Sender native id: ") for line in pending.splitlines()
+                              if line.strip().startswith("Sender native id: session:")], ["session:one", "session:two"])
+            _ = send.deliver_kept(member.id)
+        self.assertEqual([send.agent_text(message, via_relay=True) for message in self.relayed[2:]],
+                         [batch.split("\n", 1)[1].rsplit("\n", 1)[0]])
+
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
@@ -6416,7 +6648,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         for text in ("First report.", "Second report."):
             message = send.Message(member.name, "id-1", "", text, None, stamp=send.ClaudeSender("id-1"))
             send.enqueue(message, "busy", at, recipient=owner, kept_after_busy=True)
-        with (mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "busy")),
+        with (mock.patch.object(send, "send_kept", return_value=send.Result("failed", "busy")),
               mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
             self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
             self.assertEqual(self.relayed, [])
@@ -6627,6 +6859,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 release.set()
             holder.result()
             self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual(list((send.STATE / "delivery-locks").iterdir()), [])
         self.assertEqual(send.send(notice).outcome, "skipped")
         self.assertEqual(self.kept_entries(member), [])
         self.assertEqual([message.key for message in self.relayed], [notice.key])
@@ -6652,7 +6885,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         _ = self.keep_while_busy(member, "First kept.")
-        real = send._send_kept  # pyright: ignore[reportPrivateUsage]
+        real = send.send_kept
         starts: list[staff.StaffId] = []
 
         def send_and_keep_another(entry: send.QueuedMessage, receipt: str) -> send.Result:
@@ -6660,7 +6893,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             review_hold.mark_kept(member.id)
             return real(entry, receipt)
 
-        with (mock.patch.object(send, "_send_kept", side_effect=send_and_keep_another),
+        with (mock.patch.object(send, "send_kept", side_effect=send_and_keep_another),
               mock.patch.object(review_hold, "start_kept_delivery", side_effect=starts.append)):
             self.assertEqual(send.deliver_kept(member.id), 0)
         self.assertEqual(starts, [member.id])
@@ -6670,7 +6903,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         _ = self.keep_while_busy(member, "Claimed, then a crash.")
-        with (mock.patch.object(send, "_send_kept", side_effect=RuntimeError("crash")),
+        with (mock.patch.object(send, "send_kept", side_effect=RuntimeError("crash")),
               mock.patch.object(review_hold, "start_kept_delivery")):
             with self.assertRaises(RuntimeError):
                 _ = send.deliver_kept(member.id)

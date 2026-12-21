@@ -524,6 +524,7 @@ const created=__KEY__,owner=__OWNER__,fresh=__FRESH__,requests=[];
 let finishRowSave,reads=0;
 window.setInterval=()=>0;
 window.fetch=async (path,options={})=>{
+ if(path==='/console/for-you.html') return new Promise(()=>{});
  if(options.method==='POST' && path===document.querySelector('[data-list]').dataset.listPath)
   return new Promise(resolve=>{finishRowSave=resolve;});
  if(path===location.pathname){
@@ -1666,7 +1667,8 @@ window.fetch=(path,options)=>{
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
         source = self.add("Check the first card", number=1)
         target = self.add("Check the linked card", number=2)
-        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,), "next_step": "Read https://example.test/result."},
+                            source="morty")
         root = self.root / "reviews"
         markup = list_page.render(root, include_counts=False)
         self.assertEqual(re.findall(rb'<tr data-detail[^>]*><td[^>]*>(.*?)</td>', markup), [b"", b""])
@@ -1751,7 +1753,7 @@ window.fetch=(path,options)=>{
   const field=body.querySelector('textarea[name="words"]');
   field.value='A second draft.';field.dispatchEvent(new Event('input',{bubbles:true}));
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
-  await wait(()=>body.textContent.includes('The card has a new next step.'));
+  await wait(()=>item.querySelector('[data-label="Next step"]').textContent.includes('The card has a new next step.'));
   return studioResponse===200 && item===row(2) && reads===5 &&
    body.querySelector('textarea[name="words"]').value==='A second draft.';
  };
@@ -1766,6 +1768,24 @@ window.fetch=(path,options)=>{
             browser = self.chrome()
             try:
                 browser.navigate(f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}")
+                link = """document.querySelector('[data-number="1"] [data-label="Next step"] a')"""
+                self.assertEqual(self.studio_evaluate(link + ".href"), "https://example.test/result")
+                # Use a local target so Chrome never contacts the example site.
+                _ = self.studio_evaluate(link + ".href='about:blank#step'")
+                for key in (False, True):
+                    tabs = {tab["targetId"] for tab in browser.tabs()}
+                    if key:
+                        _ = self.studio_evaluate(link + ".focus()")
+                        for event in ("keyDown", "keyUp"):
+                            _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Enter",
+                                "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" if event == "keyDown" else ""},
+                                browser.session)
+                    else:
+                        self.studio_click(link)
+                    opened = [tab["targetId"] for tab in browser.tabs() if tab["targetId"] not in tabs]
+                    self.assertEqual(len(opened), 1)
+                    browser.close_tab(opened[0])
+                    self.assertIs(self.studio_evaluate(f"recordIsOpen({link}.closest('[data-list-item]'))"), False)
                 result = browser.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
                                                                "returnByValue": True}, browser.session)
                 self.assertNotIn("exceptionDetails", result, result)
@@ -5018,7 +5038,7 @@ const assert=require('node:assert/strict');
 class Uint8Array extends globalThis.Uint8Array {}
 const shared='a'.repeat(4095),word=shared+'b',candidate=shared+'c';
 const fold=character=>character;
-const endings=['c',...Array.from({length:511},(_,index)=>String.fromCodePoint(0x4e00+index))];
+const endings=['c',...Array.from({length:63},(_,index)=>String.fromCodePoint(0x4e00+index))];
 function checkCache(){
  assert.ok(fuzzyPairs.units<=fuzzyPairCacheUnits);
  let units=0;

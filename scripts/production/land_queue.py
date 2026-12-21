@@ -560,12 +560,15 @@ def remove(label: str) -> None:
 def return_member(label: str) -> str:
     """Ask the group that claims the row to return it at its next step, and give the group ID (group 8, Dec 12).
 
-    A group in its first test run stops that run and returns the row at once (List 5821).
+    A group in its first test run or push validation stops it and returns the row at once (List 5821).
+    A group that publishes the row now cannot return it.
     """
-    with _reconciled() as (items, _groups):
+    with _reconciled() as (items, groups):
         row = items[position(items, label)]
         if not (group_id := row.get("claimed_by")):
             raise Refusal(f"No group claims {label}. Use withdraw.")
+        if (group := groups.get(group_id)) is not None and _publishes(group, _group_line_rows(items, group), row):
+            raise Refusal(f"Group {group_id} publishes {label} now and cannot return it.")
         row["return_requested"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         return group_id
 
@@ -576,6 +579,29 @@ def return_requests(group: merge_group_record.GroupRecord) -> frozenset[BatchCom
     if isinstance(items, NoLine):
         return frozenset()
     return frozenset(member for member, row in _group_line_rows(items, group).items() if row.get("return_requested"))
+
+
+def _publishes(group: merge_group_record.GroupRecord, claimed: Mapping[BatchCommit, LineItem], row: LineItem) -> bool:
+    """Whether the group is past the last step that can return this row."""
+    from scripts.production import merge_bisect, merge_group_record
+
+    if group.step not in (merge_group_record.Step.PUSHING, merge_group_record.Step.PUSHED,
+                          merge_group_record.Step.PROMOTING, merge_group_record.Step.PROMOTED,
+                          merge_group_record.Step.COMPLETING):
+        return False
+    action = None if group.plan is None else merge_bisect.next_action(group.plan)
+    if not isinstance(action, merge_bisect.Publish):
+        return True
+    return any(claimed.get(member.row) is row for member in group.members_for_run_rows(action.rows))
+
+
+@contextmanager
+def publication_without_returns(group: merge_group_record.GroupRecord, rows: frozenset[BatchCommit]
+                                ) -> Generator[frozenset[BatchCommit]]:
+    """Give the rows that the line asks back, and keep new requests out while the caller saves its publishing step."""
+    with edited(skip_unchanged=True) as items:
+        yield frozenset(member for member, row in _group_line_rows(items, group).items()
+                        if member in rows and row.get("return_requested"))
 
 
 def _row_commits(row: LineItem, *, require_all: bool = True) -> set[str]:
@@ -1815,7 +1841,7 @@ def parser() -> argparse.ArgumentParser:
         _ = where.add_argument("--before")
     removed = commands.add_parser("withdraw", aliases=["remove"], help="withdraw a free row")
     _ = removed.add_argument("label")
-    returned = commands.add_parser("return-member", help="return one claimed row at its group's next step; a first test run stops at once")
+    returned = commands.add_parser("return-member", help="return one claimed row at its group's next step; a first test run or a push validation stops at once")
     _ = returned.add_argument("label")
     _ = commands.add_parser("take-bump", help="claim or recover a bump and print its merge arguments")
     _ = commands.add_parser("recover-group", help="print the ID of a group to resume")

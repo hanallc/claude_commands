@@ -159,6 +159,41 @@ class ShortSocketDirectoryTests(unittest.TestCase):
             self.assertTrue(left.is_dir())
             self.assertTrue(left.with_name(left.name + ".lease.json").is_file())
 
+    def test_one_process_shares_a_held_folder_and_removes_it_at_its_end(self) -> None:
+        probe = """import os, stat, sys
+from pathlib import Path
+from scripts.lib import build_folders
+from scripts.lib.socket_test_support import shared_socket_directory
+with shared_socket_directory() as first, shared_socket_directory() as second:
+    one, two = Path(first), Path(second)
+    held = one.parent
+    assert one != two and two.parent == held
+    assert stat.S_IMODE(one.stat().st_mode) == stat.S_IMODE(held.stat().st_mode) == 0o700
+    (one / "s").touch()
+    assert list(two.iterdir()) == []
+assert not one.exists() and not two.exists()
+child = os.fork()
+if child == 0:
+    with shared_socket_directory() as other:
+        assert Path(other).parent != held
+    sys.exit(0)
+assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+assert list(held.iterdir()) == [] and build_folders.build_folder_state(held) == "held"
+with shared_socket_directory() as third:
+    assert Path(third).parent == held
+print(held)
+"""
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            root = Path(directory)
+            _ = config_environment(root)
+            _ = write_config_fixture(root / "build_folders.conf", f"roots.system={root}\n")
+            with patch.dict(os.environ, {"CONF_DIR": str(root)}):
+                result = subprocess.run([sys.executable, "-c", probe], check=False, capture_output=True, text=True,
+                                        cwd=Path(__file__).resolve().parents[2])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(result.stdout.strip()).parent, root / PARENT)
+            self.assertEqual(list((root / PARENT).iterdir()), [])
+
     def test_one_process_sweeps_a_parent_once(self) -> None:
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             root = Path(directory)

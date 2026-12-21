@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
-from typing import final
+from typing import IO, cast, final
 from unittest.mock import Mock, call, patch
 import os
 import subprocess
@@ -21,7 +21,8 @@ from scripts.production import (
     checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, promotion,
 )
 from scripts.production.checkpoint_run_test_support import (
-    GROUP_GATE, GROUP_MAIN, GROUP_X, GROUP_Y, GroupGateCall, MergeGroupBatchFixture, setUpModule as setUpModule,
+    GROUP_GATE, GROUP_MAIN, GROUP_X, GROUP_Y, GroupGateCall, GroupRow, MergeGroupBatchFixture,
+    setUpModule as setUpModule,
 )
 from scripts.production.merge_checkpoint_test_support import STUB, invoke_checkpoint
 from scripts.production.production_doc import Production
@@ -89,11 +90,12 @@ raise SystemExit(merge_checkpoint.main())
         publish = merge_checkpoint.publish_checkpoint
 
         def checked_publish(request: merge_checkpoint.MergeRequest, folder: Path, tip: str, *,
-                            before_publish: Callable[[str], None] | None = None) -> str:
+                            before_publish: Callable[[str], None] | None = None,
+                            while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
             filed, = self.blocking_items()
             self.assertEqual(filed.item.title, f"Test {GROUP_Y} fails intermittently")
             self.assertIn(GROUP_Y, {failure.key.name for failure in self.group().failure_items})
-            return publish(request, folder, tip, before_publish=before_publish)
+            return publish(request, folder, tip, before_publish=before_publish, while_validating=while_validating)
 
         with self.gate(verdict), patch.object(merge_checkpoint, "publish_checkpoint", side_effect=checked_publish):
             _ = self.batch(alpha)
@@ -178,13 +180,14 @@ if not changed.exists():
         steps.attach_mock(self.reload_part, "reload")
 
         def checked_publish(request: merge_checkpoint.MergeRequest, folder: Path, tip: str, *,
-                            before_publish: Callable[[str], None] | None = None) -> str:
+                            before_publish: Callable[[str], None] | None = None,
+                            while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
             filed, = self.blocking_items()
             receipt, = self.group().failure_items
             self.assertEqual(receipt.key.name, GROUP_Y)
             self.assertIn(GROUP_Y, filed.item.title)
             self.assertEqual(self.origin_tip("production"), self.start)
-            return publish(request, folder, tip, before_publish=before_publish)
+            return publish(request, folder, tip, before_publish=before_publish, while_validating=while_validating)
 
         with (self.gate(lambda _: (0, f"killed for memory: {GROUP_Y}; retrying once\n")),
               patch.object(merge_checkpoint, "file_blocking", wraps=merge_checkpoint.file_blocking) as filing,
@@ -698,6 +701,54 @@ raise SystemExit(1)
         self.assert_group_entries(alpha)
         returned, = self.group().returns
         self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+
+    def assert_beta_returned_before_the_push(self, alpha: GroupRow, beta: GroupRow) -> None:
+        self.assertIn("the line asked for a return, so the push stopped", self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
+        self.assert_group_entries(alpha)
+        returned, = self.group().returns
+        self.assertEqual((returned.row.commit, returned.requested), (beta.commit, True))
+        self.assertNotIn(beta.commit, self.git("rev-list", "main", cwd=self.origin).splitlines())
+
+    def test_a_return_requested_during_the_push_validation_stops_it_and_the_rest_merge(self) -> None:
+        # List 5821 (Dec 21): the request on group g-20261221T090717-7ce9de95 came during its push validation,
+        # which waited an hour for memory. The group then published the row.
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        self.wait_in_validation_while(beta.path)
+        run = merge_checkpoint.wait_stoppable
+        asked: list[str] = []
+
+        def wait_stoppable(command: list[str], checkout: Path, environment: dict[str, str], output: IO[str],
+                           pass_fds: tuple[int, ...]) -> int:
+            if not asked:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    asked.append(land_queue.return_member("beta 2"))
+            return run(command, checkout, environment, output, pass_fds)
+
+        with (self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "_return_poll_seconds", return_value=0.01),
+              patch.object(merge_checkpoint, "wait_stoppable", side_effect=wait_stoppable)):
+            _ = self.batch(alpha, beta)
+        self.assertEqual(len(asked), 1)
+        self.assertFalse((self.state / "validation-waited").exists())
+        self.assert_beta_returned_before_the_push(alpha, beta)
+
+    def test_a_return_requested_after_the_push_validation_stops_the_push(self) -> None:
+        alpha = self.row("alpha", 1)
+        beta = self.row("beta", 2)
+        add_changes = promotion.add_changes
+        asked: list[str] = []
+
+        def ask_then_add(*args: object, **options: object) -> object:
+            if not asked:
+                with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
+                    asked.append(land_queue.return_member("beta 2"))
+            return cast(Callable[..., object], add_changes)(*args, **options)
+
+        with self.gate(lambda _: self.red()), patch.object(promotion, "add_changes", side_effect=ask_then_add):
+            _ = self.batch(alpha, beta)
+        self.assertEqual(len(asked), 1)
+        self.assert_beta_returned_before_the_push(alpha, beta)
 
     def test_refused_merge_record_returns_one_row_and_merges_the_rest(self) -> None:
         alpha = self.row("alpha", 1)

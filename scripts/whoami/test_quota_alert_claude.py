@@ -11,7 +11,7 @@ from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_st
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
@@ -688,7 +688,9 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         notes: Notes = [self.note("claude1.md", "active", "0", login="spare@example.invalid"),
                         self.note("claude2.md", "active", "0", login="showrunner@example.invalid"),
                         self.note("claude3.md", "active", "0", login="unit@example.invalid")]
-        def observed_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
+        def observed_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                             read: Callable[[Path], account.Account | None] | None = None) -> account.Account | None:
+            _ = read
             identity = identities.get(pid)
             if (identity is not None and isinstance(home_state, account.LegacyHomeLogin)
                     and identity.login.casefold() == home_state.account.login.casefold()):
@@ -723,7 +725,9 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         def process_directory(pid: int) -> account.ConfiguredClaudeFolder | account.ProcessEnvironmentUnread:
             directory = directories.get(pid)
             return account.ConfiguredClaudeFolder(directory) if directory is not None else account.ProcessEnvironmentUnread("fixture")
-        def process_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
+        def process_account(pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                            read: Callable[[Path], account.Account | None] | None = None) -> account.Account | None:
+            _ = read
             directory = directories.get(pid)
             if directory == Path.home() / ".claude" and isinstance(home_state, account.LegacyHomeLogin):
                 return home_state.account

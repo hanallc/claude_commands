@@ -1,9 +1,11 @@
 """Check producer batch recovery with private state."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, redirect_stderr
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import fcntl
 import io
 import json
 import os
@@ -143,6 +145,16 @@ class TimerHost:
     @property
     def stderr(self) -> TextIO:
         return sys.stderr
+
+
+@contextmanager
+def held_release_inbox(root: Path) -> Iterator[Path]:
+    """Keep requests in a private inbox without starting a worker."""
+    with mock.patch.object(review_hold, "message_state_directory", return_value=root / "message"):
+        inbox = review_hold.release_inbox()
+        with (inbox / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield inbox
 
 
 def use_local_timer() -> AbstractContextManager[object]:
@@ -520,9 +532,11 @@ class ClearReviewHoldTests(StaffTestCase):
         from scripts.herdr.test_herdr import ClaudeForegroundSocket
         from scripts.message import sessions
 
-        row = fixture_member("producer", name="Planner")
+        inbox = self.enterContext(held_release_inbox(self.root))
+        row = fixture_member("producer", name="Planner", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
         previous = staff.native_id(fixture_runtime_id("review-hold-before-clear"))
         row = staff.update_current_session(row.current_session, previous)
+        before = set(inbox.glob("*.json"))
         self.assertNotEqual(row.id, row.current_session)
         new_session = fixture_runtime_id("review-hold-after-clear")
         hold = review_hold.LegacyReviewHoldKey(row.current_session)
@@ -546,14 +560,17 @@ class ClearReviewHoldTests(StaffTestCase):
               mock.patch.object(os, "getppid", return_value=pid),
               mock.patch.object(staff, "runtime_id", return_value=new_session),
               foreground.installed(self.root / "clear-processes"),
-              mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),
-              mock.patch.object(review_hold, "_start_release") as launch):
+              mock.patch.object(pane_record, "process_arguments", return_value=["claude"])):
             with mock.patch("sys.stdin", io.StringIO(payload)):
                 record_pane()
             current = staff.by_id(row.id)
             assert current is not None
             self.assertEqual(current.current_session, new_session)
-            with mock.patch("sys.stdin", io.StringIO(payload)):
+            request, payload_text = review_hold.release_request([*review_hold.kept_command(row.id), "--unread", previous])
+            self.assertEqual(set(inbox.glob("*.json")) - before, {request})
+            self.assertEqual(request.read_text(), payload_text)
+            with (mock.patch.object(review_hold, "_start_release") as launch,
+                  mock.patch("sys.stdin", io.StringIO(payload))):
                 release_review()
 
         launch.assert_called_once()

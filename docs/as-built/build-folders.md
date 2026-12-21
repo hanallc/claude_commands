@@ -577,9 +577,8 @@ With the record, session rows also wait for nate's approval of `session` ("nate'
 After the tests are on main and three report runs in a row passed, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
-`sweep.py prove ended-phase-data <list> <list> <list>` writes `ended-phase-data-removal-proof.json` in the sweep state folder.
-Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended phase data row.
-`sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` the same way. Each list must contain an ended work folder row.
+`sweep.py prove ended-work-folder <list> <list> <list>` writes `ended-work-folder-removal-proof.json` in the sweep state folder.
+Use three different tmp sweep lists from consecutive successful report runs. Each list must contain an ended work folder row.
 `sweep.py prove retired-unit-run <list> <list> <list>` writes `retired-unit-run-removal-proof.json` in the sweep state folder.
 Use three different tmp sweep lists from consecutive successful report runs. Each list must contain a retired unit run row.
 A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.
@@ -686,7 +685,7 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
-The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-phase-data`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
@@ -697,11 +696,7 @@ Inside a user namespace root cannot be checked. There the record is `~/.local/st
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
 The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
-For `ended-phase-data`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
-The approval words for `ended-phase-data` are `ended phase data`.
-This kind covers only the `bulk/` folder in the work folder of a closed phase. The sweep keeps the phase notes.
-A `bulk/KEEP` file gives the reason to keep the data and prevents removal.
-Remove mode requires both `ended-phase-data-removal-proof.json` and nate's approval of `ended-phase-data`.
+For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
 The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) and reads no folder name (`scripts/lint/ended_work.py`).
@@ -711,7 +706,11 @@ The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) 
 4. The folder has no `KEEP` file and no `bulk/KEEP` file.
 5. Nothing in the folder changed in the last 4 hours, and its Git work is saved.
 A folder with an unreadable record, or with an item that the List cannot find or read, stays. The sweep names it.
-A folder with no `work.json` is outside this kind. A retired run goes as one `retired-unit-run` row.
+A folder with no `work.json` is outside this kind. A closed phase folder with no `work.json` in `<run>/phases/` gets a `scratch` row, unless it has a `KEEP` or `bulk/KEEP` file.
+A folder with a `work.json` gets no row from another rule. A retired run goes as one `retired-unit-run` row.
+`scripts/direct/record_old_work.py --dry-run` prints the record of each work folder that is older than work records. Without `--dry-run`, the command writes the records.
+It removes no file and replaces no record. It reads the phase history, the List item and the merge order of the folder (List 1103).
+A folder with no proof gets no record and stays. The command prints its reason.
 `end_old_phases.py` ends the open phases that had no event for `work_folder.keep_days` days, because an open phase keeps its folder.
 `scripts/direct/end_old_phases.py <unit> --dry-run` prints each such phase with its answer. `--all` covers each unit. Without `--dry-run`, the command ends the phases. It removes no file.
 - A pass, a wait, a file claim, an open List item or a commit that is not on main keeps the phase open. The newest open phase of a unit stays open.

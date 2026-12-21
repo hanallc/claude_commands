@@ -988,12 +988,13 @@ If the pane list has no session ID for a worker, the reader uses the pane that t
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-Herdr upkeep saves confirmed worker model pairs in `worker_models.json` under the Accounts state folder.
+Herdr upkeep saves confirmed model and effort pairs for workers and other Claude sessions in `worker_models.json` under the Accounts state folder.
 Upkeep reads complete transcript records from the end of the file.
 For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
 When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
-Upkeep uses the launch arguments if it has no matching pair.
+For Claude, the account folder, session ID, process ID and process start must match the saved pair.
+Only workers use the launch arguments if upkeep has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
@@ -1190,8 +1191,7 @@ If the role has no selected account, the tooltip lists the count for each observ
 If a role has no selected account, the account cell shows muted `no account` text.
 A test role row shows the saved test route account for each family with sessions of that role.
 If none of those families has a saved route, the cell shows muted `no account` text.
-The next column shows the next move of the selected account as text.
-Only the Accounts table has the control that changes the next move.
+Only the Accounts table has the `next` column and its control for the next move.
 The total row stays last, including when the account list is empty.
 
 The Models table groups session counts by model ID and effort.
@@ -1449,7 +1449,7 @@ The notes timer subtracts two `parts.notes.interval_seconds` intervals from the 
 It reuses a reading only while its age is below that limit after subtraction.
 A reused reading never becomes stale before the next normal pass.
 The quota part uses the full age limit.
-The notes timer also checks `usage_reuse.low_percent` in `config/agent_notes.conf` before reuse.
+The notes timer also checks `usage.fast_read_percent` in `config/agent_notes.conf` before reuse.
 A queued move raises the threshold for the selected account if the move percentage exceeds the low quota limit.
 The timer starts one Codex app-server per numbered home on a live read.
 

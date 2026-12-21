@@ -11487,9 +11487,13 @@ class MoveNowTests(unittest.TestCase):
             datetime.now(timezone.utc)), sessions.LiveSessionProcess(900, "generation"), 0.0)
         clock = ResumeClock()
         _ = write_config_fixture(self.root / "config" / "shutdown.conf", "stay_seconds=10\nopening_prompt_seconds=90\n")
+
+        def advance(delay: float) -> None:
+            clock.elapsed += delay
+
         with (patch.object(stop_resume, "monotonic", lambda: clock.elapsed),
               patch.object(time, "monotonic", lambda: clock.elapsed),
-              patch.object(time, "sleep", lambda delay: setattr(clock, "elapsed", clock.elapsed + delay)),
+              patch.object(time, "sleep", advance),
               patch.object(stop_resume, "_same_process", return_value=True)):
             failure = turn.observe(self.up(str(uuid4())), 15.5, "", "")
         self.assertEqual(failure, "Claude did not answer the resume message.")
@@ -11658,8 +11662,11 @@ class MoveNowTests(unittest.TestCase):
 
             if proof == "exit":
                 same = stop_resume._same_process  # pyright: ignore[reportPrivateUsage]
-                _ = stack.enter_context(patch.object(stop_resume, "_same_process",
-                    side_effect=lambda pid, generation: clock.elapsed < 12.5 if pid == 900 else same(pid, generation)))
+
+                def same_process(pid: int, generation: str) -> bool:
+                    return clock.elapsed < 12.5 if pid == 900 else same(pid, generation)
+
+                _ = stack.enter_context(patch.object(stop_resume, "_same_process", side_effect=same_process))
                 _ = stack.enter_context(patch.object(stop_resume, "_early_exit", return_value="Claude exited."))
             _ = stack.enter_context(patch.object(stop_resume.MoveTurn, "answered", new=check_answer))
             _ = stack.enter_context(patch.object(stop_resume, "monotonic", lambda: clock.elapsed))
@@ -11748,7 +11755,13 @@ class MoveNowTests(unittest.TestCase):
             self.assertTrue(member.state.turn_pending)
             self.assertIsInstance(moves.read_latest_request(identity), moves.LatestMoveRequest)
             push.assert_called_once()
-            self.assertEqual(push.call_args.args[0].values["title"], "Some sessions still need to move")
+
+            def check_alert(args: tuple[object, ...]) -> None:
+                alert = args[0]
+                assert isinstance(alert, RenderedPush)
+                self.assertEqual(alert.values["title"], "Some sessions still need to move")
+
+            check_alert(push.call_args.args)
         elif proof in ("target", "other message") or delay is not None:
             self.assertEqual(result, self.up(destination))
             self.assertEqual(progress.moved_count, 1)

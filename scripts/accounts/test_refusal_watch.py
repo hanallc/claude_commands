@@ -366,7 +366,9 @@ class RefusalWatchTests(unittest.TestCase):
         return any((owner["session_id"], owner["pid"], owner["proc_start"])
                    == (row["sessionId"], row["pid"], row.get("procStart")) for owner in self.owners)
 
-    def process_account(self, pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome) -> account.Account | None:
+    def process_account(self, pid: int, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                        read: Callable[[Path], account.Account | None] | None = None) -> account.Account | None:
+        _ = read
         directory = self.process_dir(pid)
         if not isinstance(directory, account.ConfiguredClaudeFolder):
             return None

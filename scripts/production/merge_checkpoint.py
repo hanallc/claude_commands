@@ -32,7 +32,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
@@ -2289,7 +2289,8 @@ def require_live_files_clear(checkout: Path, tip: str, step: str) -> None:
         raise checkpoint_gate.Stop(step, "held", refusal, "remove the listed conflicts before publication")
 
 
-def validate_checkpoint_copy(production: ProductionDocument, base: str, command: list[str], log: Path) -> str:
+def validate_checkpoint_copy(production: ProductionDocument, base: str, command: list[str], log: Path, *,
+                             while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
     """Validate an exact commit in a private copy and import its result."""
     checkout = production.checkout
     try:
@@ -2302,8 +2303,10 @@ def validate_checkpoint_copy(production: ProductionDocument, base: str, command:
                         _ = good(git(copy, "config", "--local", key, identity.stdout.strip()), "push")
             environment = {**os.environ, "CARGO_TARGET_DIR": str(copy / "target")}
             try:
-                _ = run_validation_push([*command, "--validate-only"], copy, log, environment,
-                                        pass_fds=(build_folders.build_folder_lock_fd(copy.parent),))
+                with while_validating():
+                    _ = run_validation_push([*command, "--validate-only"], copy, log, environment,
+                                            pass_fds=(build_folders.build_folder_lock_fd(copy.parent),),
+                                            wait=wait_stoppable)
             except ValidationPushFailed as error:
                 paths = frozenset(checkout / path.relative_to(copy) if path.is_relative_to(copy) else path
                                   for path in error.paths)
@@ -2386,16 +2389,40 @@ def validation_push_failure(checkout: Path, log: Path, status: int,
     return ValidationPushFailed(f"{cause} — log {log}", frozenset(paths))
 
 
+type ValidationWait = Callable[[list[str], Path, dict[str, str], IO[str], tuple[int, ...]], int]
+"""Run the validation command with its output file and give its exit status."""
+
+
+def wait_stoppable(command: list[str], checkout: Path, environment: dict[str, str], output: IO[str],
+                   pass_fds: tuple[int, ...]) -> int:
+    """Run a command that has no effect on origin. A stop ends its process group at once."""
+    with cancellation.deferred_stops():
+        process = subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
+                                   stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            return cancellation.interruptible(process.wait)
+        except BaseException:
+            process_group.stop_process_group(process)
+            raise
+
+
+def wait_complete(command: list[str], checkout: Path, environment: dict[str, str], output: IO[str],
+                  pass_fds: tuple[int, ...]) -> int:
+    """Run a command that can change origin. A stop waits for its end."""
+    with subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
+                          stdout=output, stderr=subprocess.STDOUT) as process:
+        return process.wait()
+
+
 def run_validation_push(command: list[str], checkout: Path, log: Path, environment: dict[str, str], *,
-                        pass_fds: tuple[int, ...] = ()) -> str:
+                        pass_fds: tuple[int, ...] = (),
+                        wait: ValidationWait = wait_complete) -> str:
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a+", encoding="utf-8", errors="replace") as output:
         _ = output.write("\n=== validate_and_push.sh ===\n")
         output.flush()
         attempt = output.tell()
-        with subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
-                              stdout=output, stderr=subprocess.STDOUT) as process:
-            status = process.wait()
+        status = wait(command, checkout, environment, output, pass_fds)
         _ = output.seek(attempt)
         if status:
             raise validation_push_failure(checkout, log, status, output)
@@ -2404,7 +2431,8 @@ def run_validation_push(command: list[str], checkout: Path, log: Path, environme
 
 def push_validate(production: ProductionDocument, fix_commit: str, log: Path, cancel_prior: bool = False,
                   *, tested_tip: str, before_publish: Callable[[str], None] | None = None,
-                  already_validated: bool = False) -> str:
+                  already_validated: bool = False,
+                  while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
     """Validate the tested tip in a private copy and publish that exact commit.
 
     No step reads the checkout HEAD. A commit added to the checkout after the tests never reaches origin.
@@ -2419,7 +2447,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     require_live_files_clear(showrunner_checkout(production), base, "push")
     environment = main_push_lock.held_environment(production.checkout)
     environment["PRODUCTION_INTEGRATION_PUSH"] = promotion.integration_push_script(production)
-    tip = base if already_validated else validate_checkpoint_copy(production, base, command, log)
+    tip = (base if already_validated
+           else validate_checkpoint_copy(production, base, command, log, while_validating=while_validating))
     push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
@@ -2957,7 +2986,8 @@ def check_publication_sources(request: MergeRequest, commits: list[change_review
 
 
 def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str, *,
-                       before_publish: Callable[[str], None] | None = None, already_validated: bool = False) -> str:
+                       before_publish: Callable[[str], None] | None = None, already_validated: bool = False,
+                       while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
     """Publish the tested tip through the production's selected push command."""
     if isinstance(request.push, GitPush):
         if before_publish is not None:
@@ -2967,7 +2997,8 @@ def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str,
         return push_validate(request.production,
                              f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
                              log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
-                             tested_tip=tested_tip, before_publish=before_publish, already_validated=already_validated)
+                             tested_tip=tested_tip, before_publish=before_publish, already_validated=already_validated,
+                             while_validating=while_validating)
 
 
 def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, *, group_id: str = "") -> None:
@@ -5333,7 +5364,7 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                         _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
                                                          request.unit.name, request.commit))
             try:
-                with _first_run_return_watch(group):
+                with _return_watch(group, group.pending_rows) if plan is None else nullcontext():
                     if formatted:
                         _checkout_group_tip(production, formatted)
                         result = _test_group_tip(production, tuple(sorted(paths)), commands, formatted, run.base_commit, log,
@@ -5431,6 +5462,7 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
     _checkout_group_tip(production, action.commit)
     rows = _group_part_merges(batch, group, action)
     shared = rows[0][1]
+    part = frozenset(member.row for member, _, _ in rows)
     group = group.begin(merge_group_record.Step.ADDING_ENTRIES, tip=action.commit)
 
     def before_push(candidate: str) -> None:
@@ -5453,7 +5485,10 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
             group = group.update(hold=hold)
             raise
         _check_group_main(batch, group)
-        group = group.begin(merge_group_record.Step.PUSHING, tip=candidate)
+        with land_queue.publication_without_returns(group, part) as asked:
+            if asked:
+                raise _ReturnRequested()
+            group = group.begin(merge_group_record.Step.PUSHING, tip=candidate)
 
     log_folder = _group_log(group, "push").parent
     try:
@@ -5462,7 +5497,12 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
         if validated.returncode == 0:
             tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push, already_validated=True)
         else:
-            tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push)
+            tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push,
+                                     while_validating=lambda: _return_watch(group, part))
+    except _ReturnRequested:
+        # Nothing is on origin. The next step removes the entries of this part and returns the row.
+        print(f"Group {group.group_id}: the line asked for a return, so the push stopped.", flush=True)
+        return group
     except _ValidationChangedTree as error:
         return _regate_group_part(batch, group, action, error.tip, validated=True)
     except ValidationPushFailed as error:
@@ -5900,7 +5940,7 @@ def _requested_return(group: merge_group_record.GroupRecord) -> land_queue.Batch
 
 
 class _ReturnRequested(BaseException):
-    """The line asked the group to return a row during its first test run (List 5821)."""
+    """The line asked the group to return a row of its first test run or of the part that it pushes (List 5821)."""
 
 
 def _return_poll_seconds() -> float:
@@ -5916,16 +5956,15 @@ def _return_poll_seconds() -> float:
 
 
 @contextmanager
-def _first_run_return_watch(group: merge_group_record.GroupRecord) -> Generator[None]:
-    """Stop the first test run of the group when the line asks it to return a row (List 5821).
+def _return_watch(group: merge_group_record.GroupRecord, rows: frozenset[land_queue.BatchCommit]) -> Generator[None]:
+    """Stop the first test run or the push validation when the line asks the group to return one of its rows (List 5821).
 
-    The first run tests every pending row, so its result cannot serve the other rows after one row leaves.
-    A later run keeps its result: the group returns the row after it. The stop reaches only this process.
+    Each of the two covers all its rows together, so its result cannot serve the other rows after one row leaves.
+    A later test run keeps its result: the group returns the row after it. The stop reaches only this process.
     """
-    if group.plan is not None or threading.current_thread() is not threading.main_thread():
+    if threading.current_thread() is not threading.main_thread():
         yield
         return
-    pending = {member.row for member in group.members if member.outcome is merge_bisect.Outcome.PENDING}
     finished = threading.Event()
     main = threading.main_thread().ident
     assert main is not None
@@ -5936,7 +5975,7 @@ def _first_run_return_watch(group: merge_group_record.GroupRecord) -> Generator[
                 asked = land_queue.return_requests(group)
             except (OSError, ValueError):
                 continue
-            if asked & pending:
+            if asked & rows:
                 signal.pthread_kill(main, signal.SIGUSR1)
                 return
 

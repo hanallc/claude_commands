@@ -201,7 +201,7 @@ def generated_source(root: Path) -> bool:
         folder = root.resolve(strict=True)
         from scripts.lib import build_folders, copy_record
 
-        if folder.parent != copy_record.root().resolve():
+        if folder.parent != copy_record.root().resolve() and not copy_record.is_build_clone(folder):
             return False
         numbered = build_folders.numbered_copy_envrc(folder / ".envrc", trusted_source=trusted_root)
         if numbered is not build_folders.NumberedCopyEnvrc.OUTSIDE_COPY:

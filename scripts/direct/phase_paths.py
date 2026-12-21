@@ -43,9 +43,9 @@ def phase_directory(session_dir: Path, phase: str) -> Path:
 def run_directory(directory: Path) -> Path:
     """Return the run folder that holds a phase folder."""
     root = session_folder.session_root()
-    if directory.parent.name != PHASES_DIR and root is not None and directory.is_relative_to(root):
+    if root is not None and directory.is_relative_to(root):
         match directory.relative_to(root).parts:
-            case (unit, name) | (unit, name, _) if name not in (session_folder.RUN, session_folder.UNIT):
+            case (unit, name) | (unit, name, _) if name not in (session_folder.RUN, session_folder.UNIT, PHASES_DIR):
                 return root / unit / session_folder.UNIT
             case _:
                 pass
