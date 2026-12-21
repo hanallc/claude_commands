@@ -7,16 +7,19 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import UTC, datetime
 import io
 from pathlib import Path
-from typing import Literal, cast, override
+from typing import ClassVar, Literal, cast, override
 from unittest import mock
 from scripts.mac_test import eligibility, floor_claims, offload, mac_test, nextest_log
 from scripts.mac_test.mirror_root import MacMirrorRoot
@@ -28,6 +31,7 @@ from scripts.lint.memory_test_support import (
 )
 from scripts.mac_test.offload_test_support import HANA, HANA_COMMAND_PATTERN, SelectorEvent
 from scripts.lib.checkout_test_support import fixture_shim_source
+from scripts.lib.fork_command_test_support import shell_request
 from scripts.lib import build_folders, conf, removal_guard, test_hang_guard, testing_folders
 from scripts.lib.shell_test_support import fixture_zsh_environment
 
@@ -228,12 +232,60 @@ class MacCleanupProtocolTests(unittest.TestCase):
                                  + (expected + b"\n" if expected else b""))
 
 
+REMOVAL_SERVER = """
+import socket, sys
+from scripts.lib.fork_command_test_support import serve_commands
+from scripts.lib.fork_test_support import forked_main
+from scripts.mac_test import abandoned_sessions
+from scripts.copies import copies
+
+def run(argv, folder, environment, timeout):
+    def remove():
+        exec(argv[2], {"__name__": "__main__"})
+    return forked_main(remove, ["-c", *argv[3:]], environment, folder, timeout=timeout)
+
+with socket.socket(fileno=int(sys.argv[1])) as server:
+    serve_commands(server, run)
+"""
+
+
+@contextmanager
+def removal_server() -> Generator[int]:
+    server, client = socket.socketpair()
+    with server, client, subprocess.Popen(
+        [sys.executable, "-B", "-c", REMOVAL_SERVER, str(server.fileno())], pass_fds=(server.fileno(),),
+        cwd=Path(__file__).resolve().parents[2],
+    ) as process:
+        server.close()
+        try:
+            yield client.fileno()
+        finally:
+            client.close()
+            try:
+                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, process.args)
+
+
 class MacTargetCleanupShellTests(unittest.TestCase):
     root: Path = Path()
     home_directory: Path = Path()
     mirror: Path = Path()
     temporary_directory: Path = Path()
     bin_directory: Path = Path()
+
+    removal_fd: ClassVar[int]
+    real_shells: ClassVar[Path]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.removal_fd = cls.enterClassContext(removal_server())
+        cls.real_shells = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
 
     @override
     def setUp(self) -> None:
@@ -255,6 +307,19 @@ class MacTargetCleanupShellTests(unittest.TestCase):
         self.temporary_directory.mkdir()
         self.bin_directory = self.root / "bin"
         self.bin_directory.mkdir()
+        python3 = shutil.which("python3")
+        assert python3 is not None
+        write_shell(self.bin_directory / "python3", f"""
+if [[ $# == 4 && $1 == -B && $2 == -c && $3 == *'from scripts.mac_test.abandoned_sessions import remove_sessions'* ]]; then
+    marker={shlex.quote(str(self.real_shells))}/$REMOVAL_SHELL
+    if [[ -e "$marker" ]]; then
+        set -eu
+        {shell_request(self.removal_fd)}
+    fi
+    : > "$marker"
+fi
+exec {shlex.quote(python3)} "$@"
+""")
         python = self.home_directory / ".claude/scripts/lib/py"
         python.parent.mkdir(parents=True)
         interpreter, _, body = fixture_shim_source().partition("\n")
@@ -346,8 +411,9 @@ exit "$CLEANUP_TEST_STATUS"
                                            root=self.mirror.parent) as lease:
             assert isinstance(lease, int), lease
             return subprocess.run(
-                [*shell, "-c", text], cwd=self.home_directory, pass_fds=(lease,) if inherit_lease else (),
-                env={**shell_environment(self.root),
+                [*shell, "-c", text], cwd=self.home_directory,
+                pass_fds=(self.removal_fd, lease) if inherit_lease else (self.removal_fd,),
+                env={**shell_environment(self.root), "REMOVAL_SHELL": Path(shell[0]).name,
                      "CONF_DIR": os.environ["CONF_DIR"],
                      "CLEANUP_TEST_DIR": str(self.root), "CLEANUP_TEST_STATUS": str(status),
                      "CLEANUP_TEST_DF_OUTPUT": disk_output, "CLEANUP_TEST_DF_STATUS": str(disk_status),

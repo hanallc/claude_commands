@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 import os
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Set
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -16,6 +16,7 @@ import unicodedata
 import unittest
 from unittest.mock import patch
 
+from scripts.agents.test_member_launch import codex_launch_bypasses, codex_launch_files
 from scripts.copies import copy_guard, remote_copy_records, test_copy_guard_sources as copy_policy
 from scripts.lib import live_state_tests, test_live_state_tests as live_policy, test_process_launch_policy as launch_policy
 from scripts.lib.py_floor_test_support import floor
@@ -104,10 +105,10 @@ def scan_tree(parsed: ast.Module | str, scan: Callable[[ast.Module], list[str]])
 
 @contextmanager
 def scan_errors(relative: str, errors: list[str]) -> Generator[None]:
-    """Keep a parse failure with the reader that requested the tree."""
+    """Keep each source error with the scan that selected the file."""
     try:
         yield
-    except SyntaxError as error:
+    except (SyntaxError, UnicodeDecodeError) as error:
         errors.append(f"{relative}: {error}")
 
 
@@ -151,6 +152,21 @@ class SourceCacheTests(unittest.TestCase):
             self.assertEqual(found.copy_errors, [])
             self.assertEqual(found.copy_findings, [copy_guard.TreeCreation(scripts / "work.sh", 1, "git clone")])
 
+            bad_sources = {
+                scripts / "broken.py": b"\x00",
+                scripts / "launch.zsh": b"\xff",
+                scripts / "shared.py": b"\xff",
+                Path(folder) / "outside.py": b"\xff",
+            }
+            for path, data in bad_sources.items():
+                _ = path.write_bytes(data)
+            found = SourceScanTests.scan(scripts, codex_files=set(bad_sources))
+            self.assertCountEqual([error.partition(":")[0] for error in found.codex_errors],
+                                  [path.relative_to(folder).as_posix() for path in bad_sources])
+            for errors in (found.floor_failures, found.copy_errors, found.group_signals, found.launch_errors):
+                self.assertTrue(any("scripts/shared.py" in error for error in errors), errors)
+            self.assertIn(copy_guard.TreeCreation(scripts / "work.sh", 1, "git clone"), found.copy_findings)
+
     def test_split_pass_matches_one_process_in_file_order(self) -> None:
         with TemporaryDirectory() as folder:
             scripts = Path(folder) / "scripts"
@@ -188,6 +204,8 @@ class SourceCacheTests(unittest.TestCase):
 class ScanResults:
     """Keep findings and counts. Elapsed time varies between passes."""
 
+    codex_errors: list[str] = field(default_factory=list)
+    codex_bypasses: dict[str, list[str]] = field(default_factory=dict)
     copy_errors: list[str] = field(default_factory=list)
     live_errors: list[str] = field(default_factory=list)
     test_launch_errors: list[str] = field(default_factory=list)
@@ -209,6 +227,8 @@ class ScanResults:
     transcript_seconds: float = field(default=0.0, compare=False)
 
     def extend(self, other: ScanResults) -> None:
+        self.codex_errors.extend(other.codex_errors)
+        self.codex_bypasses.update(other.codex_bypasses)
         self.copy_errors.extend(other.copy_errors)
         self.live_errors.extend(other.live_errors)
         self.test_launch_errors.extend(other.test_launch_errors)
@@ -241,9 +261,10 @@ class ScanInput:
     group: bool
     launch: bool
     data: bytes | str  # File bytes or the read error for a broken link.
+    codex: bool = False
 
 
-def scan_inputs(scripts: Path, files: list[Path]) -> Generator[ScanInput]:
+def scan_inputs(scripts: Path, files: list[Path], codex_files: Set[Path]) -> Generator[ScanInput]:
     # The gate records only the reads of the test process.
     version = floor()
     copy_allow_list = remote_copy_records.load_config().allow_list
@@ -261,8 +282,9 @@ def scan_inputs(scripts: Path, files: list[Path]) -> Generator[ScanInput]:
             continue
         group = scans_group_signals(path)
         launch = scans_launches(path)
-        if group or launch or copies or live:
-            yield ScanInput(scripts, script, version, copies, live, test_launch, group, launch, path.read_bytes())
+        codex = path in codex_files
+        if group or launch or copies or live or codex:
+            yield ScanInput(scripts, script, version, copies, live, test_launch, group, launch, path.read_bytes(), codex)
 
 
 @repository_scan()
@@ -273,13 +295,23 @@ def scan_file(item: ScanInput) -> ScanResults:
     path = item.scripts / script
     relative = path.relative_to(item.scripts.parent).as_posix()
     raw = item.data
+    original = ""
+    if isinstance(raw, bytes):
+        try:
+            original = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raw = str(error)
     if isinstance(raw, str):
+        # A broken link gives no floor error.
+        floor_scan = isinstance(item.data, bytes) and path.suffix == ".py"
         for selected, errors in ((item.copies, found.copy_errors), (item.live, found.live_errors),
-                                 (item.test_launch, found.test_launch_errors)):
+                                 (item.test_launch, found.test_launch_errors), (item.group, found.group_signals),
+                                 (item.launch, found.launch_errors), (item.codex, found.codex_errors),
+                                 (floor_scan, found.floor_failures)):
             if selected:
                 errors.append(f"{relative}: {raw}")
         return found
-    source = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    source = original.replace("\r\n", "\n").replace("\r", "\n")
     tree: ast.Module | None = None
     if path.suffix == ".py":
         parsed: ast.Module | str
@@ -311,6 +343,9 @@ def scan_file(item: ScanInput) -> ScanResults:
             if "local_path" in source:
                 found.mirror_unheld_readers.extend(scan_tree(parsed,
                                                            lambda module: module_unheld_readers(relative, module)))
+    if item.codex and original:
+        with scan_errors(relative, found.codex_errors):
+            found.codex_bypasses[relative] = codex_launch_bypasses(relative, original, tree)
     if item.copies:
         found.copy_findings.extend(copy_policy.copy_findings(path, source, tree))
     if item.live:
@@ -335,6 +370,9 @@ def scan_file(item: ScanInput) -> ScanResults:
     return found
 
 
+NO_TRACKED_FILES: frozenset[Path] = frozenset()
+
+
 class SourceScanTests(unittest.TestCase):
     """Each test checks its own findings from the shared pass."""
 
@@ -343,15 +381,16 @@ class SourceScanTests(unittest.TestCase):
     @classmethod
     @override
     def setUpClass(cls) -> None:
-        cls.results = cls.scan(Path(__file__).resolve().parents[1])
+        scripts = Path(__file__).resolve().parents[1]
+        cls.results = cls.scan(scripts, codex_launch_files(scripts.parent))
 
     @staticmethod
     @repository_scan()
-    def scan(scripts: Path) -> ScanResults:
+    def scan(scripts: Path, codex_files: Set[Path] = NO_TRACKED_FILES) -> ScanResults:
         files = [path for path in sorted(scripts.rglob("*")) if path.is_file() or path.is_symlink()]
         directories = {path.parent for path in files}
         workers = min(os.process_cpu_count() or 1, len(directories))
-        inputs = scan_inputs(scripts, files)
+        inputs = scan_inputs(scripts, files, codex_files)
         results = ScanResults()
         if workers <= 1:
             for item in inputs:
@@ -361,9 +400,29 @@ class SourceScanTests(unittest.TestCase):
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 for found in pool.map(scan_file, inputs, chunksize=1):
                     results.extend(found)
+        # Only the Codex policy also reads tracked scripts outside the shared walk.
+        for path in codex_files - set(files):
+            relative = path.relative_to(scripts.parent).as_posix()
+            with scan_errors(relative, results.codex_errors):
+                original = path.read_bytes().decode("utf-8")
+                if original:
+                    results.codex_bypasses[relative] = codex_launch_bypasses(relative, original)
         results.copy_findings = sorted(set(results.copy_findings),
                                        key=lambda item: (str(item.path), item.line, item.operation))
         return results
+
+    def test_one_module_builds_codex_start_arguments(self) -> None:
+        """Check tracked production Python and sh, Bash, and Zsh scripts.
+
+        Check command vectors, direct process calls, shell commands, and Python here documents.
+        Check visible aliases and CodexCommand construction.
+        Report shell commands that exceed the nesting limit.
+        Generated commands and indirect uses can escape this scan. They must use the builder.
+        """
+        self.assertEqual(self.results.codex_errors, [])
+        bypasses = [line for path in sorted(self.results.codex_bypasses, key=os.fsencode)
+                    for line in self.results.codex_bypasses[path]]
+        self.assertEqual(bypasses, [], "\n".join(bypasses))
 
     def test_repository_uses_private_state_or_named_kept_places(self) -> None:
         self.assertEqual(self.results.live_errors, [])
