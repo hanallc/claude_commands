@@ -831,15 +831,15 @@ def page_feedback(directory: Path, token: str) -> tuple[PendingFeedbackIndex, di
 
 
 WAIT_WORDS: Mapping[send_result.HandoffWait, str] = MappingProxyType({
-    send_result.HandoffWait.RESUME: "Waits for the recipient to resume.",
-    send_result.HandoffWait.BATCH: "Waits for the next batch.",
-    send_result.HandoffWait.QUEUED: "Waits for the recipient to come online.",
-    send_result.HandoffWait.HELD: "Send holds the message.",
+    send_result.HandoffWait.RESUME: "is paused. It gets your message when it resumes.",
+    send_result.HandoffWait.BATCH: "gets your message with its next group of messages.",
+    send_result.HandoffWait.QUEUED: "is offline. It gets your message when it is online again.",
+    send_result.HandoffWait.HELD: "does not have your message yet.",
 })
 
 
 def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_result.HandoffWait]]) -> str:
-    return "\n".join(f"{members.page_name(recipient)} · {WAIT_WORDS[wait]}" for recipient, wait in waits)
+    return "\n".join(f"{members.page_name(recipient)} {WAIT_WORDS[wait]}" for recipient, wait in waits)
 
 
 def _saved_attempt_html(identity: str, answer: image_store.MockupsFeedbackAttempt, members: staff.StaffSnapshot) -> str:
@@ -1929,7 +1929,7 @@ function feedbackReceipt(result) {
   if (result.state === 'done') return 'Saved.';
 }
 function feedbackWaits(result) {
-  return (result?.waits || []).map(({recipient, wait}) => recipient + ' · ' + waitWords[wait]).join('\n');
+  return (result?.waits || []).map(({recipient, wait}) => recipient + ' ' + waitWords[wait]).join('\n');
 }
 const unconfirmedSend = """ + json.dumps(send_hold.MAY_HAVE_LEFT) + r""";
 const pictureStates = new Map();
