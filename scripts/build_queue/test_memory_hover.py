@@ -1699,7 +1699,10 @@ document.querySelector('#result').textContent = JSON.stringify({
 const reading = __READING__;
 renderWalk(reading);
 renderOutsideQueue(reading);
+const table = document.querySelector('#outside-queue-rows table');
 document.querySelector('#result').textContent = JSON.stringify([
+  [...table.tHead.rows[0].cells].map(cell => cell.textContent),
+  [...table.tBodies[0].rows[0].cells].slice(-2).map(cell => cell.className),
   [...document.querySelectorAll('#walk .row-add, #outside-queue-rows .row-add')].map(button => button.ariaLabel),
   ['held:4242-99', 'outside:4321:7'].map(key => buildStepEvidence(
     key, reading, actionRow(key, reading), [], tooltipRows(key, reading), __LIMITS__).evidence.title)]);
@@ -1713,7 +1716,9 @@ document.querySelector('#result').textContent = JSON.stringify([
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
         self.assertEqual(cast(list[list[str]], json.loads(html.unescape(output))),
-                         [["New item for queue kept place", "New item for cargo test"],
+                         [["Command", "Owner", "Age", "Current CPU", "CPU total", "", ""],
+                          ["row-action", "kill"],
+                          ["New item for queue kept place", "New item for cargo test"],
                           ["queue kept place", "cargo test"]])
 
     def test_new_item_evidence_uses_the_readings_memory_and_tooltip(self) -> None:
