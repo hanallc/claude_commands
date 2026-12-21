@@ -4394,9 +4394,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                       patch.object(review_hold, "release_inbox", return_value=inbox),
                       process_stop.run_file_lock(path, inbox / "owner") as held):
                     self.assertTrue(held)
-                    with patch.object(review_hold, "write_text_atomic", side_effect=OSError("notice request failed")):
-                        with self.assertRaises(staff.StaffUnreadable):
-                            send.deliver_kept(row.id)
+                    request, _ = review_hold.release_request(review_hold.kept_command(director))
+                    request.mkdir()
+                    with self.assertRaises(staff.StaffUnreadable):
+                        send.deliver_kept(row.id)
+                    request.rmdir()
                     self.assertFalse(send.take_kept_request(director))
                     with self.assertRaises(staff.StaffUnreadable):
                         send.deliver_kept(row.id)
