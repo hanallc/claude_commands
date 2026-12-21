@@ -1406,7 +1406,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     with self.assertRaisesRegex(style_ledger.LedgerError, "cannot record clean with open held rows: " + ids[0]):
                         copy.record(rule, path, self.initial_tip, blob, "clean", ticket="outside")
                     self.assertEqual(copy.proposal_paths(), (source,))
-                    result = self.cli("status", "--json")
+                    result = self.cli("held", "list", "--json")
+                    replies[-1].append((result.returncode, result.stdout, result.stderr))
+                    snapshot = self.root / f"status-{len(replies)}-{len(replies[-1])}.sqlite"
+                    with closing(sqlite3.connect(copy.database)) as original, closing(sqlite3.connect(snapshot)) as database:
+                        original.backup(database)
+                    with (closing(style_ledger.Ledger(self.repo, snapshot)) as status,
+                          mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(status))):
+                        result = self.cli("status", "--json")
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
             copy.move_issue_findings(source, {ids[0]: target})
 

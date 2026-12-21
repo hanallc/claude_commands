@@ -7965,9 +7965,10 @@ class Ledger:
                         tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
         rule = definition.rule_id
         crates = tip.crate_dirs if definition.tier == "D" and definition.input_scope == "manifest" else None
-        findings = _decision(writer, "finding-inputs", rule, path, crates)
-        if not findings:
-            return ()
+        findings = _decision(writer, "finding-inputs", rule, path, crates, rule_blob, definition.blob,
+                             bool(definition.judgment_identity), definition.input_scope, definition.tier, tip.blobs.get(path))
+        if isinstance(findings, dict):
+            return tuple(cast(list[str], style_reader.json_object(findings)["conflicts"]))
         result = self._ticket_coverage(holdings={"rule": rule, "pin": rule_blob, "path": path,
                                                "commit": tip.commit, "findings": findings})
         return tuple(cast(list[str], result["conflicts"]))
