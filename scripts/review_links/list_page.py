@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
-from scripts.production import list_records
+from scripts.production import list_design, list_records
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -1477,6 +1477,24 @@ FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 CLOSE_ITEM_BUTTON = '<button name="action" value="remove">Close item</button>'
 
 
+def work_buttons(entry: ListRecord) -> str:
+    item = entry.item
+    if (item.state not in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+            or not the_list.allows_work_buttons(entry.keeper, item)):
+        return ""
+    buttons = ""
+    if not isinstance(item.owner, list_records.UnassignedOwner):
+        buttons = '<button name="action" value="work-on-now">Work on now</button>'
+        if item.state is list_records.ItemState.NEW:
+            buttons += '<button name="action" value="add-to-queue">Add to queue</button>'
+    if item.state is list_records.ItemState.NEW:
+        if isinstance(item.design, (list_records.DesignNeeded, list_records.DesignStarted)):
+            buttons += '<button name="action" value="choose-mockup" data-choice="none">No mockup</button>'
+        elif isinstance(item.design, list_records.DesignSkipped):
+            buttons += '<button name="action" value="choose-mockup" data-choice="first">Mockup first</button>'
+    return buttons
+
+
 def unpause_button(item: list_records.ListItem) -> str:
     return ('<button name="action" value="unpause">Unpause</button>'
             if list_records.ItemMark.PAUSED in item.marks else "")
@@ -1571,7 +1589,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + '<div class="list-composer-bar"><div class="list-actions">' + close + read + top + unpause_button(entry.item)
+            + '<div class="list-composer-bar"><div class="list-actions">' + work_buttons(entry)
+            + close + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
@@ -3422,11 +3441,12 @@ def review_version(item: list_records.ListItem) -> str:
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
                           mark: TopPriorityMark, menu: str, change_read: str = '') -> str:
     top = top_button(mark)
+    work = work_buttons(entry)
     unpause = unpause_button(entry.item)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, list_records.ListReport) else ''
     close = (CLOSE_ITEM_BUTTON if entry.item.state is not list_records.ItemState.CLOSED
              and the_list.is_refusal_question(entry.item) else '')
-    if not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
+    if not work and not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
         return ""
     parked = '' if parking_label else ' hidden'
     unpark = parked if entry.item.state != list_records.ItemState.CLOSED else ' hidden'
@@ -3437,7 +3457,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + close + read + top + unpause + menu
+            + '<div class="list-actions">' + work + close + read + top + unpause + menu
             + '<div class="list-parking-actions">'
             + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
             + repair + '<span role="status" data-send-status hidden></span></form>')
@@ -4467,6 +4487,25 @@ class ListActionRequest:
         return the_list.recover_priority_words(self.keeper, self.identity, self.request, unprepared=unprepared)
 
 
+def start(address: ListActionRequest, *, work_on_now: bool
+          ) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
+    """Start the item and save one message for the owner."""
+    keeper, identity = address.keeper, address.identity
+    if work_on_now:
+        started = the_list.work_on_now(keeper, identity, address.request)
+        feedback = the_list.action_words_notice(started, address.request)
+    else:
+        started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
+        if isinstance(started.owner, list_records.UnassignedOwner):
+            return change_page.NoMessageDelivery()
+        feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
+            address.request, the_list.start_words(keeper, started), recipient=started.owner,
+            origin=list_records.PageNoticeOrigin.STUDIO))
+    if not isinstance(feedback, list_records.PageFeedback) or feedback.state != "pending":
+        return change_page.NoMessageDelivery()
+    return ListFeedbackDelivery(keeper, identity, feedback.request)
+
+
 def action_words_request(root: Path, fields: dict[str, list[str]]) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Read the delivery saved for a signed List action."""
     address = ListActionRequest.read(root, fields)
@@ -4502,6 +4541,8 @@ def words_preview_members() -> staff.StaffSnapshot:
 def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
                        members: staff.StaffSnapshot) -> WordsRetryPreview:
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
+    if notice.action == "action-words" and not words:
+        words = notice.form_words
     recipients = tuple(owner_name(members, recipient) for recipient in notice.recipient_ids(keeper))
     return WordsRetryPreview(words=words, recipients=recipients)
 
@@ -4735,6 +4776,15 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         delivery = change_page.NoMessageDelivery()
     elif action == "start-delay":
         changed_item = the_list.save_start_delay(keeper, identity, list_records.PageRequest(request, action, words))
+        delivery = change_page.NoMessageDelivery()
+    elif action == "work-on-now":
+        delivery = start(ListActionRequest(keeper, identity, request), work_on_now=True)
+    elif action == "add-to-queue":
+        page = list_records.PageRequest(request, "add-to-queue", "Add to queue")
+        changed_item = the_list.queue_item(keeper, identity, top=False, source=list_records.PAGE_SOURCE, page=page)
+        delivery = change_page.NoMessageDelivery()
+    elif action == "choose-mockup":
+        changed_item = the_list.choose_mockup(keeper, identity, list_design.MockupChoice(words), request)
         delivery = change_page.NoMessageDelivery()
     elif action == "unpause":
         changed_item = the_list.unpause_item(keeper, identity, request, words)
@@ -10002,7 +10052,9 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
-   const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : '';
+   const workAction=['work-on-now','add-to-queue','choose-mockup'].includes(action);
+   const choice=submitter?.dataset.choice ?? '';
+   const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : choice;
    const clearsPriority=action==='clear-top';
    const changesPriority=clearsPriority || action==='top';
    const retry=changesPriority || (preset && !parkForDelivery) ? undefined : matching(action,scheduleKey);
@@ -10022,6 +10074,7 @@ function bindFeedbackForm(form,view=tableView){
    const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
+   if(workAction) data.set('words',choice);
    const makesTask=action==='work-item-task';
    if(makesTask) data.set('assignee_id',submitter.closest('[data-task-assignment]').dataset.assignee);
    else data.delete('assignee_id');
@@ -10193,7 +10246,7 @@ function bindFeedbackForm(form,view=tableView){
     // Hide the submitted words but keep the priority action available.
     hold.preview(words);
    }else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
-      action==='unpause' || action==='works')) hold.preview();
+      workAction || action==='unpause' || action==='works')) hold.preview();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.

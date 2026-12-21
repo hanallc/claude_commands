@@ -27,7 +27,7 @@ from typing import ClassVar, Literal, cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from scripts.production import list_records
+from scripts.production import list_design, list_records, list_settings, record_store
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text
 from scripts.review_links.browser_test_support import (
@@ -1093,6 +1093,51 @@ class ImagesTests(ImagesFixture):
         released = released.replace('data-handled-answers=""', 'data-handled-answers="APPROVAL_ID"', 1)
         probe = probe.replace("RELEASED_PAGE", json.dumps(released).replace("</", "<\\/"))
         self.assertEqual(firefox_probe_results(initial.replace("</body>", probe + "</body>").encode()), [[]])
+
+    def test_register_links_both_runs_and_finishes_only_the_current_design(self) -> None:
+        keeper = self.configure_list().id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        item = the_list.add(keeper, "Check the picture", owner=keeper, source="nate",
+                            changes={"state": list_records.ItemState.NEW, "item_type": list_records.ItemType.BUG},
+                            mockup=list_design.MockupChoice.FIRST)
+        _ = the_list.take_design(keeper, item.id, keeper, "old")
+        active = the_list.restart_design(keeper, item.id, keeper, "old", "current")
+        for run, view in (("old", "old"), ("current", "current"), ("old", "current")):
+            with redirect_stdout(StringIO()):
+                self.assertEqual(images.main([
+                    "register", "--image", str(self.shot), "--title", f"Show the {view} view",
+                    "--owner", self.owner_id(),
+                    "--phase", "console-images", "--list-item", item.id, "--design-run", run,
+                ]), 0)
+            design = list_records.load(keeper, item.id).design
+            if view == "old":
+                self.assertEqual(design, active.design)
+            else:
+                self.assertIsInstance(design, list_records.DesignReady)
+            if run == "current":
+                self.assertEqual([record.get("list_item") for record in images.records(self.root)], [item.id, item.id])
+        self.assertEqual([record.get("list_item") for record in images.records(self.root)], [item.id] * 3)
+
+    def test_design_write_failure_keeps_the_picture_and_gives_a_retry(self) -> None:
+        keeper = self.configure_list().id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        item = the_list.add(keeper, "Review the picture", owner=keeper, source="nate",
+                            changes={"state": list_records.ItemState.NEW, "item_type": list_records.ItemType.FEATURE},
+                            mockup=list_design.MockupChoice.FIRST)
+        active = the_list.take_design(keeper, item.id, keeper, "first")
+        output, errors = StringIO(), StringIO()
+        with (redirect_stdout(output), redirect_stderr(errors),
+              patch.object(record_store.NumberedRecords, "write", side_effect=OSError("Disk full"))):
+            result = images.main(["register", "--image", str(self.shot), "--title", "Show the first view",
+                                  "--owner", self.owner_id(), "--phase", "console-images",
+                                  "--list-item", item.id, "--design-run", "first"])
+        self.assertEqual(result, 1)
+        picture, = images.records(self.root)
+        self.assertEqual(picture.get("list_item"), item.id)
+        self.assertIn(f"registered {picture['id']}", output.getvalue())
+        self.assertIn("Disk full", errors.getvalue())
+        self.assertIn(f"design-ready --id {item.id} --run first --keeper {keeper}", errors.getvalue())
+        self.assertEqual(list_records.load(keeper, item.id).design, active.design)
 
     def test_register_command_saves_and_shows_the_brief_above_the_picture(self) -> None:
         _, _, item = self.list_item()

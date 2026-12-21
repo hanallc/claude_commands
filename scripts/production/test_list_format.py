@@ -156,8 +156,15 @@ done_when_length: "0"
                 self.store.write(item.id, *self.originals[item.id])
             original = self.originals[item.id]
             before = self.store.path(item.id).read_bytes()
+            start = len(records.load(KEEPER, item.id).log)
             yield
             self.assertNotEqual(self.store.path(item.id).read_bytes(), before)
+            if name in ("owner", "move owner", the_list.WorkItemKind.TASK):
+                original.fields["design"] = json.dumps({"value": "needed"})
+                changes = records.load(KEEPER, item.id).log[start:]
+                self.assertEqual([entry.what.fields.get("design") for entry in changes
+                                  if isinstance(entry.what, records.FieldChange) and "owner" in entry.what.fields],
+                                 [records.DesignNeeded()])
             self.assert_preserved(item.id, original)
 
     def test_fields(self) -> None:

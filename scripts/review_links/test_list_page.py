@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    investigation, list_destination, list_records, change_record_alert, change_review, change_routing, list_exchange, record_store,
+    investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
     showrunners, staff, the_list, update_registration,
 )
 from scripts.agents.remote import local_machine
@@ -54,6 +54,150 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_work_buttons_by_model_type_state_and_owner(self) -> None:
+        item = self.add("Check the controls", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        for model in list_settings.Model:
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            for kind, state in product(list_records.ItemType, list_records.ItemState):
+                with self.subTest(model=model, kind=kind, state=state):
+                    row = replace(item, item_type=kind, state=state)
+                    actions = list_page.work_buttons(list_page.ListRecord(MORTY.id, row))
+                    expected: list[str] = []
+                    if model is list_settings.Model.NEW and kind.value in ("Bug", "Enhancement", "Feature", "Investigation", "Proposal"):
+                        expected = {"New": ["Work on now", "Add to queue"], "Queued": ["Work on now"]}.get(state, [])
+                    self.assertEqual(re.findall(r'>([^<]+)</button>', actions), expected)
+            unassigned = replace(item, owner=list_records.UnassignedOwner.NOT_RECORDED)
+            self.assertEqual(list_page.work_buttons(list_page.ListRecord(MORTY.id, unassigned)), "")
+            for design, label in ((list_records.DesignNeeded(), "No mockup"),
+                                  (list_records.DesignStarted("first", NOW), "No mockup"),
+                                  (list_records.DesignSkipped(), "Mockup first"), (list_records.DesignReady(), "")):
+                row = replace(item, design=design)
+                detail = self.render_sequence_detail(row)
+                choice = re.findall(r'value="choose-mockup"[^>]*>([^<]+)</button>', detail)
+                self.assertEqual(choice, [label] if model is list_settings.Model.NEW and label else [])
+
+    def test_work_actions_send_one_start_message_and_keep_other_marks(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW,
+                                     "marks": frozenset({list_records.ItemMark.PAUSED, list_records.ItemMark.NEEDS_ME})},
+                            mockup=list_design.MockupChoice.FIRST)
+        skip = urlencode(self.fields(item, "choose-mockup", words="none"))
+        _ = list_page.save_action(root, skip)
+        skipped = list_records.load(MORTY.id, item.id)
+        self.assertIsInstance(skipped.design, list_records.DesignSkipped)
+        _ = list_page.save_action(root, urlencode(self.fields(skipped, "choose-mockup", words="first")))
+        _ = list_page.save_action(root, skip)
+        restored = list_records.load(MORTY.id, item.id)
+        self.assertIsInstance(restored.design, list_records.DesignNeeded)
+        queue = urlencode(self.fields(restored, "add-to-queue"))
+        _ = list_page.save_action(root, queue)
+        queued = list_records.load(MORTY.id, item.id)
+        self.assertIs(queued.state, list_records.ItemState.QUEUED)
+        start = urlencode(self.fields(queued, "work-on-now"))
+        delivery, _ = list_page.save_action(root, start)
+        self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
+        started = list_records.load(MORTY.id, item.id)
+        self.assertIs(started.state, list_records.ItemState.WORKING)
+        self.assertEqual(started.marks, {list_records.ItemMark.NEEDS_ME})
+        notice, = the_list.feedback_requests(started).values()
+        self.assertEqual(notice.recipient, OWNER.id)
+        self.assertIn(f"started item {item.number}", notice.words)
+        _ = list_page.save_action(root, start)
+        _ = list_page.save_action(root, queue)
+        self.assertEqual(list_records.load(MORTY.id, item.id), started)
+
+        _ = the_list.update(MORTY.id, item.id, {"owner": OTHER.id, "eta": NOW + timedelta(hours=1)}, source="morty")
+        changed = list_records.load(MORTY.id, item.id)
+        repeat, _ = list_page.save_action(root, start)
+        self.assertEqual(repeat, delivery)
+        self.assertEqual(list_records.load(MORTY.id, item.id), changed)
+        retry, = list_page.saved_words_retries(root, self.root, parse_qs(start))
+        self.assertIn(f"started item {item.number}", retry["preview"]["words"])
+        signed = {key: [value] for key, value in retry["fields"].items()}
+        pending = list_page.action_words_request(root, signed)
+        self.assertEqual(pending, delivery)
+        with patch.object(change_page, "send_once", return_value=[]) as send:
+            list_page.deliver(pending)
+        self.assertEqual(send.call_args.args[1:], ((OWNER.id,), notice.words))
+        sent, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
+        self.assertEqual(sent.state, "sent")
+        self.assertIsInstance(list_page.save_action(root, start)[0], change_page.NoMessageDelivery)
+
+    def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Repair the queue", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        other = self.add("Next item", list_records.ItemState.NEW)
+        queue = urlencode(self.fields(item, "add-to-queue"))
+        with patch.object(queue_order, "write", side_effect=OSError("Disk full")), self.assertRaises(OSError):
+            _ = list_page.save_action(root, queue)
+        queued = list_records.load(MORTY.id, item.id)
+        self.assertIs(queued.state, list_records.ItemState.QUEUED)
+        _ = list_page.save_action(root, queue)
+        _ = the_list.queue_item(MORTY.id, other.id, top=False, source="morty")
+        _ = list_page.save_action(root, queue)
+        self.assertEqual(queue_order.read(OWNER.id), (item.id, other.id))
+        start = urlencode(self.fields(queued, "work-on-now"))
+        with patch.object(queue_order, "write", side_effect=OSError("Disk full")), self.assertRaises(OSError):
+            _ = list_page.save_action(root, start)
+        started = list_records.load(MORTY.id, item.id)
+        self.assertIs(started.state, list_records.ItemState.WORKING)
+        notice, = the_list.feedback_requests(started).values()
+        self.assertEqual(notice.state, "pending")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
+        delivery, _ = list_page.save_action(root, start)
+        self.assertEqual(delivery, list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
+        self.assertEqual(queue_order.read(OWNER.id), (other.id,))
+        self.assertEqual(list_records.load(MORTY.id, item.id), started)
+
+    def test_work_actions_check_the_current_type_and_model(self) -> None:
+        root = self.root / "reviews"
+        folder = list_records.folder(MORTY.id)
+        for action, model in product(("work-on-now", "add-to-queue"), list_settings.Model):
+            with self.subTest(action=action, model=model):
+                list_settings.write_model(folder, list_settings.Model.NEW)
+                item = self.add("Review the plan", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+                body = urlencode(self.fields(item, action))
+                if model is list_settings.Model.NEW:
+                    _ = the_list.update(MORTY.id, item.id, {"item_type": list_records.ItemType.PLAN}, source="morty")
+                else:
+                    list_settings.write_model(folder, model)
+                before = list_records.load(MORTY.id, item.id)
+                with self.assertRaisesRegex(list_records.ListError, "unavailable"):
+                    _ = list_page.save_action(root, body)
+                self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+    def test_work_on_now_replaces_a_retired_eta(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        store = list_records.item_store(MORTY.id)
+        item = self.add("Set the time", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        fields, body = store.read(item.id)
+        store.write(item.id, {**fields, "eta": list_records.LegacyEtaWord.NO_TIME_YET}, body)
+        _ = list_page.save_action(self.root / "reviews", urlencode(self.fields(item, "work-on-now")))
+        self.assertEqual(store.read(item.id)[0]["eta"], list_records.EtaStatus.NO_ETA_YET)
+
+    def test_browser_work_buttons_show_a_failed_save_on_the_item(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW},
+                            mockup=list_design.MockupChoice.FIRST)
+        self.browser_action_sequence("""
+ const actions=form.querySelector('.list-actions');
+ check(actions.firstElementChild.textContent==='Work on now','first action');
+ form.elements.words.value='Keep this draft';
+ for(const action of ['work-on-now','add-to-queue','choose-mockup']){
+  submit(action);
+  const request=requests.at(-1);
+  check(request.get('action')===action && request.get('words')===(action==='choose-mockup'?'none':''),action);
+  finishPost({reason:'Cannot save '+action});
+  await flush();await finishRowMotion();
+  check(form.querySelector('[data-send-status]').textContent.includes('Cannot save '+action),'failure '+action);
+  check(form.elements.words.value==='Keep this draft','draft '+action);
+ }
+""", add_item=False, open_number=item.number)
+
     def test_late_chip_counts_and_filters_working_items(self) -> None:
         first = self.add("First")
         second = self.add("Second")

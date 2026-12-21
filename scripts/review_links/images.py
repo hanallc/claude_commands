@@ -8,6 +8,7 @@ import html
 import json
 import os
 import secrets
+import shlex
 import shutil
 import stat
 import sys
@@ -2485,6 +2486,7 @@ def main(arguments: list[str]) -> int:
     _ = subject.add_argument("--change", help="the change id, such as <list>/C12")
     _ = subject.add_argument("--phase", help="the phase id")
     _ = add.add_argument("--list-item", help="the List item, such as L324")
+    _ = add.add_argument("--design-run", help="the run that made the design for --list-item")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")
     _ = remove.add_argument("--id", required=True, help="the image id")
     clean = actions.add_parser("clean-links", help="find links to deleted pictures in the List")
@@ -2497,6 +2499,12 @@ def main(arguments: list[str]) -> int:
     args = parser.parse_args(arguments)
     try:
         if cast(str, args.action) == "register":
+            design_run = cast(str | None, args.design_run)
+            item_id = cast(str | None, args.list_item)
+            if design_run is not None:
+                if not item_id:
+                    parser.error("--design-run requires --list-item")
+                list_records.validate_one_line(design_run, "design run")
             change, phase = cast(str | None, args.change), cast(str | None, args.phase)
             images, names = cast(list[Path], args.image), cast(list[str], args.name)
             before, after = cast(Path | None, args.before), cast(Path | None, args.after)
@@ -2512,17 +2520,28 @@ def main(arguments: list[str]) -> int:
             record = register(shown, cast(str, args.title), staff.StaffId(cast(str, args.owner)),
                               f"Change {change}" if change is not None else f"Phase {phase}",
                               look_for=tuple(cast(list[str], args.look_for)), before=before,
-                              list_item=cast(str | None, args.list_item), two_halves=cast(bool, args.two_halves),
+                              list_item=item_id, two_halves=cast(bool, args.two_halves),
                               sequence=sequence, review_brief={"purpose": cast(str, args.purpose),
                                                                "changes": cast(str, args.changes),
                                                                "decision": cast(str, args.decision)})
-            replaced = replace_older_copies(review_link.review_root().resolve(), record)
+            replace_copies = True
             origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
             print(f"registered {record['id']}: "
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
             print(f"Image link: {picture_links.console_link(origin, record['id'])}")
-            for older in replaced:
-                print(f"replaced {older}: the same owner, List item and title")
+            if design_run is not None and item_id:
+                keeper = _linked_image_keeper(record, item_id)
+                try:
+                    replace_copies = the_list.finish_design(keeper, item_id, design_run)
+                except (*review_link.SNAPSHOT_ERRORS, staff.StaffRefused) as error:
+                    print(f"images: The picture is saved. Cannot update the design for {item_id}. {error}", file=sys.stderr)
+                    print("Retry with ~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py "
+                          + f"design-ready --id {item_id} --run {shlex.quote(design_run)} --keeper {shlex.quote(keeper)}",
+                          file=sys.stderr)
+                    return 1
+            if replace_copies:
+                for older in replace_older_copies(review_link.review_root().resolve(), record):
+                    print(f"replaced {older}: the same owner, List item and title")
         elif cast(str, args.action) == 'answer':
             root = review_link.review_root().resolve()
             identity = cast(str, args.id)
