@@ -92,6 +92,24 @@ assert_fails() {
     fi
 }
 
+test_failed_registry_write_removes_candidate() (
+    local MODELS_REGISTRY_PATH="$TEST_DIR/write-failure/models.conf"
+    mkdir -p "$TEST_DIR/write-failure"
+    cp "$TEST_DIR/base.conf" "$MODELS_REGISTRY_PATH"
+    models_registry_text() {
+        cat "$MODELS_REGISTRY_PATH"
+        return 1
+    }
+    models_registry_store() {
+        fail "The editor tried to save a failed write."
+    }
+    assert_fails "The registry write" _agents_save_role_edits "worker.model=claude:opus:high" "test write failure"
+    if compgen -G "$MODELS_REGISTRY_PATH.??????" >/dev/null; then
+        fail "The failed registry write left a candidate."
+    fi
+)
+test_failed_registry_write_removes_candidate
+
 test_status_rejects_invalid_role_effort() (
     CONF_DIR="$TEST_DIR/invalid-status-effort"
     write_test_registry "$CONF_DIR/models.conf" --replace-section roles roles/worker=claude:opus:bad

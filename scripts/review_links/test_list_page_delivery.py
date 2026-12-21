@@ -2235,8 +2235,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.studio_wait(f"{retry}?.matches(':enabled')")
                     _ = self.studio_evaluate(f"{retry}.click()")
                     self.studio_wait(f'!({retry})')
-                    if linked:
-                        self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
+                    self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
                 send.assert_called_once()
                 self.assertEqual(send.call_args.args[0], OWNER.id)
                 self.assertIn(words, cast(str, send.call_args.args[2]))

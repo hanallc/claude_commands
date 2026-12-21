@@ -6,8 +6,8 @@ there, such as memory files, stay writable. Reads stay allowed.
 List 922: no agent can write or edit a conversation file. The check reads the command
 text only, so a script that builds the path at run time, or a link made first, still
 gets past it; the permission deny rules and the typed-prompt record cover more.
-List 3192: a unit director or a worker also gets a refusal for a write to a memory file
-(~/.claude*/projects/*/memory). Producers, showrunners and sessions with no staff row still write.
+List 3192 and List 5689: a unit director, a worker or a showrunner also gets a refusal for a write
+to a memory file (~/.claude*/projects/*/memory). Producers and sessions with no staff row still write.
 Each refusal adds one line to ~/.local/state/transcript-guard/refusals.log.
 config/transcript_guard.conf enabled=off turns the guard off; the settings.json deny rules stay.
 """
@@ -25,15 +25,14 @@ from scripts.hooks.transcript_guard import guard_on, memory_refusal, record_path
 def main() -> None:
     raw = sys.stdin.read()
     reason = refusal(raw)
-    memory = "" if reason else memory_refusal(raw)
+    memory = None if reason else memory_refusal(raw)
     # The switch is read only for a refusal, so an allowed call pays nothing for it.
     if not (reason or memory) or not guard_on():
         return
-    fault = record_refusal(raw, reason or memory)
+    fault = record_refusal(raw, memory.form if memory else reason)
     note = f" The refusal record {record_path()} was not written: {fault}." if fault else ""
     if memory:
-        text = (f"Refused: {memory}. A unit director or a worker does not write a memory file. "
-                + "Put the note in your List item, or send it to your showrunner.")
+        text = f"Refused: {memory.form}. {memory.advice}"
     else:
         text = (f"Refused: {reason}. No agent writes, edits, moves or removes a conversation file. "
                 + "To save a result read from one, print it and redirect the output to another file. "

@@ -250,6 +250,29 @@ __PAGE_FRAME_STYLE__
 }
 /* shared:step-tip:end */
 #tip > .tip { max-height: var(--tip-height); overflow: hidden; }
+#tip:has(.merge-tree) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
+#tip.on.scrollable:has(.merge-tree) { pointer-events: auto; }
+/* Let the tree set the width. The paragraph wraps within that width. */
+#tip > .tip:has(.merge-tree) { min-width: min(400px, var(--tip-width, 400px));
+  max-width: var(--tip-width, 400px); max-height: none; }
+.tip:has(.merge-tree) > dd.long { contain: inline-size; }
+.tip dd.long.wide:has(+ dd.merge-tree) { margin-top: 8px; }
+.tip dd.merge-tree { grid-column: 1 / -1; padding: 0; text-align: left; margin-top: 8px; }
+.merge-tree ul { list-style: none; margin: 0; padding: 0; }
+.merge-tree > ul { margin-top: 4px; }
+.merge-tree ul ul { margin-left: 6px; padding-left: 11px; border-left: 1px solid rgb(0 0 0 / .28); }
+.merge-node { display: flex; align-items: center; gap: 7px; padding: 1.5px 0; }
+.merge-node .test-label { flex: 1 1 auto; min-width: 0; }
+.merge-node .test-state { opacity: .78; }
+.merge-node[aria-current] { font-weight: 700; }
+.merge-node[aria-current] .test-state { opacity: 1; }
+.merge-node .test-mark { display: grid; place-items: center; flex: 0 0 14px; height: 14px; box-sizing: border-box;
+  border-radius: 50%; background: #666; color: white; font: bold 11px/1 sans-serif; }
+.merge-node .pass { background: #12805a; }
+.merge-node .fail { background: #c93c3b; }
+.merge-node .run { background: transparent; border: 3px solid #e07a1f; }
+.merge-node .this-row { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 1em;
+  font-size: .85em; background: #e07a1f; color: white; }
 #tip > .tip:has(dd.path) { min-width: min-content; }
 #tip:has(.program-memory) { max-height: var(--tip-height); overflow: auto; border-radius: 8px; }
 #tip.on.scrollable:has(.program-memory) { pointer-events: auto; }
@@ -2483,15 +2506,46 @@ function bisectingGroup(group) {
 }
 // nate via the producer, Dec 12 08:09 (List 2696): every merge hover has this one form, and each count has its noun.
 // The user, Dec 15 (List 2696): Now is full sentences across the tip, below the counts.
+function mergeTreeHtml(tests) {
+  const children = new Map();
+  for (const [index, test] of tests.entries()) {
+    if (!children.has(test.parent)) children.set(test.parent, []);
+    children.get(test.parent).push(index);
+  }
+  function branch(parent) {
+    if (!children.has(parent)) return '';
+    return '<ul>' + children.get(parent).map(index => {
+      const {label, state, current} = tests[index];
+      const [kind, mark] = state.startsWith('passed') ? ['pass', '✓'] : state.startsWith('failed') ? ['fail', '✕']
+        : state === 'in test' ? ['run', ''] : ['unknown', '?'];
+      const chip = current ? '<span class="this-row">this row</span>' : '';
+      return `<li><div class="merge-node"${current ? ' aria-current="true"' : ''}>
+        <span aria-hidden="true" class="test-mark ${kind}">${mark}</span>
+        <span class="test-label">${esc(label)}${chip}</span><span class="test-state">${esc(state)}</span>
+        </div>${branch(index)}</li>`;
+    }).join('') + '</ul>';
+  }
+  return branch(null);
+}
 function mergeGroupFields(group, readAt) {
-  return [{...field(`Merge group for ${group.repository}`, '', 'title'), wide: true},
-    field('Changes', `${group.changes} from ${group.units} ${group.units === 1 ? 'unit' : 'units'}`),
+  const tests = group.tests || [];
+  const current = tests.find(test => test.current);
+  const description = current?.description || group.now;
+  const rows = [{...field(`Merge group for ${group.repository}`, '', 'title'), wide: true},
+    ...(current ? [field('This row tests', current.label)] : []),
+    field(tests.length ? 'Changes in the group' : 'Changes', `${group.changes} from ${group.units} ${group.units === 1 ? 'unit' : 'units'}`),
     field('Merged', String(group.merged)),
     field('Sent back', String(group.sent_back)),
     field('Waiting', String(group.pending)),
     field('Started', `${ago(group.since, readAt)} ago`),
     ...(group.waiting && group.round ? [field('Last test run', String(group.round))] : []),
-    ...(group.now ? [{...field('', sentence(group.now), 'long', true), wide: true}] : [])];
+    ...(description ? [{...field('', sentence(description), 'long', !tests.length), wide: true}] : [])];
+  if (tests.length) {
+    const lines = tests.map(t => t.label + (t.current ? ' (this row)' : '') + ' ' + t.state);
+    rows.push({...field('Search for the change that fails', lines.join('\n'), 'merge-tree'), tests});
+    if (!group.hold) rows.push({...field('', 'No action is needed from you.', 'long', true), wide: true});
+  }
+  return rows;
 }
 function mergeGroupLabel(group) {
   return `Merge group: ${group.changes} changes`;
@@ -2692,6 +2746,7 @@ function tipRowsHtml(rows, withCIServices = false) {
 }
 function tipCellsHtml(rows) {
   return rows.map(row => {
+    if (row.kind === 'merge-tree') return `<dd class="merge-tree"><strong>${esc(row.label)}</strong>${mergeTreeHtml(row.tests)}</dd>`;
     if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending, row.machineKinds);
     const classes=[row.kind === 'field' ? '' : row.kind, row.valueIsPath ? 'path' : '',
       row.group ? 'group' : '', row.wide ? 'wide' : ''].filter(Boolean).join(' ');
@@ -3145,7 +3200,7 @@ const tips = hoverTips(tip, key => {
   if (key === "pill" && document.getElementById("builds-swap-dialog").open) return "";
   const host = document.querySelector("dialog[open]") ?? document.body;
   if (tip.parentElement !== host) host.append(tip);
-  tip.toggleAttribute("data-running", key.startsWith("row:"));
+  tip.toggleAttribute("data-running", key.startsWith("row:") && !(latest && stepRow(key, latest)?.merge_group));
   return currentBuildsTooltip(key);
 }, fitProgramCharts, undefined, runningRowBounds);
 const showTip = tips.show, hideTip = tips.hide;

@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,10 +28,12 @@ from scripts.copies.workspace_test_support import registered_workspace
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, build_folders, conf, merged_branch, models_registry, peer_reach, process_start, scratch
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import live_settings, main_push_lock, session_move
 from scripts.lib.conf import UseConfiguredValue
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.message import roster, sessions
-from scripts.production import staff, staff_test_support, unit_config, add_unit, the_list, update_registration
+from scripts.production import showrunners, staff, staff_test_support, unit_config, add_unit, the_list, update_registration
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.production.production_doc import read_production
 from scripts.production.staff import StaffId
@@ -640,6 +643,19 @@ class NamedModelCommandTests(StaffTestCase):
 
 
 class RetiredTestStateTests(StaffTestCase):
+    def test_prune_reports_the_recovery_command_once(self) -> None:
+        from scripts.accounts import moves
+
+        for reason in ("The model registry kept changing.", "The model registry disappeared."):
+            message = f"{reason} Run agents prune-test-state."
+            with (self.subTest(reason=reason),
+                  mock.patch.object(role_map, "is_role_map_host", return_value=True),
+                  mock.patch.object(moves, "test_pin_members", return_value=frozenset()),
+                  mock.patch.object(models_registry, "remove_retired_test_models", side_effect=OSError(message))):
+                with self.assertRaises(staff.StaffRefused) as refusal:
+                    shutdown.cleanup_retired_test_state()
+                self.assertEqual(str(refusal.exception), f"test retirement cleanup is incomplete: {message}")
+
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
         keeper = fixture_member("producer", name="morty")
         _ = self.enterContext(mock.patch.object(staff, "list_keeper_id", return_value=keeper.id))
@@ -747,12 +763,15 @@ class RetiredTestStateTests(StaffTestCase):
               mock.patch.object(role_map, "groups_file", return_value=groups),
               mock.patch.object(role_map, "is_role_map_host", return_value=True),
               mock.patch.object(shutdown, "release_retirement_groups", return_value=True),
+              mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess([], 0)),
+              mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
             for row in (removed, shared):
                 token = "a" * 32
                 original = staff.authority_snapshot()
                 staff.remove_showrunner_for_retirement(row, (), token)
                 members = shutdown.ShowrunnerCleanupMembers(row, token, ())
+                shutdown.save_showrunner_retirement(shutdown.CompletedShowrunnerCleanup(members))
                 with (mock.patch.object(models_registry, "remove_retired_test_models", side_effect=OSError("registry unavailable")),
                       self.assertRaisesRegex(staff.StaffRefused, "Run agents prune-test-state")):
                     _ = shutdown.finish_showrunner_retirement(shutdown.CompletedShowrunnerCleanup(members), original)
@@ -931,6 +950,98 @@ class RepositoryCleanupTests(unittest.TestCase):
 
 
 @final
+class ShowrunnerStateTests(unittest.TestCase):
+    def test_retirement_checks_the_state_folder_in_bubblewrap(self) -> None:
+        self.run_state_sandbox()
+
+    def test_retirement_refuses_writable_bind_mounts(self) -> None:
+        for mount in ("staff", "nested"):
+            with self.subTest(mount=mount):
+                self.run_state_sandbox(mount)
+
+    def run_state_sandbox(self, mount: str = "") -> None:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            raise AssertionError("removal proof requires bwrap on PATH")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary).resolve())
+            script = ("import sys; from scripts.agents.test_shutdown_cli import ShowrunnerStateTests; "
+                      "ShowrunnerStateTests().check_state_removal(sys.argv[1])")
+            command = [bwrap, "--ro-bind", "/", "/", "--bind", root, root]
+            if mount:
+                source = Path(root) / fixture_runtime_id("live") / "list"
+                target = Path(root) / fixture_runtime_id(mount)
+                if mount == "nested":
+                    target /= "list"
+                source.mkdir(parents=True)
+                target.mkdir(parents=True)
+                command.extend(["--bind", str(source), str(target)])
+            command.extend([
+                "--setenv", "TMPDIR", root, "--setenv", "SHOWRUNNER_STATE_DIR", root,
+                "--setenv", "SHUTDOWN_STATE_DIR", root, "--", sys.executable, "-c", script, mount,
+            ])
+            result = subprocess.run(command, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def check_state_removal(self, mount: str) -> None:
+        root = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+        live = StaffId(fixture_runtime_id("live"))
+        neighbour = staff.StaffRow(live, "showrunner", "live", staff.StaffRoot(), current_session=live)
+        keep = root / live / "list" / "keep"
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        _ = keep.write_text("live")
+        token = "a" * 32
+        cases = (mount,) if mount else ("wrong kind", "present", "wrong token", "link", "path", "valid")
+        for case in cases:
+            identity = StaffId(fixture_runtime_id(case))
+            folder = root / identity
+            if case == "link":
+                folder.symlink_to(root / live, target_is_directory=True)
+            elif mount:
+                exposed = folder if mount == "staff" else folder / "list"
+                self.assertTrue((exposed / "keep").samefile(keep))
+            else:
+                folder.mkdir()
+            if case == "path":
+                identity = StaffId(f"{identity}/../{live}")
+            row = staff.StaffRow(identity, "showrunner" if case == "wrong kind" else "test_showrunner",
+                                 "example", staff.StaffRoot(), current_session=identity,
+                                 doc=staff.LiveDoc("natedev", root / "example.md"))
+            receipt = staff.ShowrunnerRetirementReceipt("b" * 32 if case == "wrong token" else token,
+                                                        "natedev", (row.name,))
+            rows = (neighbour, row) if case == "present" else (neighbour,)
+            record = staff.StaffSnapshot(rows, retirement_cleanup={identity: receipt})
+            saved = shutdown.CompletedShowrunnerCleanup(shutdown.ShowrunnerCleanupMembers(row, token, ()))
+            if mount:
+                shutdown.save_showrunner_retirement(saved)
+            with (mock.patch.object(staff, "authority_snapshot", side_effect=[record, staff.StaffSnapshot((neighbour,))]),
+                  mock.patch.object(shutdown, "showrunner_retirement_machine", return_value="natedev"),
+                  mock.patch.object(shutdown, "unit_machine_is_local", return_value=True),
+                  mock.patch.object(shutdown, "release_retirement_groups", return_value=True),
+                  mock.patch.object(shutdown, "cleanup_retired_test_state"),
+                  mock.patch.object(staff, "is_owner", return_value=True),
+                  mock.patch.object(showrunners, "timer_name", return_value="timer"),
+                  mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess([], 0)),
+                  mock.patch.object(staff, "finish_unit_retirement") as finish):
+                if case == "valid":
+                    self.assertTrue(shutdown.finish_showrunner_retirement(saved, record))
+                    finish.assert_called_once()
+                else:
+                    with self.assertRaises((OSError, ValueError, staff.StaffRefused), msg=case) as refused:
+                        _ = shutdown.finish_showrunner_retirement(saved, record)
+                    finish.assert_not_called()
+                    if mount:
+                        self.assertIsInstance(refused.exception, session_move.MoveRefused)
+                        self.assertIn("another mount", str(refused.exception))
+            if mount:
+                self.assertEqual(shutdown.read_showrunner_retirement(row), saved)
+                self.assertEqual(record.retirement_cleanup[identity], receipt)
+            self.assertTrue(keep.is_file(), case)
+            self.assertEqual(keep.read_text(), "live", case)
+            self.assertEqual(folder.is_dir(), case != "valid", case)
+
+
+@final
 class RetireUnitTests(RetireUnitFixture):
     def test_unit_retirement_hands_over_its_duty_before_cleanup_and_retries(self) -> None:
         record = staff.snapshot()
@@ -960,6 +1071,122 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(code, 0, output)
         self.assertIsNone(staff.by_id(unit.id))
         self.assertEqual(staff.duty_holder(staff.snapshot(), duty), holder)
+
+    def interrupted_showrunner_retirement(self) -> tuple[staff.StaffRow, Path]:
+        document = self.checkout / "interrupted.md"
+        _ = document.write_bytes(self.doc.read_bytes())
+        owner = fixture_member("test_showrunner", name="interrupted", doc=staff.LiveDoc(remote.local_machine(), document))
+        timer = Path(os.environ["NOTIFIER_STATE_DIR"]) / f"showrunner-{owner.id}"
+        timer.mkdir(parents=True)
+        _ = (timer / "conf").write_text(f"TARGET=session:{owner.id}\n", encoding="utf-8")
+        with mock.patch.object(shutdown, "cleanup_retired_test_state", side_effect=OSError("fixture interruption")):
+            code, output = self.retire(reference=owner.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("fixture interruption", output)
+        self.assertIsInstance(shutdown.read_showrunner_retirement(owner), shutdown.CompletedShowrunnerCleanup)
+        self.assertIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertTrue(timer.is_dir())
+        return owner, timer
+
+    def test_retire_during_a_merge_removes_the_test_profile_on_main(self) -> None:
+        document = self.checkout / "merging.md"
+        _ = document.write_bytes(self.doc.read_bytes())
+        owner = fixture_member("test_showrunner", name="merging", doc=staff.LiveDoc(remote.local_machine(), document))
+        key = f"showrunner.{owner.name}"
+        path = write_registry(self.checkout / "config/models.conf", {"roles": {key: "claude:opus:high"}})
+        _ = git(self.checkout, "add", "config/models.conf")
+        _ = git(self.checkout, "commit", "-qm", "Add the test profile")
+        _ = git(self.checkout, "push", "-q", "origin", "main")
+        environment = {"MODELS_CONFIG_FILE": str(path), "MODELS_CONFIG_PUBLISH": "1",
+                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state")}
+        with mock.patch.dict(os.environ, environment), mock.patch.object(models_registry, "DEFAULT_PATH", path):
+            with main_push_lock.merge_lock(self.checkout, "retirement-test"):
+                code, output = self.retire(reference=owner.id)
+                self.assertEqual(code, 0, output)
+                self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
+                self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+                self.assertIn(key, git(self.checkout, "show", "origin/main:config/models.conf"))
+                publication = live_settings.publish_in_merge(self.checkout)
+                self.assertFalse(publication.failed, publication.lines)
+        shared = git(self.root / "origin.git", "show", "main:config/models.conf")
+        self.assertNotIn(key, models_registry.parse_registry(shared)["roles"])
+
+    def test_retire_removes_only_the_test_showrunner_state(self) -> None:
+        root = Path(os.environ["SHOWRUNNER_STATE_DIR"])
+        pending = root / fixture_runtime_id("unpublished") / "add_showrunner.json"
+        pending.parent.mkdir(parents=True)
+        _ = pending.write_text('{"doc":"pending.md"}')
+        for kind in ("showrunner", "test_showrunner"):
+            document = self.checkout / f"{kind}.md"
+            _ = document.write_bytes(self.doc.read_bytes())
+            owner = fixture_member(kind, name=f"example-{kind}", doc=staff.LiveDoc(remote.local_machine(), document))
+            folder = root / owner.id
+            for name in ("session", "questions", "investigations", "list"):
+                (folder / name).mkdir(parents=True)
+                (folder / name / "entry").touch()
+            code, output = self.retire(reference=owner.id)
+            self.assertEqual(code, 0, output)
+            self.assertEqual(pending.read_text(), '{"doc":"pending.md"}')
+            if kind == "showrunner":
+                self.assertTrue((folder / "list" / "entry").is_file())
+            else:
+                self.assertFalse(folder.exists())
+
+    def test_prune_finishes_a_test_showrunner_retirement(self) -> None:
+        owner, timer = self.interrupted_showrunner_retirement()
+        folder = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / owner.id
+        folder.mkdir(parents=True, exist_ok=True)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(shutdown.main(["prune-test-state"]), 0, errors.getvalue())
+        self.assertFalse(folder.exists())
+        self.assertFalse(timer.exists())
+        self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertFalse(shutdown.retirement_journal(owner).exists())
+
+    def test_retry_completes_test_showrunner_retirement(self) -> None:
+        owner, timer = self.interrupted_showrunner_retirement()
+        folder = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / owner.id
+        folder.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(session_move, "remove_tree", side_effect=OSError("state removal interrupted")):
+            code, output = self.retire(reference=owner.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("state removal interrupted", output)
+        self.assertFalse(timer.exists())
+        self.assertTrue(folder.exists())
+        self.assertIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertTrue(shutdown.retirement_journal(owner).exists())
+        code, output = self.retire(reference=owner.id)
+        self.assertFalse(folder.exists())
+        self.assertEqual(code, 0, output)
+        self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+        self.assertFalse(shutdown.retirement_journal(owner).exists())
+        self.assertFalse(timer.exists())
+
+    def test_only_an_absent_retirement_journal_reports_missing_facts(self) -> None:
+        owner, timer = self.interrupted_showrunner_retirement()
+        journal = shutdown.retirement_journal(owner)
+        other = staff.by_id(self.unit_staff_id)
+        assert other is not None
+        for text, reason in (
+            ("{}", "no completed staff row"),
+            ("{", "cannot read the retirement journal"),
+            (json.dumps({"completed_row": other.to_json()}), "different staff ID"),
+            (json.dumps({"completed_row": replace(other, id=owner.id).to_json()}), "expected showrunner"),
+        ):
+            with self.subTest(reason=reason):
+                _ = journal.write_text(text, encoding="utf-8")
+                code, output = self.retire(reference=owner.id)
+                self.assertNotEqual(code, 0, output)
+                self.assertNotIn("cleanup facts are missing", output)
+                self.assertIn(reason, output)
+                self.assertEqual(journal.read_text(), text)
+                self.assertIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+                self.assertTrue(timer.is_dir())
+        journal.unlink()
+        code, output = self.retire(reference=owner.id)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(f"Cleanup is incomplete: the staff claim for {owner.id} remains, but the cleanup facts are missing.",
+                      output.splitlines())
 
     def test_showrunner_retirement_requires_and_moves_its_duty(self) -> None:
         document = self.root / "old-show.md"

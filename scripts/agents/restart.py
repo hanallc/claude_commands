@@ -38,6 +38,7 @@ from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.accounts import accounts, moves
+from scripts.claude_to_codex.sync import command_for_family
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -580,11 +581,14 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
     work = export_profile_work(launch)
     command = ""
     if base_kind(published.kind) == "unit":
-        command = f"Resume the unit with {staff.unit_command(published)}."
+        unit = command_for_family(staff.unit_command(published), launch.settings.kind)
+        command = f"Resume the unit with {unit}."
     elif base_kind(published.kind) == "showrunner" and isinstance(published.doc, staff.LiveDoc):
-        command = f"Resume the production with /showrunner:produce {published.doc.path} resume."
+        produce = command_for_family("/showrunner:produce", launch.settings.kind)
+        command = f"Resume the production with {produce} {published.doc.path} resume."
     elif base_kind(published.kind) == "producer":
-        command = "Resume the producer with /producer:produce."
+        produce = command_for_family("/producer:produce", launch.settings.kind)
+        command = f"Resume the producer with {produce}."
     elif work["dispatch_id"]:
         command = f"Continue the saved dispatch {work['dispatch_id']}."
     run = f"Use the saved run at {work['run']}.\n" if work["run"] else ""

@@ -5,25 +5,94 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
+import sys
 import socket
 import subprocess
-from typing import cast
+from typing import cast, override
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
+from scripts.direct import phase_reservation, plan_history
 from unittest.mock import patch
 from uuid import uuid4
 from scripts.agents import remote
 from scripts.lib import build_folder_lock, build_folders, finished_output, removal_guard, scratch
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
 
 
+def fixture_claim(tree: Path, tools: Path, target: str, *, retry: bool = False, rewritten: bool = False) -> dict[str, str]:
+    """Use a private ledger in gate guests that lack cargo-berth."""
+    from scripts.direct.test_phase_reservation import checkout_board
+
+    board = checkout_board(tree)
+    command = tools / "cargo-berth"
+    _ = command.write_text(f"""#!{sys.executable}
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+verb, *args = sys.argv[1:]
+claims = ["fixture-claim", "second-claim"] if {retry!r} else ["fixture-claim"]
+claim = args[args.index("--reservation") + 1] if "--reservation" in args else args[-2] if verb == "release" else ""
+ledger = Path(__file__).with_name(claim + ".json")
+if verb == "board" and "--reservation" in args:
+    print(ledger.read_text())
+elif verb == "board":
+    board = json.loads({json.dumps(board)!r})
+    entries = board["payload"]["data"]["targets"][0]["reservations"]
+    entries[:] = [dict(entries[0], reservation_id=name) for name in claims
+                  if not ledger.with_name(name + ".json").is_file()]
+    print(json.dumps(board))
+elif verb == "release" and claim in claims and args[-1] == "--json":
+    assert Path.cwd() == Path({str(tree)!r})
+    if "--abandon" in args:
+        status = "released"
+        disposition = dict(kind="abandoned", evidence=args[args.index("--why") + 1])
+    elif subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", {target!r}]).returncode == 0:
+        status = "integrated"
+        disposition = dict(kind="rewritten_integration" if {rewritten!r} else "integrated")
+    else:
+        status = "outstanding"
+        disposition = dict(kind="outstanding")
+    lifecycle = dict(status="outstanding" if status == "outstanding" else "released_after_checkpoint",
+                     disposition=disposition)
+    data = dict(reservation_id=claim, lifecycle=lifecycle)
+    if claim == "second-claim" and not ledger.with_suffix(".retry").is_file():
+        ledger.with_suffix(".retry").touch()
+        status = "outstanding"
+        disposition = dict(kind="outstanding")
+    elif status != "outstanding":
+        ledger.write_text(json.dumps(dict(payload=dict(data=data))))
+    release = dict(status="released", reservation_id=claim, disposition=disposition)
+    if status == "outstanding":
+        release = dict(status="checkpointed", reservation_id=claim, pending_paths=["code.txt"])
+    print(json.dumps(dict(verb=verb, status=status, reservations=[claim],
+                          payload=dict(kind="release", data=release))))
+else:
+    sys.exit(1)
+""")
+    command.chmod(0o755)
+    return {"reservation_id": "fixture-claim", "coordination_run_id": "fixture-run"}
+
+
 NO_HOLDER_LINE = ("Send this line to the showrunner: no staff row holds the kept-branches duty. "
                   + "Run: agents duty move kept-branches --to <staff>")
 
 class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        tools = self.root / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        self.environment["PATH"] = str(tools) + os.pathsep + self.environment["PATH"]
+
     def test_merged_checkpoint_and_plan_shrink_end_all_recorded_items(self) -> None:
         for branch in ("checkpoint", "ancestor-with-earlier-target-date", "without-branch-config",
                        "protected-origin", "protected-origin-ahead", "protected-origin-unknown-commit"):
@@ -281,6 +350,91 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
                                                 + f"branch {name} here and on origin\n")
                 self.assert_ended(tree, name)
+
+    def test_finish_releases_checkout_reservations(self) -> None:
+        for recorded in (False, True):
+            for merged in (False, True):
+                for discard in (False, True):
+                    with self.subTest(recorded=recorded, merged=merged, discard=discard):
+                        if recorded or merged or discard:
+                            self.setUp()
+                        self.check_finish_release(recorded, merged, discard)
+
+        with self.subTest(retry=True):
+            self.setUp()
+            self.check_finish_release(True, True, False, retry=True)
+
+        with self.subTest(rewritten=True):
+            self.setUp()
+            self.check_finish_release(True, True, True, rewritten=True)
+
+    def check_finish_release(self, recorded: bool, merged: bool, discard: bool, *,
+                             retry: bool = False, rewritten: bool = False) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "topic"
+        self.make(tree, tree.name)
+        target = "integration" if merged else "unit-home"
+        if not retry and not rewritten and shutil.which("cargo-berth"):
+            self.environment["PATH"] = os.environ["PATH"]
+            init = self.command(tree, ["cargo-berth", "init", "--json"])
+            self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+            claim = self.command(tree, ["cargo-berth", "claim", "--target", target, "code.txt", "--json"])
+            self.assertEqual(claim.returncode, 0, claim.stdout + claim.stderr)
+            data = cast(dict[str, str], json.loads(claim.stdout)["payload"]["data"])
+        else:
+            data = fixture_claim(tree, self.root / "unconfigured", target, retry=retry, rewritten=rewritten)
+        reservation = data["reservation_id"]
+        tip = self.on_main(tree, tree.name)
+        run = self.root / "run"
+        directory = phase_reservation.phase_directory(run, "2")
+        second = phase_reservation.phase_directory(run, "3")
+        if recorded:
+            run.mkdir()
+            self.environment["UNIT_HISTORY_DIR"] = str(run / "history")
+            staff_file = Path(self.environment["STAFF_FILE"])
+            record = staff.StaffSnapshot.decode(staff_file.read_text())
+            rows = tuple(replace(row, run=staff.OpenRun(run)) if row.kind == "unit" else row for row in record.rows)
+            _ = staff_file.write_text(replace(record, rows=rows).encode())
+            _ = (run / plan_history.STATE_FILENAME).write_text('{"open_phases":[]}')
+            with patch.dict(os.environ, self.environment, clear=True):
+                claims = [(directory, "2", reservation)]
+                if retry:
+                    claims.append((second, "3", "second-claim"))
+                for folder, phase, claim_id in claims:
+                    _ = phase_reservation.enroll(folder, phase, "board_ready")
+                    _ = (folder / phase_reservation.WORKTREE_FILE).write_text(str(tree))
+                    acquisition = phase_reservation.Acquisition(claim_id, data["coordination_run_id"], self.base)
+                    self.assertTrue(phase_reservation.record_active(folder, acquisition))
+
+        if retry:
+            refused = self.finish_worktree(tree, discard=discard)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn(f"{tree} kept: reservation second-claim", refused.stdout)
+            self.assertEqual(self.git(tree, "rev-parse", "HEAD"), tip)
+            self.assertEqual(phase_reservation.read_state(second)["kind"], phase_reservation.ACTIVE)
+        result = self.finish_worktree(tree, discard=discard)
+        if not merged and not discard:
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f"{tree} kept: reservation {reservation}", result.stdout)
+            self.assertIn("outstanding", result.stdout)
+            self.assertEqual(self.git(tree, "rev-parse", "HEAD"), tip)
+            if recorded:
+                self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+            return
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_ended(tree, tree.name)
+        if recorded:
+            self.assertEqual(phase_reservation.read_state(directory), {})
+        if retry:
+            self.assertEqual(phase_reservation.read_state(second), {})
+        board = self.command(self.merge_tree, ["cargo-berth", "board", "--reservation", reservation, "--json"])
+        self.assertEqual(board.returncode, 0, board.stdout + board.stderr)
+        disposition = cast(dict[str, str], json.loads(board.stdout)["payload"]["data"]["lifecycle"]["disposition"])
+        expected = "rewritten_integration" if rewritten else "integrated"
+        self.assertEqual(disposition["kind"], expected if merged else "abandoned")
+        if not merged:
+            self.assertEqual((self.state / worktrees.DISCARD_LOG).read_text().splitlines(), [disposition["evidence"]])
 
     def landed_with_output(self) -> tuple[Path, str, Path]:
         self.layout_fixture(source=self.repository)

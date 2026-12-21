@@ -32,7 +32,7 @@ from scripts.production import fake_unit_host
 from scripts.copies import copies
 from scripts.production import investigation
 from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
-from scripts.production import showrunners
+from scripts.production import showrunners, worker as worker_command
 from scripts.herdr import herdr, worker_panes
 from scripts.agents import shutdown, stop_resume
 from scripts.production import showrunner_tree
@@ -49,7 +49,7 @@ from scripts.production.production_names import (
 from scripts.usage import agents_log
 from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
-from scripts.production.admission_test_support import finished_move_receipt
+from scripts.production.admission_test_support import finished_move_receipt, write_legacy_receipt
 from scripts.production.merge_checkpoint_test_support import fixture_review_message, save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.lib import build_folders, conf, land_main, origin_deletion, output_sweep_request
@@ -239,7 +239,7 @@ class LifecycleTests(LifecycleFixture):
         _ = cast(object, self.enterContext(mock.patch.dict(
             os.environ, {"SHOWRUNNER_STATE_DIR": self.env["SHOWRUNNER_STATE_DIR"]})))
         with mock.patch.dict(os.environ, self.env):
-            _ = production_admission.capture_rollout_inventory([self.owner_id()])
+            write_legacy_receipt(self.owner_id())
 
     @override
     def reports_to(self, child: str, parent: str) -> Path:
@@ -364,12 +364,51 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual(staff.by_id(child.id), child)
         self.assertEqual(staff.snapshot().pending_retire, (alpha.id,))
         self.assertIn("wrapped", self.doc.read_text())
+        second = fixture_member("worker", name="impl2", parent=alpha.id)
         _ = staff.retire(worker.id)
+        self.assertEqual(staff.by_id(alpha.id), alpha)
+        self.assertIn(alpha.id, staff.snapshot().pending_retire)
+        with (mock.patch.object(showrunners, "SHOWRUNNER_STATE_DIR", self.state / "showrunner"),
+              mock.patch.object(worker_panes, "worker_run", return_value=self.root / "run"),
+              mock.patch.object(worker_panes, "worker_pass", return_value={"status": "completed"}),
+              mock.patch.object(worker_command, "_retained_cancellation_before_end", return_value=worker_panes.CloseAllowed()),
+              mock.patch.object(worker_panes, "close", return_value=worker_panes.ClosedWorker(second)),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(worker_command.end(alpha.id, staff.WorkerName.parse(second.name)), 0, errors.getvalue())
+        self.assertIsNone(staff.by_id(second.id))
+        self.assertNotIn(alpha.id, staff.snapshot().pending_retire, errors.getvalue())
+        self.assertIsNone(staff.by_id(alpha.id))
         result = self.run_lifecycle("wrap", "--no-ci")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIsNone(staff.by_id(alpha.id))
         self.assertEqual(staff.by_id(runner.id), replace(runner, doc=staff.WrappedDoc(remote.local_machine(), self.doc)))
         self.assertEqual(staff.snapshot().pending_retire, ())
+
+    def test_worker_end_keeps_a_blocked_retirement_visible(self) -> None:
+        _, alpha, _, _ = self.staff_tree()
+        worker = fixture_member("worker", name="impl1", parent=alpha.id)
+        staff.defer_retire((alpha.id,))
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            _ = staff.retire(worker.id)
+        self.assertIn("the worktree still exists", errors.getvalue())
+        self.assertIsNone(staff.by_id(worker.id))
+        self.assertEqual(staff.by_id(alpha.id), alpha)
+        self.assertIn(alpha.id, staff.snapshot().pending_retire)
+        with (mock.patch.object(worker_command, "list_all_workers", return_value=[]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(worker_command.main(["list", "--all-parents"]), 0)
+        self.assertIn(f"alpha ({alpha.id}) still waits for retirement.", output.getvalue().splitlines())
+
+    def test_worker_end_leaves_a_unit_without_deferred_retirement_alone(self) -> None:
+        _, alpha, beta, _ = self.staff_tree()
+        worker = fixture_member("worker", name="impl1", parent=alpha.id)
+        staff.defer_retire((beta.id,))
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            _ = staff.retire(worker.id)
+        self.assertNotIn("the worktree still exists", errors.getvalue())
+        self.assertIsNone(staff.by_id(worker.id))
+        self.assertEqual(staff.by_id(alpha.id), alpha)
+        self.assertEqual(staff.snapshot().pending_retire, (beta.id,))
 
     def permanent_staff_tree(self) -> tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow, staff.StaffRow, staff.StaffRow]:
         runner, alpha, beta, child = self.staff_tree()
@@ -710,7 +749,7 @@ class LifecycleTests(LifecycleFixture):
                 denied = invoke_cli(update_registration, update_registration.main,
                     ["register", "--production", name], self.env, checkout, production_state=True)
                 self.assert_step(denied, "failed")
-                self.assertIn("new productions require Merge checkout", denied.stdout)
+                self.assertIn("this showrunner has no admission receipt. New productions require Merge checkout.", denied.stdout)
                 usage.assert_not_called()
 
         for form in ("unlisted legacy", "legacy", "enrolled"):
@@ -738,7 +777,7 @@ class LifecycleTests(LifecycleFixture):
                     for arguments in (("load",), ("load", "--resume"), ("open",)):
                         result = self.run_lifecycle(arguments[0], *arguments[1:], "--production", newcomer.name)
                         self.assert_step(result, "failed")
-                        self.assertIn("new productions require Merge checkout", result.stdout)
+                        self.assertIn("this showrunner has no admission receipt. New productions require Merge checkout.", result.stdout)
                     self.assertEqual((new_doc.read_bytes(), self.git("rev-parse", "HEAD"), self.calls()), before)
                     self.assertFalse((self.state / "showrunner/admission" / f"{newcomer.id}.json").exists())
                     continue
@@ -775,20 +814,27 @@ class LifecycleTests(LifecycleFixture):
                 self.assertEqual(registered.returncode, 0, registered.stdout + registered.stderr)
                 self.assertIn("registered", registered.stdout)
 
-    def test_an_existing_showrunner_without_a_receipt_is_told_to_capture_the_inventory(self) -> None:
-        admission = self.state / "showrunner/admission"
-        (admission / "rollout-inventory.json").unlink()
-        (admission / f"{self.owner_id()}.json").unlink()
-        command = f"capture-admission-inventory --staff-id {self.owner_id()}"
+    def test_legacy_production_keeps_its_original_receipt(self) -> None:
+        with mock.patch.dict(os.environ, self.env):
+            production = read_production("example")
+            receipt = production_admission.admission_folder() / f"{production.owner.id}.json"
+            original = receipt.read_bytes()
+            self.assertIn(b'"basis": "rollout inventory"', original)
+            production_admission.require_admission(production)
+            self.assertEqual(receipt.read_bytes(), original)
+
+    def test_legacy_production_without_a_receipt_refuses_registration_and_resume(self) -> None:
+        receipt = self.state / "showrunner/admission" / f"{self.owner_id()}.json"
+        receipt.unlink()
         with mock.patch.object(agents_log, "append"):
             registered = invoke_cli(update_registration, update_registration.main,
                 ["register", "--production", "example"], self.env, self.checkout, production_state=True)
         resumed = self.run_lifecycle("load", "--resume")
         for result in (registered, resumed):
             self.assert_step(result, "failed")
-            self.assertIn("this showrunner has no admission receipt", result.stdout)
-            self.assertIn(command, result.stdout)
-        self.assertFalse((admission / f"{self.owner_id()}.json").exists())
+            self.assertTrue(result.stdout.strip().endswith(
+                "this showrunner has no admission receipt. New productions require Merge checkout."), result.stdout)
+        self.assertFalse(receipt.exists())
 
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:
         _ = self.git("rm", "--cached", "docs/plans/alpha.md")
@@ -1255,9 +1301,7 @@ esac
         self.assertIn("input: failed — --no-ci excludes the verdict flags", incompatible.stdout)
 
     def test_wrap_accepts_exact_close_out_completion(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         item = "Archive records to safe location."
         self.production_doc("running", close_out=f"- {item}")
         _ = self.git("add", str(self.doc))
@@ -1324,7 +1368,7 @@ esac
     def test_wrap_preserves_new_origin_work_at_each_deletion_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = Path(temporary) / "snapshot"
-            _ = shutil.copytree(self.root, snapshot)
+            self.save_case_state(snapshot)
             staff_bytes = self.staff.staff_file.read_bytes()
             for change in ("local ref appears", "before check", "before lookup", "stale lease", "timeout", "absent",
                            "incorrect old value provided", "reference does not exist", "other ref rejected"):
@@ -1332,9 +1376,7 @@ esac
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
                     _ = self.staff.staff_file.write_bytes(staff_bytes)
-                    self.running()
-                    alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-                    beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+                    alpha, beta = self.local_unit_merges()
                     ref = "refs/heads/alpha-branch"
                     advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
                     retire = production_lifecycle.retire_wrap_branch
@@ -1430,9 +1472,7 @@ esac
                                 self.assertIn(change, result.stdout)
 
     def test_wrap_completes_when_origin_ref_disappears_during_push(self) -> None:
-        self.running()
-        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        alpha, _ = self.local_unit_merges()
         ref = "refs/heads/alpha-branch"
         suffix = f"refs/heads/archive/{ref}"
         _ = self.git("update-ref", suffix, alpha, cwd=self.origin)
@@ -1457,9 +1497,7 @@ esac
         self.assertIn("PRODUCTION — wrapped", self.doc.read_text())
 
     def test_wrap_keeps_unmerged_protected_ref_and_ignores_suffix_match(self) -> None:
-        self.running()
-        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        beta, _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        alpha, beta = self.local_unit_merges()
         ref = "refs/heads/alpha-branch"
         advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
         _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
@@ -1545,10 +1583,7 @@ esac
         self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), alpha)
 
     def test_wrap_reports_already_retired_unit_with_no_branches(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         self.park_fixture_unit("alpha", self.alpha, "alpha-branch")
         row = unit_membership("example", "alpha")
         _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), self.alpha, staff.ParkedBranch("alpha-branch")), expected=row.worktree)
@@ -1561,9 +1596,7 @@ esac
         self.assertIn("already retired", result.stdout)
 
     def test_wrap_keeps_an_origin_tip_that_advances_after_promotion(self) -> None:
-        self.running()
-        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        alpha, _ = self.local_unit_merges()
         remote_tip = self.git("commit-tree", f"{alpha}^{{tree}}", "-p", alpha, "-m", "Extra origin commit")
         capture = production_lifecycle.capture_release
 
@@ -1581,10 +1614,14 @@ esac
         self.assertEqual(self.git("rev-parse", "refs/heads/alpha-branch", cwd=self.origin), remote_tip)
 
     def test_wrap_releases_reservation_from_unit_worktree_through_python_wrapper(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
+        berth = self.root / "bin/cargo-berth"
+        receipt = json.dumps({"verb": "release", "status": "integrated", "reservations": ["alpha-reservation"],
+                              "payload": {"kind": "release", "data": {"reservation_id": "alpha-reservation",
+                                          "status": "released", "disposition": {"kind": "integrated"}}}})
+        self.write(berth, berth.read_text().replace('if [ "$1" = board ]; then',
+                   f"""if [ "$1" = release ]; then echo '{receipt}'; fi
+    if [ "$1" = board ]; then"""))
         scopes = [{"kind": "file", "path": "alpha.txt"}]
         alpha = {"reservation_id": "alpha-reservation", "target": "refs/heads/production",
                  "holder": {"worktree_root": str(self.alpha), "branch": "alpha-branch"},
@@ -1619,16 +1656,18 @@ esac
             "output_contract_version": 1, "verb": "board", "status": "ledger_unreadable",
             "message": "journal is unreadable", "payload": {"kind": "no_facts"}}))
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (journal is unreadable)", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (journal is unreadable)", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_reports_an_empty_board_and_releases_nothing(self) -> None:
         self.merged_units()
         self.write(self.state / "reservations.json", "")
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (cargo-berth returned no board (exit 4))", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (cargo-berth returned no board (exit 4))", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_reports_a_malformed_board_and_releases_nothing(self) -> None:
@@ -1636,8 +1675,9 @@ esac
         self.write(self.state / "reservations.json", "{not-json")
         self.write(self.state / "board-exit", "0")
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_an_unconfigured_repository_releases_nothing_without_a_skip(self) -> None:
@@ -1649,10 +1689,7 @@ esac
         self.assertNotIn("retire: skipped", result.stdout)
 
     def test_wrap_resumes_after_final_push_rejection_without_second_commit(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         marker = self.root / "reject-production"
         marker.touch()
         hook = self.origin / "hooks/pre-receive"
@@ -1708,7 +1745,7 @@ esac
     def test_wrap_without_ci_retires_units_removes_notifier_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = Path(temporary) / "snapshot"
-            _ = shutil.copytree(self.root, snapshot)
+            self.save_case_state(snapshot)
             staff_bytes = self.staff.staff_file.read_bytes()
             for landed in ("ancestor", "equal-patch", "separate-promotion", "enrolled", "protected local branch",
                            "protected origin ref", "legacy branch from HEAD", "document edit at replace",
@@ -1717,10 +1754,10 @@ esac
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(snapshot, self.root)
                     _ = self.staff.staff_file.write_bytes(staff_bytes)
-                    self.running()
                     if landed != "equal-patch":
-                        alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
+                        alpha, _ = self.local_unit_merges()
                     else:
+                        self.running()
                         self.write(self.alpha / "alpha-1.txt", "alpha work\n")
                         _ = self.git("add", "alpha-1.txt", cwd=self.alpha)
                         _ = self.git("commit", "-m", fixture_review_message("alpha work"), cwd=self.alpha)
@@ -1728,7 +1765,7 @@ esac
                         _ = self.git("push", "origin", "alpha-branch", cwd=self.alpha)
                         _ = self.git("cherry-pick", "--no-commit", alpha)
                         _ = self.git("commit", "-m", "Copy alpha patch")
-                    _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+                        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
                     if landed in ("equal-patch", "other unit branch", "branch in use"):
                         _ = self.git("push", "origin", "production", "production:main")
                         if landed == "equal-patch":
@@ -1974,9 +2011,7 @@ esac
             _ = production_admission.complete_document_rebind(owner, binding)
 
     def test_wrap_moves_a_doc_out_of_productions_into_the_archive(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         kept = self.checkout / "productions/example-production.md"
         kept.parent.mkdir()
         self.move_fixture_document(kept)
@@ -2002,9 +2037,7 @@ esac
         self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/production"))
 
     def test_same_wrap_command_finishes_after_the_doc_was_moved(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         kept = self.checkout / "productions/example-production.md"
         kept.parent.mkdir()
         self.move_fixture_document(kept)
@@ -2033,9 +2066,7 @@ esac
         self.assertIn("wrapped", (self.checkout / "archive/checkout/example/example-production.md").read_text())
 
     def test_wrap_recovers_the_archive_move_before_staff_document_publication(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
+        _ = self.local_unit_merges()
         kept = self.checkout / "productions/different-production.md"
         kept.parent.mkdir()
         self.move_fixture_document(kept)
@@ -2259,10 +2290,7 @@ esac
         self.assertIn("**Status: PRODUCTION — wrapped.**", self.doc.read_text())
 
     def test_wrap_archives_owned_phase_note_and_keeps_other_files(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         owned = self.write_phase_note("alpha", "example", next(row.id for row in staff.find(kind="unit") if row.name == "alpha"))
         owned_bytes = owned.read_bytes()
         other = self.write_phase_note("other", "other", unit_membership("other", "alpha").id)
@@ -2287,10 +2315,7 @@ esac
         self.assertEqual(handwritten.read_text(encoding="utf-8"), "kept by a person\n")
 
     def test_wrap_stays_running_when_phase_note_archive_fails(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.merged_units()
         alpha = unit_membership("example", "alpha")
         note = self.write_phase_note("alpha", "example", alpha.id)
         archive = self.phase_table_vault.parent / "archive"

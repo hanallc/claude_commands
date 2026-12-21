@@ -322,6 +322,24 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn(f"--production {pilot.parent.name} TEST_UNIT --drop-launch-intent.", refused_drop.stderr)
         drop.assert_not_called()
 
+    def test_live_unit_under_a_test_parent_keeps_its_flat_opening(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        with patch.dict(os.environ, self.env):
+            initial = staff.authority_snapshot()
+        identity = staff.native_id(fixture_runtime_id(pilot.name))
+        enrolled = staff.StaffRow(identity, "unit", pilot.name, staff.ReportsTo(pilot.parent.id),
+                                  current_session=identity, unit_type=staff.UnitDetails("direct"))
+        record = staff.StaffSnapshot((*initial.rows, enrolled))
+        opening = self.checkout / ".git" / "add-unit-openings" / f"{pilot.name}.json"
+        opening.parent.mkdir(exist_ok=True)
+        saved = json.dumps({"session_id": identity, "unit_type": "direct"})
+        _ = opening.write_text(saved)
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            result = self.cli(pilot.name, "--unit-type", "merge")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("explicit unit_type conflicts with pending admission", result.stderr)
+        self.assertEqual(opening.read_text(), saved)
+
     def test_live_production_profile_and_drop_refusals_give_retry_commands(self) -> None:
         name = "i1716-live-fixture"
         launch_args = ["--production", self.production_name, name, "--profile=claude:opus:high"]
@@ -1258,6 +1276,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                           if key.startswith(("SHOWRUNNER_", "CLAUDE_", "HERDR_")) or key == "ENABLE_TOOL_SEARCH"},
                          {"ENABLE_TOOL_SEARCH": "true", "HERDR_AGENT_PANE": "1",
             "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
+            "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
             "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         arguments = self.agent_arguments()
         self.assertEqual(UUID(arguments[1]).version, 4)

@@ -86,6 +86,8 @@ class Missing:
 
 
 BUILT = Built()
+DISKS_REPORT_ALERT = 80
+DISKS_REPORT_CLEARS = "A fresh, valid size report arrives."
 
 
 @dataclass(frozen=True)
@@ -280,11 +282,11 @@ SECTIONS: tuple[Section, ...] = (
         Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
               "unrouted-alerts duty", _fixed("Once per set of processes"), "A person ends them",
               "scripts/mac_test/leftover_alert.py"),
-        Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
-              Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
-                      "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
     )),
     Section("Disk", (
+        Alert(DISKS_REPORT_ALERT, "Disks size report missing", "The configured report is missing or unreadable",
+              NONE, "Alerts", _fixed("Once per outage"),
+              DISKS_REPORT_CLEARS, "scripts/disks/report_health.py", switch=Switch.ALWAYS),
         Alert(10, "Disk floor", "Free space is below the phone line at a buildlog disk check or after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
               "Check: machine-outage-alerts duty · Sweep: disk-floor-alerts duty · Phone", _fixed("Once per crossing"),
@@ -422,8 +424,6 @@ SECTIONS: tuple[Section, ...] = (
         Alert(30, "Claude weekly quota", "Weekly quota is low and will run out before reset",
               (Setting("showrunners", "claude_expiry.alert_percent", Unit.PERCENT),), "Phone",
               _fixed("Once per account per week"), "Weekly quota resets", "scripts/whoami/quota_alert.py"),
-        Alert(31, "Mac token login", "The Mac fallback token needs a login", NONE, "Phone", NONE, "Login done",
-              "scripts/whoami/token_expiry.py"),
         Alert(32, "Token end dates", "A GitHub runner token end is near",
               (Setting("showrunners", "token_expiry.lead_days", Unit.DAYS),), "Phone", _fixed("Each lead day"),
               "Token renewed", "scripts/whoami/token_expiry.py"),
@@ -446,9 +446,6 @@ SECTIONS: tuple[Section, ...] = (
               "Prompt ends", STALL_WATCH),
         Alert(38, "Idle director", "A unit director is idle", (_minutes("showrunners", "stall_minutes"),),
               "Showrunner", _fixed("Once per stretch"), "Work starts", STALL_WATCH),
-        Alert(39, "Waste watch", "Agents spend usage waiting",
-              (Setting("waste_watch", "alert.max_wait_share", Unit.RATIO),), "Showrunner", _fixed("Per pass"),
-              "Below share", "scripts/usage/waste_watch.py"),
         Alert(40, "Restart failed", "A session restart fails", NONE, "Phone", _fixed("Every 24 h"), "Restart done",
               "scripts/agents/stop_resume.py"),
         Alert(41, "Refused or needs go", "A session is refused or waits for a go", NONE, "Phone",

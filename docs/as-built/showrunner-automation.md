@@ -43,6 +43,15 @@ It releases build holds, berth reservations, and Mac claims.
 It reports cleanup failures and preserved work after staff removal.
 Conversation files stay on disk for search.
 
+When workers remain after `wrap`, staff records the unit ID in `pending_retire`.
+After staff removes the last worker row, it retries retirement for that unit alone.
+The retry checks the checkout, branch evidence and session state under the usual retirement locks.
+If a check fails, staff keeps the unit and its pending ID.
+`worker.py list` shows one line for each pending unit under the showrunner or for the director's own unit.
+`worker.py list --all-parents` shows all pending units, including units with no workers.
+The JSON list still contains only workers.
+A removed worktree alone does not start a retry.
+
 Status, the board, status reports, waits, and the stall watch omit old retired units.
 `unit_lookup.doc_units(doc, record)` includes their rows for merge and production checks.
 Resume refuses an old retired unit.
@@ -666,6 +675,8 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
   It ignores the Mac destination.
 
 - `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` prints `retire: skipped — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
+  Unit retirement requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
+  An unavailable board or a release error stops retirement before checkout removal. An unconfigured repository needs no release.
 
 - Before `wrap` promotes, it checks the local tip and the tip at each origin URL against the integration tip.
   After promotion, it checks these tips against main on origin before retiring the unit worktree.
@@ -1042,7 +1053,12 @@ Other state changes receive one refusal line.
 5. Include read investigations with `investigation.py list --all`.
 6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.
 
-The remove command keeps the native record as List evidence. It refuses a missing entry or an entry outside the caller's staff chain.
+The remove command keeps the native record as List evidence. It refuses a missing entry.
+The owner or a parent can remove the Review entry without changing the List item.
+Outside that chain, use `--owner <staff ID>` for a report you filed in error.
+The List must name your staff ID as the requester. The item must be New.
+The command refuses questions, scheduled items and items where nate wrote or made a page edit.
+It closes the List item before it removes the Review entry. Repeat the command if the Review write fails.
 
 Answer and read commands accept `--owner <staff id>` to select another owner's record.
 The native answer command accepts an initial investigation answer without a Review exchange.
@@ -1264,7 +1280,8 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  The provider holds only the standard library and `render_cache.py`, about 14 MB (List 2924).
+  The provider holds only the standard library and `render_cache.py`, about 14.7 MB (List 2924).
+  It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
   `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
   The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
   When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
@@ -1272,6 +1289,12 @@ Pane labels do not identify a consultation.
   `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read with no saved rows can take over five seconds under load.
+  One background thread runs the renders, so a slow render never holds a reply (L5670).
+  A read waits `codex.reply_wait_ms` for a new footer, then gives the last good footer of its thread and folder.
+  The first read of a thread and folder waits `codex.first_wait_ms`, then shows "Status line unavailable".
+  A failed render keeps the last good footer. The next render starts after `codex.retry_delay` seconds.
+  A footer older than one minute ends its first row with a gray age, such as "| 3 min old" (L5670).
+  The next read after a render shows its footer.
   `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
   The account label watches `auth.json` in that home, the accounts configuration and the account notes.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.

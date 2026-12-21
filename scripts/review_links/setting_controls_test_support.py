@@ -148,7 +148,7 @@ status.accounts.age_limit_seconds=45
                           + f"roots.workspace={folder / 'worktrees'}\n"
                           + "# range: 0..\nlocks.probe_wait_seconds=0.25\n"
                           + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"),
-        "showrunners": "mac_token.account=\n",
+        "showrunners": "",
         "statusline": "",
         "user_zone": "zone=America/New_York\n",
     }

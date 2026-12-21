@@ -623,7 +623,23 @@ class PostmasterTests(unittest.TestCase):
         self.assertEqual(unresolved["reply_to_session_id"], "")
         self.assertEqual(entry["reply_to_session_id"], "sender")
 
+    def test_error_retention_applies_to_errors_and_archived_batch_events(self) -> None:
+        self.heartbeat()
+        settings = Path(os.environ["CONF_DIR"]) / "postmaster.conf"
+        paths = (self.directory / "errors" / "old.json", self.state / "batch-events" / "old.jsonl")
+        stamp = self.clock.time() - 2 * 86400
+        for path in paths:
+            self.write(path, {})
+            os.utime(path, (stamp, stamp))
+        with patch.object(sessions, "live_sessions", return_value=self.live), redirect_stdout(io.StringIO()):
+            for days in (3, 1):
+                _ = write_config_fixture(settings, f"error_retention_days={days}")
+                self.assertEqual(postmaster.status(self.state), 0)
+                for path in paths:
+                    self.assertEqual(path.exists(), days == 3)
+
     def test_status_counts_errors_replies_and_removes_only_expired_files(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "postmaster.conf", "error_retention_days=7")
         self.heartbeat()
         for folder, age in (("outbox", 601), ("claimed", 601), ("results", 601), ("delivered", 1801), ("errors", 7 * 86400 + 1)):
             path = self.directory / folder / "old.json"

@@ -16,6 +16,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,7 @@ from scripts.lint import sweep, tmp_sweep
 from scripts.lib import build_folders, conf, file_lock, scratch
 from scripts.lib import process_start as process_identity
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.fork_command_test_support import shell_request
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -47,6 +49,109 @@ from scripts.mac_test import mac_test, claim_state
 from scripts.mac_test import floor_claims
 from scripts.build_targets import target_config
 from scripts.production.cli_fixture import ImmutableGitSeed
+
+
+RECEIVER_CLOCK = """
+import os, runpy, socket, sys, time
+from pathlib import Path
+socket.gethostname = lambda: 'mirror-host'
+from scripts.mac_test import floor_claims
+
+case = Path(os.environ["REMOVAL_CASE"]).name
+advance = int(os.environ["REMOVAL_ADVANCE_SECONDS"])
+clock = time.monotonic
+read = floor_claims.claim_reader_reply
+
+def timed_read(command, deadline):
+    # Advance only the receiver clock. The caller and all children keep real time.
+    remote = command[0] == "ssh"
+    if case in ("partial", "exit") and not remote:
+        time.monotonic = lambda: clock() + advance
+    result = read(command, deadline)
+    if case == "combined" and not remote:
+        time.monotonic = lambda: clock() + advance
+    if remote and case in ("record", "receipt"):
+        time.monotonic = lambda: clock() + advance
+    return result
+
+floor_claims.claim_reader_reply = timed_read
+"""
+
+
+# Use the private checkout so the receiver starts the fixture readers and sees no sender patches.
+RECEIVER_SERVER = """
+import os, socket, sys
+from pathlib import Path
+socket.gethostname = lambda: "mirror-host"
+del os.environ["STAFF_FILE"]
+# Let the real claim and receipt readers reuse bytecode in this private checkout.
+no_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = False
+from scripts.lib.fork_command_test_support import serve_commands
+from scripts.lib.fork_test_support import forked_main
+from scripts.copies import copies
+from scripts.mac_test import floor_claims, mac_test
+from scripts.production import staff
+from scripts.build_queue import admission_records
+from scripts.lib import build_folders, scratch
+from scripts.agents import worker_lifecycle
+from scripts.lint import tmp_sweep
+sys.dont_write_bytecode = no_bytecode
+checkout = Path.cwd()
+
+def receive():
+    (Path(os.environ["REMOVAL_CASE"]) / "receiver.pid").write_text(str(os.getpid()))
+    os.environ["REMOVAL_RECEIVER"] = "1"
+    del os.environ["STAFF_FILE"]
+    os.chdir(checkout)
+    exec(clock, {})
+    return copies.main()
+
+def run(argv, folder, environment, timeout):
+    return forked_main(receive, argv, environment, folder, timeout=timeout)
+
+clock = sys.argv[2]
+with socket.socket(fileno=int(sys.argv[1])) as server:
+    serve_commands(server, run)
+"""
+
+
+@contextmanager
+def fork_removal_receivers(launcher: Path) -> Generator[None]:
+    """Keep the fixture SSH shell and the real reader processes for each receiver."""
+    checkout = launcher.resolve().parents[2]
+    server, client = socket.socketpair()
+    with server, client:
+        fd = client.fileno()
+        reader = launcher.with_name("py-reader")
+        _ = launcher.rename(reader)
+        _ = launcher.write_text(f"""#!/bin/bash
+set -eu
+[[ "$1" == */copies.py && "$2" == mirror-remove ]] || exec {shlex.quote(str(reader))} "$@"
+{shell_request(fd)}""")
+        launcher.chmod(0o755)
+        run = cast(Callable[..., subprocess.CompletedProcess[bytes]], subprocess.run)
+
+        def pass_socket(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[bytes]:
+            if argv[0] == "ssh" and " mirror-remove " in argv[-1]:
+                options["pass_fds"] = (fd,)
+            return run(argv, **options)
+
+        with subprocess.Popen([sys.executable, "-S", "-c", RECEIVER_SERVER, str(server.fileno()), RECEIVER_CLOCK],
+                              cwd=checkout, pass_fds=(server.fileno(),)) as process:
+            server.close()
+            try:
+                with mock.patch.object(subprocess, "run", pass_socket):
+                    yield
+            finally:
+                client.close()
+                try:
+                    _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+                if process.returncode:
+                    raise RuntimeError(f"Receiver server exited with status {process.returncode}")
 
 
 def removal_command(request: str) -> tuple[dict[str, str], list[str]]:
@@ -1301,7 +1406,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
         launcher = self.root / ".claude/scripts/lib/py"
         original = launcher.with_name("py-original")
         _ = launcher.rename(original)
-        _ = launcher.write_text(f"#!{sys.executable} -S\n" + '''import os
+        _ = launcher.write_text(f"#!{sys.executable} -S\n" + f"RECEIVER_CLOCK = {RECEIVER_CLOCK!r}\n" + """import os
 from pathlib import Path
 import sys
 import time
@@ -1322,33 +1427,7 @@ if program == "copies.py" and arguments[1:] and arguments[1] == "mirror-remove":
     os.environ["REMOVAL_RECEIVER"] = "1"
     del os.environ["STAFF_FILE"]
     os.chdir(Path(__file__).resolve().parents[2])
-    command = """
-import os, runpy, socket, sys, time
-from pathlib import Path
-socket.gethostname = lambda: 'mirror-host'
-from scripts.mac_test import floor_claims
-
-case = Path(os.environ["REMOVAL_CASE"]).name
-advance = int(os.environ["REMOVAL_ADVANCE_SECONDS"])
-clock = time.monotonic
-read = floor_claims.claim_reader_reply
-
-def timed_read(command, deadline):
-    # Advance only the receiver clock. The caller and all children keep real time.
-    remote = command[0] == "ssh"
-    if case in ("partial", "exit") and not remote:
-        time.monotonic = lambda: clock() + advance
-    result = read(command, deadline)
-    if case == "combined" and not remote:
-        time.monotonic = lambda: clock() + advance
-    if remote and case in ("record", "receipt"):
-        time.monotonic = lambda: clock() + advance
-    return result
-
-floor_claims.claim_reader_reply = timed_read
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-"""
+    command = RECEIVER_CLOCK + 'sys.argv = sys.argv[1:]\\nrunpy.run_path(sys.argv[0], run_name="__main__")'
     os.execv(sys.executable, [sys.executable, "-S", "-c", command, *arguments])
 if os.environ.get("REMOVAL_RECEIVER"):
     if program == "floor_claims.py" or (program == "-c" and "def read_claims(" in arguments[1]):
@@ -1371,7 +1450,7 @@ if os.environ.get("REMOVAL_RECEIVER"):
         os.environ["STAFF_FILE"] = os.environ["REMOVAL_STAFF_FILE"]
 original = str(Path(__file__).with_name("py-original"))
 os.execv(original, [original, *arguments])
-''')
+""")
         launcher.chmod(0o755)
         owner = staff.native_id("11111111-1111-4111-8111-111111111111")
         parent = staff.native_id("22222222-2222-4222-8222-222222222222")
@@ -1388,6 +1467,9 @@ os.execv(original, [original, *arguments])
             ("receipt", 17, 12, "receipt", "staff remote deadline expired"),
             ("fits", 15, 0, "receipt", ""),
         ):
+            if name == "partial":
+                # The combined case starts a new interpreter through the real fixture SSH.
+                self.enterContext(fork_removal_receivers(launcher))
             with self.subTest(wait=name):
                 _ = write_config_fixture(config, f"git_timeout_seconds={receiver_seconds + reply_reserve:g}\n")
                 allowance = remote_copy_records.load_config().git_timeout_seconds

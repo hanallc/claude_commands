@@ -271,7 +271,7 @@ class ReviewPageTests(ReviewPageFixture):
         watch = reader.subscribe()
         waiting, published = threading.Event(), threading.Event()
         cache = review_page.ReviewSnapshotCache(
-            self.root, start_worker=False, interval=30, watch=watch, on_review_version=published.set)
+            self.root, start_worker=False, interval=30, watch=watch, on_review_publication=published.set)
         self.addCleanup(cache.close)
         first = cache.get()
         self.assertTrue(review_items.on_list(first.records['page-owner/C1']))
@@ -299,7 +299,7 @@ class ReviewPageTests(ReviewPageFixture):
         watch = reader.subscribe()
         waiting, published = threading.Event(), threading.Event()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, watch=watch,
-                                                on_review_version=published.set)
+                                                on_review_publication=published.set)
         first = cache.get()
         fresh = replace(first, version='recovered')
         pause = watch.pause
@@ -326,7 +326,7 @@ class ReviewPageTests(ReviewPageFixture):
         path = self.file_list_handoff(keeper)
         published = threading.Event()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
-                                                on_review_version=published.set)
+                                                on_review_publication=published.set)
         first = cache.get()
         self.assertTrue(review_items.on_list(first.records['page-owner/C1']))
         self.assertFalse(review_items.on_list(first.records['page-owner/C2']))

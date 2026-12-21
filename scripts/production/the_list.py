@@ -1594,6 +1594,25 @@ _LIST_PROJECTION_VERSION = 5
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
+@dataclass(frozen=True)
+class PendingListRevision:
+    path: Path
+    stamp: record_store.FileStamp
+    allowance_stamp: record_store.FileStamp
+    zone: str
+
+    def rejected(self) -> bool:
+        return _projection_rejections.get(self.path) == (self.stamp, self.allowance_stamp, self.zone)
+
+
+class ListProjectionSources(dict[Path, record_store.FileStamp]):
+    """Track file stamps and the revisions that still need validation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: list[PendingListRevision] = []
+
+
 def _projection_path(folder: Path, identity: str) -> Path:
     return _projection_folder(folder) / f"{identity}.json.z"
 
@@ -2003,9 +2022,9 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
                 row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
-            if pending and source_stamps is not None:
-                # Check the row again after the validator accepts or rejects this revision.
-                source_stamps[path] = record_store.MISSING_STAMP
+            if pending and isinstance(source_stamps, ListProjectionSources):
+                # Acceptance replaces the index file. Rejection changes only the in-memory record.
+                source_stamps.pending.append(PendingListRevision(path, source_stamps[path], allowance, zone))
             unindexed |= pending
         except (OSError, ValueError, RecursionError) as error:
             unreadable = True
@@ -4349,6 +4368,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
             return ReportKind.BUG
         case investigation.InvestigationPurpose.ENHANCEMENT:
             return ReportKind.ENHANCEMENT
+        case investigation.InvestigationPurpose.FEATURE:
+            return ReportKind.FEATURE
         case investigation.InvestigationPurpose.TASK:
             return ReportKind.TASK
         case investigation.InvestigationPurpose.LIST_INVESTIGATION:
@@ -4358,7 +4379,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
 
 
 def report_from_investigation(record: investigation.Investigation, kind: ReportKind, key: str) -> ListReport:
-    words = record.question.removeprefix("Enhancement: ") if kind is ReportKind.ENHANCEMENT else record.question
+    words = (record.question.removeprefix(f"{kind.value}: ") if kind in (ReportKind.ENHANCEMENT, ReportKind.FEATURE)
+             else record.question)
     return ListReport(kind, key, words, record.submission_scope or NoReportScope.NATIVE_RECORD)
 
 
@@ -7496,6 +7518,36 @@ def require_no_open_producer_items(keeper: staff.StaffId, producer: staff.StaffI
         yield
 
 
+def _stored_proposal_key(selection: ReviewByShownId | ReviewByKey, members: staff.StaffSnapshot) -> str:
+    """Find a numbered proposal even when Review omits its card."""
+    from scripts.production import proposal_issue
+    from scripts.review_links import review_items
+
+    by_key = isinstance(selection, ReviewByKey)
+    if by_key:
+        if not selection.value.startswith("proposal/"):
+            return ""
+    elif not proposal_issue.NUMBER.fullmatch(selection.value):
+        return ""
+    stores = record_store.staff_store_folders(record_store.RecordKind.PROPOSAL, members=members)
+    found = ""
+    for path in record_store.stored_paths((Path.home() / "rust/hanadocs/issues", *stores)):
+        key = review_items.proposal_record_key(path)
+        if by_key and key != selection.value:
+            continue
+        fields = record_store.read_header(path, keys=frozenset({"proposal_id"}))
+        number = fields.get("proposal_id", [])
+        if len(number) != 1 or not proposal_issue.NUMBER.fullmatch(number[0]):
+            continue
+        if by_key:
+            return key
+        if number[0] == selection.value:
+            if found:
+                raise ListError(f"ambiguous review id: {selection.value}; {found}, {key}")
+            found = key
+    return found
+
+
 def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str) -> ListItem:
     """Assign the review keys to this item."""
     chosen = tuple(dict.fromkeys(reviews))
@@ -8133,6 +8185,7 @@ class WorkItemKind(StrEnum):
     INVESTIGATION = "Investigation"
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
+    TASK = "Task"
 
 
 # These kinds use the tags of the items moved from their Review sources (List 758, 759 and 760).
@@ -8201,9 +8254,29 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
             _clear_exchange_journal(source.reservation.with_suffix(".pending"))
 
 
-def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
+@dataclass(frozen=True)
+class TaskAssignment:
+    assignee: staff.StaffId
+    request: str
+
+
+class WorkItemAssignment(Enum):
+    KEEP = "keep the question assignment"
+
+
+def task_choices(members: staff.StaffSnapshot) -> review_submissions.NewItemRoutingOptions:
+    from scripts.review_links import review_submissions
+
+    return review_submissions.new_item_routing("studio", conf.read_or_repository("console"), members)
+
+
+def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str,
+                   assignment: TaskAssignment | WorkItemAssignment = WorkItemAssignment.KEEP) -> ListItem:
     """Make a question a Working item and keep its number, words and log."""
     item_type = ItemType.PROPOSAL if kind is WorkItemKind.EFFICIENCY else ItemType(kind.value)
+
+    if (kind is WorkItemKind.TASK) != isinstance(assignment, TaskAssignment):
+        raise ListError("The assignee is unavailable. Choose another assignee.")
 
     def edit(item: ListItem, _: datetime) -> ListItem:
         if not isinstance(item.question_kind, QuestionItemKind):
@@ -8215,6 +8288,13 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         converted = replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING, item_type=item_type,
                             closed=NoTimestamp.UNSET, closing_words="",
                             native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+        if isinstance(assignment, TaskAssignment):
+            members = staff.snapshot()
+            choices = task_choices(members)
+            if not any(row["id"] == assignment.assignee for row in (*choices["recipients"], *choices["assignees"])):
+                raise ListError("The assignee is unavailable. Choose another assignee.")
+            unit = _review_unit_name(ReviewListUnit(assignment.assignee), members)
+            converted = replace(converted, owner=assignment.assignee, unit=unit)
         refusal_prompt = _refusal_prompt(item) if source == PAGE_SOURCE else None
         if refusal_prompt is not None:
             converted = with_marks(converted, converted.marks - {ItemMark.NEEDS_ME})
@@ -8228,13 +8308,44 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         return converted
 
     def event(item: ListItem) -> FieldChange:
-        return FieldChange("Updated", {"title": item.title, "state": item.state, "item_type": item_type})
+        fields: LogFields = {"title": item.title, "state": item.state, "item_type": item_type}
+        if isinstance(assignment, TaskAssignment):
+            fields.update(owner=item.owner, unit=item.unit)
+        return FieldChange("Updated", fields)
+
+    def notify(before: ListItem, item: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        if not isinstance(assignment, TaskAssignment):
+            return ()
+        # Each part names its author. A question that an agent filed is not Nate's words (List 5767).
+        author = new_item_dialog.filing_author(item_filing(before))
+        names = staff.snapshot()
+
+        def name(person: staff.StaffId | list_exchange.Nate | list_exchange.RecordedAnswerer) -> str:
+            if isinstance(person, list_exchange.RecordedAnswerer):
+                return person.name
+            return new_item_dialog.NATE_AUTHOR if person is list_exchange.Nate.USER else names.page_name(person, unavailable=person)
+
+        parts = {item_description(before) or item.title: author}
+        for exchange in question_item_exchanges(before):
+            if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
+                _ = parts.setdefault(exchange.question, author if exchange.asker is list_exchange.Nate.USER else name(exchange.asker))
+                _ = parts.setdefault(exchange.answer.text, name(exchange.answerer))
+        for question in before.questions:
+            if isinstance(question.answer, question_record.Answer):
+                _ = parts.setdefault(question.words, new_item_dialog.NATE_AUTHOR)
+                _ = parts.setdefault(question.answer.text, name(question.recipient_id(
+                    before.producer if isinstance(before.owner, UnassignedOwner) else before.owner)))
+        message = f"New Task List item {item.number}. You are the assignee."
+        for text, writer in parts.items():
+            message = new_item_dialog.append_feedback(message, text, author=writer)
+        notice = PageFeedback(request_id(assignment.request), message, action="action-words", recipient=assignment.assignee)
+        return (ItemChange(moment, notice, PAGE_SOURCE),)
 
     # The edit logs the tag change after this entry.
     with (_studio_refusal(keeper, identity, source == PAGE_SOURCE) as refusal,
           _lock_question_for_conversion(keeper, identity) as question_source):
         return _change(keeper, identity, edit, event, source,
-                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM, refusal=refusal).item
+                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM, refusal=refusal, follow=notify).item
 
 
 def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
@@ -8624,6 +8735,48 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             raise ListError("The source question was already withdrawn.")
         raise ListError("The source question is already withdrawn with different closing words.")
     return changed
+
+
+def _nate_wrote_on_item(item: ListItem) -> bool:
+    if item.questions:
+        return True
+    for entry in item.log:
+        if isinstance(entry.what, MarkedRead) or entry.what == "Marked read":
+            continue
+        if isinstance(entry.what, QuestionClosed) or is_page_source(entry.source) or entry.source in (
+                "nate", IMAGE_ANSWER_SOURCE, CHANGE_VERDICT_SOURCE, TOP_PRIORITY_SOURCE):
+            return True
+    if item.conversation and any(message.sender is list_exchange.Nate.USER for message in item.conversation.messages):
+        return True
+    return any(exchange.asker is list_exchange.Nate.USER or
+               (exchange.answerer is list_exchange.Nate.USER and isinstance(exchange.answer, list_exchange.ExchangeAnswer))
+               for exchange in item.filed_exchanges)
+
+
+def close_mistaken_report(destination: list_destination.ListDestination, key: str, caller: staff.StaffRow) -> None:
+    """Close the requester's untouched report while the investigation owner lock protects its destination."""
+    identity = f"L{destination.number}"
+    words = "Filed in error"
+
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        if item.requested_by != caller.id:
+            raise ListError(f"{identity}: only the requester can remove this filing.")
+        if is_question_type(item):
+            raise ListError(f"{identity}: you cannot remove a question this way.")
+        if item.schedule is not NoSchedule.UNSET or item.state is ItemState.SCHEDULED:
+            raise ListError(f"{identity}: you cannot remove a scheduled item this way.")
+        if not isinstance(item.report, ListReport) or item.report.evidence_key != key:
+            raise ListError(f"{identity}: the List item does not match this investigation.")
+        if _nate_wrote_on_item(item):
+            raise ListError(f"{identity}: nate wrote on this item.")
+        if item.state is ItemState.CLOSED and item.closed_by == caller.name and item.closing_words == words:
+            return item
+        if item.state is not ItemState.NEW:
+            raise ListError(f"{identity}: only a New item can be removed this way.")
+        return _closed_item(item, moment, words, caller.name, item.schedule)
+
+    event = FieldChange("Closed", {"closing_words": words, "closer_name": caller.name})
+    _ = _change(destination.keeper, identity, edit, event, caller.name, unread=False, question_move=QuestionMove.CLOSE)
 
 
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
@@ -10686,16 +10839,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot) -> Item
     return changes
 
 
-def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
-                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
-    """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
-
-    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
-    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
-    A call that sends a field with an earlier refusal gets no model review. A save clears the
-    refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
-    A new item clears every refusal, because the next new item of the caller uses the same draft.
-    """
+def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str, str]]:
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
         ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
@@ -10708,6 +10852,65 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evid
     if isinstance(next_check, CheckCondition):
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
+    return fields
+
+
+@dataclass(frozen=True)
+class NewItemDraft:
+    """The refusal draft of one new item, and the file that lets the next call of its caller find it."""
+    key: review.QuestionKey
+    record: Path
+    marks: frozenset[str]
+
+    def keep(self) -> None:
+        """Keep the draft after a refusal, so that the edited call uses its one refusal."""
+        try:
+            kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
+            self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+        except OSError as error:
+            print(f"Could not keep the List add draft. {error}", file=sys.stderr)
+
+    def forget(self) -> None:
+        with suppress(OSError):
+            self.record.unlink(missing_ok=True)
+
+
+def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
+                    add_evidence: str) -> NewItemDraft:
+    """Find the refused draft that this add edits, or start a new draft (List 2474).
+
+    An edit keeps at least one text of its draft, or all its settings. So two new items of one caller
+    do not share one refusal.
+    """
+    from scripts.notify import review
+
+    settings = tuple(str(changes.get(name, "")) for name in ("owner", "item_type", "requested_by", "related_to"))
+    marks = frozenset({review.question_part_digest(("settings", *settings))}
+                      | {review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence)
+                         if field[1].strip()})
+    folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
+    for record in sorted(folder.glob("*")):
+        try:
+            if marks & set(record.read_text(encoding="utf-8").split()):
+                return NewItemDraft(console_text.draft_key("list-field", keeper, "new", caller, record.name), record, marks)
+        except OSError:
+            continue
+    identity = review.question_part_digest(sorted(marks))
+    return NewItemDraft(console_text.draft_key("list-field", keeper, "new", caller, identity), folder / identity, marks)
+
+
+def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges, add_evidence: str = "", *,
+                       new_item: bool = False, saved_title: str | None = None) -> list[review.QuestionKey]:
+    """Refuse a call one time at most, with all findings at once. Return the keys to clear after a save.
+
+    A length limit or a fixed rule refuses each call that breaks it. Any refusal is the one refusal of
+    each sent field, so the next call that keeps the limits and fixed rules passes (List 2474).
+    A call that sends a field with an earlier refusal gets no model review. A save clears the
+    refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
+    A new item clears every refusal of its draft.
+    """
+    fields = _cli_review_texts(changes, add_evidence)
     limits = _cli_text_limit_failures(changes, add_evidence, saved_title=saved_title)
     sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
     prior = console_text.draft_field_refusals(draft)
@@ -11237,7 +11440,8 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
     changes = _cli_changes(args, record)
-    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity), changes)
+    # Each caller has its own refusal, so the save of another caller does not clear it (List 2474).
+    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity, caller.member.id), changes)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
     for key in review_keys:
@@ -11336,8 +11540,12 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     owner = changes.get("owner")
     if owner is None:
         raise ListError(OWNER_REFUSAL)
-    draft = console_text.draft_key("list-field", keeper, "new", caller_id)
-    review_keys = _review_cli_fields(draft, changes, add_evidence or "", new_item=True)
+    draft = _new_item_draft(keeper, caller_id, changes, add_evidence or "")
+    try:
+        review_keys = _review_cli_fields(draft.key, changes, add_evidence or "", new_item=True)
+    except ListError:
+        draft.keep()
+        raise
     if add_evidence is not None:
         changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
     schedule_edits = _cli_schedule_edits(args)
@@ -11358,6 +11566,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
                requested_by=changes.pop("requested_by", default_requester))
     for key in review_keys:
         console_text.clear_refusal(key)
+    draft.forget()
     print(item.id)
     return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
 
@@ -11559,7 +11768,7 @@ def main(argv: list[str] | None = None) -> int:
             changes = _cli_changes(args, record)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
-            draft = console_text.draft_key("list-field", keeper, identity)
+            draft = console_text.draft_key("list-field", keeper, identity, caller.id)
             saved_title = list_records.load(keeper, identity).title if "title" in changes else None
             review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
@@ -11648,7 +11857,8 @@ def main(argv: list[str] | None = None) -> int:
             resolved: list[str] = []
             for selection in selections:
                 if isinstance(selection, ReviewByKey):
-                    if name == "link" and selection.value not in current.reviews and selection.value not in known:
+                    if (name == "link" and selection.value not in current.reviews and selection.value not in known
+                            and not _stored_proposal_key(selection, record)):
                         raise ListError("unknown review key: " + selection.value)
                     resolved.append(selection.value)
                     continue
@@ -11657,6 +11867,9 @@ def main(argv: list[str] | None = None) -> int:
                     choices = ", ".join(f"{item.key} ({item.type.value})" for item in matches)
                     raise ListError(f"ambiguous review id: {selection.value}; {choices}")
                 if not matches:
+                    if name == "link" and (key := _stored_proposal_key(selection, record)):
+                        resolved.append(key)
+                        continue
                     hint = (f"; use --review-key {selection.value}"
                             if name == "unlink" and selection.value in current.reviews else "")
                     raise ListError(f"unknown review id: {selection.value}{hint}")

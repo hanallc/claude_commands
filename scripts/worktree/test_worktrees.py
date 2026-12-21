@@ -499,8 +499,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
     def test_named_removal_confirms_the_reservation_before_the_first_notice(self) -> None:
         from scripts.berth import work_name
         from scripts.direct import phase_reservation
+        from scripts.lib import berth_board
 
         path = self.make_layout("fixture-unit", "p1")
+        (git_files.at(path).common_dir / phase_reservation.LEDGER_DIRECTORY).mkdir(exist_ok=True)
         run = self.root / "run"
         directory = phase_reservation.phase_directory(run, "1")
         _ = phase_reservation.enroll(directory, "1", "board_ready")
@@ -522,6 +524,9 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
 
         with (patch.dict(os.environ, self.environment, clear=True),
               patch.object(worktrees, "staff_record", return_value=record),
+              patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+              patch.object(phase_reservation, "_reservation_board_data", return_value={
+                  "reservation_id": "r1", "lifecycle": {"status": "released_after_checkpoint", "protected_tip": checkpoint}}),
               patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
               patch.object(phase_reservation, "_lifecycle", side_effect=[
                   {"status": "active"}, {"status": "released_after_checkpoint", "protected_tip": checkpoint}]),
@@ -1128,7 +1133,7 @@ for path in paths:
         new = old.parent.with_name("renamed-unit") / old.name
         projects = self.home / ".claude/projects"
         shown = self.root / "session-root/fixture-unit"
-        temp = shown / f"claude-{os.getuid()}"
+        temp = shown / f"unit/tmp/claude-{os.getuid()}"
         for checkout in (old, sibling):
             name = worktree_links.project_folder(checkout)
             project = projects / name

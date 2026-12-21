@@ -109,7 +109,7 @@ def review_artifact_refusal(run: Path, paths: EnrolledPaths, *artifacts: Path) -
         return AdmissionRefused("the showrunner run directory overlaps a checkout")
     for artifact in artifacts:
         path = artifact.absolute()
-        if ".." in path.parts or not path.is_relative_to(root):
+        if ".." in path.parts or not path.is_relative_to(unit_runs.work_root(root)):
             return AdmissionRefused("showrunner review orders and replies must stay in the run directory")
         if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
             return AdmissionRefused(f"{path}: showrunner review paths cannot contain symbolic links")
@@ -895,6 +895,10 @@ def parent_run_index(record: staff.StaffSnapshot, *,
                 if folder not in seen:
                     seen.add(folder)
                     folders.append(directory / name)
+    for unit in unit_runs.unit_folders(root_override):
+        if (real := os.path.realpath(unit)) not in seen:
+            seen.add(real)
+            folders.append(unit)
     found: dict[str, list[str]] = {}
     for folder in folders:
         if (includes is not None and not includes(folder)) or not (folder / unit_runs.STATE_FILE).is_file():
@@ -1449,25 +1453,10 @@ class CompletedWorkerPass:
     dispatch_id: str
 
 
-class StoppedPassCleanup(Enum):
-    COMPLETE = "no stop cleanup needs a retry"
-    RETRY = "retry the stop cleanup"
-
-
 class StoppedDiagnosticRecovery(Enum):
     SETTLED = "all diagnostics were delivered"
     PENDING = "diagnostic delivery remains pending"
     UNREADABLE = "diagnostic evidence is unreadable"
-
-
-@dataclass(frozen=True)
-class StoppedRunPassCompletion:
-    outcome: str
-    send_notice: Callable[[], StoppedPassCleanup]
-
-
-class NoOwningPanePass(Enum):
-    UNRECORDED = "the run has no open or stopped pane pass"
 
 
 class ReleasedWorkerPass(Enum):
@@ -2397,6 +2386,19 @@ def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSna
     return environment
 
 
+def wake_worker_results(hold: WorkerLockHold, identity: StaffId) -> None:
+    """The sender checks the dispatch under the same lock after startup."""
+    def wake() -> None:
+        from scripts.message import send
+
+        try:
+            send.resume_run_results(identity)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"Worker {identity} retains its queued results: {error}", file=sys.stderr)
+
+    hold.defer_until_unlock(("run-results", identity), wake)
+
+
 @herdr.pane_evidence_run()
 def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | WorkerRoleUnavailable, *,
                     account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection = ConfiguredWorkerAccount.CURRENT,
@@ -2501,6 +2503,8 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
                                        recorder_lock=recorder_lock, berth_session=berth_session, binding=binding)
+                if isinstance(result, OpenWorker) and existing is not None:
+                    wake_worker_results(held, result.row.id)
                 if isinstance(result, OpenWorker) and result.row.role != staff.KnownWorkerRole(role):
                     return replace(result, row=staff.set_worker_role(result.row.id, staff.KnownWorkerRole(role)))
                 return result
@@ -3108,10 +3112,6 @@ def close(parent: StaffId, name: WorkerName, *,
                     if (isinstance(observed, ClosedWorker) and terminal
                             and any(_text(item, "terminal_id") in ("", terminal) for item in read.panes)):
                         return _uncertain(row, "the parked terminal's closure is unconfirmed")
-                    if not isinstance(observed, ClosedWorker) or terminal:
-                        confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
-                                       import_module("scripts.agents.detached_runs").confirm_worker_park)
-                        confirm(park.run, row, passed)
             _retire_launch(row, client, record)
             _layout(parent, evidence)
             return Closed()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import json
 import io
 import os
@@ -666,7 +666,8 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.assertIn("hooks/test_first.py", cast(str, arguments.args[2]))
         self.assertIn("could not tell quiet: offline", output.getvalue())
 
-    def test_only_the_daily_unassigned_type_failure_sends_one_push(self) -> None:
+    def test_only_the_daily_main_failure_gets_an_assignment_without_a_push(self) -> None:
+        from scripts.copies import copies
         from scripts.production import showrunners
         from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
@@ -674,7 +675,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                                     kind=gate.GateJobKind.TYPE_CHECK)
         failed = gate.GateJobResult("types", "basedpyright", 1, 0, "1 error, 0 warnings, 0 notes",
                                     kind=gate.GateJobKind.TYPE_CHECK)
-        for case in ("success", "automatic assignment", "manual assignment", "unassigned", "trial", "other branch", "legacy"):
+        for case in ("success", "automatic assignment", "trial", "other branch"):
             state = self.state / case / "nightly-red"
             environment = {**self.environment, "GATE_STATE_DIR": str(state.parent)}
             args = gate.GateArguments(merge_branch="trial-branch" if case == "other branch" else "main",
@@ -685,8 +686,6 @@ class MergeGateLedgerTests(MergeGateFixture):
                   mock.patch.object(gate, "nightly_owner", return_value="quiet"),
                   mock.patch.object(gate, "nightly_owner_name", return_value="quiet"),
                   mock.patch.object(showrunners, "tell", return_value="told quiet") as notice,
-                  mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
-                      showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])) as discovery,
                   mock.patch.object(showrunners, "send_to_address",
                                     return_value=showrunners.NoticeDelivery(("told quiet",))),
                   mock.patch.object(push_texts, "user_send_argv", return_value=[
@@ -694,58 +693,25 @@ class MergeGateLedgerTests(MergeGateFixture):
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 owner = fixture_member("showrunner", name="quiet")
                 fixer = fixture_member("unit", name="fixer", parent=owner.id)
-                now = datetime.now(UTC)
-                assignment = gate.NightlyTypeNotices(())
-                if case == "automatic assignment":
-                    assignment = gate.NightlyTypeNotices((), gate.NightlyFixAssigned(str(fixer.id), now.isoformat()))
-                if case == "legacy":
-                    state.mkdir(parents=True)
-                    gate.save_nightly_red(state, gate.NightlyRedResult("legacy", "main", "trial-tree",
-                        (now - timedelta(days=1)).isoformat(), ("types/basedpyright",), "failed", "passed",
-                        delivery=gate.LegacyNightlyPushIneligible()))
-                else:
-                    run = gate.GateRun((passed if case == "success" else failed,), 0, 0)
-                    with (mock.patch.object(gate, "run_gate_suites", return_value=run),
-                          mock.patch.object(gate, "_notify_nightly_type_authors", return_value=assignment)):
-                        self.assertEqual(gate.type_check(args, self.checkout, lambda: "natedev"), int(not run.passed))
+                run = gate.GateRun((passed if case == "success" else failed,), 0, 0)
+                with (mock.patch.object(gate, "run_gate_suites", return_value=run),
+                      mock.patch.object(copies, "fallback_owner", return_value=fixer.id)):
+                    self.assertEqual(gate.type_check(args, self.checkout, lambda: "natedev"), int(not run.passed))
+                    self.assertEqual(gate.check_nightly_assignments(), 0)
                 send.assert_not_called()
-                if case in ("success", "trial", "other branch"):
+                if case != "success":
+                    notice.assert_called_once()
+                    self.assertNotIn("nightly-assigned", cast(str, notice.call_args.args[2]))
+                if case != "automatic assignment":
                     self.assertEqual(list(state.glob("*.json")), [])
-                    if case != "success":
-                        notice.assert_called_once()
-                        self.assertNotIn("nightly-assigned", cast(str, notice.call_args.args[2]))
                     continue
                 path, = state.glob("*.json")
-                if case == "automatic assignment":
-                    self.assertEqual(gate.read_nightly_red(path).assignment, assignment.assignment)
-                if case == "legacy":
-                    self.assertEqual(gate.check_nightly_assignments(), 0)
-                    send.assert_not_called()
-                if case in ("manual assignment", "legacy"):
-                    # A bare unit name resolves under the caller's production.
-                    unit = str(fixer.id) if case == "manual assignment" else fixer.name
-                    with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "",
-                                                      "CLAUDE_CODE_SESSION_ID": owner.current_session}):
-                        self.assertEqual(gate.assign_nightly_red(unit, path.stem), 0)
-                    self.assertIsInstance(gate.read_nightly_red(path).assignment, gate.NightlyFixAssigned)
-                if case == "unassigned":
-                    self.assertEqual(gate.check_nightly_assignments(), 0)
-                    send.assert_not_called()
-                clock = SimpleNamespace(fromisoformat=datetime.fromisoformat,
-                                        now=mock.Mock(return_value=now + timedelta(hours=1)))
-                with mock.patch.object(gate, "datetime", clock):
-                    if case == "unassigned":
-                        discovery.side_effect = OSError("Owner unavailable")
-                        self.assertEqual(gate.check_nightly_assignments(), 1)
-                        send.assert_called_once()
-                        discovery.side_effect = None
-                    self.assertEqual(gate.check_nightly_assignments(), 0)
-                    self.assertEqual(gate.check_nightly_assignments(), 0)
-                if case == "unassigned":
-                    send.assert_called_once()
-                    self.assertEqual(send.call_args.kwargs["key"], f"nightly-result:{path.stem}")
-                else:
-                    send.assert_not_called()
+                assignment = gate.read_nightly_red(path).assignment
+                assert isinstance(assignment, gate.NightlyFixAssigned)
+                self.assertEqual(assignment.unit, fixer.id)
+                with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "",
+                                                  "CLAUDE_CODE_SESSION_ID": owner.current_session}):
+                    self.assertEqual(gate.assign_nightly_red(fixer.name, path.stem), 0)
 
     def test_unavailable_ledger_runs_all_modules_and_reports_once(self) -> None:
         directory = Path(self.environment["GATE_PASSED_DIR"])

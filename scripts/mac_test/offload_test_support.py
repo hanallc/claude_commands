@@ -7,6 +7,7 @@ from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import faulthandler
 import fcntl
@@ -24,7 +25,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from typing import ClassVar, Literal, NotRequired, Protocol, TypedDict, cast, override
+from typing import ClassVar, Literal, NotRequired, Protocol, TextIO, TypedDict, cast, override
 from unittest.mock import patch
 
 from scripts.lib.bytecode_test_support import child_bytecode_environment
@@ -41,7 +42,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, install_saved_folder_recovery, write_shell
 from scripts.lib import test_hang_guard
-from scripts.lib.fork_test_support import forked_main
+from scripts.lib.fork_test_support import ForkLeader, GroupStreams, forked_main
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
@@ -60,6 +61,74 @@ FILTER = "package(hana) & (test(a) | test(b))"
 WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 
 OFFLOAD_CLEANUP_SECS = 5
+
+
+def claim_action(arguments: Sequence[str]) -> str | None:
+    script = Path(mac_test.__file__)
+    launcher = (str(script.parents[1] / "lib/py"), str(script))
+    if len(arguments) >= 3 and tuple(arguments[:2]) == launcher and arguments[2] in ("claim", "release"):
+        return arguments[2]
+    return None
+
+
+@dataclass
+class ClaimChild:
+    leader: ForkLeader
+    stdout: TextIO
+    stderr: TextIO
+    text: bool
+
+    @staticmethod
+    def fork(arguments: Sequence[str], options: Mapping[str, object], case: unittest.TestCase | None = None) -> ClaimChild:
+        assert options["stdout"] == options["stderr"] == subprocess.PIPE
+        assert options.get("stdin") is None and options.get("env") is None
+        with ExitStack() as files, open(0, encoding="utf-8", closefd=False) as stdin:
+            stdout = files.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+            stderr = files.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+            streams = GroupStreams(stdin, stdout, stderr, cast(tuple[int, ...], options.get("pass_fds", ())))
+            leader = forked_main(mac_test.main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
+            child = ClaimChild(leader, stdout, stderr, options.get("text") is True)
+            cleanup = files.pop_all()
+            if case is not None:
+                case.addCleanup(cleanup.close)
+                case.addCleanup(child.close)
+            return child
+
+    @property
+    def pid(self) -> int:
+        return self.leader.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self.leader.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float = test_hang_guard.TEST_HANG_GUARD_SECS) -> int:
+        return self.leader.wait(timeout)
+
+    def kill(self) -> None:
+        if self.returncode is None:
+            send_process_group(self.pid, signal.SIGKILL)
+
+    def terminate(self) -> None:
+        if self.returncode is None:
+            send_process_group(self.pid, signal.SIGTERM)
+
+    def close(self) -> None:
+        if self.returncode is None:
+            self.kill()
+            _ = self.wait()
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str] | tuple[bytes, bytes]:
+        _ = self.wait(test_hang_guard.TEST_HANG_GUARD_SECS if timeout is None else timeout)
+        with self.stdout, self.stderr:
+            _ = self.stdout.seek(0)
+            _ = self.stderr.seek(0)
+            if self.text:
+                return self.stdout.read(), self.stderr.read()
+            return self.stdout.buffer.read(), self.stderr.buffer.read()
 
 
 def fixture_kind(verb: str) -> placement.CommandKind:

@@ -47,11 +47,12 @@ follow a `cd` or `pushd` that the text fixes; for the Python proof, a folder cha
 does not fix counts as a move into a projects folder. It also denies a move or removal of a folder that
 holds a conversation file. Reads and memory files stay allowed. The check reads command
 text, so a script that builds the path at run time gets past it.
-The same hook also denies a write to a memory file (`~/.claude*/projects/*/memory`) by a unit director
-or a worker (List 3192). It reads the staff row of the session only when the payload names a memory folder.
+The same hook also denies a write to a memory file (`~/.claude*/projects/*/memory`) by a unit director,
+a worker (List 3192) or a showrunner (List 5689). It reads the staff row of the session only when the payload names a memory folder.
 The memory check runs the same Write, Edit, Bash and `apply_patch` checks with a memory path counted as a
-conversation file. The refusal tells the agent to put the note in its List item or send it to its showrunner.
-Producers, showrunners and sessions with no staff row still write memory files.
+conversation file. The refusal tells a unit director or a worker to put the note in its List item or send it
+to its showrunner. It tells a showrunner to put the note in the List item or send it to its producer.
+Only producers and sessions with no staff row still write memory files.
 Codex runs the same guard in every account home through its own `transcript-guard` handlers on `Bash` and `apply_patch` (`codex_hooks.py`). It reads a Codex command word list, its `workdir`, and each path an `apply_patch` text adds, changes, deletes or moves to. A shell flag group such as `bash -lc` counts as `-c`.
 Each refusal appends one line to `~/.local/state/transcript-guard/refusals.log`: UTC time, session name,
 tool and the refused form, with no file content. `config/transcript_guard.conf` `enabled=off`
@@ -95,6 +96,11 @@ A pending CLI background task permits a stop for every director.
 A merge unit stops without a wake when it has no live worker run, active worker dispatch, or queued message.
 An own detached run supplies a later completion notice and does not count as merge work.
 An open recorder phase or an old worker status file alone does not prove that the merge unit has work.
+A direct unit stops without a wake when it has no queued work, open worker pass, pending plan phase, or open phase at work.
+An open phase is at work only when it had an event in the last `work_folder` `keep_days` days and no open wait names it.
+An open wait that names no open phase holds each phase that has no event after the wait started.
+The hook reads the plan in the worktree of the unit's staff row when the recorder state stores no worktree.
+A plan file that does not exist counts as no plan.
 The hook reads the staff unit type, active dispatches, live detached runs, and CLI background tasks.
 It reads queued messages for the fixed staff ID and the current session without consuming them.
 This merge work permits a wake above the threshold when no CLI background task is pending.

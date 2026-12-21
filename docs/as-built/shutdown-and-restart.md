@@ -109,6 +109,8 @@ The director stays held until the continuation has an acceptance receipt, includ
 After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
 The sender also seals the follow-up before delivery.
 Each snapshot carries the IDs of the groups it contains.
+For a queued group, the continuation record lists its batch key in `paused_batches`.
+The `resume` event uses the original batch key only after an accepted snapshot contains the matching marker.
 A retry checks each receipt against its own snapshot and settles the groups in that snapshot.
 A read error keeps the transfer for a retry.
 Resume matches a saved transfer by staff ID and continuation key before it seals the file.
@@ -125,7 +127,9 @@ A retry can reclaim a relay if its owner exits before the relay records `relay-u
 Resume skips worker restoration for a director paused with `--keep-workers`.
 A paused director on the other machine gets the continuation message without a local liveness read.
 The machine comes from its worktree or its showrunner document.
-Resume starts a stopped paused director on the requested `--to` account and keeps the pause record.
+Resume starts a stopped paused director and keeps the pause record.
+A Codex showrunner or unit starts on the current workers account, also when `--to` names a different account.
+Only an account move starts a paused Codex director on a named account.
 It opens the saved conversation with a pause notice and leaves held messages in place.
 The notice gives the start reason and the pause reason.
 It tells the director to start no work until the pause ends.
@@ -713,18 +717,27 @@ producer=claude:fable:medium
 
 The model name is an alias that the shared model registry resolves.
 `member_account.producer_account(kind, *, to="")` selects the account before admission.
-An admitted producer's same-family resume uses `member_account.resume_account`.
+An admitted producer's same-family resume uses `member_launch.configured_launch`.
+It reads the member's saved account before the group account.
 Both functions select the workers account for Codex.
 Claude uses the producers account, or the showrunners account while the producers group has no selection.
-An explicit `--to` overrides that selection.
+An explicit `--to` overrides that selection before admission, and for an admitted Claude producer.
 
 `accounts.eligible_producers(membership, family)` selects active, unpaused, local producers of the configured family.
 `accounts.producer_settings()` returns the `LaunchSettings` of all producers, or `InvalidProducerSettings`.
 Invalid settings exclude each producer.
 `settings_report_scope` limits its warning to one per operation.
-A workers swap includes eligible Codex producers.
+A workers swap includes active local Codex showrunners, unit directors and producers unless they are paused.
+Each resumes the same Codex thread on the selected account.
+A Codex showrunner or unit director keeps its thread, folder and pane when it resumes after a pause.
+A plain resume uses the current workers pin or, without a pin, the current workers account.
+A paused move uses its target account.
+A change to the workers selection invalidates the previous pin.
+Test members use their test account.
+The director uses the Codex model from its named profile first, then from its role.
+If neither has a Codex model, the resume fails and keeps the session record.
 A producers group move includes eligible Claude producers.
-Units and showrunners retain their existing group selection.
+Claude unit directors and showrunners keep their group selection.
 
 A repeated move selects a stopped producer even when its recorded home already names the target.
 Only proof that the producer runs on the target permits the move to skip it.
@@ -960,7 +973,7 @@ The reader selects staff members under the moved parent.
 It reads each member's backend and current native session.
 The member's `KnownWorkerRole` supplies the child's role without a history fallback.
 A Claude child uses its `impl_worker_<slot>.json` record and the matching status file.
-The status reader searches the run root and `phases/*`; it does not search `tmp/**`.
+The status reader searches the run root and the work folders of the run; it does not search `tmp/**`.
 A readable status other than `implementing`, including `capacity_exhausted`, gives `Idle`.
 An unavailable child does not hide another child's result.
 
@@ -982,7 +995,7 @@ Closed idle workers stay closed until their next assignment.
 `scripts/whoami/quota_state.py` is a leaf module, so restart, resume and worker code never import `quota_alert`.
 A missing or unreadable state reads as off.
 In no-worker mode, `worker.restore` prints `<worker>: not resumed: no-worker mode` for each Codex worker it would start or resume, and leaves it stopped.
-The quota watcher checks every Codex account at weekly zero with credits off.
+Only natedev stops Codex sessions at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
 It skips the stop if it cannot take the lock without waiting.
 On Linux, the quota pass selects Codex processes and their descendants by the directory identity of `CODEX_HOME` in the process root.
@@ -990,7 +1003,6 @@ If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
-On natedev, the pass also stops the Codex processes of the same login on the Mac (see `accounts.md`).
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
@@ -1388,8 +1400,8 @@ The waiter forwards TERM to the group when it receives TERM, INT or HUP.
 `stop` takes the record path or a bare run ID.
 It finds a bare ID in the `detached_runs` folder of each open run in the staff file.
 When no record matches, it names each folder it searched.
-A worker that stops its own run keeps its pass active.
-A stop from another caller can end the pass and notify the director.
+A stop ends only the detached run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
 The shell saves the exit status before it invokes `finish`.
 `finish` loads the current code.
 `finish` sends one ordinary `send.py` message to the worker's staff ID.

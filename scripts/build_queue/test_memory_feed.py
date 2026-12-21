@@ -4182,10 +4182,63 @@ class BuildsMergeGroupTests(unittest.TestCase):
         self.assertEqual(self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
           const tip = document.getElementById('tip');
+          const paragraph = tip.querySelector('dd.long.wide:has(+ dd.merge-tree)');
           return [icon.dataset.tip.startsWith('merge:row:'), tip.classList.contains('on'),
+            getComputedStyle(paragraph).marginTop,
             tip.textContent.trim().startsWith('Merge group for the tools in ~/.claude'),
-            tip.textContent.includes('Test run 3 runs now. It tests 2 of the 3 waiting changes to find the change that fails.')];
-        })()"""), [True, True, True, True])
+            tip.textContent.includes('This row tests changes 1 to 2 together.')];
+        })()"""), [True, True, "8px", True, True])
+
+    def test_row_and_icon_show_the_full_tree_with_the_chip_on_the_label_line(self) -> None:
+        browser = self.merge_group_browser()
+        points = cast(list[list[float]], self.evaluate(browser, """(() => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          const row = icon.closest('tr');
+          const group = stepRow(row.dataset.tip, latest).merge_group;
+          group.tests = ['All 3 changes', 'Changes 1 to 2', 'Change 1, L5655',
+            'L5655 alone, after the merges', 'L5655 alone, on the original main'].map((label, i) => ({
+              label, parent: i ? i - 1 : null, current: i === 4, state: i === 4 ? 'in test' : 'failed',
+              description: 'This row tests L5655, one more time, alone on the original main.'
+            }));
+          row.scrollIntoView({block: 'center'});
+          const bounds = row.getBoundingClientRect(), y = bounds.y + bounds.height / 2;
+          const button = icon.getBoundingClientRect();
+          const x = [...row.cells].map(cell => cell.getBoundingClientRect())
+            .map(rect => rect.x + rect.width / 2)
+            .find(x => document.elementFromPoint(x, y)?.closest('[data-tip]') === row);
+          return [[x, y], [button.x + button.width / 2, y]];
+        })()"""))
+        for target, (x, y) in zip(("row", "icon"), points, strict=True):
+            with self.subTest(target=target):
+                _ = browser.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, browser.session)
+                self.assertEqual(self.evaluate(browser, """(() => {
+                  const tree = document.querySelector('#tip.on .merge-tree');
+                  const label = tree.querySelector('[aria-current] .test-label');
+                  const range = document.createRange();
+                  range.selectNodeContents(label.firstChild);
+                  const text = range.getBoundingClientRect();
+                  const chip = label.querySelector('.this-row').getBoundingClientRect();
+                  return [tips.key().startsWith('merge:') ? 'icon' : 'row', tree.querySelectorAll('.merge-node').length,
+                    tree.offsetWidth === tree.previousElementSibling.offsetWidth,
+                    range.getClientRects().length, chip.top < text.bottom && chip.bottom > text.top,
+                    tree.scrollWidth <= tree.clientWidth];
+                })()"""), [target, 5, True, 1, True, True])
+
+    def test_the_merge_tree_marks_only_the_current_subset(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const row = fixtureReading.walk.find(row => row.merge_group);
+          const box = document.createElement('div');
+          box.innerHTML = tipRowsHtml(mergeGroupFields(row.merge_group, fixtureReading.read_at));
+          return [box.querySelector('.merge-tree strong').textContent,
+            [...box.querySelectorAll('.merge-node')].map(node => [
+              node.querySelector('.test-label').firstChild.textContent, node.querySelector('.test-state').textContent,
+              node.querySelector('.test-mark').classList[1], !!node.closest('ul ul')]),
+            box.querySelectorAll('.this-row').length, box.querySelector('[aria-current] .this-row').textContent,
+            box.querySelector('dd:last-child').textContent];
+        })()"""), ["Search for the change that fails",
+                    [["All 3 changes", "failed", "fail", False], ["main, without the changes", "passed", "pass", True],
+                     ["Changes 1 to 2", "in test", "run", True]], 1, "this row", "No action is needed from you."])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()
@@ -4210,6 +4263,7 @@ class BuildsMergeGroupTests(unittest.TestCase):
         self.assertEqual(self.evaluate(browser, """(async () => {
           const group = {...fixtureReading.walk.find(row => row.merge_group).merge_group, id: "g-waiting", changes: 63,
             merged: 34, sent_back: 0, pending: 29, active: 0, waiting: true, part: "preparing", hold: "", round: 52,
+            tests: [{label: "All 63 changes", state: "failed", parent: null, current: false}],
             since: fixtureReading.read_at - 90000, now: "stopped, because the copy to the Mac failed at the last step"};
           const state = group.now;
           const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", place: 0,
@@ -4221,10 +4275,11 @@ class BuildsMergeGroupTests(unittest.TestCase):
           await pageRefresh.refresh(true);
           const label = document.querySelector('.wrow[data-tip="wait:land-group:g-waiting"]');
           return [label.textContent.trim(), label.querySelector('[data-inline-wait-reason]') === null,
-            tooltipRows("wait:land-group:g-waiting", fixtureReading).map(line => [line.label, line.value]).slice(-3)];
+            tooltipRows("wait:land-group:g-waiting", fixtureReading).map(line => [line.label, line.value]).slice(-5)];
         })()"""), ["natemergelinus", True,
                    [["Started", "1d 1h ago"], ["Last test run", "52"],
-                    ["", "Stopped, because the copy to the Mac failed at the last step"]]])
+                    ["", "Stopped, because the copy to the Mac failed at the last step"],
+                    ["Search for the change that fails", "All 63 changes failed"], ["", "No action is needed from you."]]])
 
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:

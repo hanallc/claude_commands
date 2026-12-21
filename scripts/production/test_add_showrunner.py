@@ -123,6 +123,11 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
 
 
 class AddShowrunnerTests(AddShowrunnerFixture):
+    def test_codex_opening_calls_the_produce_skill(self) -> None:
+        doc = self.doc("kid")
+        self.assertEqual(add_showrunner.opening_prompt(doc, "codex", False), f"$showrunner-produce {doc}")
+        self.assertEqual(add_showrunner.opening_prompt(doc, "codex", True), f"$showrunner-produce {doc} resume")
+
     def test_a_named_codex_child_uses_its_native_home_and_profile(self) -> None:
         from scripts.production.staff_test_support import use_test_tree
 
@@ -206,7 +211,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
         def submit(_pane: str, opening: herdr.OpeningPrompt, at: datetime, timeout_ms: int) -> herdr.PromptSubmitOutcome:
             del timeout_ms
-            self.assertIn(str(doc), opening.text)
+            self.assertEqual(opening.text, f"$showrunner-produce {doc}")
             admitted = staff.authority_snapshot().by_current_session(native)
             assert admitted is not None
             self.assertEqual(admitted.home, staff.SessionHome(codex))
@@ -807,6 +812,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                           if key.startswith(("CLAUDE_", "SHOWRUNNER_", "HERDR_")) or key == "ENABLE_TOOL_SEARCH"},
                          {"ENABLE_TOOL_SEARCH": "true", "HERDR_AGENT_PANE": "1",
                           "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
+                          "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
                           "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         self.assertEqual(opened[-1], "--no-focus")
         started, = self.claude_arguments()
@@ -1220,6 +1226,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                           if key.startswith(("CLAUDE_", "SHOWRUNNER_", "HERDR_")) or key == "ENABLE_TOOL_SEARCH"},
                          {"ENABLE_TOOL_SEARCH": "true", "HERDR_AGENT_PANE": "1",
                           "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
+                          "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
                           "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         self.assertEqual(self.opened()[-1], "--no-focus")
         self.assertNotIn("caller-token", json.dumps(self.herdr_calls()))

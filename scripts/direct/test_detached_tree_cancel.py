@@ -35,7 +35,9 @@ from scripts.message import review_hold, send
 from scripts.production import session_staff
 from scripts.lib.atomic_file import write_text_atomic
 
-def deliver(identity, run_id, text):
+def deliver(identity, run_id, text, *, after_stop):
+    if after_stop:
+        raise AssertionError("This run started before cancellation.")
     path = session_staff.inbox_path(identity)
     previous = json.loads(path.read_text()) if path.exists() else {}
     messages = previous.get("messages", [])

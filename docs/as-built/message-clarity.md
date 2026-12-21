@@ -122,15 +122,24 @@ One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
 At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
-It processes one mailbox at a time in the same process, even without a release request.
-It then tries each saved group without an active timer.
-It waits for each conversation in turn for up to `director_batch_retry_seconds`.
+It includes each saved group without an active timer in the startup scan.
+The worker groups startup tasks and inbox requests by recipient. Director groups use the saved staff ID when available.
+Each recipient keeps its request order. Different recipients share a thread pool with the Python default worker limit.
+The worker reads the wake pipe during delivery. A free thread can start a new recipient immediately.
+Requests for a busy recipient stay on disk until its current delivery ends.
+The worker also keeps one task per mailbox or batch that a scan finds without a request file.
+These tasks run when the recipient becomes free.
+Each conversation wait lasts up to `director_batch_retry_seconds`.
 The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
 A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
+If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
+The worker allows up to `release_request_attempts` attempts, including the first attempt.
+It reserves one equal share of the remaining release interval for the lock waits.
+Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
 Send checks the group again if the shared lock becomes available within the remaining delivery timeout.
@@ -232,6 +241,24 @@ A retry checks the current conversation and sends the saved group after a confir
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
+Send records each new reservation as a `release` in `message/batch-events.jsonl`.
+The `key` field links the release to the first `relay`, `queue`, `resume`, `codex-queue` or `codex-pane` event.
+The `time` field uses UTC with fractional seconds. An urgent replacement names the old key in `replaces`.
+Exclude that old key from the count of missing arrivals.
+Codex records daemon or pane acceptance, including acceptance that a later check confirms.
+A queue read counts when the reader takes the body. A pause transfer waits for acceptance of the snapshot.
+Send checks each queue marker or once marker in the accepted snapshot before it records a resume.
+A relay event gives the confirmation time. Use its `entry_id` to find the exact arrival time in the transcript.
+The first write on a new UTC date moves the previous journal to `message/batch-events/*.jsonl`.
+Postmaster uses `error_retention_days` in `config/postmaster.conf` for archives and fallback files. The default is seven days.
+Postmaster removes expired files on rotation, fallback, or a status check.
+Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
+Send holds the batch state lock during the release event write.
+The normal write costs one file status check and one append.
+If two senders compete for the journal lock, the second sender writes one fallback file and checks the archive for expired files.
+A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
+Send reports the separate file or both write errors. The timing records do not control delivery.
+
 After an unconfirmed Claude relay, Send checks the producer transcript from each saved offset for the corresponding batch receipt.
 A match for any copy confirms the group.
 Send skips malformed complete lines. It waits for a final line without a newline.
@@ -301,12 +328,27 @@ The peer removes the counter after acceptance or the last permitted copy. It rem
 The peer retains up to `send_repeat_guard.max_keys` recent results to answer retries after a lost SSH reply.
 Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
 Send retries a kept message when the conversation lock opens or the recipient ends a turn.
-If Send misses the event, a timer retries after 1, 2 and 4 minutes, up to the batch interval.
+If Send misses the event, the timer normally retries after one minute.
+For a kept batch, the first delay cannot exceed `director_batch_retry_seconds`.
+Send checks the saved receipts before it submits another copy.
+If Send cannot read a kept receipt, it retries in the same turn when it owns the claim or the previous owner released it.
+The recipient can receive a duplicate. A readable confirmation prevents another submission.
+The initial receipt uses the queue timestamp. Each retry receipt uses the start time of its attempt.
+Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
+After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
+Each delay doubles up to four minutes or the batch interval, whichever is shorter.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.
 At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
-Send records a director group as possibly delivered at the limit.
+Send saves earlier relay receipts for a kept batch before it releases each claim.
+At the copy limit, Send checks all copies of a kept batch until the last attempt reaches `receipt_scan_max_seconds`.
+The first retry after the deadline checks all receipts once more.
+A match records the relay entry and removes the batch. Send submits no more copies during these checks.
+At the copy limit, Send keeps the director group for receipt checks only.
+Each retry checks the saved receipts from newest to oldest. A match confirms acceptance and records the matching relay entry.
+If no receipt matches within `receipt_scan_max_seconds`, Send records the group as possibly delivered.
+A release without a retry timer records the uncertain result immediately.
 A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
 Each holder checks the mark after it releases the conversation lock.
@@ -648,9 +690,10 @@ A failed phone send permits no other phone path.
 Legacy failure records remain readable by the existing tools.
 
 - An auto-mode refusal sends no push (List 659). `--text-id auto_mode.refused` records it:
-  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the Go steps (exit 0).
+  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the showrunner step (exit 0).
   A session that continues its work sends the user nothing.
-  When the refused step stops work, the item's producer opens the Go ask and the session sends `session.needs_go`, which names what waits.
+  When the refused step stops work, the session sends the block to its showrunner with `send.py --urgent`, and the showrunner unblocks it.
+  A refusal sends no push and no `session.needs_go` (List 5663). `REFUSAL_STOPS_WORK` gives this step in the skip and hold details.
   A free-text refusal push is held before the claim.
   The check matches `auto mode` or `auto-mode`, plus `refused`, `denied` or `stopped`, in its title or text.
   A record after a hold is not skipped by `--repeat-minutes`.
@@ -769,19 +812,15 @@ New escalate holds retain their registered template and values.
   At silence release, Pushover reads the session and account from the old saved text and renders the current push.
   Pushover drops an old push with one log entry if the saved text lacks either value.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
-- `nightly.unassigned` shows `Nightly check failed: no fix assigned` when a daily type check failure on `main` stays unassigned through the assignment window.
-  The check must run in `claude-nightly.service` with `--nightly-report`.
-  The text gives the assignment window, the type result, and the tests result.
-  The tests result says `not part of this check`.
-  Each failed result has its own key, `nightly-result:<id>`.
-  Silence can still deliver saved `nightly.result` pushes.
-  Successful checks and assigned failures send no result push.
-  The gate reports failed or incomplete full nightly results to the production owner.
+- The gate assigns failed scheduled type checks on `main` to a unit.
+  It sends `nightly.unassigned` only if it cannot assign a unit within `nightly_assign_minutes`.
+  The key is `nightly-result:<result ID>`.
+  Silence can deliver saved `nightly.result` pushes.
 - `nightly.not_run` shows `Nightly check did not run`, the reason, and the next scheduled run in the user's time zone.
   It uses the key `nightly-result`. Silence keeps the newest push for each key.
   The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
-  Both push texts use sender `nightly` and need `note`.
-  The gate reads `nightly_result_push` from `gate.conf` before it sends either push. Use `off` to disable the gate's pushes.
+  This push uses sender `nightly` and need `note`.
+  Set `nightly_result_push` to `off` in `gate.conf` to disable both gate pushes.
 - The user approved `session.needs_go` on 2026-11-24. Its need is `decision`.
   The title is `{session} waits for your go`.
   The text shows `Session: {session}` and `Action: Press Go on List item {item}: {what}` above the standard footer.

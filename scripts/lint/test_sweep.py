@@ -740,6 +740,7 @@ class SweepTests(SweepCase):
         write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
         workspace = self.output_root.with_name("worktrees")
         path = write(workspace / "fixture/unit/landed/file").parent
+        git("init", "-q", "-b", "main", cwd=path)
         _ = write_config_fixture(conf.path("build_folders"), f"roots.workspace={workspace}\n")
         row = sweep.FinishedWorktree(self.output_root / "source", path.parent, path)
         failure = "cannot remove worktree: Permission denied"

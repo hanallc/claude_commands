@@ -1,7 +1,7 @@
 """Hold first-step admission while a caller prepares its numbered copy."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import os
@@ -178,9 +178,9 @@ class FirstStepAdmission:
 
 
 def _verify_request(command: VerifyCommand, source: Path, folder: Path, owner: wire.Owner,
-                    position: CopyQueuePosition) -> wire.PlacementRequest:
+                    position: CopyQueuePosition, extra: Mapping[str, str] | None = None) -> wire.PlacementRequest:
     request_file = folder / 'request.json'
-    environment = {**os.environ, 'UNIT_DETACHED_RUN': '1',
+    environment = {**os.environ, **(extra or {}), 'UNIT_DETACHED_RUN': '1',
         'BUILDLOG_FIRST_STEP_REQUEST': str(request_file), 'BUILDLOG_FIRST_STEP_PID': str(owner.pid),
         'BUILDLOG_FIRST_STEP_EPISODE': position.episode, 'BUILDLOG_FIRST_STEP_SINCE': str(position.since),
         'BUILDLOG_MEM_ADMIT_SCRIPT': str(Path(__file__).with_name('admission_client.py'))}
@@ -205,6 +205,168 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
     if isinstance(answer, wire.DispatchStatus):
         raise FirstStepRefused(answer.reason or 'the first placement ended before admission')
     return answer
+
+
+@dataclass(frozen=True)
+class StepWaiting:
+    """The request waits in the queue."""
+
+
+@dataclass(frozen=True)
+class StepGranted:
+    """The queue granted the step; no process has it yet."""
+
+    grant: wire.LocalPlacementGranted | wire.Assignment
+
+
+@dataclass(frozen=True)
+class StepAdopted:
+    """A verify process took the grant; its first command has not returned yet."""
+
+    grant: wire.LocalPlacementGranted | wire.Assignment
+
+
+@dataclass(frozen=True)
+class StepHanded:
+    """The grant has no further use for the holder: its command returned, or the holder ended it."""
+
+
+HeldStepState = StepWaiting | StepGranted | StepAdopted | StepHanded
+
+
+@dataclass
+class HeldVerifyStep:
+    """The admission of a first verify step whose checkout does not exist yet (List 2714).
+
+    The caller takes its checkout only after the grant, so queue admission bounds how many such checkouts exist.
+    Nothing here changes os.environ, so callers in several threads can each hold one.
+    """
+
+    request: wire.PlacementRequest
+    position: CopyQueuePosition
+    assignment_file: Path
+    state: HeldStepState = field(default_factory=StepWaiting)
+
+    def wait(self, leave: Callable[[], bool]) -> None:
+        """Wait in the queue for the step; when leave gives True, cancel the request and raise FirstStepRefused."""
+        hint = client.TeamRunsHint(self.request.run) if isinstance(self.request.run, wire.RunIdentity) else client.NO_TEAM_RUNS_HINT
+        answer = queue_place.wait_for_placement(self.request, 'the caller left before first-step admission',
+                                                team_hint=hint, leave=leave)
+        if isinstance(answer, client.LeftQueue):
+            raise FirstStepRefused('the caller left before first-step admission', 75)
+        if isinstance(answer, wire.DispatchStatus):
+            raise FirstStepRefused(answer.reason or 'the first placement ended before admission')
+        self.state = StepGranted(answer)
+        client.write_assignment(self.assignment_file, answer)
+
+    def handoff(self) -> dict[str, str]:
+        """Give the environment that lets one verify process adopt the grant.
+
+        A local grant keeps its reservation, so no other run takes the memory before the step starts. Verify reads the
+        shell grant and runs the step in the sidecar of the held request, where the queue looks for its build scope.
+        Call adopted when a process took the environment and returned when that process ended.
+        """
+        state = self.state
+        if not isinstance(state, StepGranted):
+            raise FirstStepRefused('the first step has no grant to hand off')
+        grant = state.grant
+        owner = self.request.owner
+        destination = grant.assignment.destination
+        environment = {'BUILDLOG_RUN': f'{owner.pid}:{owner.start_time}',
+                       'BUILDLOG_FIRST_STEP_ASSIGNMENT': str(self.assignment_file),
+                       'BUILDLOG_FIRST_STEP_SINCE': str(self.position.since),
+                       'BUILDLOG_FIRST_STEP_ROUTE': '\t'.join((destination.provider, destination.target,
+                                                               destination.host, str(destination.slot),
+                                                               grant.assignment.episode, grant.assignment.attempt))}
+        if isinstance(grant, wire.LocalPlacementGranted):
+            shell_grant = self.assignment_file.with_name('grant.sh')
+            client.write_local_shell_grant(shell_grant, grant, self.request.constraints.command, 0)
+            environment['BUILDLOG_FIRST_STEP_GRANT'] = str(shell_grant)
+            local = self.request.local
+            if isinstance(local, wire.LocalAdmissionContext) and local.sidecar:
+                environment['BUILDLOG_FIRST_STEP_PEAK'] = local.sidecar.removesuffix('.cgroup')
+        return environment
+
+    def adopted(self) -> None:
+        """Record that a verify process took the handed environment."""
+        state = self.state
+        if not isinstance(state, StepGranted):
+            raise FirstStepRefused('the first step has no grant to adopt')
+        self.state = StepAdopted(state.grant)
+
+    def returned(self) -> None:
+        """End a local grant that the adopting step left open.
+
+        The reservation belongs to the held request, whose owner is the search process. A verify process that dies
+        before its finish (a memory kill, SIGKILL, or a crash before it reads the grant) leaves the attempt current.
+        The holder then ends it with status 1, so the memory does not stay reserved for the rest of the search.
+        When the queue service does not answer, the grant stays adopted and close tries again.
+        """
+        state = self.state
+        if not isinstance(state, StepAdopted):
+            return
+        try:
+            _end_left_grant(state.grant)
+        except wire.AdmissionUnavailable:
+            return
+        self.state = StepHanded()
+
+    def close(self) -> None:
+        """End a grant that no process took, or one that the adopting step left open."""
+        state = self.state
+        if isinstance(state, StepAdopted):
+            self.state = StepHanded()
+            _end_left_grant(state.grant)
+            return
+        if not isinstance(state, StepGranted):
+            return
+        self.state = StepHanded()
+        grant = state.grant
+        if isinstance(grant, wire.LocalPlacementGranted):
+            _ = client.finish_step(self.assignment_file, 1, 'the run ended before its first step')
+            return
+        try:
+            _ = client.cancel_placement(wire.CancelPlacement(uuid4().hex, grant.assignment.episode,
+                                                             grant.assignment.owner, 'the run ended before its first step'))
+        except wire.AdmissionUnavailable as error:
+            if error.reason != wire.PLACEMENT_REQUEST_MISSING_REASON:
+                raise
+
+
+def _end_left_grant(grant: wire.LocalPlacementGranted | wire.Assignment) -> None:
+    """End a local grant whose attempt is still current; raise AdmissionUnavailable when the service does not answer."""
+    if not isinstance(grant, wire.LocalPlacementGranted):
+        return
+    status = client.placement_status(grant.assignment.episode, grant.assignment.attempt).status
+    if isinstance(status, KnownPlacementStatus) and isinstance(status.state, placement.CurrentAssignment):
+        _ = client.finish_local(grant, 1)
+
+
+@contextmanager
+def held_verify_step(command: Sequence[str], source: Path, environment: Mapping[str, str]) -> Generator[HeldVerifyStep]:
+    """Prepare the queue request of a first verify step in source; the caller waits for it with HeldVerifyStep.wait.
+
+    environment adds to os.environ for the request probe only. A command that is not a verify command is refused.
+    """
+    verify = verify_command(command)
+    if not isinstance(verify, VerifyCommand):
+        raise FirstStepRefused('only a verify command can hold its first step')
+    start = records.process_start_time(os.getpid())
+    if start is None:
+        raise FirstStepRefused('the command has no live process identity')
+    owner = wire.Owner(os.getpid(), start)
+    run = f'{owner.pid}:{owner.start_time}'
+    position = CopyQueuePosition(uuid4().hex, time.time())
+    try:
+        with build_folders.tool_folder('copies-admission') as folder:
+            request = _verify_request(verify, source, folder, owner, position, {**environment, 'BUILDLOG_RUN': run})
+            held = HeldVerifyStep(request, position, folder / 'assignment.json')
+            try:
+                yield held
+            finally:
+                held.close()
+    except wire.AdmissionUnavailable as error:
+        raise FirstStepRefused(str(error)) from error
 
 
 def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,

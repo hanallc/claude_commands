@@ -69,7 +69,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from scripts.direct import recorder_state  # noqa: E402
-from scripts.lib import conf, unit_runs  # noqa: E402
+from scripts.lib import conf  # noqa: E402
 from scripts.history.rounds import pass_ledger_round, phase_rounds, refunded_batches  # noqa: E402
 from scripts.usage.agents_log import LENSES as REVIEW_LENSES  # noqa: E402
 
@@ -458,13 +458,9 @@ def _caught_by(args: argparse.Namespace) -> str:
     return "worker" if caught_by == FORMER_WORKER else caught_by
 
 
-def _history_root() -> Path:
-    return unit_runs.history_root()
-
-
 def _repair_round(state: dict[str, object], session_dir: Path) -> int:
     """The next repair round, counting each started ledger batch once."""
-    path = _history_root() / "runs" / f"{session_dir.name}.jsonl"
+    path = recorder_state.run_events_path(session_dir)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
@@ -540,7 +536,7 @@ def _phase_passes(session_dir: Path, instance_id: str) -> list[PhasePass]:
     """
     if not instance_id:
         return []
-    path = _history_root() / "runs" / f"{session_dir.name}.jsonl"
+    path = recorder_state.run_events_path(session_dir)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:

@@ -35,7 +35,7 @@ from scripts.backup.state_backup import (SHA256, BackupRefused, archive_checksum
                                          private_file, settings, stage_file, verified_archive)
 from scripts.direct import pass_record, phase_reservation, progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types
-from scripts.lib import file_lock, machines, unit_runs
+from scripts.lib import file_lock, machines, session_folder, unit_runs
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
 from scripts.mac_test import eligibility
 from scripts.production import staff, worker_admission
@@ -517,6 +517,17 @@ def peer_member(record: staff.StaffSnapshot, member: staff.StaffId) -> staff.Sta
     return row
 
 
+def _work_root(run: Path) -> Path:
+    """The folder that holds a run and its work folders. The run can be on the other machine, so use only its name."""
+    return run.parent if run.name == session_folder.UNIT else run
+
+
+def _relocated_root(source: Path, run: Path) -> tuple[Path, Path]:
+    """Map the saved run to this run. Two unit folders also map their work folders."""
+    both = source.name == run.name == session_folder.UNIT
+    return (source.parent, run.parent) if both else (source, run)
+
+
 def approved_file(path: Path, root: Path) -> bytes:
     if path.is_symlink() or not path.resolve().is_relative_to(root):
         raise BackupRefused("the recovery file is outside its approved folder")
@@ -592,7 +603,7 @@ def decode_assignment(revision: VerifiedRevision, prefix: str, source: Path) -> 
     artifacts: dict[Path, progress_history.SavedAssignmentArtifact] = {}
     for path, name in cast(dict[str, object], names).items():
         original = Path(path)
-        if (not original.is_relative_to(source) or ".." in original.parts or not isinstance(name, str)
+        if (not original.is_relative_to(_work_root(source)) or ".." in original.parts or not isinstance(name, str)
                 or not name.startswith(f"{prefix}/artifacts/") or name not in revision.files):
             raise BackupRefused("the saved assignment has invalid artifact paths")
         content = revision.files[name]
@@ -667,6 +678,7 @@ def _capture_export_assignments(run: Path, members: tuple[staff.StaffId, ...], *
 
 def export_peer_files(request: PeerExport) -> dict[str, bytes]:
     run_path = request.run.resolve(strict=True)
+    work_root = _work_root(run_path)
     record = staff.authority_snapshot()
     members = tuple(peer_member(record, member) for member in request.members)
     if not members or len(set(request.members)) != len(members):
@@ -699,7 +711,7 @@ def export_peer_files(request: PeerExport) -> dict[str, bytes]:
             profiles[key.staff_id].append({"instance_id": key.instance_id, "agent": profile})
         worktree_file = assignment_worktree_file(run_path, phase_fields)
         try:
-            content = approved_file(worktree_file, run_path)
+            content = approved_file(worktree_file, work_root)
         except FileNotFoundError:
             pass
         else:
@@ -719,14 +731,14 @@ def export_peer_files(request: PeerExport) -> dict[str, bytes]:
         path = folder / phase_reservation.STATE_FILE
         try:
             name = f"phases/{index}/mapping.json"
-            files[name] = approved_file(path, run_path)
-            run_artifacts[str(path.relative_to(run_path))] = name
+            files[name] = approved_file(path, work_root)
+            run_artifacts[str(path.relative_to(work_root))] = name
         except FileNotFoundError:
             pass
     for index, path in enumerate(work_orders, 1):
         name = f"work-orders/{index}.md"
-        files[name] = approved_file(path, run_path)
-        run_artifacts[str(path.relative_to(run_path))] = name
+        files[name] = approved_file(path, work_root)
+        run_artifacts[str(path.relative_to(work_root))] = name
     _check_export_rows(staff.authority_snapshot(), members)
     if approved_file(pass_record.state_path(run_path), run_path) != recorder_bytes:
         raise BackupRefused("the selected staff or assignment changed during export")
@@ -800,7 +812,8 @@ def _stage_fenced_export(state: Path, request: PeerExport | MemberOnlyExport, fe
 def _restore_saved_assignment(saved: progress_history.SavedAssignment, source: Path, run: Path,
                               paths: Mapping[Path, Path], *, allow_in_place: bool = False) -> (
         progress_history.RestoredAssignment | progress_history.NoVerifiedRevision | progress_history.UncertainDispatch):
-    relocation = {source: run, **paths}
+    old, new = _relocated_root(source, run)
+    relocation = {old: new, **paths}
     phase = pass_record.object_dict(saved.record.get("phase")) or {}
     worktree_file = assignment_worktree_file(source, phase)
     if worktree_file in saved.artifacts:
@@ -965,27 +978,28 @@ def _decode_recovery(revision: VerifiedRevision, scope: Mapping[str, object]) ->
 def _check_relocation(source: Path, run: Path, paths: Mapping[Path, Path], *, allow_in_place: bool = False) -> None:
     if (not allow_in_place or source != run) and (run.is_relative_to(source) or source.is_relative_to(run)):
         raise BackupRefused("the recovery run overlaps the source run")
-    if any(old == source or not old.is_relative_to(source) or ".." in old.parts
-           or not new.is_absolute() or ".." in new.parts or not new.resolve().is_relative_to(run)
+    if any(old == source or not old.is_relative_to(_work_root(source)) or ".." in old.parts
+           or not new.is_absolute() or ".." in new.parts or not new.resolve().is_relative_to(_work_root(run))
            for old, new in paths.items()):
         raise BackupRefused("an artifact mapping leaves its recovery run")
 
 
 def _restore_run_artifacts(recovery: VerifiedRecovery, run: Path, paths: Mapping[Path, Path]) -> None:
+    source_root, target_root = _relocated_root(recovery.source, run)
     names = pass_record.object_dict(recovery.scope.get("run_artifacts")) or {}
     files = recovery.revision.files
     expected = {name for name in files if name.startswith(("work-orders/", "phases/"))}
     targets: dict[Path, bytes] = {}
     seen: set[str] = set()
     for relative, name in names.items():
-        source = recovery.source / relative
+        source = source_root / relative
         if not isinstance(name, str) or name not in expected or name in seen:
             raise BackupRefused("the peer revision has an invalid run artifact mapping")
         root = next((candidate for candidate in sorted(paths, key=lambda path: len(path.parts), reverse=True)
-                     if source.is_relative_to(candidate)), recovery.source)
-        target = paths.get(root, run) / source.relative_to(root)
-        if (not source.is_relative_to(recovery.source) or ".." in source.parts or target in targets
-                or target == run or not target.resolve().is_relative_to(run)):
+                     if source.is_relative_to(candidate)), source_root)
+        target = paths.get(root, target_root) / source.relative_to(root)
+        if (not source.is_relative_to(source_root) or ".." in source.parts or target in targets
+                or target == run or not target.resolve().is_relative_to(target_root)):
             raise BackupRefused("a run artifact mapping leaves the recovery run")
         seen.add(name)
         targets[target] = files[name]
@@ -993,11 +1007,11 @@ def _restore_run_artifacts(recovery: VerifiedRecovery, run: Path, paths: Mapping
         raise BackupRefused("the peer revision lacks a mapping for a saved run artifact")
     for target, content in targets.items():
         try:
-            current = approved_file(target, run)
+            current = approved_file(target, target_root)
         except FileNotFoundError:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_bytes_atomic(target, content, mode=0o600)
-            current = approved_file(target, run)
+            current = approved_file(target, target_root)
         if current != content:
             raise BackupRefused(f"{target}: the run artifact has different bytes")
 

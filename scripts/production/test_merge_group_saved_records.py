@@ -55,35 +55,40 @@ class SavedGroupRecordTests(unittest.TestCase):
         return plan
 
     def _drive(self, plan: bisect.Plan, red: frozenset[str], *, move_every: int = 0) -> tuple[bisect.Plan, list[bisect.Run]]:
+        """Run each round of search runs at once. With move_every, main moves after that many rounds."""
         runs: list[bisect.Run] = []
-        moves = 0
+        rounds = 0
         while (action := bisect.next_action(plan)) is not None:
             if isinstance(action, bisect.Publish):
                 plan = bisect.published(plan, action, f"tip-{len(runs)}")
                 continue
             self.assertLess(len(runs), _RUN_LIMIT)
-            if move_every and len(runs) and len(runs) % move_every == 0 and moves < len(runs) // move_every:
-                moves += 1
+            if move_every and rounds and rounds % move_every == 0:
                 failed_alone = {row for run in runs if len(run.rows) == 1 and red.intersection(run.rows)
                                 for row in run.rows}
-                plan = bisect.main_moved(plan, f"{moves:040d}", plan.scope)
+                plan = bisect.main_moved(plan, f"{rounds // move_every:040d}", plan.scope)
                 pending = {row for row in plan.rows if _outcome(plan, row) is bisect.Outcome.PENDING}
-                self.assertLessEqual(failed_alone & pending, set(plan.candidates))
+                # A move keeps the split parts, so a row that failed alone stays in a part (group 7, Dec 11).
+                self.assertLessEqual(failed_alone & pending, {row for part in plan.parts for row in part})
+                rounds += 1
                 continue
-            runs.append(action)
-            plan = bisect.observe(plan, action, _result(plan, action, red))
+            rounds += 1
+            for run in bisect.search_runs(plan):
+                if run in bisect.search_runs(plan):
+                    runs.append(run)
+                    plan = bisect.observe_search(plan, run, _result(plan, run, red))
         return plan, runs
 
-    def test_group_7_returns_its_red_row_after_two_runs_on_the_new_main(self) -> None:
-        plan = self._resume(_GROUP_7, "f" * 40)
+    def test_group_7_returns_its_red_row_after_its_second_run_alone(self) -> None:
+        plan, runs = self._drive(self._resume(_GROUP_7, "f" * 40), frozenset({_RED}))
 
-        self.assertEqual(plan.candidates, (_RED,))
-        plan, runs = self._drive(plan, frozenset({_RED}))
-
-        self.assertEqual([run.purpose for run in runs[:3]],
-                         [bisect.Purpose.MAIN, bisect.Purpose.CONFIRM_MAIN, bisect.Purpose.CONFIRM_MAIN])
+        self.assertIs(runs[0].purpose, bisect.Purpose.MAIN)
+        alone = [index for index, run in enumerate(runs) if run.rows == (_RED,)]
+        self.assertEqual(len(alone), 2)
         self.assertEqual(_outcome(plan, _RED), bisect.Outcome.SENT_BACK)
-        self.assertNotIn(_RED, {row for run in runs[3:] for row in run.rows})
+        self.assertNotIn(_RED, {row for run in runs[alone[-1] + 1:] for row in run.rows})
+        # One main run, two conflict runs, the parts of each level and two runs alone (List 2714).
+        self.assertLessEqual(len(runs), 16)
         self.assertIsNone(plan.hold)
 
     def test_group_7_returns_each_conflict_row_at_its_first_prepare(self) -> None:
@@ -100,7 +105,7 @@ class SavedGroupRecordTests(unittest.TestCase):
                 self.assertIs(_outcome(plan, result.row), bisect.Outcome.NEEDS_REBASE)
 
         self.assertEqual({_outcome(plan, row) for row in _CONFLICTS}, {bisect.Outcome.NEEDS_REBASE})
-        self.assertLessEqual(runs, 6)
+        self.assertLessEqual(runs, 16)
 
     def test_group_7_ends_while_main_moves(self) -> None:
         for move_every in (3, 5, 8):

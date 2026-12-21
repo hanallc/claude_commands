@@ -76,7 +76,9 @@ This closes each open card that has that refusal ID and records "work resumed".
 Use `resumed --all` to close all the unit's refusal cards.
 That command also covers refusals through the current time that the scan has yet to read.
 
-The unit files a card when the refusal stops work and it needs Nate.
+A refusal that stops work goes first to the unit's showrunner, which unblocks the unit (List 5663).
+The unit files a card only when the action itself waits for Nate and nothing else is left.
+The card waits in the Studio; no push goes with it.
 Run the following command from the staff session.
 
 ```sh
@@ -141,7 +143,10 @@ The file name starts with `question-<asker-id>-refusal-`.
 
 The watch starts when the job or a command first reads a member state without a cutoff.
 The scan reads local Claude main and helper transcripts.
-It saves each refusal by staff ID, session ID, and tool-use ID.
+The scan matches refusals by staff ID and tool-use ID across sessions.
+The refusal ID keeps the staff ID, original session ID, and tool-use ID.
+If a new session copies a helper transcript, the scan skips resumed calls.
+It updates pending refusals without sending a second notice.
 The staff registry retains the outgoing session at each handoff until the scan saves it.
 The unit can use refusal IDs from its earlier sessions.
 The archive decoder keeps its output between passes while the scan rotates through transcripts.
@@ -205,6 +210,9 @@ The navigation link keeps the saved locations of other pages.
 The For you page shows each open card.
 Copy writes the command to the clipboard and leaves the action open.
 The page names unavailable sources and shows Retry.
+When the List item of a refusal question cannot be read, the page names the item and the damage.
+The readable cards stay on the page, and the count is partial.
+All cards fill the page column.
 The shell keeps the For you frame until a pending Clear resolves.
 
 The shell uses `page_refresh_seconds` for timed reads.

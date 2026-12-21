@@ -1173,7 +1173,6 @@ class HoldEnforcerTests(unittest.TestCase):
               mock.patch.object(process_stop, "supported", return_value=True),
               mock.patch("scripts.agents.detached_run_process.supervises", return_value=False),
               mock.patch.object(detached_runs, "_scope_stop_graces", return_value=(0.0, 0.0)),
-              mock.patch.object(detached_runs, "_complete_stopped_run", return_value="sent: private fixture"),
               mock.patch.object(process_stop, "_term_slice", side_effect=send_term) as term):
             with (mock.patch.object(process_stop, "stop_slice", side_effect=SystemExit("enforcer exited")),
                   self.assertRaisesRegex(SystemExit, "enforcer exited")):

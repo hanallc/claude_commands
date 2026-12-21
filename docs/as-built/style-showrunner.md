@@ -177,7 +177,13 @@ Verdicts: `clean | fixed | exception | held | waived | removed`. A `removed` row
 - `held unbuilt --repo <checkout> --id F [--id F ...] --by <who>` clears merged proposal claims and records the reader and time.
 - `held recheck-merged --repo <checkout>` checks filed findings with merged proposal claims.
 - `held fold-test-files --repo <checkout>` folds sibling test file findings and prints each declaring file and the totals.
-- `held unfold-test-files --repo <checkout>` returns item findings that a whole test file move holds although they do not move into its declaring file. It copies the ledger to `ledger.before-unfold-test-files.sqlite` before it writes, and deletes the copy after it verifies the writes. A returned finding goes back to `filed` when its row keeps a proposal, otherwise to `unfiled`. A move that keeps no item finding is withdrawn, and a `fold_withdrawals` row records the time (`FoldUndone`). It skips built moves. It prints `<rule>: restored unfiled N, restored filed N, folds kept N, folds withdrawn N` for each rule, then `unchanged` or the deleted copy.
+- `held unfold-test-files --repo <checkout>` returns item findings that do not move into the declaring file with the whole test file.
+  It skips built moves. A finding with a proposal returns to `filed`. Other findings return to `unfiled`.
+  The command withdraws a move that keeps no item findings. A `fold_withdrawals` row records the time (`FoldUndone`).
+  The command verifies all changes before it commits the transaction. It makes no ledger copy.
+  If verification fails, SQLite rolls back all changes.
+  On success, the command prints `<rule>: restored unfiled N, restored filed N, folds kept N, folds withdrawn N` for each rule.
+  The last line reads `verified` if the command made changes or `unchanged` otherwise.
 
 Filing folds modules findings from a sibling `*_tests.rs` file under one rule.
 The repository tree supplies the declaring file and module name.
@@ -579,7 +585,13 @@ The default limit is 90 minutes.
 `require_split_table(repo)` checks the stored ledger through a read-only connection.
 A missing table fails with `ledger has no refill_results (schema below 25)`.
 The scan reads a backup through `preview_ledger` and takes no refill lock.
-It writes no tickets, declaration follows, waives, closes, phases or issues.
+Each preview leases a folder under `<roots.build>/<repo>/<repo>-style/ledger-capture/`.
+The folder holds the preview database and the staging copy that SQLite reads.
+The preview removes the folder on success or exception.
+After an abrupt stop, the next preview checks the numbered preview folders too.
+It removes a folder only if the lock is free and the owner process has ended.
+The Rust reader uses separate `snapshot-*` folders.
+The scan writes no tickets, declaration follows, waives, closes, phases or issues.
 `GitReadCache` keeps one recursive tree listing per commit and reads blob bytes in batches.
 `style_proposals.judged_at_current_file` and `ranked_work` accept a keyword `reader`.
 Split passes its cache to the Python readers. Refill runs the Rust selector.
@@ -797,6 +809,8 @@ It skips both the ledger command and the acknowledgment.
 - Delivery state is computed from git each run, never stored: `NotMerged | MergedNotPushed(merge_head) | MergedAndPushed(merge_head)`. A marker in Git’s `checkpoint-tests-pending/<checkpoint>` is written before merging and removed only after tests pass, so an interrupted merge reruns its tests before pushing. A pushed hand-off retries configured promotion until `checkpoint-completed/<merge>/handoff-promotion` records success; this receipt is written only after all promotion destinations finish. The completion log is restored without duplicating its entry. A retry pushes an unpushed merge before any acknowledgment; an already merged hand-off prints `hand-off <hash7> already merged as <merge7>` and acknowledges again (exit 0). `undo_failed_push` aborts a half merge and resets only when origin is unchanged.
 - Git ancestry identifies a merged hand-off. The receipt stores its merge commit. Unit checkpoint records supply CI counts.
 - Wrap: `production_lifecycle.wrap` detaches running style children (`refuse_running_children -> RunningStyleChildren`, `detach_style_children`) only after promotion, unit retirement and notifier removal, and tells each `<parent> wrapped, so you are a root now: run style_sync.py resume and merge your own hand-offs (docs/style_production.md, Merging back).` Any other running child holds the wrap. `retire_reservations` reads `read_board`, prints `retire skipped: board unavailable (<reason>)` on `BoardUnavailable`, and releases nothing for an unconfigured repo.
+  Unit retirement requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
+  An unavailable board or a release error stops retirement before checkout removal. An unconfigured repository needs no release.
 
 ### Style report
 
@@ -1087,7 +1101,7 @@ All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses wh
 - `refill_lock` covers the board read, held paths, Rust selection and effect publication for one refill.
 - `phase_text` takes only the ticket record, pinned texts and Delegation Context, so a rebuild is byte-identical. Pinned text comes from the ledger, never the live catalog.
 - A proposal ticket's Work Order gives a build Goal (`Apply the approved findings ...`, never `Judge`) and states its scope as plain fact, never as an override of a copied invariant.
-- A unit director builds each prompt only from its own Work Order, plan and conversation, never from another unit's prompt files in its run folder (`/session/<name>/run/*` or `/tmp/claude/unit/*`; `docs/delegate/compose_work_order.md` **Fallback**). A missing build fact goes to the showrunner.
+- A unit director builds each prompt only from its own Work Order, plan and conversation, never from another unit's prompt files in its session folder (`/session/<name>/*` or `/tmp/claude/unit/*`; `docs/delegate/compose_work_order.md` **Fallback**). A missing build fact goes to the showrunner.
 - Plan and pin writes use `atomic_write`.
 - The style showrunner's unit-checkpoint merge preserves the unit tip as an ancestor for its next fast-forward.
   Direct style units use the normal unit merge route.

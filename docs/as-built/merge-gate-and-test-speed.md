@@ -896,8 +896,8 @@ The gate limits the reason so the next run time and footer fit in the push.
 `nightly.not_run` uses need `note` and the key `nightly-result`.
 Silence keeps the newest push on that key and delivers it when silence ends.
 The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
-The gate reads `nightly_result_push` from `config/gate.conf` before it sends either nightly push.
-The default is `on`. Use `off` to disable the gate's nightly pushes.
+The gate reads `nightly_result_push` from `config/gate.conf` before it sends `nightly.not_run` or `nightly.unassigned`.
+The default is `on`. Use `off` to disable both pushes.
 A failed push leaves the gate result, marker, and owner notice unchanged.
 The timer script handles failures before `gate.py` starts.
 The checkout retains its ignored build files and holds the copies busy lock during the run.
@@ -966,35 +966,33 @@ When the file list exceeds 512 bytes, the notice shows part of the list and give
 The notice to the production owner also shows up to 20 lines from the list of author units and their diagnostics.
 The gate saves a nightly red row for a failed type check on `main` with `--nightly-report` in `claude-nightly.service`.
 It saves the row in `${GATE_STATE_DIR:-~/.local/state/gate}/nightly-red/<id>.json`.
-The record stores the branch, tree, finish time, failure lines, receipt time, assignment, push state, and last owner alert.
-The receipt time records successful delivery to the production owner.
-When all diagnostics reach their authors, the gate assigns the result to the unit with the most diagnostics.
-When the result needs manual assignment, the production owner receives the result ID.
-Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT`.
-The command accepts a unit director of any production.
-`UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of a unit in the caller's production.
-The command confirms receipt if the original notice has no delivery confirmation.
-An assignment prevents any future push for that result.
-At the deadline, `gate.py nightly-check` sends `nightly.unassigned` once for an unassigned result from the scheduled type check on `main`.
-The push title is `Nightly check failed`.
-The check processes due pushes before it alerts the production owner about unassigned results.
-The alert repeats once in each later deadline window until the fix is assigned.
-`nightly_assign_minutes=30` sets that window in `config/gate.conf`.
-The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
-The check discovers showrunners once when it has a due owner alert.
-It reuses each owner's address for main and nightly alerts in that pass.
-If an owner is unavailable or delivery fails, the other alerts for that owner stay due.
-The next check retries those alerts.
-The `scripts/maintenance/herdr_upkeep.py` job runs this check after the Herdr steps in each 120-second interval.
-The job still runs this check if a Herdr step raises an exception.
-Assignment and the check use the same file lock.
-Assignment and the check skip saved results from other branches and legacy manual type checks.
-The files stay in place.
-If a push fails, the next check retries it while the result stays unassigned.
-Each result push uses need `note` and a separate key, `nightly-result:<id>`.
-The sender suppresses a second accepted push for the complete `datetime` range.
-This also prevents another push when the gate cannot save its acceptance state.
-Silence retains each red result separately.
+The record stores the branch, tree, finish time, failure lines, assignment and notice status.
+The gate assigns the fix to the unit with the most diagnostics before it sends notices.
+If no diagnostic has a known author, the gate uses the verify unit from `config/copies.conf`.
+This rule also covers time limits and runner failures.
+The assigned unit receives the result ID, its diagnostics and the diagnostics without an author.
+Other author units receive their own diagnostics.
+The production owner receives the name of the assigned unit.
+The gate saves the assignment notice until the unit accepts it. It then records the receipt time.
+The gate saves the deadline for assignment before it reads staff data.
+The deadline is `nightly_assign_minutes` after the check ends.
+
+Herdr upkeep runs `gate.py nightly-check` every 120 seconds, even if a Herdr step fails.
+If staff data or the verify unit is unavailable, the gate saves the result without an assignment.
+The next check assigns the verify unit to scheduled results without an assignment.
+It retries pending notices for scheduled checks.
+If the assigned unit left staff before delivery, the check assigns the fix to the verify unit.
+If assignment or delivery fails, the check reports the error and returns 1.
+The next check tries again.
+At or after the deadline, the check sends `nightly.unassigned` only if the assignment attempt leaves the result without a unit.
+It retries a failed push with the same result ID until the sender accepts it or a unit takes the fix.
+A pending notice to an assigned unit never triggers a push.
+The check skips other branches, manual type checks and old full runs.
+The separate `main-red` alerts use the `nightly_assign_minutes` interval.
+
+Use `gate.py nightly-assigned --result ID --unit UNIT` to move a fix to another unit.
+The command accepts a staff ID, a `<production>/<unit>` path or a unit name in the caller's production.
+The command and the check use the same lock.
 The type-failure notice includes the first 20 diagnostic lines, the count of omitted lines, and the checker summary.
 Without a calling session, the gate finds the registered production for the merge branch to select its standing checkout.
 `--production <showrunner name>` can name the production explicitly.
@@ -1231,6 +1229,14 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A second failure prints both outputs in attempt order.
   Suite verdicts and `GateRun` use the final status.
   Suite wall times and total time include reruns.
+- **Fail fast** (`--fail-fast`, List 2714). A merge group run passes this flag to each gate step.
+  When a test module fails in the parallel pass, the gate starts no new module.
+  When the running jobs end, the failed modules run again alone.
+  A module that fails again alone stops the run. The gate prints `Fail fast: <modules> failed; N modules did not start`.
+  A stopped run is a complete red verdict. The modules that did not start have no result.
+  When every rerun passes, the held modules start and the run continues.
+  The local and cloud routes pass the flag. The cloud request carries `fail_fast`.
+  natedev accepts a cloud result without the modules that did not start only when a module failed in a fail-fast run.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
   `run_suites` reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
@@ -1299,11 +1305,8 @@ The daily rule removes these jobs from default gates.
 
 The Dec 11 rule requires merges and promotions to do nothing for the Mac.
 The Mac runs its own `claude-sync` job every 15 minutes to pull main from GitHub.
-The rule permits only three commands to request a pull on the Mac.
-
-- `/tune` outside a merge
-- `zone`
-- `new-account`
+Only `/tune` outside a merge and `zone` can request a pull on the Mac.
+`new-account` sets up natedev only.
 
 `promotion_edit_conflict` refuses only edited paths that the promotion also changes.
 A private index exposes edits hidden by `assume-unchanged` or `skip-worktree`.
@@ -1371,22 +1374,34 @@ The showrunner supplies the target and any missing invocation.
 A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
 `take-bump` saves the approved single checkpoint claim before it removes the row.
 Run `take-bump` again to recover the arguments if dispatch stops.
-One worker holds the bump execution lock from input validation through completion.
+The queue stores pending claims by ID in `bump-claim.json`. It also reads the older single claim.
+Each merge unit recovers only claims for productions it serves or productions without a merge unit.
+A pending claim for another unit does not block a new claim.
+Bump recovery checks running commits only for the same destination.
+One worker holds the production's bump execution lock from input validation through completion.
+Workers also share `bump-execution.lock` during claims and execution.
+An older worker holds this lock exclusively, which prevents duplicate execution.
 A refusal releases that worker's claim and returns the same request ID without approval.
 A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
 A machine fault, or a stop after the push, keeps the claim for a retry.
 A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
 The next promotion carries that merge to main.
 The queue refuses approval or migration for a checkpoint with a live bump claim.
-A group skips checkpoints with live bump claims.
+A group skips checkpoints with live bump claims, explicit bumps, and fixes for open `merge blocking` items.
+Only `take-bump` takes these fixes.
+A merge unit uses `claim-group` and `take-bump` only for productions it serves or productions without a merge unit.
+The same rule applies to recovery. Other callers can claim any production.
+An absent staff record permits all productions. A failed staff read stops the claim and reports the error once.
+If a production lookup fails, the merge unit skips that production and reports the error once per command.
 `claim-group` selects compatible approved rows in line order by destination, branch, and policy.
 A merge run for one destination claims the first eligible rows of its own destination and branch.
 A row of another destination ahead of them holds none of them.
 A claim waits only for an unfinished group of its own destination and branch.
 A claim with no destination skips each destination with an unfinished group and takes the next one.
 When every destination has an unfinished group, the claim refuses with the group to run first.
-`add` sends an urgent "merge line" notice to the merge unit that serves the destination of the row.
-When a group ends, each other merge unit with free rows gets the same notice. The unit of the ended group gets none.
+`add` sends an urgent "merge line" notice to the line owner and the merge unit that serves the destination.
+When a group ends, the line owner and each unit with free rows get one notice each.
+The unit of the ended group gets none.
 When a group publishes to the merge branch of a production, the merge unit of that production gets an urgent notice to run the CI and land of that branch.
 This notice has its own key, so it does not replace an unread notice about waiting rows.
 The calling merge unit gets no notice. A failed notice prints one line and does not stop the change.
@@ -1494,12 +1509,31 @@ When main moves, the group first runs `git merge-tree` for each pending row on t
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
 Then the planner checks the new main.
-A row that failed alone on any tree in the group is a candidate after the move.
-The planner confirms each such candidate on the new main before it tests the other rows.
-A candidate that never failed alone runs first, so it can publish before main moves again.
-The split parts of the other pending rows stay, so the bisect does not start again.
+The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
-The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
+
+The planner finds a red row one level at a time (List 2714):
+
+1. After the red group run, main and both halves run at the same time.
+2. Each part of a level runs on the same tip. The level ends when its last part ends.
+3. One green part of a level ran on the present tip, so it publishes at once. The next level starts on the new tip.
+4. A red part splits. Its halves make the next level, on the new tip.
+5. Two or more green parts are carried. Their joint run runs beside the next level, and each run of the next level holds them.
+6. A green joint run publishes the carried parts at the end of that level. A red joint run ends the level search: the pending rows publish one part at a time, each on the tip before it.
+7. A red row alone goes back at once when its gate ran the failed module again alone and it failed again (way B). Its failure is stable.
+8. Another red row alone (a Rust failure, or a module with no rerun alone) runs again on the same tree beside the next level. Two failures send it back with its stable failures.
+
+A group run stops at its first red command (fail fast). Its result holds only the commands that ran.
+Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
+
+The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
+A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`), one run at a time.
+When its first command is a verify command, the run then waits in the build queue for that first step.
+Only after the queue admits the step does the run take a numbered retained checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
+So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant and runs its step under it. A local grant stays held until the verify step adopts it: verify reads the shell grant, uses the sidecar of the held request and sends no new request. If no verify step adopts the grant, the run ends it at close. When the first command returns and its attempt is still current (the verify process died before its finish), the run ends the grant with status 1. When the queue service does not answer for the whole run, the reservation stays until the search process ends. So no other run takes the memory in the gap, and the numbered checkouts are not more than the steps that run at one time.
+A run whose first command is not a verify command takes its numbered checkout at once.
+A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
+At a publication, only second runs of red rows can be live. The longest wait is one gate run.
 
 Publish each green part before continuing the bisect:
 
@@ -1518,6 +1552,9 @@ A checkpoint with a returned ancestor stays held on that ancestor.
 A red main, a missing verdict or a search limit holds the undecided checkpoints.
 `land_queue.py return-member "<label>"` asks the claiming group to return one claimed checkpoint.
 The group returns it after its current step and tests the other rows again.
+A group with no plan returns it before any test run. During the first test run, the group checks the line
+every `return_poll_seconds` (merge_groups config, default 15), stops that run and returns the row (List 5821).
+That run tests every row, so its result cannot serve the other rows. A later run finishes first.
 A group stopped at `adding_entries` also returns it; the run removes the unpublished entries first.
 When the push validation fails and every file it names is an own file of one row, the group returns that row.
 The other rows are tested again. Any other push validation failure stops the group (group 52, Dec 13).
@@ -1562,6 +1599,7 @@ The `_claims`, `_validation`, `_conflicts` and `_carried` parts check groups.
 `test_merge_checkpoint_rerun.py` checks publisher records and review recovery.
 The `_interrupt`, `_handoff`, `_groups`, `_publication` and `_return` parts check recovery after interruption.
 `checkpoint_run_test_support.py` supplies shared fixtures for these tests and the fast-track tests.
+The fast-track `check-gate` process imports the queue and recovery fixtures from `fast_track_check_test_support.py`.
 
 Findings-ledger tests remain in `scripts/direct/test_findings.py`, with `findings_test_support.py` restoring one private fixture seed at the same path for each case. Commands execute the real CLI in-process with a fresh module namespace, so every invocation rereads configuration and all ledger, event, parser and locking code stays active. Stable-ID persistence across invocations and unusable-configuration cases retain real Python subprocesses. All original test bodies and assertions are retained.
 
@@ -1617,8 +1655,11 @@ Release a held row only after every blocking item closes, or after a green bump 
 A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
 `take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
 `land_queue.py list` shows it as `red fix: next for take-bump`.
-`take-bump` saves the commit and List item of a red fix in `red-fix-gates.json`.
-When the bump gate of that commit is green, the gate removes the item from the holds of every row.
+`take-bump` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
+The bump gate records the merge destination separately from the staff parent.
+A green gate uses the destination and commit to remove the matching item from the holds of every row.
+For older gate records without a destination, the gate uses the staff parent's name.
+The gate also reads older entries that use only the commit as the key.
 The item stays open for its producer. A red or blocked gate keeps the holds (linus, Dec 13).
 If filing fails, hold the row and notify the merge unit.
 Retry filing on the next claim.
@@ -1925,7 +1966,9 @@ The tests also retain staff-keyed stall files across the transfer.
 
 Lint cache checks run by subject in `test_verify_lint_cache.py` (fixed and formatted trees), `test_verify_lint_cache_fix_limit.py` (a passing judgment at the repair limit), and `test_verify_lint_cache_mend.py` (mend rewrites). `verify_lint_cache_test_support.py` reuses the committed lint-scope fixture, including its one seed per class and private copies at the same paths. It enables pass records through `UNIT_RUN_DIR` with no team role, so cache checks do not also open a director Cargo token or progress window. The real Bash verification, cache keys, invocation policy and existing fake tools still run as processes. Every original assertion remains; waits use the one 600-second hang guard in `scripts/lib/test_hang_guard.py`.
 
-Usage collector tests use `collect_test_support.py`, which builds one source fixture per class and restores private copies at the same paths per test. `test_collect.py` covers local collection; the Mac reader, role evidence, stream recovery and process lifetime checks run in `test_collect_mac.py`, `test_collect_mac_roles.py`, `test_collect_mac_recovery.py` and `test_collect_processes.py`. Ordinary CLI calls and their empty watcher fixture run in-process; explicit watcher handoff, durability tracing, pass-lock children, fake SSH and the real remote reader retain their process boundaries. Socket readiness and release events replace the Mac lock test’s marker polling. A pipe signals when the local record iterator resumes after processing attribution; the fake SSH then checks the committed role snapshot through its own SQLite connection. Existing assertions and timing bounds remain; the one 600-second hang guard in `scripts/lib/test_hang_guard.py` only guards hangs.
+`collect_test_support.py` builds one source fixture per class and restores private copies for each test.
+`test_collect.py` checks local collection, the pass lock and the SSH guard.
+`test_usage_report.py` checks historical Mac reports against a local ledger.
 
 `test_verify_tree_cancel.py` keeps source and external-document coverage; lint,
 progress-history, token reacquisition and Mac cancellation live in
@@ -1956,8 +1999,7 @@ The live migration ran on 2026-12-02 at 09:54 EST.
 The post-migration count was zero in the AWS launch journal and the other checked stores.
 Tip 2 removes the old aliases from the AWS cost report, the AWS prices page, and the queue.
 New gate test fixtures use `gate-tests` as their parent.
-Nightly notices use the `gate-nightly:`, `gate-nightly-unassigned:`, and `gate-nightly-not-run:` keys.
-A notice can repeat once at deployment.
+Nightly notices use the `gate-nightly:` and `gate-nightly-not-run:` keys.
 
 The AWS writer takes `cloud-gate-launches.lock` before it opens the journal.
 Buildlog appenders compare the locked inode with the current path.

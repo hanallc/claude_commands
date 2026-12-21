@@ -12,7 +12,7 @@ from pathlib import Path
 
 from scripts.for_you.action import REVIEW_PATH, ActionListItem
 from scripts.lib import conf
-from scripts.lib.user_zone import shown_time, user_zone
+from scripts.lib.user_zone import user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 from scripts.review_links.for_you_rows import ForYouRow, Requesters, machine_location
@@ -131,16 +131,15 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
 
 
 def _requested_time(row: ForYouRow, zone: tzinfo | None) -> str:
-    if row.created_at:
-        zone = zone or user_zone()
-        if (moment := row.request_time(zone)) is not None:
-            try:
-                label = shown_time(moment, zone, labeled=True)
-            except OverflowError:
-                pass
-            else:
-                return f'<time datetime="{moment.isoformat()}">{html.escape(label)}</time>'
-    return "Not recorded"
+    if not row.created_at:
+        return "Not recorded"
+    asked = for_you.requested_at(row, zone or user_zone())
+    if asked is None:
+        return "Not recorded"
+    stamp = f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
+    if time.time() - asked.moment.timestamp() >= for_you.OLD_REQUEST_AGE.total_seconds():
+        return f'<span class="old-request">{stamp}</span>'
+    return stamp
 
 
 def _metadata(row: ForYouRow, names: staff_names.StaffNames, targets: Mapping[int, item_links.ItemLinkTarget],
@@ -343,11 +342,13 @@ STYLE = '<style>' + item_links.NUMBER_STYLE + REFUSAL_STYLE + '''
 main{max-width:none}
 [data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
 [data-for-you-cards]>[hidden]{display:none}
-.for-you-refusal{box-sizing:border-box;width:min(720px,100%);margin-inline:auto;padding:24px;border:1px solid var(--line);
+[data-for-you-cards]>[data-for-you-partial]{margin-bottom:0}
+[data-for-you-unavailable]>p{margin-top:0}
+.for-you-refusal{padding:24px;border:1px solid var(--line);
  border-radius:12px;background:var(--card)}
 .for-you-refusal [role="status"]{margin:8px 0 0;color:var(--ink-2)}
 .for-you-card{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:24px;
-padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+padding:24px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
 .for-you-card h2{font-size:18px;margin:0 0 6px}
 .for-you-card p{margin:0;color:var(--ink-2)}
 .for-you-card p[role="status"]{overflow-wrap:anywhere}
@@ -362,6 +363,7 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
 .for-you-requesters dt{color:var(--ink-3)}
 .for-you-requesters dd{margin:0;overflow-wrap:anywhere}
 .for-you-requesters dd:last-child{color:var(--ink-3);white-space:nowrap}
+.for-you-requesters .old-request{color:var(--warning)}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;

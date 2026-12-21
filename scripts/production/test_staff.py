@@ -19,7 +19,7 @@ import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
-from contextvars import Context
+from contextvars import Context, ContextVar
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from multiprocessing.connection import Connection
@@ -205,6 +205,185 @@ class StaffKindTests(StaffTestCase):
                              runtime_id=fixture_runtime_id("peer-process-unit"), unit_process=process)
         self.assertEqual(checks, ["admission", "process"])
         self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def assert_staff_unlocked(self) -> None:
+        with self.staff_file.with_name(self.staff_file.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def peer_unit(self) -> staff.StaffRow:
+        runner = fixture_member("test_showrunner", name="peer-parent")
+        with mock.patch.object(staff, "_remote", return_value="unmanaged"):
+            return fixture_member("test_unit", name="peer-unit", parent=runner.id,
+                                  worktree=staff.PresentWorktree("mac", self.root / "peer"))
+
+    def test_interrupted_peer_publication_retries_before_saving_once(self) -> None:
+        unit = self.peer_unit()
+        started = datetime.now(timezone.utc)
+        process = staff.UnitProcess(199101, 123)
+        before = self.staff_file.read_bytes()
+        checks: list[staff.StaffRow | None] = []
+
+        def peer(arguments: list[str], *, machine: str) -> bool:
+            self.assert_staff_unlocked()
+            self.assertEqual(arguments, ["unit-process-proof", machine, process.encode()])
+            checks.append(staff.local_snapshot().by_id(unit.id))
+            if len(checks) == 1:
+                raise InterruptedError()
+            return len(checks) > 2
+
+        def publish() -> staff.StaffRow:
+            return staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
+
+        with mock.patch.object(staff, "_remote", side_effect=peer):
+            with self.assertRaises(InterruptedError):
+                _ = publish()
+            self.assertEqual(self.staff_file.read_bytes(), before)
+            with self.assertRaisesRegex(staff.StaffRefused, "generation changed"):
+                _ = publish()
+            self.assertEqual(self.staff_file.read_bytes(), before)
+            saved = publish()
+        self.assertEqual(checks, [unit, unit, unit])
+        self.assertEqual(saved.ownership, staff.RecordedOwnership(1, "codex", "mac"))
+        self.assertEqual(len(saved.owner_receipts), 1)
+        self.assertEqual(staff.local_snapshot().by_id(unit.id), saved)
+
+    def test_committed_unit_publication_requires_a_live_process_on_replay(self) -> None:
+        unit = self.peer_unit()
+        started = datetime.now(timezone.utc)
+        process = staff.UnitProcess(199101, 123)
+
+        def publish() -> staff.StaffRow:
+            return staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
+
+        with mock.patch.object(staff, "_remote", return_value=True):
+            saved = publish()
+        with mock.patch.object(staff, "_remote", return_value=False) as peer:
+            with self.assertRaises(staff.StaffRefused):
+                _ = publish()
+            peer.assert_called_once()
+            self.assertEqual(staff.local_snapshot().by_id(unit.id), saved)
+        updated = staff.set_code_mode(unit.id)
+        self.assertNotEqual(saved, updated)
+        with mock.patch.object(staff, "_remote", return_value=True) as peer:
+            self.assertEqual(publish(), updated)
+            peer.assert_called_once()
+            with self.assertRaises(staff.StaffRefused):
+                _ = staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started,
+                                        unit_process=replace(process, generation=124))
+
+    def test_peer_replay_refuses_an_owner_change_during_the_check(self) -> None:
+        unit = self.peer_unit()
+        started = datetime.now(timezone.utc)
+        process = staff.UnitProcess(199101, 123)
+
+        def publish() -> staff.StaffRow:
+            return staff.publish_owner(unit, unit.id, "codex", "mac", started_at=started, unit_process=process)
+
+        with mock.patch.object(staff, "_remote", return_value=True):
+            saved = publish()
+
+        def change_owner(_arguments: list[str], *, machine: str) -> bool:
+            self.assert_staff_unlocked()
+            _ = staff.publish_owner(saved, staff.native_id(fixture_runtime_id("replacement")), "codex", machine,
+                                    started_at=started)
+            return True
+
+        with (mock.patch.object(staff, "_remote", side_effect=change_owner),
+              self.assertRaisesRegex(staff.StaffRefused, "owner changed")):
+            _ = publish()
+
+    def test_peer_locations_check_once_after_the_remote_location_check(self) -> None:
+        runner = fixture_member("test_showrunner", name="peer-parent")
+        process = staff.UnitProcess(199101, 123)
+        for admission in (True, False):
+            with self.subTest(admission=admission):
+                name = "peer-admit" if admission else "peer-move"
+                location = staff.PresentWorktree("mac", self.root / name)
+                identity = staff.native_id(fixture_runtime_id(name))
+                if not admission:
+                    _ = fixture_member("test_unit", name=name, parent=runner.id, runtime_id=identity)
+                before = self.staff_file.read_bytes()
+                calls: list[str] = []
+
+                def publish() -> staff.StaffRow:
+                    if admission:
+                        return staff.ensure("test_unit", name=name, parent=staff.ReportsTo(runner.id),
+                                            worktree=location, runtime_id=identity, unit_process=process)
+                    return staff.set_worktree(identity, location, expected=staff.WORKTREE_UNFILLED, unit_process=process)
+
+                def peer(arguments: list[str], *, machine: str) -> object:
+                    self.assert_staff_unlocked()
+                    self.assertEqual(machine, "mac")
+                    calls.append(arguments[0])
+                    if arguments[0] == "publication-unmanaged":
+                        return "unmanaged"
+                    self.assertEqual(self.staff_file.read_bytes(), before)
+                    if calls.count("unit-process-proof") == 1:
+                        raise InterruptedError()
+                    return calls.count("unit-process-proof") > 2
+
+                with mock.patch.object(staff, "_remote", side_effect=peer):
+                    with self.assertRaises(InterruptedError):
+                        _ = publish()
+                    self.assertEqual(self.staff_file.read_bytes(), before)
+                    with self.assertRaises(staff.StaffRefused):
+                        _ = publish()
+                    self.assertEqual(self.staff_file.read_bytes(), before)
+                    saved = publish()
+                self.assertEqual(calls, ["publication-unmanaged", "unit-process-proof"] * 3)
+                self.assertEqual(saved.worktree, location)
+                self.assertEqual(staff.local_snapshot().by_id(identity), saved)
+                with (mock.patch.object(staff, "_remote", side_effect=["unmanaged", False]),
+                      self.assertRaises(staff.StaffRefused)):
+                    _ = publish()
+
+    def test_peer_reservation_precedes_process_check_outside_staff_lock(self) -> None:
+        runner = fixture_member("test_showrunner", name="peer-parent")
+        unit = fixture_member("test_unit", name="peer-unit", parent=runner.id)
+        location = staff.PresentWorktree("mac", self.root / "peer")
+        request = staff.PeerStaffPublication(uuid4(), "mac", (location.path,), self.root, location.path)
+        calls: list[str] = []
+
+        def peer(arguments: list[str], *, machine: str) -> object:
+            self.assert_staff_unlocked()
+            self.assertEqual(machine, request.machine)
+            calls.append(arguments[0])
+            return str(request.operation) if arguments[0] == "publication-proof" else True
+
+        with (mock.patch.object(staff, "_peer_staff_publication", ContextVar[staff.PeerStaffPublication]("peer", default=request)),
+              mock.patch.object(staff, "_remote", side_effect=peer)):
+            saved = staff.set_worktree(unit.id, location, expected=unit.worktree,
+                                       unit_process=staff.UnitProcess(199101, 123))
+        self.assertEqual(calls, ["publication-proof", "unit-process-proof"])
+        self.assertEqual(saved.worktree, location)
+
+    def test_peer_locations_refuse_an_owner_change_during_the_check(self) -> None:
+        runner = fixture_member("test_showrunner", name="peer-parent")
+        process = staff.UnitProcess(199101, 123)
+        for admission in (True, False):
+            with self.subTest(admission=admission):
+                name = "peer-admit" if admission else "peer-move"
+                unit = fixture_member("test_unit", name=name, parent=runner.id)
+                location = staff.PresentWorktree("mac", self.root / name)
+                replacement = staff.native_id(fixture_runtime_id(name + "-replacement"))
+
+                def peer(arguments: list[str], *, machine: str) -> object:
+                    self.assertEqual(machine, "mac")
+                    if arguments[0] == "publication-unmanaged":
+                        return "unmanaged"
+                    self.assert_staff_unlocked()
+                    if staff.local_snapshot().by_id(unit.id) == unit:
+                        _ = staff.update_current_session(unit.current_session, replacement)
+                    return True
+
+                with (mock.patch.object(staff, "_remote", side_effect=peer),
+                      self.assertRaisesRegex(staff.StaffRefused, "owner changed")):
+                    if admission:
+                        _ = staff.ensure("test_unit", name=name, parent=unit.parent, runtime_id=unit.current_session,
+                                         worktree=location, unit_process=process)
+                    else:
+                        _ = staff.set_worktree(unit.id, location, expected=unit.worktree, unit_process=process)
+                self.assertEqual(staff.local_snapshot().by_id(unit.id), replace(unit, current_session=replacement))
 
     def test_unit_owner_publication_rechecks_after_admission(self) -> None:
         runner = fixture_member("test_showrunner", name="pending-process-owner")
@@ -3810,6 +3989,163 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(self.staff_state(), before)
             _ = write_config_fixture(registry)
             self.assertEqual(staff.rename(owner.id, destination).name, destination)
+
+    def test_rename_leaves_the_live_qualified_profile_in_place(self) -> None:
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="shared-parent")
+        unit = fixture_member("test_unit", name="desk", parent=parent.id)
+        root = fixture_member("showrunner", name="live-root")
+        live = fixture_member("showrunner", name=parent.name, parent=root.id)
+        director = fixture_member("unit", name=unit.name, parent=live.id)
+        self.assertEqual((parent.kind, live.kind, unit.kind, director.kind),
+                         ("test_showrunner", "showrunner", "test_unit", "unit"))
+        registry = write_registry(self.root / "rename.conf", {"roles": {
+            "unit.shared-parent/desk": "claude:haiku:high",
+            staff.test_unit_profile_key(unit.id).removesuffix(".model"): "claude:opus:high",
+        }})
+        before = registry.read_bytes()
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            _ = staff.rename(unit.id, "studio")
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_promotion_separates_the_live_showrunner_profile(self) -> None:
+        from scripts.lib import models_registry, registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="parent")
+        unit = fixture_member("test_unit", name="desk", parent=parent.id,
+                              worktree=staff.PresentWorktree("natedev", self.root / "desk"))
+        live = fixture_member("showrunner", name="studio")
+        registry = write_registry(self.root / "promotion.conf", {"roles": {
+            "showrunner.studio": "claude:haiku:high", "unit.desk": "claude:sonnet:high",
+        }})
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            promoted = staff.promote_unit(unit.id, name=live.name, parent=parent.id,
+                                          doc=staff.LiveDoc("natedev", self.root / "studio.md"))
+            for member, value in ((promoted, "claude:sonnet:high"), (live, "claude:haiku:high")):
+                owner = models_registry.resolve_profile_owner("showrunner", member.id, staff.snapshot())
+                profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+                self.assertEqual(profile.triple.value(), value)
+
+            promoted_key = models_registry.resolve_profile_owner("showrunner", promoted.id, staff.snapshot()).key
+            _ = staff.rename(live.id, "another-studio")
+            owner = models_registry.resolve_profile_owner("showrunner", promoted.id, staff.snapshot())
+            profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+            self.assertEqual((profile.key, profile.triple.value()), (promoted_key, "claude:sonnet:high"))
+            direct = models_registry.resolve_profile("showrunner", promoted.name, "", promoted.id, "",
+                                                     models_registry.preview_snapshot(), kind=promoted.kind)
+            self.assertEqual(direct.key, promoted_key)
+            fallback_file = write_registry(self.root / "fallback.conf", {"roles": {"showrunner.studio": "claude:haiku:high"}})
+            with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(fallback_file)}):
+                fallback = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+                self.assertEqual(fallback.key, "showrunner.studio.model")
+
+            settings = [registry_rows.RowChange("roles", "showrunner.studio", "showrunner.studio=claude:haiku:high"),
+                        registry_rows.RowChange("compact_windows", "showrunner.studio", "showrunner.studio=120k")]
+            _ = registry.write_text(registry_rows.replay(registry.read_text(), settings, False))
+            renamed = staff.rename(promoted.id, "new-studio")
+            owner = models_registry.resolve_profile_owner("showrunner", renamed.id, staff.snapshot())
+            self.assertEqual(models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot()).triple.value(),
+                             "claude:sonnet:high")
+            destination = staff.UnitRole(renamed.name, parent.id, staff.PresentWorktree("natedev", self.root / "desk"))
+            demoted = staff.change_director(renamed.id, destination)
+            owner = models_registry.resolve_profile_owner("unit", demoted.id, staff.snapshot())
+            profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+            self.assertEqual(profile.triple.value(), "claude:sonnet:high")
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertNotIn(("roles", promoted_key), saved)
+        self.assertNotIn(("roles", "showrunner.new-studio.model"), saved)
+        self.assertEqual(saved["roles", "unit.new-studio.compact_window"], "120k")
+        self.assertEqual(saved["roles", "showrunner.another-studio.model"], "claude:haiku:high")
+
+    def test_rename_preserves_the_only_staff_id_destination(self) -> None:
+        from scripts.lib import registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="parent")
+        unit = fixture_member("test_unit", name="desk", parent=parent.id)
+        root = fixture_member("showrunner", name="live-root")
+        live = fixture_member("showrunner", name=parent.name, parent=root.id)
+        _ = fixture_member("unit", name="studio", parent=live.id)
+        key = staff.test_unit_profile_key(unit.id).removesuffix(".model")
+        registry = write_registry(self.root / "shared.conf", {"roles": {
+            key: "codex:astra:xhigh", "unit.studio": "claude:haiku:high",
+            "unit.parent/studio": "claude:sonnet:high", "unit.parent/desk": "claude:opus:high",
+            "unit.desk": "claude:sonnet:high",
+        }, "compact_windows": {"unit.parent/desk": "120k"}})
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            _ = staff.rename(unit.id, "studio")
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertEqual(saved["roles", key + ".model"], "codex:astra:xhigh")
+        self.assertEqual(saved["roles", key + ".compact_window"], "120k")
+        self.assertEqual(saved["roles", "unit.studio.model"], "claude:haiku:high")
+        self.assertEqual(saved["roles", "unit.parent/studio.model"], "claude:sonnet:high")
+        self.assertNotIn(("roles", "unit.parent/desk.model"), saved)
+        self.assertNotIn(("roles", "unit.desk.model"), saved)
+
+    def test_rename_preserves_an_existing_staff_id_override(self) -> None:
+        from scripts.lib import models_registry, registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="parent")
+        unit = fixture_member("test_unit", name="desk", parent=parent.id)
+        live = fixture_member("showrunner", name="live")
+        _ = fixture_member("unit", name="studio", parent=live.id)
+        key = staff.test_unit_profile_key(unit.id)
+        registry = write_registry(self.root / "existing.conf", {"roles": {
+            key.removesuffix(".model"): "codex:astra:xhigh", "unit.studio": "claude:haiku:high",
+            "unit.parent/desk": "claude:opus:high", "unit.desk": "claude:sonnet:high",
+        }, "compact_windows": {"unit.desk": "120k"}})
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            _ = staff.rename(unit.id, "studio")
+            owner = models_registry.resolve_profile_owner("unit", unit.id, staff.snapshot())
+            profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+        self.assertEqual((profile.key, profile.triple.value()), (key, "codex:astra:xhigh"))
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertEqual(saved["roles", "unit.studio.model"], "claude:haiku:high")
+        self.assertEqual(saved["roles", "unit.parent/studio.model"], "claude:opus:high")
+        self.assertEqual(saved["roles", "unit.parent/studio.compact_window"], "120k")
+        self.assertNotIn(("roles", "unit.parent/desk.model"), saved)
+        self.assertNotIn(("roles", "unit.desk.model"), saved)
+
+    def test_rename_keeps_the_qualified_override_when_keys_converge(self) -> None:
+        from scripts.lib import models_registry, registry_rows
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="parent")
+        unit = fixture_member("test_unit", name="desk", parent=parent.id)
+        live = fixture_member("showrunner", name="live")
+        _ = fixture_member("unit", name="studio", parent=live.id)
+        registry = write_registry(self.root / "converge.conf", {"roles": {
+            "unit.studio": "claude:haiku:high", "unit.desk": "claude:sonnet:high",
+            "unit.parent/desk": "claude:opus:high",
+        }})
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            _ = staff.rename(unit.id, "studio")
+            owner = models_registry.resolve_profile_owner("unit", unit.id, staff.snapshot())
+            profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+        self.assertEqual((profile.key, profile.triple.value()), (staff.test_unit_profile_key(unit.id), "claude:opus:high"))
+        saved = registry_rows.role_values(registry.read_text())
+        self.assertEqual(saved["roles", "unit.studio.model"], "claude:haiku:high")
+        self.assertEqual(saved["roles", "unit.parent/studio.model"], "claude:sonnet:high")
+
+    def test_pending_destination_survives_a_live_parent_namesake(self) -> None:
+        from scripts.lib import models_registry
+        from scripts.lib.test_models_registry import write_registry
+
+        parent = fixture_member("test_showrunner", name="source")
+        child = fixture_member("test_unit", name="desk", parent=parent.id)
+        live = fixture_member("showrunner", name="destination")
+        registry = write_registry(self.root / "pending.conf", {"roles": {"unit.source/desk": "claude:opus:high"}})
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(staff, "record_profile_stage", side_effect=OSError("interrupted")),
+              self.assertRaisesRegex(OSError, "interrupted")):
+            _ = staff.rename(parent.id, live.name)
+        record = staff.snapshot()
+        self.assertEqual(record.by_id(parent.id), parent)
+        with self.assertRaisesRegex(models_registry.ProfileChangePending, child.id):
+            _ = models_registry.resolve_profile_owner("unit", "destination/desk", record)
 
     def test_test_unit_rename_to_a_live_name_preserves_the_live_profile(self) -> None:
         from scripts.lib import models_registry, registry_rows

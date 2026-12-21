@@ -1856,7 +1856,9 @@ It keeps regional stacks and reports each CPU image it keeps outside the home re
 ### Deploy the CPU gate image
 
 Build the disposable image from this checkout on the deployment host.
-The build uses the same Nixpkgs revision and package outputs as the gate tool shell.
+The build uses the Nixpkgs revision of the running system on the deployment host.
+It reads `nixpkgsRevision` from `/run/current-system/sw/bin/nixos-version --json`.
+The build uses the same package outputs as the gate tool shell.
 The image adds the CPU gate profile and fonts to the headless NixOS Amazon image.
 
 ```sh

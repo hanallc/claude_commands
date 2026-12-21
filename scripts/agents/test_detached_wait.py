@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -21,8 +22,9 @@ from unittest.mock import patch
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_run_roots, private_waiter
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import conf, module_budget, process_group, process_start, process_supervisor
+from scripts.lib import conf, module_budget, process_group, process_start, process_stop, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.message import darwin_test_processes, send
@@ -148,6 +150,26 @@ sleep() { exit 2; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, "finished\n")
+
+    def test_launcher_retries_only_one_temporary_finish_failure(self) -> None:
+        for first, second, expected in ((75, 75, "75\n75\n"), (75, 0, "75\n0\n"), (0, 75, "0\n")):
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as folder, ExitStack() as files:
+                record = Path(folder) / "run with spaces.json"
+                finish = 'if test -f "$1"; then status=$3; else touch "$1"; status=$2; fi; echo "$status"; exit "$status"'
+                environment = dict(os.environ, DETACHED_WAIT_COMMAND="true", DETACHED_SCOPED_COMMAND="",
+                                   DETACHED_WAIT_LOCALE="unset", DETACHED_WAIT_SIGNAL=str(record.with_suffix(".signaled")),
+                                   DETACHED_FINISH_COMMAND=shlex.join(
+                                       ["sh", "-c", finish, "finish", str(record), str(first), str(second)]))
+                descriptors: list[int] = []
+                for name in ("REPORT", "RELEASE", "WATCH", "DONE"):
+                    stream = files.enter_context(open(os.devnull, "r+"))
+                    descriptors.append(stream.fileno())
+                    environment["DETACHED_WAIT_" + name] = str(stream.fileno())
+                result = subprocess.run([str(SCRIPT.with_name("detached_wait.sh")), str(record), "0.05"],
+                                        env=environment, pass_fds=descriptors, text=True, capture_output=True,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected, result.stderr)
 
     def test_a_gate_module_and_its_waiter_use_private_run_roots(self) -> None:
         from scripts.production import gate
@@ -288,6 +310,87 @@ sleep() { exit 2; }
                 peak_sample = sample
             time.sleep(0.001)
         return peak, programs, peak_sample
+
+    def test_private_temp_after_stop(self) -> None:
+        self.check_private_temp_after_signal(signal.SIGTERM)
+
+    def test_private_temp_after_child_kill(self) -> None:
+        self.check_private_temp_after_signal(signal.SIGKILL)
+
+    def check_private_temp_after_signal(self, number: signal.Signals) -> None:
+        # The default SIGTERM action skips both the context exit and the finally block.
+        script = """
+import os, signal, sys, tempfile
+from pathlib import Path
+root = Path(sys.argv[1])
+try:
+    with tempfile.TemporaryDirectory() as folder:
+        Path(folder, "data").touch()
+        (root / "folder").write_text(folder)
+        if sys.argv[2] == "kill":
+            os.kill(os.getpid(), signal.SIGKILL)
+        (root / "ready").write_bytes(b"1")
+        with (root / "control").open("rb") as control:
+            control.read(1)
+finally:
+    (root / "cleanup").touch()
+"""
+        with waiter_directory(prefix="waiter-temp-") as directory:
+            root = Path(directory)
+            shared = root / "shared"
+            shared.mkdir()
+            environment = {**private_run_roots(root), "BUILDLOG_SCOPE": "0", "TMPDIR": str(shared),
+                           "TEMP": str(shared), "TMP": str(shared)}
+            _ = private_waiter(root / "scripts", FAKE_SEND + "from scripts.agents import detached_runs\n"
+                               + "raise SystemExit(detached_runs.main(sys.argv[1:]))")
+            ready, control = root / "ready", root / "control"
+            os.mkfifo(ready)
+            os.mkfifo(control)
+            with (isolated_staff_file(root / "staff.json", environment), patch.dict(os.environ, environment),
+                  patch.object(detached_runs, "_main_checkout", return_value=root),
+                  patch.object(detached_runs, "caller_from_environment",
+                               return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
+                  ready.open("r+b", buffering=0) as notice, control.open("r+b", buffering=0) as release):
+                write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
+                for name in ("detached_runs.conf", "shutdown.conf", "send.conf"):
+                    _ = copy_config_file_fixture(CONFIG.with_name(name), root / "conf" / name)
+                processes: list[subprocess.Popen[bytes]] = []
+                start = detached_runs._launch_supervisor  # pyright: ignore[reportPrivateUsage]
+
+                def capture(*args: object, **options: object) -> subprocess.Popen[bytes]:
+                    process = cast(Callable[..., subprocess.Popen[bytes]], start)(*args, **options)
+                    processes.append(process)
+                    return process
+
+                action = "kill" if number == signal.SIGKILL else "stop"
+                with patch.object(detached_runs, "_launch_supervisor", side_effect=capture):
+                    self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--label", action,
+                                                        "--", sys.executable, "-c", script, directory, action]), 0)
+                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+                process, = processes
+                with process:
+                    try:
+                        if number == signal.SIGTERM:
+                            self.assertTrue(select.select([notice], [], [], 20)[0])
+                            self.assertEqual(notice.read(1), b"1")
+                            self.assertTrue((Path((root / "folder").read_text()) / "data").exists())
+                            with patch.object(process_stop, "supported", return_value=False):
+                                self.assertEqual(detached_runs.main(["stop", str(path), "--reason", "fixture"]), 0)
+                        self.assertEqual(process.wait(timeout=30), 0)
+                    finally:
+                        _ = release.write(b"1")
+                self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"] == "finished")
+                self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 128 + number)
+                self.assertFalse((root / "cleanup").exists())
+                child = Path((root / "folder").read_text())
+                self.assertFalse(child.exists(), child)
+                expected = detached_runs.command_temp_folder(
+                    path, cast(detached_runs.RunRecord, json.loads(path.read_text())))
+                self.assertEqual(child.parent, expected)
+                self.assertFalse(child.parent.exists())
+                self.assertFalse(expected.parent.exists())
+                self.assertFalse(path.with_suffix("").exists())
+                self.assertEqual(list(shared.iterdir()), [])
 
     def test_verify_waiter_removes_its_pin_after_stop(self) -> None:
         cases = ((signal.SIGTERM, "leader"), (signal.SIGINT, "leader"), (signal.SIGHUP, "leader"),

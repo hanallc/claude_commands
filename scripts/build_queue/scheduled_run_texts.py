@@ -3,7 +3,7 @@
 TIMER_TEXT = {
     "claude-nightly.timer": ("Nightly check", "Checks Python types and runs the full test suite on origin/main."),
     "claude-sync.timer": ("Claude sync", "Fast-forwards ~/.claude to origin/main when it can keep all local work."),
-    "usage-collect.timer": ("Usage collect", "Records model usage from the {mac_host} and {linux_host}."),
+    "usage-collect.timer": ("Usage collect", "Usage reports collect local data on {linux_host} when you request them."),
     "codex-update.timer": ("Codex update", "Updates Codex when a newer release is available."),
     "hanadocs-prioritize.timer": ("Hanadocs prioritize", "Updates the Hanadocs backlog ranking."),
     "mac-nixos.timer": ("Mac nixos", "Delivers origin/main to the Mac and clears completed rebuild requests."),

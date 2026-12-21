@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from io import BytesIO
-import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -12,7 +11,7 @@ from typing import NamedTuple
 import unicodedata
 import unittest
 
-from scripts.lib.source_scan_test_support import parse_module, repository_scan, selected_nodes
+from scripts.lib.source_scan_test_support import parse_module, selected_nodes
 
 
 class LaunchSite(NamedTuple):
@@ -133,13 +132,21 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
 LAUNCH_MARKER = re.compile(r"\b(?:fork|setsid)\b|\b(?:process_group|start_new_session)\s*[=#\\]")
 
 
-def file_launches(path: Path, relative: str) -> list[tuple[LaunchSite, int]]:
-    source = path.read_bytes()
-    # Parse every file so a syntax error still fails the test.
-    tree = parse_module(source, str(path))
-    # Only the first two lines can declare a different source encoding.
+def scans_test_launches(path: Path) -> bool:
+    name = path.name
+    return (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test_support.py")
+
+
+def file_launches(path: Path, relative: str, source: bytes | None = None,
+                  tree: ast.Module | None = None) -> list[tuple[LaunchSite, int]]:
+    if source is None:
+        source = path.read_bytes()
+    # A coding declaration can change the meaning of the shared UTF-8 text.
     lines = BytesIO(source)
-    if b"coding" not in lines.readline() + lines.readline():
+    declared = b"coding" in lines.readline() + lines.readline()
+    if tree is None or declared:
+        tree = parse_module(source, str(path))
+    if not declared:
         # Python normalizes identifiers before it builds the syntax tree.
         text = unicodedata.normalize("NFKC", source.decode("utf-8"))
         if not any(word in text for word in ("fork", "setsid", "process_group", "start_new_session")):
@@ -150,6 +157,12 @@ def file_launches(path: Path, relative: str) -> list[tuple[LaunchSite, int]]:
 
 
 class LaunchScannerTests(unittest.TestCase):
+    def test_launch_exceptions_match_exactly_once(self) -> None:
+        launches = [(entry.site, 1) for entry in ALLOWED_LAUNCHES]
+        self.assertEqual(launch_failures(launches), [])
+        self.assertEqual(len(launch_failures(launches[:-1])), 1)
+        self.assertEqual(len(launch_failures(launches + launches[:1])), 1)
+
     def test_launch_spellings_and_invalid_source(self) -> None:
         with TemporaryDirectory() as folder:
             path = Path(folder) / "test_launch.py"
@@ -184,27 +197,21 @@ class ProcessLaunchPolicyTests(unittest.TestCase):
             (LaunchSite("fixture.py", "inner", "os.setsid"), 4),
         ])
 
-    @repository_scan()
-    def test_isolated_test_launches_have_a_guardian(self) -> None:
-        scripts = Path(__file__).resolve().parents[1]
-        allowed = Counter(entry.site for entry in ALLOWED_LAUNCHES)
-        failures: list[str] = []
-        for directory, _, names in os.walk(scripts):
-            for name in names:
-                if not (name.startswith("test_") and name.endswith(".py") or name.endswith("_test_support.py")):
-                    continue
-                path = Path(directory) / name
-                relative = path.relative_to(scripts).as_posix()
-                for site, line in file_launches(path, relative):
-                    if allowed[site]:
-                        allowed[site] -= 1
-                    else:
-                        failures.append(f"scripts/{relative}:{line}: {site.call} starts an unowned process. "
-                                        + "Use scripts.lib.process_supervisor.launch in a managed scope.")
-        for site, remaining in allowed.items():
-            if remaining:
-                failures.append(f"scripts/{site.path}: remove the unused exception for {site.scope}: {site.call}.")
-        self.assertFalse(failures, "\n".join(sorted(failures)))
+
+def launch_failures(launches: list[tuple[LaunchSite, int]]) -> list[str]:
+    """Consume one exception per site and report every unused exception."""
+    allowed = Counter(entry.site for entry in ALLOWED_LAUNCHES)
+    failures: list[str] = []
+    for site, line in launches:
+        if allowed[site]:
+            allowed[site] -= 1
+        else:
+            failures.append(f"scripts/{site.path}:{line}: {site.call} starts an unowned process. "
+                            + "Use scripts.lib.process_supervisor.launch in a managed scope.")
+    for site, remaining in allowed.items():
+        if remaining:
+            failures.append(f"scripts/{site.path}: remove the unused exception for {site.scope}: {site.call}.")
+    return failures
 
 
 if __name__ == "__main__":

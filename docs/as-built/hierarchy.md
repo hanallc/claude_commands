@@ -117,7 +117,8 @@ Records and logs live under `<run>/detached_runs/`.
 The command runs in its own session, and the record saves its process group.
 `detached_runs.py stop` signals the command group.
 The supervisor stays alive and delivers the result.
-A worker that stops its own run keeps its pass active and receives the STOPPED result.
+A stop ends only the detached run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
 The supervisor installs no signal handler.
 The orphan reaper finishes a dead supervisor's record and delivers its result during start, restore, or explicit recovery.
 Results return to the worker or its current holder. Callers do not poll.
@@ -231,6 +232,7 @@ A busy repository copy can remain through the separate `copies.py remove` step.
 
 The director creates a model worktree for a parallel phase or trial project.
 The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
+The command releases the checkout's Berth reservations before removal. A release error keeps the checkout.
 Workers use numbered copies for tests and proofs that need source copies.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 Workers use `scratch.py new --worker [--name <word>]` only for downloads and files unrelated to builds, tests, gates, or source copies.
@@ -262,7 +264,7 @@ Fixed remote paths such as `~/.cache` do not provide that lifetime.
 1. Each successful `start` creates a separate run for the worker.
 2. `config/detached_runs.conf` limits each result line to 300 characters and each result message to 2,000 characters.
 3. Keep the 48-hour answer replay separate from any long-term response-time measure.
-4. Keep `unit_runs.py` top-level imports within the standard library. The Mac usage collector ships this file without sibling modules.
+4. The usage collector imports `unit_runs.py` from the local checkout.
 5. Retain the supported `delegate` run-root fallback until its removal condition holds. A calendar date alone does not prove that old runs ended.
 6. Keep diagnostics for unreadable evidence without treating an unrelated process as the target of a staff operation.
 7. Avoid one-process runs of unrelated test modules. Shared fixture state can invalidate their results.

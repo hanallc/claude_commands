@@ -51,7 +51,7 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               UncertainDeclarationPath, UncertainScan, UnreadableDeclarationText, applied_check, approved_rename,
                               binding_rename, binding_rename_check, binding_admission_check, declaration_sites, enclosing,
                               inline_modules, module_name)
-from scripts.style import rules, style_config
+from scripts.style import _rule_request, rules, style_config, style_finding
 from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style import style_next_adapter, style_stage_times
@@ -947,10 +947,50 @@ def module_site_readings(repo: Path, path: str, before: str, moves: tuple[FileRe
     return tuple(readings)
 
 
+def _planned_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
+                  pairs: tuple[ApprovedRename, ...], declarations: tuple[ApprovedRename, ...]
+                  ) -> RenamedText | NoRenamedText | UncertainModulePath:
+    contexts: list[dict[str, object]] = []
+    for move in moves:
+        context = _move_context(repo, path, move, _UNCACHED_CRATE_ROOTS)
+        if isinstance(context, NoRenamedText):
+            return context
+        contexts.append(context.wire())
+    with _rule_request.session():
+        reply = _rule_request.read("approved_edits", path=path, source=before, moves=contexts,
+                                   declarations=[(pair.qualifier, pair.parent, pair.old, pair.new) for pair in declarations],
+                                   references=[(pair.parent, pair.old, pair.new) for pair in pairs])
+    if reply.get("refused") == "no_renamed_text":
+        return NoRenamedText()
+    if reply.get("refused") == "uncertain_module_path":
+        return UncertainModulePath()
+    words = tuple(map(style_reader.json_text, style_reader.json_list(reply["words"])))
+    gaps = tuple(tuple(map(style_reader.json_text, style_reader.json_list(group)))
+                 for group in style_reader.json_list(reply["comments"]))
+    if len(gaps) != len(words) + 1:
+        raise style_reader.ReaderError("incomplete module rename plan")
+    return RenamedText(style_footprint.canonical_code(words, gaps), reply["module_sites"] is True)
+
+
+def _move_context(repo: Path, path: str, moved: FileRename,
+                  folders: dict[PurePosixPath, bool] | UncachedCrateRoots) -> style_reader.ModuleMove | NoRenamedText:
+    root = crate_root(repo, moved.old, folders=folders)
+    if isinstance(root, NoCrateRoot):
+        return NoRenamedText()
+    module = style_footprint.crate_module(moved.old, root)
+    if isinstance(module, style_footprint.OutsideCrate):
+        return NoRenamedText()
+    library = crate_library(repo, root)
+    return style_reader.ModuleMove(moved.old, moved.new, style_footprint.crate_module(path, root), module[:-1],
+                                   library.name if isinstance(library, Library) else style_reader.NoCrateLibrary())
+
+
 def renamed_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
                  pairs: tuple[ApprovedRename, ...], *,
                  declarations: tuple[ApprovedRename, ...] = ()) -> RenamedText | NoRenamedText | UncertainModulePath:
     """Apply approved edits to module sites, declarations, and qualified references in the HEAD text."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return _planned_text(repo, path, before, moves, pairs, declarations)
     old = _head_spans(before)
     if isinstance(old, NoRenamedText):
         return old
@@ -1151,6 +1191,9 @@ def binding_worktree_checks(repo: Path, renames: Mapping[str, tuple[BindingRenam
     """Check each file once, from the ticket's saved base (or HEAD before its base is saved)."""
     if not renames:
         return {}
+    if style_config.ticket_source() is style_config.ReaderSource.RUST and not _rule_request.in_setup():
+        with _rule_request.session():
+            return binding_worktree_checks(repo, renames, base, split_paths=split_paths)
     original = style_footprint.RevisionTree(repo, base or "HEAD")
     checks: dict[str, Mapping[BindingRename, AppliedCheck]] = {}
     for path, pairs in renames.items():
@@ -1169,6 +1212,15 @@ def binding_worktree_checks(repo: Path, renames: Mapping[str, tuple[BindingRenam
             checks[path] = binding_admission_check(before, pairs, unchecked, current=edited.decode(errors="replace") if isinstance(edited, bytes) else "").checks
             continue
         before = original.text(path)
+        if style_config.ticket_source() is style_config.ReaderSource.RUST:
+            reply = _rule_request.read("binding_edits", path=path, before=before, after=edited.decode(errors="replace"),
+                                       pairs=[(pair.line, pair.text, pair.old, pair.new) for pair in pairs],
+                                       policy=str(Path(approved_renames.__file__).with_name("rename_policy.toml")))
+            if "refusal" in reply:
+                raise style_reader.ReaderError(style_reader.json_text(reply["refusal"]))
+            results = style_reader.json_list(reply["checks"])
+            checks[path] = {pair: style_finding.applied_check(result) for pair, result in zip(pairs, results, strict=True)}
+            continue
         proof = binding_rename_check(path, before, edited.decode(errors="replace"), pairs)
         checks[path] = binding_admission_check(before, pairs, proof, current=edited.decode(errors="replace")).checks
     return checks
@@ -1239,15 +1291,51 @@ def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: s
             print(style_ledger.widened_line(entry))
 
 
+def _rust_widen(ticket_id: str, widened: tuple[str, ...], manifests: list[Path], files: Path, paths_file: Path) -> None:
+    """Prepare all writes under the dispatch lock before changing any file."""
+    records = {int(path.name.split("_")[1]): (path, cast(dict[str, object], json.loads(path.read_text())))
+               for path in manifests}
+    reply = _ticket_work("widen", status="active", ticket=ticket_id, widened=widened,
+                         manifests=[{"round": number, "worker": row.get("worker"), "paths": row.get("paths")}
+                                    for number, (_, row) in records.items()],
+                         files=files.read_text().splitlines() if files.exists() else None,
+                         ticket_paths=paths_file.read_text() if paths_file.exists() else None)
+    if reply.get("next") == "done":
+        return
+    if reply.get("next") == "retry" and reply.get("ticket") == ticket_id:
+        raise style_ledger.LedgerError(f"{ticket_id}: active dispatch has no path manifest; rerun widen")
+
+    def paths(value: object) -> list[str]:
+        return [style_reader.json_text(entry) for entry in style_reader.json_list(value)]
+
+    writes: dict[Path, bytes] = {}
+    try:
+        if reply.get("next") != "write":
+            raise style_reader.ReaderError("unknown dispatch action")
+        if reply["files"] is not None:
+            writes[files] = ("\n".join(paths(reply["files"])) + "\n").encode()
+        if reply["manifest"] is not None:
+            update = style_reader.json_object(reply["manifest"])
+            target, manifest = records[style_reader.json_integer(update["round"])]
+            if manifest.get("worker") != f"style-ticket-{ticket_id}":
+                raise style_reader.ReaderError("dispatch belongs to another worker")
+            manifest["paths"] = paths(update["paths"])
+            writes[target] = json.dumps(manifest).encode()
+        if reply["ticket_paths"] is not None:
+            writes[paths_file] = style_reader.json_text(reply["ticket_paths"]).encode()
+    except (KeyError, style_reader.ReaderError) as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work widen: {error}") from error
+    for path, content in writes.items():
+        atomic_write(path, content)
+
+
 def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> None:
     """Add the widened paths to the active ticket's path list and dispatch manifest."""
     from scripts.direct import phase_reservation
     from scripts.lib import unit_runs
 
     record = run / unit_runs.STATE_FILE
-    if not record.is_file():
-        return
-    state = cast(dict[str, object], json.loads(record.read_text()))
+    state = cast(dict[str, object], json.loads(record.read_text())) if record.is_file() else {}
     passes = cast(dict[str, dict[str, object]], state.get("pass", {}))
     slot = f"style-ticket-{ticket_id}"
     active = passes.get(slot, {})
@@ -1259,17 +1347,20 @@ def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> 
         fcntl.flock(lock, fcntl.LOCK_EX)
         manifests = sorted(directory.glob("dispatch_[0-9]*_paths.json"),
                            key=lambda path: int(path.name.split("_")[1]), reverse=True)
+        paths_file = directory / "ticket-paths.txt"
+        files = directory / phase_reservation.FILES_FILE
+        if style_config.ticket_source() is style_config.ReaderSource.RUST:
+            _rust_widen(ticket_id, widened, manifests, files, paths_file)
+            return
         for manifest_path in manifests:
             manifest = cast(dict[str, object], json.loads(manifest_path.read_text()))
             if manifest.get("worker") == slot:
                 break
         else:
             raise style_ledger.LedgerError(f"{ticket_id}: active dispatch has no path manifest; rerun widen")
-        paths_file = directory / "ticket-paths.txt"
         previous = paths_file.read_text() if paths_file.exists() else ""
         dispatched = cast(list[str], manifest["paths"])
         updated = list(dict.fromkeys((*dispatched, *widened)))
-        files = directory / phase_reservation.FILES_FILE
         listed = files.read_text().splitlines() if files.exists() else dispatched
         phase_paths = list(dict.fromkeys((*listed, *updated)))
         if phase_paths != listed or not files.exists():
@@ -1368,21 +1459,59 @@ def verify_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, view:
         raise style_ledger.LedgerError(f"{ticket_id}: verification requires an assigned ticket")
     snapshot = view.commit if view.isolated else style_footprint.worktree_commit(repo)
     tree = git(repo, "rev-parse", f"{snapshot}^{{tree}}").strip()
-    sources = style_footprint.RevisionTree(ledger.repo, snapshot)
     changed = ledger.ticket_changed_paths(ticket, snapshot)
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        steps = _rust_verification_steps(ledger.repo, snapshot, tree, ticket["crate"], changed)
+    else:
+        steps = _verification_steps(ledger, ticket, snapshot, changed)
+    for stage, package in steps:
+        status = run_verification_step(view.repo, stage, package).returncode
+        if status:
+            return status
+        current = ticket_snapshot(ledger, ticket, repo) if view.isolated else style_footprint.worktree_commit(repo)
+        if git(repo, "rev-parse", f"{current}^{{tree}}").strip() != tree:
+            raise style_ledger.LedgerError(f"{ticket_id}: tree changed during {stage}")
+    return 0
+
+
+def _ticket_work(operation: str, **inputs: object) -> dict[str, object]:
+    """Use the installed reader for one ticket plan."""
+    try:
+        result = subprocess.run([str(style_reader.reader_binary(use="ticket")), "ticket-work"],
+                                input=json.dumps({"operation": operation, **inputs}),
+                                text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise style_reader.ReaderError(result.stderr.strip() or f"ticket-work exited {result.returncode}")
+        return style_reader.json_object(cast(object, json.loads(result.stdout)))
+    except (OSError, ValueError, style_reader.ReaderError) as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work {operation}: {error}") from error
+
+
+def _rust_verification_steps(repo: Path, snapshot: str, tree: str, crate: str,
+                             changed: frozenset[str]) -> tuple[tuple[str, str], ...]:
+    reply = _ticket_work("verify_plan", repo=str(repo), snapshot=snapshot, crate=crate, changed=sorted(changed))
+    try:
+        if reply.get("tree") != tree:
+            raise style_reader.ReaderError("verification tree differs from the ticket snapshot")
+        rows = map(style_reader.json_object, style_reader.json_list(reply.get("steps")))
+        steps = tuple((style_reader.json_text(row.get("stage")), style_reader.json_text(row.get("package")))
+                      for row in rows)
+        packages = tuple(package for stage, package in steps if stage == "check")
+        if not packages or steps != tuple((stage, package) for stage in ("check", "lint", "test") for package in packages):
+            raise style_reader.ReaderError("incomplete or unordered verification steps")
+        return steps
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work verify_plan: {error}") from error
+
+
+def _verification_steps(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, snapshot: str,
+                        changed: frozenset[str]) -> tuple[tuple[str, str], ...]:
+    sources = style_footprint.RevisionTree(ledger.repo, snapshot)
     crates = {ticket["crate"]} | {sources.crate(path) for path in changed
                                   if path.endswith((".rs", "Cargo.toml", "Cargo.lock"))}
     names = {verified_package(sources, crate) for crate in crates}
     packages = [""] if "" in names else sorted(names)
-    for stage in ("check", "lint", "test"):
-        for package in packages:
-            status = run_verification_step(view.repo, stage, package).returncode
-            if status:
-                return status
-            current = ticket_snapshot(ledger, ticket, repo) if view.isolated else style_footprint.worktree_commit(repo)
-            if git(repo, "rev-parse", f"{current}^{{tree}}").strip() != tree:
-                raise style_ledger.LedgerError(f"{ticket_id}: tree changed during {stage}")
-    return 0
+    return tuple((stage, package) for stage in ("check", "lint", "test") for package in packages)
 
 
 def verified_package(sources: style_footprint.RevisionTree, crate: str) -> str:
@@ -1412,22 +1541,76 @@ def update_ticket_index(repo: Path, publication: PendingPublication) -> None:
         raise style_ledger.LedgerError(result.stderr.strip())
 
 
+class _ReservationRecovery(Enum):
+    ACTIVE = "active"
+    PENDING = "pending"
+    RELEASED = "released"
+
+
+@dataclass(frozen=True)
+class _ResumePublication:
+    move_head: bool
+    reservation: _ReservationRecovery
+
+
+def _publication_plan(head: str, publication: PendingPublication, reservation: _ReservationRecovery) -> _ResumePublication:
+    refusal = "publication recovery requires its parent or checkpoint at HEAD"
+    if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
+        if head not in (publication.parent, publication.commit):
+            raise style_ledger.LedgerError(refusal)
+        return _ResumePublication(head == publication.parent, reservation)
+
+    reply = _ticket_work("recover", head=head, parent=publication.parent, commit=publication.commit,
+                         reservation=reservation.value)
+    if reply.get("next") == "refuse":
+        raise style_ledger.LedgerError(refusal)
+    invalid = "ticket-work recover: invalid publication plan"
+    if reply.get("next") != "resume":
+        raise style_ledger.CheckCouldNotRun(invalid)
+    try:
+        operations = style_reader.json_list(reply.get("operations"))
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(invalid) from error
+    move = operations[:1] == ["move_head"]
+    if head != (publication.parent if move else publication.commit):
+        raise style_ledger.CheckCouldNotRun(invalid)
+    if operations[-2:] != ["delete_publication_ref", "finish"]:
+        raise style_ledger.CheckCouldNotRun(invalid)
+    match operations[int(move):-2]:
+        case ["update_index", "mark_committed", "checkpoint", "release", "require_released"]:
+            action = _ReservationRecovery.ACTIVE
+        case ["update_index", "checkpoint", "release", "require_released"]:
+            action = _ReservationRecovery.PENDING
+        case ["update_index", "checkpoint"]:
+            action = _ReservationRecovery.RELEASED
+        case _:
+            raise style_ledger.CheckCouldNotRun(invalid)
+    if action is not reservation:
+        raise style_ledger.CheckCouldNotRun(invalid)
+    return _ResumePublication(move, action)
+
+
 def complete_publication(repo: Path, ledger: style_ledger.Ledger, publication: PendingPublication) -> str:
     """Recover the publication before another publication can move HEAD."""
     from scripts.direct import phase_reservation
 
     head = git(repo, "rev-parse", "HEAD").strip()
-    if head == publication.parent:
-        _ = git(repo, "update-ref", publication.branch, publication.commit, publication.parent)
-    elif head != publication.commit:
-        raise style_ledger.LedgerError("publication recovery requires its parent or checkpoint at HEAD")
-    update_ticket_index(repo, publication)
     directory = phase_reservation.phase_directory(Path(publication.session_dir), publication.phase)
-    state = phase_reservation.read_state(directory)
-    if state.get("kind") == phase_reservation.ACTIVE:
+    kind = phase_reservation.read_state(directory).get("kind")
+    if kind == phase_reservation.ACTIVE:
+        reservation = _ReservationRecovery.ACTIVE
+    elif kind == phase_reservation.PENDING:
+        reservation = _ReservationRecovery.PENDING
+    else:
+        reservation = _ReservationRecovery.RELEASED
+    plan = _publication_plan(head, publication, reservation)
+    if plan.move_head:
+        _ = git(repo, "update-ref", publication.branch, publication.commit, publication.parent)
+    update_ticket_index(repo, publication)
+    if plan.reservation is _ReservationRecovery.ACTIVE:
         phase_reservation.committed(directory, publication.commit, publication.ticket, repo)
     ledger.ticket_checkpoint(publication.ticket, publication.commit, publication.session_dir, publication.phase)
-    if state.get("kind") in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+    if plan.reservation is not _ReservationRecovery.RELEASED:
         _ = phase_reservation.release_held(directory, publication.ticket, publication.commit)
         if phase_reservation.read_state(directory).get("kind") in (phase_reservation.ACTIVE, phase_reservation.PENDING):
             raise style_ledger.LedgerError(f"{publication.ticket}: publication reservation is still held")
@@ -1509,13 +1692,10 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
             return complete_publication(repo, ledger, publication)
 
 
-def approved_documentation_sites(ledger: style_ledger.Ledger, ticket_id: str,
-                                 base: str) -> tuple[style_footprint.ApprovedDocumentationSite, ...]:
-    """Pass existing decision approval to check 6 only at unchanged, ticket-owned source coordinates."""
+def _approved_anchors(ledger: style_ledger.Ledger, ticket_id: str) -> Generator[style_ledger.FindingAnchor]:
+    """Select filed anchors that the ticket and the decision cover."""
     cells = ledger.latest_ticket_judgments(ticket_id)
     decisions: dict[Path, Issue] = {}
-    trees: dict[str, style_footprint.RevisionTree] = {}
-    sites: list[style_footprint.ApprovedDocumentationSite] = []
     for finding in ledger.held_findings(style_ledger.HeldFindingsInState("filed")):
         if (not isinstance(finding.state, style_ledger.Filed)
                 or finding.build_ticket not in (style_ledger.NoBuildTicket(), style_ledger.BuildTicket(ticket_id))
@@ -1530,28 +1710,36 @@ def approved_documentation_sites(ledger: style_ledger.Ledger, ticket_id: str,
         if not decision_approves(decisions[issue], frozenset({style_ledger.base_rule(finding.rule)}),
                                  ledger.ticket_crate(ticket_id)):
             continue
+        anchor = ledger.finding_anchor(finding)
+        if isinstance(anchor, style_ledger.FindingAnchor):
+            yield anchor
+
+
+def approved_documentation_sites(ledger: style_ledger.Ledger, ticket_id: str,
+                                 base: str) -> tuple[style_footprint.ApprovedDocumentationSite, ...]:
+    """Pass existing decision approval to check 6 only at unchanged, ticket-owned source coordinates."""
+    trees: dict[str, style_footprint.RevisionTree] = {}
+    sites: list[style_footprint.ApprovedDocumentationSite] = []
+    for anchor in _approved_anchors(ledger, ticket_id):
         if base not in trees:
             trees[base] = style_footprint.RevisionTree(ledger.repo, base)
         original = trees[base]
-        if finding.path not in original.paths:
-            continue
-        anchor = ledger.finding_anchor(finding)
-        if isinstance(anchor, style_ledger.NeedsJudgment):
+        if anchor.path not in original.paths:
             continue
         read = anchor.commit
         if read not in trees:
             trees[read] = style_footprint.RevisionTree(ledger.repo, read)
         source = trees[read]
-        if finding.path not in source.paths:
+        if anchor.path not in source.paths:
             continue
-        old = finding_sites.SourceSites(source.text(finding.path))
-        current = finding_sites.SourceSites(original.text(finding.path))
-        patch = git(ledger.repo, "diff", "--no-ext-diff", "--no-textconv", "--unified=0", read, base, "--", finding.path)
-        line = finding_sites.unchanged_lines(patch, old, current).get(finding.line, 0)
+        old = finding_sites.SourceSites(source.text(anchor.path))
+        current = finding_sites.SourceSites(original.text(anchor.path))
+        patch = git(ledger.repo, "diff", "--no-ext-diff", "--no-textconv", "--unified=0", read, base, "--", anchor.path)
+        line = finding_sites.unchanged_lines(patch, old, current).get(anchor.line, 0)
         doc_lines = {number for comment in style_footprint.documentation_comments(current.source)
                      for number in range(comment.line, comment.line + len(comment.text.splitlines()))}
         if line in doc_lines:
-            sites.append(style_footprint.ApprovedDocumentationSite(finding.path, line, current.lines[line - 1].rstrip("\r\n")))
+            sites.append(style_footprint.ApprovedDocumentationSite(anchor.path, line, current.lines[line - 1].rstrip("\r\n")))
     return tuple(sites)
 
 
@@ -1627,14 +1815,29 @@ def extraction_target(repo: Path, path: str, library: str, name: str) -> bool:
     return candidates == [PurePosixPath(path)]
 
 
-def extracted_sources(repo: Path, approved: ApprovedTicket, edits: frozenset[str]) -> frozenset[str]:
-    """Require all old items in the module that the approved replacement imports."""
+@dataclass(frozen=True)
+class _Export:
+    path: str
+    library: str
+    name: str
+    before: list[tuple[str, ...]]
+    after: list[tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class _Extraction:
+    old: str
+    imports: list[tuple[str, str]]
+    original: list[tuple[str, ...]]
+    targets: list[_Export]
+
+
+def _extraction_candidates(repo: Path, approved: ApprovedTicket, edits: frozenset[str]) -> Generator[_Extraction]:
     removed = [move.old for move in approved.moves
                if not any(os.path.lexists(repo / path) for path in (move.old, move.new, *move.module_folders))]
     if not removed:
-        return frozenset()
+        return
     head = style_footprint.RevisionTree(repo, "HEAD")
-    extracted: set[str] = set()
     for old in removed:
         imports = {(match[1], match[2]) for finding in approved.findings
                    if finding.path == old and style_ledger.crate_extraction(finding)
@@ -1643,18 +1846,25 @@ def extracted_sources(repo: Path, approved: ApprovedTicket, edits: frozenset[str
             continue
         library, name = imports.pop()
         original = extraction_items(head.text(old))
+        targets: list[_Export] = []
         for path in edits:
             target = repo / path
             if not path.endswith(".rs") or target.is_symlink() or not target.is_file():
                 continue
             if crate_root(repo, path) == crate_root(repo, old) or not extraction_target(repo, path, library, name):
                 continue
-            current = extraction_items(target.read_text())
-            if path in head.paths:
-                current -= extraction_items(head.text(path))
-            if original and original <= current:
-                extracted.add(old)
-                break
+            before = list(extraction_items(head.text(path)).elements()) if path in head.paths else []
+            targets.append(_Export(path, library, name, before, list(extraction_items(target.read_text()).elements())))
+        yield _Extraction(old, [(library, name)], list(original.elements()), targets)
+
+
+def extracted_sources(repo: Path, approved: ApprovedTicket, edits: frozenset[str]) -> frozenset[str]:
+    """Require all old items in the module that the approved replacement imports."""
+    extracted: set[str] = set()
+    for candidate in _extraction_candidates(repo, approved, edits):
+        original = Counter(candidate.original)
+        if original and any(original <= Counter(target.after) - Counter(target.before) for target in candidate.targets):
+            extracted.add(candidate.old)
     return frozenset(extracted)
 
 
@@ -1681,8 +1891,148 @@ def extraction_caller(text: str, extractions: tuple[style_ledger.HeldFinding, ..
     return text
 
 
+@dataclass(frozen=True)
+class _GateReview:
+    messages: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _CheckFootprint:
+    base: str
+    sites: tuple[style_footprint.ApprovedDocumentationSite, ...]
+
+
+@dataclass(frozen=True)
+class _CheckRenames:
+    changed: frozenset[str]
+    extracted: frozenset[str]
+    mechanical: frozenset[str]
+
+
+def _rust_gate_plan(origin: Literal["coverage", "proposal"], repo: Path,
+                    **inputs: object) -> _GateReview | _CheckFootprint | _CheckRenames:
+    reply = _ticket_work("gate_plan", origin=origin, repo=str(repo), **inputs)
+    try:
+        match reply.get("next"):
+            case "review":
+                messages = tuple(map(style_reader.json_text, style_reader.json_list(reply.get("messages"))))
+                if messages:
+                    return _GateReview(messages)
+            case "check_footprint" if origin == "coverage":
+                rows = map(style_reader.json_object, style_reader.json_list(reply.get("sites")))
+                sites = tuple(style_footprint.ApprovedDocumentationSite(
+                    style_reader.json_text(row.get("path")), style_reader.json_integer(row.get("line")),
+                    style_reader.json_text(row.get("text"))) for row in rows)
+                return _CheckFootprint(style_reader.json_text(reply.get("base")), sites)
+            case "check_renames" if origin == "proposal":
+                def paths(key: str) -> frozenset[str]:
+                    return frozenset(map(style_reader.json_text, style_reader.json_list(reply.get(key))))
+                return _CheckRenames(paths("changed"), paths("extracted"), paths("mechanical"))
+            case _:
+                pass
+        raise style_reader.ReaderError(f"invalid gate action for {origin}")
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work gate_plan: {error}") from error
+
+
+def _coverage_plan(repo: Path, ledger: style_ledger.Ledger, ticket_id: str, recorded: str, source_base: str,
+                   missing: tuple[style_ledger.UnjudgedTicketCell, ...]) -> _GateReview | _CheckFootprint:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        plan = _rust_gate_plan("coverage", repo, recorded_base=recorded, source_base=source_base,
+                               style_branch="" if missing or source_base else synced_style_branch(ledger),
+                               documentation=[] if missing else [asdict(a) for a in _approved_anchors(ledger, ticket_id)],
+                               unjudged=[(cell.rule, cell.path) for cell in missing])
+        if isinstance(plan, _CheckRenames):
+            raise style_ledger.CheckCouldNotRun("unexpected rename check for coverage")
+        return plan
+    if missing:
+        return _GateReview(tuple(f"unjudged: {cell.rule} {cell.path}" for cell in missing))
+    base = source_base or coverage_footprint_base(repo, ledger, recorded)
+    return _CheckFootprint(base, approved_documentation_sites(ledger, ticket_id, base))
+
+
+@dataclass(frozen=True)
+class _RenameProofs:
+    applied: dict[str, AppliedCheck]
+    blocked: dict[str, OuterBindingBlocked | OuterBindingUnproved]
+
+
+def _rust_renames(repo: Path, ledger: style_ledger.Ledger, ticket: str, approved: ApprovedTicket,
+                  base: str, snapshot: str) -> _RenameProofs:
+    revision = ledger.selection_revision()
+    ids = [finding.finding_id for finding in approved.findings if finding.kind == "rename"]
+    if not ids:
+        return _RenameProofs({}, {})
+    reply = _ticket_work("gate_plan", origin="renames", repo=str(repo), ledger=str(ledger.database),
+                         policy=str(Path(approved_renames.__file__).with_name("rename_policy.toml")),
+                         snapshot=snapshot, ids=ids, moves={move.old: move.new for move in approved.moves},
+                         comparison={"kind": "gate", "ticket": ticket, "base": base or git(repo, "rev-parse", "HEAD").strip()})
+    observed = "absent" if revision is None else {"revision": revision}
+    if reply.get("revision") != observed or ledger.selection_revision() != revision:
+        raise style_ledger.CheckCouldNotRun("the ledger changed during the gate rename proof")
+    applied: dict[str, AppliedCheck] = {}
+    blocked: dict[str, OuterBindingBlocked | OuterBindingUnproved] = {}
+    try:
+        rows = style_reader.json_object(reply["findings"])
+        if reply.get("next") != "rename_proofs" or set(rows) != set(ids):
+            raise style_reader.ReaderError("rename proofs do not match the gate findings")
+        for identity, value in rows.items():
+            row = style_reader.json_object(value)
+            applied[identity] = style_finding.applied_check(row["applied"])
+            admission = style_reader.json_object(row["admission"])
+            if admission["status"] in ("blocked", "unproved"):
+                blocked[identity] = style_finding.rename_refusal(admission)
+            elif admission["status"] not in ("admitted", "non_local_reference_companion"):
+                raise style_reader.ReaderError("unknown gate rename admission")
+    except (KeyError, style_reader.ReaderError) as error:
+        raise style_ledger.CheckCouldNotRun(f"ticket-work rename proofs: {error}") from error
+    return _RenameProofs(applied, blocked)
+
+
+def _mechanical_evidence(repo: Path, snapshot: str, ruleset: frozenset[str],
+                         bindings: Mapping[str, tuple[BindingRename, ...]]) -> dict[str, object]:
+    classes = mechanical_classes.classes() if ruleset else ()
+    kinds = {entry.proof for entry in classes if ruleset.intersection(entry.rules)}
+    rows: list[dict[str, object]] = []
+    evidence: dict[str, object] = {"classes": [asdict(entry) for entry in classes], "rules": sorted(ruleset), "changes": rows}
+    if not kinds:
+        return evidence
+    changes = style_footprint.changes_between(repo, "HEAD", snapshot)
+    if "binding_rename" in kinds:
+        for change in changes:
+            pairs = bindings.get(change.path, ())
+            if pairs and change.status is style_footprint.FileStatus.MODIFIED and change.path.endswith(".rs"):
+                proof = binding_rename_check(change.path, change.before, change.after, pairs)
+                rows.append(dict(kind="binding_rename", path=change.path, explained=proof.explained,
+                                 applied=sum(isinstance(check, AppliedInCode) for check in proof.checks.values())))
+    if not kinds.intersection(("item_move", "lint_removal")):
+        return evidence
+    before = style_footprint.RevisionTree(repo, "HEAD")
+    moves = style_footprint.prove_item_moves(changes, before)
+    if isinstance(style_footprint.judge_changes(changes, before, moves), style_footprint.Review):
+        return evidence
+    if "item_move" in kinds and isinstance(moves, style_footprint.ItemMoves):
+        for change in changes:
+            rows.append(dict(kind="item_move", path=change.path, before_spans=len(moves.spans(change.path, False)),
+                             after_spans=len(moves.spans(change.path, True))))
+    if "lint_removal" in kinds:
+        unread = {crate for crate in {before.crate(change.path) for change in changes}
+                  if style_footprint.crate_emits_unread_code(before, crate, changes)}
+        for change in changes:
+            unsafe = before.crate(change.path) in unread
+            rows.append(dict(kind="lint_removal", path=change.path, unread_crate=unsafe,
+                             stale_only=not unsafe and style_footprint.stale_lint_removal(change, before)))
+    return evidence
+
+
 def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_base: str = "") -> int:
     """Read source from repo and approvals from the original ledger."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST and not _rule_request.in_setup():
+        with _rule_request.session():
+            try:
+                return gate_source(ledger, repo, ticket_id, source_base)
+            except style_reader.ReaderError as error:
+                raise style_ledger.CheckCouldNotRun(str(error)) from error
     ticket = ledger.ticket_get(ticket_id)
     if ticket["state"] != "assigned":
         raise style_ledger.LedgerError(f"{ticket_id}: gate requires an assigned ticket")
@@ -1691,12 +2041,13 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     if isinstance(origin, style_ledger.SelectedByCoverage):
         # The worktree is what the checkpoint commits: a removed cell's path is looked for there, its removal in HEAD.
         missing = ledger.unjudged_ticket_cells(ticket_id, "HEAD", lambda path: os.path.lexists(repo / path))
-        if missing:
-            for cell in missing:
-                print(f"unjudged: {cell.rule} {cell.path}")
+        coverage = _coverage_plan(repo, ledger, ticket_id, origin.base, source_base, missing)
+        if isinstance(coverage, _GateReview):
+            for message in coverage.messages:
+                print(message)
             return 1
-        base = source_base or coverage_footprint_base(repo, ledger, origin.base)
-        approval_arguments = [argument for site in approved_documentation_sites(ledger, ticket_id, base)
+        base = coverage.base
+        approval_arguments = [argument for site in coverage.sites
                               for argument in ("--approved-documentation-site", site.path, str(site.line), site.text)]
         result = subprocess.run([str(SCRIPTS / "lib/py"), str(SCRIPTS / "style/style_footprint.py"), "check",
                                  "--repo", str(repo), "--base", base, "--worktree", *approval_arguments], check=False)
@@ -1709,24 +2060,60 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
     edits = changed_files(repo)
     outside = edits - allowed - set(origin.widened)
     bindings = binding_pairs(findings)
-    binding_checks = binding_worktree_checks(
-        repo, bindings, origin.base, split_paths=frozenset(finding.path for finding in findings if finding.kind == "restructure"))
-    inline_pairs = tuple(check.pair for checks in binding_checks.values()
-                         for check in checks.values() if isinstance(check, AppliedInlineModuleRename))
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+    snapshot = style_footprint.worktree_commit(repo) if rust else ""
+    split_paths = frozenset(finding.path for finding in findings if finding.kind == "restructure")
+    checks: dict[str, AppliedCheck] = {}
+    blocked_by_id: dict[str, OuterBindingBlocked | OuterBindingUnproved] = {}
+    if rust:
+        proofs = _rust_renames(repo, ledger, ticket_id, approved, origin.base, snapshot)
+        checks.update(proofs.applied)
+        blocked_by_id.update(proofs.blocked)
+        # A split moves an inline module into child files outside the single-file comparison.
+        split_bindings = {path: values for path, values in bindings.items()
+                          if path in split_paths and not os.path.lexists(repo / path)}
+        binding_checks = (binding_worktree_checks(repo, split_bindings, origin.base, split_paths=split_paths)
+                          if split_bindings else dict[str, Mapping[BindingRename, AppliedCheck]]())
+    else:
+        binding_checks = binding_worktree_checks(repo, bindings, origin.base, split_paths=split_paths)
+    for finding in findings:
+        if finding.path in binding_checks:
+            rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
+            if isinstance(rename, BindingRename):
+                checks[finding.finding_id] = binding_checks[finding.path][rename]
+    inline_pairs = tuple(check.pair for check in checks.values() if isinstance(check, AppliedInlineModuleRename))
     pairs = approved_rename_pairs(findings, inline_pairs=inline_pairs)
-    if outside:
-        outside -= mechanical_files(repo, frozenset(PurePosixPath(finding.rule.partition(":")[2]).stem
-                                                    for finding in findings), bindings)
+    ruleset = frozenset(PurePosixPath(finding.rule.partition(":")[2]).stem for finding in findings)
+    if outside and not rust:
+        outside -= mechanical_files(repo, ruleset, bindings)
+    references = set[str]()
     if outside:
         unique = unique_rename_mentions(repo, pairs, allowed) if pairs else frozenset[ApprovedRename]()
         modified = modified_reference_files(repo)
-        refused = [path for path in sorted(outside)
-                   if path not in modified or not (approved_reference_file(repo, path, pairs, unique)
-                                                   or approved_module_file(repo, path, moves, pairs))]
-        if refused:
+        references = {path for path in sorted(outside & modified)
+                      if approved_reference_file(repo, path, pairs, unique) or approved_module_file(repo, path, moves, pairs)}
+    permitted = edits & (approved.allowed | frozenset(origin.widened))
+    if rust:
+        candidates = tuple(_extraction_candidates(repo, approved, permitted))
+        plan = _rust_gate_plan("proposal", repo, allowed=sorted(allowed), widened=origin.widened,
+                               evidence=_mechanical_evidence(repo, snapshot, ruleset if outside else frozenset(), bindings),
+                               extractions=[asdict(candidate) for candidate in candidates], references=sorted(references),
+                               moves=[(move.old, move.new) for move in moves])
+        if isinstance(plan, _GateReview):
+            raise style_ledger.LedgerError("\n".join(plan.messages))
+        if not isinstance(plan, _CheckRenames) or plan.changed != edits:
+            raise style_ledger.CheckCouldNotRun("ticket paths changed during the proposal gate")
+        if not plan.extracted.issubset(candidate.old for candidate in candidates) or outside - references - plan.mechanical:
+            raise style_ledger.CheckCouldNotRun("incomplete proposal gate proofs")
+        if git(repo, "rev-parse", f"{snapshot}^{{tree}}") != git(
+                repo, "rev-parse", style_footprint.worktree_commit(repo) + "^{tree}"):
+            raise style_ledger.CheckCouldNotRun("ticket source changed during the proposal gate")
+        extracted = plan.extracted
+    else:
+        if refused := sorted(outside - references):
             raise style_ledger.LedgerError("files outside approved findings: " + ", ".join(
                 outside_refusal(path, moves) for path in refused))
-    extracted = extracted_sources(repo, approved, edits & (approved.allowed | frozenset(origin.widened)))
+        extracted = extracted_sources(repo, approved, permitted)
     moves = tuple(move for move in moves if move.old not in extracted)
     changed: list[FileRename] = []
     for move in moves:
@@ -1748,6 +2135,10 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
             raise style_ledger.LedgerError(f"cannot verify file rename from {move.old} to {move.new}")
     admission_failures: list[tuple[style_ledger.HeldFinding, OuterBindingBlocked | OuterBindingUnproved]] = []
     for finding in findings:
+        if rust:
+            if finding.finding_id in blocked_by_id:
+                admission_failures.append((finding, blocked_by_id[finding.finding_id]))
+            continue
         current = worktree_file(repo, finding.path)
         source = current.decode(errors="replace") if isinstance(current, bytes) else approved_renames.CurrentRenameSourceUnavailable()
         admission = ledger.local_rename_admission(finding, finding.path, source,
@@ -1770,8 +2161,7 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         if extracted and any(move.old in extracted for move in approved_renames.stated_file_renames(
                 finding.kind, finding.path, finding.after, before=finding.before)):
             continue
-        rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
-        check = (binding_checks[finding.path][rename] if isinstance(rename, BindingRename)
+        check = (checks[finding.finding_id] if finding.finding_id in checks
                  else worktree_check(repo, finding, moved_sources))
         if not isinstance(check, AppliedInCode):
             reason = "not applied" if isinstance(check, RenameNotApplied) else "has no applied proof"
@@ -3211,18 +3601,11 @@ class EditedFiles:
             contexts: list[style_reader.ModuleMove] = []
             readings[path, text] = {}
             for moved in moves:
-                root = crate_root(self.repo, moved.old, folders=self.ledger.crate_root_folders)
-                if isinstance(root, NoCrateRoot):
-                    readings[path, text][moved] = NoRenamedText()
+                context = _move_context(self.repo, path, moved, self.ledger.crate_root_folders)
+                if isinstance(context, NoRenamedText):
+                    readings[path, text][moved] = context
                     continue
-                module = style_footprint.crate_module(moved.old, root)
-                if isinstance(module, style_footprint.OutsideCrate):
-                    readings[path, text][moved] = NoRenamedText()
-                    continue
-                library = crate_library(self.repo, root)
-                contexts.append(style_reader.ModuleMove(
-                    moved.old, moved.new, style_footprint.crate_module(path, root), module[:-1],
-                    library.name if isinstance(library, Library) else style_reader.NoCrateLibrary()))
+                contexts.append(context)
                 selected.append(moved)
             if contexts:
                 query = style_reader.ModuleQuery(blobs[text], path, tuple(contexts))
@@ -3313,12 +3696,22 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
     from scripts.lib import build_folders, unit_runs
     from scripts.whoami import quota_state
 
+    def call(command: list[str]) -> str:
+        result = subprocess.run(command, cwd=worktree, capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise style_ledger.LedgerError(failure_detail(result) or "worker dispatch failed")
+        return result.stdout.strip()
+
     match = next(match for match in PHASE.finditer(plan.read_text()) if match.group("id") == ticket_id)
     phase = re.search(r"^### Phase (\d+)", match.group(0))
     assert phase is not None
     phase_id = phase.group(1)
     slot = "style-ticket-" + ticket_id
-    directory = phase_reservation.phase_directory(run, phase_id)
+    recorder = [str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py")]
+    named = ["--session-dir", str(run), "--phase-id", phase_id, "--phase-title", ticket_id, "--kind", "style"]
+    if not (run / unit_runs.STATE_FILE).exists():
+        _ = call([*recorder, "start-run", "--session-dir", str(run), "--working-dir", str(worktree)])
+    directory = Path(call([*recorder, "work-folder", *named]))
     directory = build_folders.create_build_folder(build_folders.StableOwnerFolder(
         directory.name, build_folders.ExplicitBuildParent(directory.parent)))
     prompt = directory / "ticket-work-order.md"
@@ -3350,23 +3743,14 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
             atomic_write(files, paths.read_bytes())
         if not (directory / phase_reservation.STATE_FILE).exists() and not (directory / phase_reservation.RELEASED_FILE).exists():
             _ = phase_reservation.enroll(directory, phase_id, ticket_phase_board(worktree, ticket_id))
-    commands: list[list[str]] = []
-    if not record:
-        commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-run",
-                         "--session-dir", str(run), "--working-dir", str(worktree)])
-    commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-phase",
-                     "--session-dir", str(run), "--phase-id", phase_id, "--phase-title", ticket_id])
+    _ = call([*recorder, "start-phase", *named])
     if passed.get("status") not in ("active", "completed"):
         if quota_state.no_worker_mode():
             print(f"{slot}: {quota_state.NO_WORKER_START}")
         else:
-            commands.append(["bash", str(SCRIPTS / "direct/assign.sh"), "--role", "implement", "--new-worker", slot,
-                             "--session-dir", str(run), "--phase", phase_id, "--prompt", str(prompt),
-                             "--cwd", str(worktree), "--paths", str(paths)])
-    for command in commands:
-        result = subprocess.run(command, cwd=worktree, capture_output=True, text=True, check=False)
-        if result.returncode:
-            raise style_ledger.LedgerError(failure_detail(result) or "worker dispatch failed")
+            _ = call(["bash", str(SCRIPTS / "direct/assign.sh"), "--role", "implement", "--new-worker", slot,
+                      "--session-dir", str(run), "--phase", phase_id, "--prompt", str(prompt),
+                      "--cwd", str(worktree), "--paths", str(paths)])
 
 
 def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: str) -> str:

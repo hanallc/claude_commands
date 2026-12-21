@@ -1,19 +1,17 @@
 ---
-description: Add a Claude or Codex account.
+description: Set up a Claude or Codex account on natedev only.
 argument-hint: 'claudeN | codexN <login>'
 ---
 
 # New account
 
-The wizard asks questions and starts logins, so it runs in a terminal, not in a Claude session.
-Print these lines for the user, with `$ARGUMENTS` in place, and nothing else:
+Replace `$ARGUMENTS` and print only these lines.
 
 ```text
-In a terminal on natedev, run:
+Run this command in a terminal on natedev.
     new-account $ARGUMENTS
-Before the new-account command exists, run:
+If the command is unavailable, run this command.
     ~/.claude/scripts/lib/py ~/.claude/scripts/accounts/new_account.py $ARGUMENTS
-To see each step first without a change, add --dry-run.
+Add --dry-run to preview the steps.
+The wizard sets up natedev only. For manual Mac setup, see ~/.claude/docs/accounts.md under Adding an account.
 ```
-
-User's guide: `~/.claude/docs/accounts.md`, Adding an account.
