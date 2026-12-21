@@ -45,8 +45,10 @@ if sys.argv[1] == "hook":
 with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
     log.write(json.dumps(call) + "\n")
 if sys.argv[1] == "hook":
-    with open(os.environ["FAKE_BERTH_ANSWER"]) as source:
-        sys.stdout.write(source.read())
+    # No hook answer file: the hook says nothing, as a silent or an older cargo-berth does.
+    if os.path.exists(os.environ["FAKE_BERTH_ANSWER"] + ".hook"):
+        with open(os.environ["FAKE_BERTH_ANSWER"] + ".hook") as source:
+            sys.stdout.write(source.read())
     sys.exit(0)
 board = os.environ["FAKE_BERTH_ANSWER"] + ".board"
 with open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]) as source:
@@ -532,12 +534,14 @@ class BerthHookTests(unittest.TestCase):
 
     def hook_answer(self, text: str, *, stop: bool) -> None:
         """cargo-berth's PostToolUse hook answers with this notice and stop verdict."""
-        self.answer({"continue": True, "systemMessage": text, "hookSpecificOutput": {
+        self.hook_reply({"continue": True, "systemMessage": text, "hookSpecificOutput": {
             "hookEventName": "PostToolUse", "additionalContext": text, "berth": {"stop": stop}}})
+
+    def hook_reply(self, value: dict[str, object]) -> None:
+        _ = (self.root / "answer.json.hook").write_text(json.dumps(value))
 
     def test_a_shell_command_that_berth_finds_unchanged_prints_nothing(self) -> None:
         # List 5877: a read-only Codex command claims nothing; cargo-berth's fingerprint finds no change.
-        _ = (self.root / "answer.json").write_text("")
         self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
         result = self.shell_hook(cwd=self.repo / "src", real=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
@@ -565,6 +569,35 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual((output["continue"], output["decision"]), (False, "block"))
                 self.assertIn("INCURSION: reservation 01a1 entered src/lib.rs", str(output["stopReason"]))
                 self.assertEqual(len(self.berth_calls()), attempt)
+
+    def test_an_answer_without_the_stop_field_keeps_the_earlier_refusal(self) -> None:
+        # List 5877: an older cargo-berth states no berth.stop, so the hook keeps its earlier check.
+        old = "cargo-berth drift notice"
+        self.hook_reply({"continue": True, "systemMessage": old,
+                         "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": old}})
+        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+                self.assertIn("blocked_by_overlap: src/lib.rs is held by reservation 01a1 of run hana.",
+                              str(output["stopReason"]))
+                self.assertEqual([call["argv"] for call in self.berth_calls()][-2:],
+                                 [["hook", "post-tool-use"], ["check", "src/lib.rs", "--json"]])
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_an_answer_with_the_stop_field_skips_the_earlier_check(self) -> None:
+        line = f"cargo-berth reserved src/lib.rs for this worktree (new reservation {RESERVATION})"
+        self.hook_answer(line, stop=False)
+        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["systemMessage"], line)
+        self.assertEqual([call["argv"] for call in self.berth_calls()], [["hook", "post-tool-use"]])
 
     def test_a_shell_command_outside_a_unit_or_this_filesystem_asks_no_berth(self) -> None:
         self.assertEqual(self.shell_hook(remote=True).stdout, "")

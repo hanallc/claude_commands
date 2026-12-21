@@ -27,6 +27,8 @@ cargo-berth compares the worktree with its saved fingerprint, so a command that 
 cargo-berth widens or claims a changed path itself.
 When the response sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
 Any other response goes to the worker as context.
+When the response has no `berth.stop` (an older cargo-berth, or no response), the hook runs the earlier check.
+That check gives the changed paths from `git status` to `berth_edit_check.check_edit`, and a refusal stops the turn.
 `scripts/hooks/codex_hooks.py install` registers and trusts it as a Codex `PostToolUse` hook on `Bash`.
 
 Each wrapper checks for `cargo-berth` on PATH.

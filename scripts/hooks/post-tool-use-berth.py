@@ -13,8 +13,12 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 3. When cargo-berth sets `berth.stop` (an incursion into a path of another unit, for example), the hook
    stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
    context, and the turn continues.
+4. When the answer does not state `berth.stop` (an older cargo-berth, a silent answer or no answer), the
+   hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
+   checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
+   The checked paths are recorded in a file in the worktree's git directory.
 
-The hook adds no new refusal of its own: a missing or failed cargo-berth allows the command.
+The hook adds no new refusal of its own: a fail-open status allows the command.
 """
 from __future__ import annotations
 try:
@@ -28,8 +32,115 @@ import sys
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib import berth_bound  # noqa: E402
 
+TYPE_CHECKING = False
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
+CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
+
+
+def _git(cwd: str, *arguments: str) -> str | None:
+    import subprocess
+
+    try:
+        result = subprocess.run(["git", "-C", cwd, *arguments], capture_output=True, check=False, text=True)
+    except OSError:
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def repository(cwd: str) -> tuple[str, str] | None:
+    """Find the worktree root and its git directory above cwd, without a git process."""
+    folder = os.path.abspath(cwd)
+    while True:
+        marker = os.path.join(folder, ".git")
+        if os.path.isdir(marker):
+            return folder, marker
+        if os.path.isfile(marker):
+            try:
+                with open(marker, encoding="utf-8") as pointer:
+                    line = pointer.readline().strip()
+            except OSError:
+                return None
+            if not line.startswith("gitdir: "):
+                return None
+            return folder, os.path.normpath(os.path.join(folder, line.removeprefix("gitdir: ")))
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+
+
+def changed_paths(root: str) -> set[str]:
+    """Read the paths that differ from HEAD, untracked files included, relative to the repository root."""
+    status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+    if status is None:
+        return set()
+    return {entry[3:] for entry in status.split("\0") if len(entry) > 3}
+
+
+def checked_record(git_dir: str, session: str) -> Path:
+    import hashlib
+    from pathlib import Path
+
+    return Path(git_dir) / (CHECKED_PREFIX + hashlib.sha256(session.encode()).hexdigest()[:16] + ".json")
+
+
+def read_checked(record: Path) -> set[str]:
+    import json
+    from typing import cast
+
+    try:
+        value = cast(object, json.loads(record.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return set()
+    return {path for path in cast(list[object], value) if isinstance(path, str)} if isinstance(value, list) else set()
+
+
+def _legacy_stop(reason: str) -> None:
+    import json
+
+    text = (f"cargo-berth refused the files that this shell command changed: {reason} Do not retry around it; "
+            + "tell your unit director, who answers berth overlaps.")
+    print(json.dumps({"continue": False, "stopReason": text, "decision": "block", "reason": text}))
+
+
+def _legacy_check(fields: dict[str, object], cwd: str) -> None:
+    """Today's check, for a cargo-berth that states no `berth.stop`: refuse new changed paths by `check_edit`."""
+    import json
+    from pathlib import Path
+
+    session = fields.get("session_id")
+    if not isinstance(session, str) or not session:
+        return
+    places = repository(cwd)
+    if places is None:
+        return
+    root, git_dir = places
+    changed = changed_paths(root)
+    record = checked_record(git_dir, session)
+    checked = read_checked(record) & changed
+    new = sorted(changed - checked)
+    if not new:
+        return
+    from scripts.hooks import berth_edit_check
+    from scripts.lib.atomic_file import write_text_atomic
+
+    answer = berth_edit_check.check_edit(fields, root, [str(Path(root) / path) for path in new])
+    if answer.reason:
+        _legacy_stop(answer.reason)
+        return
+    if answer.ledger_unread:
+        return
+    try:
+        write_text_atomic(record, json.dumps(sorted(checked | set(new))))
+    except OSError:
+        pass
+
+
 
 
 def _berth_answer(payload: dict[str, object], cwd: str) -> dict[str, object] | None:
@@ -50,7 +161,19 @@ def _berth_answer(payload: dict[str, object], cwd: str) -> dict[str, object] | N
     return cast(dict[str, object], answer) if isinstance(answer, dict) else None
 
 
-def _respond(answer: dict[str, object]) -> None:
+def _stated_stop(answer: dict[str, object] | None) -> bool | None:
+    """Read `hookSpecificOutput.berth.stop`; None when the answer does not state it (an older cargo-berth)."""
+    from typing import cast
+
+    detail_value = answer.get("hookSpecificOutput") if answer is not None else None
+    detail = cast(dict[str, object], detail_value) if isinstance(detail_value, dict) else {}
+    verdict_value = detail.get("berth")
+    verdict = cast(dict[str, object], verdict_value) if isinstance(verdict_value, dict) else {}
+    stop = verdict.get("stop")
+    return stop if isinstance(stop, bool) else None
+
+
+def _respond(answer: dict[str, object], stop: bool) -> None:
     """Stop the worker's turn when cargo-berth says stop; else give its notice to the worker."""
     import json
     from typing import cast
@@ -63,9 +186,7 @@ def _respond(answer: dict[str, object]) -> None:
     text = context if isinstance(context, str) and context else summary
     if not text:
         return
-    verdict_value = detail.get("berth")
-    verdict = cast(dict[str, object], verdict_value) if isinstance(verdict_value, dict) else {}
-    if verdict.get("stop") is True:
+    if stop:
         reason = (f"cargo-berth stopped this shell command's change: {text} Do not retry around it; "
                   + "tell your unit director, who answers berth overlaps.")
         print(json.dumps({"continue": False, "stopReason": reason, "decision": "block", "reason": reason}))
@@ -92,11 +213,12 @@ def decide(raw: str) -> int:
         # Codex says the command ran on another filesystem, so a local fingerprint would read the wrong files.
         return 0
     identity = os.environ.get(BERTH_SESSION_ENV)
-    if identity:
-        fields = {**fields, "session_id": identity}
-    answer = _berth_answer(fields, cwd)
-    if answer is not None:
-        _respond(answer)
+    answer = _berth_answer({**fields, "session_id": identity} if identity else fields, cwd)
+    stop = _stated_stop(answer)
+    if answer is not None and stop is not None:
+        _respond(answer, stop)
+    else:
+        _legacy_check(fields, cwd)
     return 0
 
 

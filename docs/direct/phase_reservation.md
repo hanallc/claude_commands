@@ -195,6 +195,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
+   When the response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
+   A refusal of that check stops the turn.
    The shell hook needs separate registration.
 5. Use the checkpoint commands for full drift and release.
    These commands select the work name and the recorded reservation.
