@@ -123,9 +123,11 @@ When a staff member changes Claude sessions, Staff saves a release request after
 The request names the staff ID and the previous session.
 Staff skips a previous Codex owner.
 For a legacy owner without a receipt, Staff requests recovery even if the session kept a Codex home.
-If the caller holds the previous transcript, the authority returns the previous host and session with the updated row.
-The caller then saves the request in its local inbox.
-For a direct change on the authority, its release worker forwards the request to the previous host through Staff.
+Staff checks local transcripts when it cannot identify the previous host.
+If Staff cannot save a request, it sends a notice to the pending reader.
+For a remote transcript, the authority saves a forwarding request before it replies.
+The caller can also start local recovery when it receives the reply.
+The release worker forwards the request to the previous host through Staff.
 The authority keeps the request until that host confirms the local request.
 
 The release worker reads the previous transcript immediately.
@@ -137,7 +139,7 @@ The worker then reads the transcript again to recover late messages.
 The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.
 A user record, a queued command attachment, a remove or a popAll in either session confirms the matching message.
 A bare dequeue gives no evidence of receipt.
-The worker reports the file and line of a damaged record and continues.
+The worker sends the file and line of a damaged record to the pending reader and continues.
 It keeps each remaining message in the staff mailbox and sends it to the current session.
 The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
@@ -146,12 +148,14 @@ The pending reader shows the original Sent line and the ID beside the queue time
 
 A temporary failure leaves the request for the normal retry without a charge against the attempt limit.
 The worker prints a temporary error only when it starts or changes.
+At the attempt limit, the worker sends the pending reader one notice for each error text.
+The notice names the recipient and the previous session. The worker continues to retry.
 An incomplete account search requires a retry even when another account has a transcript.
 A missing folder does not make the search incomplete.
 After all processes exit, a complete search without a transcript counts as a failed attempt.
 A Codex rollout ends the search without a failure report.
 At the limit, the worker reports a missing transcript, an invalid request or a removed mailbox.
-A stop after the staff commit or a lost remote reply can prevent the request.
+A stop between the staff commit and the request can prevent recovery.
 Missing receipt evidence can cause a second delivery.
 
 One release worker serves the timers and kept messages on each machine.

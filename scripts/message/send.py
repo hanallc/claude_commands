@@ -14493,6 +14493,34 @@ def unread_sources(session: str) -> list[Path]:
     return sorted(sources)
 
 
+def report_unread_failure(owner: str, previous: str, detail: str) -> None:
+    body = f"Cannot recover unread messages for {owner} from session {previous}. {detail}"
+    _ = archive_failed_message(owner, "send.py", body, "Check unread message recovery.", text_hash(body))
+
+
+def record_unread_failure(warning: Path, owner: str, previous: str, detail: str) -> None:
+    """Count each error across retries and worker restarts."""
+    counts: dict[str, object] = {}
+    with suppress(FileNotFoundError, UnicodeError):
+        counts = as_dict(loads(warning.read_text()))
+    receipt = text_hash(detail)
+    changed = counts.get("last") != receipt
+    if changed:
+        print(f"release request: {warning.with_suffix('.json')}: {detail}", file=sys.stderr)
+        counts["last"] = receipt
+    count = counts.get(receipt)
+    attempts = count if isinstance(count, int) else 0
+    limit = conf.read("send").value("release_request_attempts", conf.positive_whole, default=3)
+    if attempts < limit:
+        attempts += 1
+        if attempts == limit:
+            report_unread_failure(owner, previous, detail)
+        counts[receipt] = attempts
+    elif not changed:
+        return
+    write_atomic(warning, json.dumps(counts))
+
+
 def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
     """Only evidence for the same message can confirm receipt."""
     pending: dict[str, Message] = {}
@@ -14507,7 +14535,9 @@ def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
                     continue
                 row = transcripts.transcript_fields(line)
                 if row is None:
-                    print(f"{source}:{number}: skipped a damaged transcript record.", file=sys.stderr)
+                    detail = f"{source}:{number}: skipped a damaged transcript record."
+                    print(detail, file=sys.stderr)
+                    report_unread_failure(owner, previous, detail)
                     continue
                 match row:
                     case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
@@ -14650,13 +14680,11 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                     return
                 except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
                     detail = " ".join(str(error).split()) or type(error).__name__
-                    previous_warning = ""
-                    with suppress(OSError, UnicodeError):
-                        previous_warning = warning.read_text()
-                    if detail != previous_warning:
-                        print(f"release request: {request}: {detail}", file=sys.stderr)
-                        with suppress(OSError):
-                            write_atomic(warning, detail)
+                    owner = staff_queue_key(staff.StaffId(key.value))
+                    try:
+                        record_unread_failure(warning, owner, args[3], detail)
+                    except OSError as failure:
+                        report_unread_failure(owner, args[3], f"{detail}. Cannot record the failure. {failure}")
                 saved = request.stat()
                 deferred[request] = DeferredRelease((saved.st_mtime_ns, saved.st_ino), time.monotonic() + interval)
                 return

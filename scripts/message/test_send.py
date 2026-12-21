@@ -6091,6 +6091,7 @@ class SendTests(SendFixture):
                              ["Forwarded"])
 
     def test_unknown_host_checks_local_codex_rollouts_and_reports_a_missing_session(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
         folder = review_hold.release_inbox()
         with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

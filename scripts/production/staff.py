@@ -3255,7 +3255,7 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
 _NO_KEYS: frozenset[str] = frozenset()
 
 
-# Return the old host and session with the row only when the authority cannot read the transcript.
+# The caller can start local recovery before the authority forwards its request.
 _unread_sessions: ContextVar[dict[StaffId, tuple[str, StaffId]]] = ContextVar("unread_sessions")
 
 
@@ -3271,16 +3271,23 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
         from scripts.agents import remote
 
         if not host:
-            print(f"Cannot request unread messages for {identity}: the previous host is unknown.", file=sys.stderr)
-        elif same_worktree_host(host, remote.local_machine()):
+            print(f"The previous host is unknown for {identity}. Check local transcripts.", file=sys.stderr)
+        if not host or same_worktree_host(host, remote.local_machine()):
             _pause_storage().request_unread_delivery(identity, previous)
-        elif is_owner() and (reply := _unread_sessions.get(None)) is not None:
-            reply[identity] = host, previous
         else:
+            if is_owner() and (reply := _unread_sessions.get(None)) is not None:
+                reply[identity] = host, previous
+            # The authority must keep a request if SSH loses the reply.
             _pause_storage().request_unread_delivery(identity, previous, worktree_host(host))
     except (Exception, SystemExit) as error:
         # The staff handoff already committed.
-        print(f"Cannot request unread messages for {identity}: {error}", file=sys.stderr)
+        try:
+            from scripts.message import send
+
+            send.report_unread_failure(send.staff_queue_key(identity), previous, f"Cannot save the request. {error}")
+        except (Exception, SystemExit) as failure:
+            print(f"Cannot request unread messages for {identity} from {previous}: {error}. "
+                  f"Cannot save the notice: {failure}", file=sys.stderr)
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
