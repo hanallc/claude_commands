@@ -554,6 +554,15 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     return rows
 
 
+def comparison_path(actions: Path, machine: str) -> Path:
+    """Keep existing generations. New comparisons must not create the watched action folder."""
+    name = f"{machine}-occurrence"
+    previous = actions / "cleared-rebuilds" / name
+    if previous.is_file():
+        return previous
+    return actions.with_name(actions.name + "-rebuilds") / name
+
+
 def source_paths(config: Path | None = None) -> tuple[Path, ...]:
     """Watch the native action sources and the rebuild comparison."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -564,7 +573,7 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
     except OSError:
         pass
     cleared = actions / "cleared-rebuilds"
-    occurrences = (cleared / f"{machine}-occurrence" for machine in rebuild_row.MACHINES)
+    occurrences = (comparison_path(actions, machine) for machine in rebuild_row.MACHINES)
     paths = (actions, cleared, *occurrences, needs, completed, config, *questions)
     try:
         cache = rebuild_row.cache_path(config)
@@ -735,10 +744,7 @@ class RebuildOccurrence:
 def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool,
                           watch: need.SourceWatch | None = None) -> RebuildOccurrence:
     """Keep the first detection time with the comparison card until the need ends."""
-    folder = ActionStore().folder / "cleared-rebuilds"
-    generation = folder / f"{machine}-occurrence"
-    if watch is not None:
-        watch.watch(generation)
+    generation = comparison_path(ActionStore().folder, machine)
 
     def current() -> tuple[str, RebuildOccurrence]:
         try:
@@ -754,24 +760,42 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
             return stamp, RebuildOccurrence(previous, found_at)
         return stamp, RebuildOccurrence(card_id, found_at if previous == card_id else "")
 
-    stamp, card = current()
-    if read_only or (card.found_at and not closed):
-        return card
-    if closed and not card.found_at:
+    if read_only:
+        if watch is not None:
+            watch.watch(generation)
+        return current()[1]
+
+    def needs_save(card: RebuildOccurrence) -> bool:
+        if not closed:
+            return not card.found_at
+        if card.found_at:
+            return True
         receipt = rebuild_clear_path(card.card_id)
-        if receipt is None or not receipt.is_file():
+        return receipt is not None and receipt.is_file()
+
+    # Avoid a lock file for an idle machine. A page can reuse an open card without a lock.
+    if closed or watch is None:
+        _, card = current()
+        if not needs_save(card):
+            if watch is not None:
+                watch.watch(generation)
             return card
-    folder.mkdir(parents=True, exist_ok=True)
+
+    generation.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(generation.with_suffix(".lock")):
-        latest_stamp, latest = current()
-        if latest_stamp != stamp or latest != card:
-            return latest
-        if closed:
-            atomic_file.write_text_atomic(generation, card.card_id + "\n", new_file_mode=0o600)
-            return RebuildOccurrence(card.card_id)
-        found_at = datetime.now(timezone.utc).isoformat()
-        atomic_file.write_text_atomic(generation, f"{stamp}\n{card.card_id}\n{found_at}\n", new_file_mode=0o600)
-        return RebuildOccurrence(card.card_id, found_at)
+        stamp, card = current()
+        if needs_save(card):
+            if closed:
+                atomic_file.write_text_atomic(generation, card.card_id + "\n", new_file_mode=0o600)
+                card = RebuildOccurrence(card.card_id)
+            else:
+                found_at = datetime.now(timezone.utc).isoformat()
+                atomic_file.write_text_atomic(generation, f"{stamp}\n{card.card_id}\n{found_at}\n", new_file_mode=0o600)
+                card = RebuildOccurrence(card.card_id, found_at)
+        # Record the version that the status line uses before another writer can change it.
+        if watch is not None:
+            watch.watch(generation)
+        return card
 
 
 def read(config: Path | None = None, *,
