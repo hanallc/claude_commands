@@ -48,6 +48,14 @@ class BranchTips:
 
 
 def local_tip(run: git_merge_tree.GitRunner, ref: str) -> str:
+    listed = run("for-each-ref", "--format=%(refname) %(objectname) %(tree)", ref)
+    # Only a readable commit has a tree.
+    oid = r"(?:[0-9a-f]{64}|[0-9a-f]{40})"
+    commit_line = re.fullmatch(rf"{re.escape(ref)} ({oid}) {oid}\n?", listed.stdout)
+    if listed.returncode == 0 and commit_line:
+        return commit_line[1]
+
+    # Git can omit a broken ref or list its children. Keep the original checks to distinguish absence from errors.
     local = run("show-ref", "--exists", ref)
     if local.returncode == 2:
         return ""
