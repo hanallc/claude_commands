@@ -19,6 +19,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict, cast
 
+from scripts.agents import staff_record
 from scripts.agents.remote import local_machine
 from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
@@ -140,15 +141,37 @@ def _read_pending(saved: PendingRefusal | LegacyPendingRefusal, limits: RefusalC
     return pending
 
 
-def _read_state(path: Path, job: RefusalScan) -> tuple[UnitRefusals, bool]:
-    """Load the refusal state and report whether it needs a save."""
+def _state_folder() -> Path:
+    return Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch") / "refused-actions"
+
+
+def _state_fields(path: Path) -> dict[str, object]:
     try:
         saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         saved = {}
     if not isinstance(saved, dict):
         raise ValueError("The refusal state needs an object.")
-    fields = cast(dict[str, object], saved)
+    return cast(dict[str, object], saved)
+
+
+def member_sessions(member: staff.StaffRow, *, saved: list[str] | None = None) -> tuple[str, ...]:
+    """Read one member's sessions, including handoffs before and after the scan."""
+    markers = staff.refusal_handoff_paths(member.id)
+    if saved is None:
+        try:
+            values = _state_fields(_state_folder() / f"{member.id}.json").get("sessions")
+        except (OSError, ValueError):
+            values = None
+        saved = ([item for item in cast(list[object], values)
+                  if isinstance(item, str) and staff_record.valid_staff_id(item)] if isinstance(values, list) else [])
+    identities = (*saved, member.current_session, *(path.name for path in markers))
+    return tuple(dict.fromkeys(identity for identity in identities if identity))
+
+
+def _read_state(path: Path, job: RefusalScan) -> tuple[UnitRefusals, bool]:
+    """Load the refusal state and report whether it needs a save."""
+    fields = _state_fields(path)
     starts_watch = "resumed_through" not in fields
     _ = fields.setdefault("sessions", [])
     _ = fields.setdefault("positions", {})
@@ -446,8 +469,7 @@ class Discovery(Enum):
 
 
 def _discover(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan) -> Discovery:
-    sessions = (member.current_session, *(path.name for path in staff.refusal_handoff_paths(member.id)))
-    state["sessions"].extend(session for session in sessions if session and session not in state["sessions"])
+    state["sessions"] = list(member_sessions(member, saved=state["sessions"]))
     seen = state.setdefault("last_seen", {})
     discovered: list[tuple[str, Path]] = []
     for session in list(state["sessions"]):
@@ -905,7 +927,7 @@ def _job() -> RefusalScan:
     seconds = settings.number("refusal_scan_seconds")
     command_limits = RefusalCommandLimits(settings.whole("refusal_command_chars"), settings.whole("refusal_command_lines"))
     projects = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
-    folder = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch") / "refused-actions"
+    folder = _state_folder()
     send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
     return RefusalScan(projects, folder, send, local_machine(), time.time(), time.monotonic() + seconds, seconds, command_limits)
 
