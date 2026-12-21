@@ -1,8 +1,7 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""List idle scratch and remove approved phase data and retired unit runs.
+"""List idle scratch and remove approved folders of ended work and retired unit runs.
 
-The sweep checks <run>/phases/<phase>/bulk/ separately from the phase notes.
-A KEEP file gives the reason to keep the data. The run keeps tmp/ as TMPDIR.
+A KEEP or bulk/KEEP file in a work folder gives the reason to keep the whole folder. The run keeps tmp/ as TMPDIR.
 A retired unit run has a recorded owner with no staff row. The sweep lists the whole folder as one retired-unit-run row.
 Open phases, staff run pointers, active workers, process use, recent changes and unsaved Git work keep the run.
 Each kind needs its own proof and approval in remove mode.
@@ -12,7 +11,6 @@ The row comes `work_folder.keep_days` days after that end, when nothing uses or 
 `tmp_sweep.py --work <List item or id>` prints the same judgment for one piece of work and removes nothing.
 Use three clean tmp sweep lists for `sweep.py prove ended-work-folder`.
 Use three clean tmp sweep lists for `sweep.py prove retired-unit-run`.
-Use the removal lists from three clean tmp sweep runs for `sweep.py prove ended-phase-data`.
 The first-run review reads the normal tmp sweep list.
 
 Agents leave shots, traces, gate copies and scratch builds in /tmp/claude and in
@@ -23,7 +21,7 @@ which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) 
 `sweep.py --floor-only` calls run_if_due too. No timer runs the sweep on the Mac.
 It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
 The published list goes into nate's approval of each kind (List 2858). sweep.row_kind gives
-retired runs the kind `retired-unit-run` and phase output the kind `ended-phase-data`.
+retired runs the kind `retired-unit-run` and folders of ended work the kind `ended-work-folder`.
 Dataclass code uses `dataclass-code`. Other rows use `scratch`.
 The sweep sends no notice and asks nobody. Nobody removes a listed entry by hand.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
@@ -1716,9 +1714,6 @@ class ClosedPhaseEntry(RemovableEntry):
 RETIRED_RUN_REASON = "retired unit run"
 RETIRED_RUN_RULE = removal_proof.RemovalProof(
     "retired-unit-run", "retired-unit-run-removal-proof.json", frozenset({RETIRED_RUN_REASON}))
-ENDED_PHASE_DATA_REASON = "ended phase data"
-ENDED_PHASE_DATA_RULE = removal_proof.RemovalProof(
-    "ended-phase-data", "ended-phase-data-removal-proof.json", frozenset({ENDED_PHASE_DATA_REASON}))
 ENDED_WORK_REASON = "ended work folder"
 ENDED_WORK_RULE = removal_proof.RemovalProof(
     "ended-work-folder", "ended-work-folder-removal-proof.json", frozenset({ENDED_WORK_REASON}))
@@ -1727,10 +1722,6 @@ ENDED_WORK_RULE = removal_proof.RemovalProof(
 @dataclass(frozen=True, kw_only=True)
 class RunData(RemovableEntry):
     identity: os.stat_result
-
-
-class EndedPhaseData(RunData):
-    """The output of one closed phase."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1779,21 +1770,9 @@ def keep_marker(folder: Path, label: str) -> str:
     return f"{label}: {reason}" if reason else label
 
 
-def phase_data(path: Path, now: float, paths: ProcessUsesKnown) -> KeptEntry | RunData:
-    """Check only the output folder. A note beside it does not change its idle time."""
-    name = str(path)
-    try:
-        info = path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
-            return KeptEntry(name, "the phase output path is not a real directory")
-        if marker := keep_marker(path, "bulk/KEEP"):
-            return KeptEntry(name, marker)
-    except (OSError, ValueError):
-        return KeptEntry(name, UNREADABLE)
-    idle = idle_run_data(path, now, paths)
-    if isinstance(idle, KeptEntry):
-        return idle
-    return EndedPhaseData(name, str(path.parent), idle.newest, idle.size, ENDED_PHASE_DATA_REASON, identity=info)
+def work_keep_marker(folder: Path) -> str:
+    """Why a KEEP file keeps a whole work folder, or an empty string. An unreadable marker raises."""
+    return keep_marker(folder, "KEEP") or keep_marker(folder / "bulk", "bulk/KEEP")
 
 
 @dataclass(frozen=True)
@@ -1872,7 +1851,7 @@ def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.W
         info = path.lstat()
         if not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
             return KeptEntry(name, "the work folder is not a real directory")
-        if kept := (work_use(work, use) or keep_marker(path, "KEEP") or keep_marker(path / "bulk", "bulk/KEEP")):
+        if kept := work_use(work, use) or work_keep_marker(path):
             return KeptEntry(name, kept)
     except (OSError, ValueError, recorder_state.OldRecorderState):
         return KeptEntry(name, UNREADABLE)
@@ -1897,24 +1876,6 @@ def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
         if isinstance(entry, KeptEntry) and entry.reason in faults:
             print(f"tmp sweep: {entry.path}: {entry.reason}", file=sys.stderr)
         yield entry
-
-
-def unit_phase_data(roots: Roots, use: RunUse, now: float, paths: ProcessUsesKnown,
-                    whole: Collection[str]) -> Iterator[KeptEntry | RunData]:
-    """Judge the output folder of each closed phase beside a unit folder. Skip the folders that go whole."""
-    for unit in roots.units:
-        if use.guarded.get(unit) not in (RunKeepReason.SESSION_WORKTREE, RunKeepReason.DIRECTOR):
-            continue
-        run = Path(unit)
-        try:
-            opened = {phase_paths.phase_directory(run, phase) for phase in recorder_state.read_open_phase_ids(run)}
-            folders = phase_paths.work_directories(run)
-        except (OSError, ValueError, recorder_state.OldRecorderState) as error:
-            print(f"tmp sweep: {unit}: {error}", file=sys.stderr)
-            continue
-        for folder in folders:
-            if str(folder) not in whole and os.path.lexists(bulk := folder / "bulk"):
-                yield KeptEntry(str(bulk), PHASE_OPEN) if folder in opened else phase_data(bulk, now, paths)
 
 
 def judge_entries(roots: Roots, now: float, proc: str, *,
@@ -1957,13 +1918,11 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     guarded, retired, workers = use.guarded, use.retired, use.workers
     for path in workers.unreadable_records:
         print(f"tmp sweep: {path}: {UNREADABLE}; keeping scratch and top-level /tmp/claude entries", file=sys.stderr)
-    # A folder of ended work gets one row, so no other rule lists a part of it.
-    whole: set[str] = set()
+    # The work record decides for the whole folder, so no other rule judges a folder that has one.
+    recorded: set[str] = set()
     for entry in judge_work(tuple(work_folders(roots)), use, now, paths):
-        if isinstance(entry, EndedWorkFolder):
-            whole.add(entry.path)
+        recorded.add(entry.path)
         yield entry
-    yield from unit_phase_data(roots, use, now, paths, whole)
     temp_live = None if live is None else live | workers.threads
     phase_parents: dict[str, list[str]] = {}
     unreadable_phases: set[str] = set()
@@ -1989,7 +1948,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     scratch_trees = frozenset(map(os.path.dirname, roots.projects))
     for root in judged:
         for entry in roots.entries(root, unreadable_copies=unreadable_copies):
-            if entry.path in whole:
+            if entry.path in recorded:
                 continue
             reason = owner_reason(entry, root, roots, temp_live,
                                   record=pane_use.record if isinstance(pane_use, PaneRunUse) else pane_use,
@@ -2031,11 +1990,11 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
                     reason = UNREADABLE
                 yield KeptEntry(entry.path, reason) if reason else retired_run(Path(entry.path), retired[entry.path], now, paths)
                 continue
-            if root in phase_parents and entry.is_dir(follow_symlinks=False):
-                bulk = Path(entry.path) / "bulk"
-                if os.path.lexists(bulk):
-                    yield KeptEntry(str(bulk), reason) if reason else phase_data(bulk, now, paths)
-                    continue
+            if reason is None and root in phase_parents and entry.is_dir(follow_symlinks=False):
+                try:
+                    reason = work_keep_marker(Path(entry.path)) or None
+                except (OSError, ValueError):
+                    reason = UNREADABLE
             if reason is None and entry.path in uses:
                 yield KeptEntry(entry.path, IN_USE, uses[entry.path])
                 continue
@@ -2178,21 +2137,17 @@ def current_work(entry: EndedWorkFolder, now: float, paths: ProcessUsesKnown, ro
     return next(judge_work((entry.work,), use, now, paths), KeptEntry(entry.path, "its run has retired"))
 
 
-def remove_run_data(entry: EndedPhaseData | RetiredRun | EndedWorkFolder, now: float, proc: str, roots: Roots) -> str:
+def remove_run_data(entry: RetiredRun | EndedWorkFolder, now: float, proc: str, roots: Roots) -> str:
     """Return the reason to keep the folder, or an empty string after removal."""
     path = Path(entry.path)
     if isinstance(entry, RetiredRun):
         kind = removal_approval.RemovalKind.RETIRED_UNIT_RUN
         rule = RETIRED_RUN_RULE
         run = path
-    elif isinstance(entry, EndedWorkFolder):
+    else:
         kind = removal_approval.RemovalKind.ENDED_WORK_FOLDER
         rule = ENDED_WORK_RULE
         run = entry.work.run
-    else:
-        kind = removal_approval.RemovalKind.ENDED_PHASE_DATA
-        rule = ENDED_PHASE_DATA_RULE
-        run = phase_paths.run_directory(path.parent)
 
     def permission_fault() -> str:
         if not rule.proved():
@@ -2211,14 +2166,8 @@ def remove_run_data(entry: EndedPhaseData | RetiredRun | EndedWorkFolder, now: f
             if reason := retired_run_guard(entry, roots):
                 raise ValueError(reason)
             current = retired_run(path, entry.owner, now, uses)
-        elif isinstance(entry, EndedWorkFolder):
-            current = current_work(entry, now, uses, roots)
         else:
-            current = phase_data(path, now, uses)
-            if path.parent in (phase_paths.phase_directory(run, name) for name in recorder_state.read_open_phase_ids(run)):
-                raise ValueError(PHASE_OPEN)
-            if os.path.lexists(path / "KEEP"):
-                raise ValueError("bulk/KEEP")
+            current = current_work(entry, now, uses, roots)
         if isinstance(current, KeptEntry):
             raise ValueError(current.reason)
         if not os.path.samestat(current.identity, entry.identity):
@@ -2242,7 +2191,7 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     plan: removal_guard.RemovalList | removal_guard.ListMode = removal_guard.ListMode.PRINT_ONLY,
 ) -> Sweep:
-    """List idle entries and remove approved phase output and retired runs in remove mode."""
+    """List idle entries and remove approved folders of ended work and retired runs in remove mode."""
     result = Sweep()
     unreadable_paths: set[Path] = set()
 
@@ -2270,7 +2219,7 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
                              if isinstance(entry.maker, removal_guard.UnknownMaker) else entry.maker)
                     _ = plan.add_manual(removal_guard.Tool.TEMPORARY, path, Path(entry.root), entry.size,
                                         entry.reason, maker)
-            if (isinstance(entry, (EndedPhaseData, RetiredRun, EndedWorkFolder)) and not dry_run and isinstance(plan, removal_guard.RemovalList)
+            if (isinstance(entry, (RetiredRun, EndedWorkFolder)) and not dry_run and isinstance(plan, removal_guard.RemovalList)
                     and sys.platform == "linux" and conf.read_or_repository("build_folders").text("removal.mode") == "remove"):
                 if not (reason := remove_run_data(entry, now, proc, roots)):
                     continue
