@@ -182,13 +182,20 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
                        "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
         line = "producer.dwight=codex:gpt-test:medium"
         with (patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path),
-              main_push_lock.merge_lock(self.repo, "cast-test"),
+              patch.object(models_registry, "save_registry", wraps=models_registry.save_registry) as save,
               patch("builtins.print") as output):
-            configuration = producer_cast.save_profile(registry_rows.RowChange("roles", "producer.dwight", line))
-            output.assert_any_call("The producer.dwight row is live now. The running merge publishes it to main.")
-            self.assertIn(line, path.read_text())
-            self.assertEqual(configuration.text, path.read_text())
-            self.assertNotIn(line, self.git("show", "HEAD:config/models.conf").stdout)
+            row = registry_rows.RowChange("roles", "producer.dwight", line)
+            with main_push_lock.merge_lock(self.repo, "cast-test"):
+                configuration = producer_cast.save_profile(row)
+                _ = producer_cast.save_profile(row)
+                save.assert_called_once()
+                self.assertTrue(save.call_args.kwargs["publish_conditionally"])
+                output.assert_any_call("The producer.dwight row is live now. The running merge publishes it to main.")
+                self.assertIn(line, path.read_text())
+                self.assertEqual(configuration.text, path.read_text())
+                self.assertNotIn(line, self.git("show", "HEAD:config/models.conf").stdout)
+            self.assertTrue(models_registry.publish_pending(path))
+            self.assertIn(line, self.git("show", "origin/main:config/models.conf").stdout)
 
     def test_migration_reconcile_receipt_clears_the_pending_mac(self) -> None:
         config = self.repo / "config"

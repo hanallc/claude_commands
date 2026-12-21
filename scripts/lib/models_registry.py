@@ -1478,6 +1478,13 @@ def apply_group_profile_edit(edit: ConditionalGroupProfileEdit) -> SavedRegistry
     return _apply_profile_rows(edit.rows, "group defaults")
 
 
+def apply_cast_profile(snapshot: LaunchModelConfiguration, row: registry_rows.RowChange) -> SavedRegistry:
+    """Save the observed producer row before staff admission."""
+    key = registry_rows.parse_role_address(row.key).encoded()
+    scope = ProfileEditScope((key,), (ROLE_READ_TASKS["producer.model"],), ())
+    return _apply_profile_rows(ConditionalProfileRows(RegistryEditBase(*snapshot), scope, (row,)), key)
+
+
 def _apply_profile_rows(edit: ConditionalProfileRows, label: str,
                         verify_owner: Callable[[], None] | None = None) -> SavedRegistry:
     base = edit.snapshot
