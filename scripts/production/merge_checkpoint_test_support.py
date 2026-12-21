@@ -369,7 +369,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         cls.fixture_snapshot = cls.fixture_root.with_name("snapshot")
         builder = cls()
         builder.bind_fixture(cls.fixture_root)
-        with isolated_staff_file(Path(builder.env["STAFF_FILE"]), builder.env):
+        with isolated_staff_file(Path(builder.env["STAFF_FILE"]), builder.env, message_root=builder.root):
             builder.build_fixture()
         _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
         shutil.rmtree(cls.fixture_root)
@@ -391,7 +391,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.bind_fixture(self.fixture_root)
         environment = {**fixture_git_environment(self.fixture_root.parent), "GIT_CONFIG_SYSTEM": os.devnull}
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
-        _ = self.enterContext(isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env))
+        _ = self.enterContext(isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root))
 
     def save_fixture(self, name: str) -> Path:
         """Save a private copy of the prepared repositories and their local state."""
@@ -489,10 +489,10 @@ class MergeCheckpointFixture(unittest.TestCase):
             # which waited for a screen click after the test ended. A shell script starts the Python stub.
             self.executable(home_stubs / name, STUB)
             self.executable(directory / name, f'#!/bin/sh\nexec {shlex.quote(str(home_stubs / name))} "$@"\n')
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             _ = fixture_member("showrunner", name="example")
         self.production_doc()
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             owner = fixture_member("showrunner", name="example", doc=staff.LiveDoc(remote.local_machine(), self.doc))
             for name, folder in (("alpha", self.unit), ("beta", self.other)):
                 _ = fixture_member("unit", name=name, parent=owner.id,
@@ -644,7 +644,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
         self.env["BUMP_TEST_ORIGIN"] = str(self.origin)
         self.env.update(fake_unit_host.environment(self.state))
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             production_membership("example", "alpha")
             runner = fixture_member("showrunner", name="example")
             director = unit_membership("example", "alpha")
@@ -706,7 +706,7 @@ class MergeCheckpointFixture(unittest.TestCase):
     def move_bump_recipients(self) -> None:
         timer = next((self.root / "notifier").glob("showrunner-*/conf"))
         timer_text = timer.read_text()
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             for path in (self.root / "sessions").glob("*.json"):
                 row = cast(dict[str, object], json.loads(path.read_text()))
                 old_id = staff.native_id(cast(str, row["sessionId"]))
@@ -946,7 +946,7 @@ class MergeCheckpointFixture(unittest.TestCase):
             "else: raise SystemExit(2)", "",
         ]))
         self.executable(self.bin / "send.py", STUB)
-        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             relationship = fixture_member("showrunner", name=parent).id if parent else staff.StaffRoot()
             _ = fixture_member("showrunner", name="example-style", parent=relationship,
                                doc=staff.LiveDoc(remote.local_machine(), doc))

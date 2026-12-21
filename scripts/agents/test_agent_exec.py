@@ -457,7 +457,7 @@ sys.setprofile(count_snapshot)
             for folder in private_env.values():
                 Path(folder).mkdir(parents=True, exist_ok=True)
             with (self.subTest(caller=caller),
-                  isolated_staff_file(private / "staff.json", private_env),
+                  isolated_staff_file(private / "staff.json", private_env, message_root=self.home),
                   patch.dict(os.environ, private_env)):
                 owner = unit_membership("fixture", "account-selection")
                 registry = Path(private_env["NOTIFIER_SESSIONS_DIR"])

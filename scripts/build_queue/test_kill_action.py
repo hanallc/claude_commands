@@ -80,7 +80,8 @@ class KillActionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(review_hold, "request_kept_delivery"))
         _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
         _ = self.enterContext(patch.object(send, "send", return_value=send.Result("sent", "fixture delivery")))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state")})))
         # The test run source reads the machine's live queue; a test that needs it patches it again.
         _ = self.enterContext(patch.object(kill_action, "live_gate_targets", return_value={}))
 

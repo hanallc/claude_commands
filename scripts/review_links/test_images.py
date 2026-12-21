@@ -104,7 +104,7 @@ class ImagesFixture(unittest.TestCase):
         self.status = change_page.DeliveryStatus(self.root)
         # A private showrunner state root keeps server startup recovery off the live List.
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
+            "HOME": str(self.temporary), "CONF_DIR": str(configuration), "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "SHOWRUNNER_STATE_DIR": str(self.temporary / "showrunner-state"),
             "XDG_STATE_HOME": str(self.temporary / "xdg-state"),
             "STAFF_FILE": str(self.temporary / "staff.json"), "USER_ZONE": "America/New_York"})))

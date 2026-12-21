@@ -626,7 +626,8 @@ class ChangePageTests(unittest.TestCase):
         assert isinstance(question, change_page.QuestionDelivery)
         arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
                      "--row", "C1", "--question", question.question_id, "--text"]
-        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}),
+        with (patch.dict(os.environ, {
+            "HOME": str(self.temporary), "NOTIFY_STATE_DIR": str(self.temporary / "notify")}),
               rewriting_reader("The window stays open.")):
             self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
             saved = status.slots(self.page, "C1").question

@@ -62,7 +62,7 @@ if TYPE_CHECKING:
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py",
                  "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py",
-                 "scripts/lib/python_startup/message_test_guard.py")
+                 "scripts/lib/python_startup/message_guard_test_support.py")
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
@@ -524,7 +524,7 @@ def _unittest_boundary(module: ModuleType) -> None:
         def run(test: TestCase | BaseTestSuite, /, *args: object, **kwargs: object) -> object:
             check(test, entering=owner is TestCase)
             if owner is TestCase and isinstance(test, TestCase):
-                from scripts.lib.python_startup.message_test_guard import check_failures
+                from scripts.lib.python_startup.message_guard_test_support import check_failures
 
                 test.addCleanup(check_failures)
             return method(test, *args, **kwargs)
@@ -594,12 +594,13 @@ def _install_message_guard() -> None:
     # A child can select a partial checkout. Load the guard beside this hook.
     from importlib import import_module
 
-    name = "scripts.lib.python_startup.message_test_guard"
-    if name not in sys.modules:
-        sys.modules[name] = import_module(f"{runtime_test_proof.__package__}.message_test_guard")
-    from scripts.lib.python_startup.message_test_guard import install
-
-    install()
+    try:
+        from scripts.lib.python_startup.message_guard_test_support import install
+    except ModuleNotFoundError:
+        guard = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
+        guard.install()
+    else:
+        install()
 
 
 def _prepare_test_process() -> None:

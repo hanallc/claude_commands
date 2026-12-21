@@ -50,7 +50,7 @@ from scripts.production.staff_test_support import (
     previous_main_staff_store,
 )
 from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.python_startup.message_test_guard import protect_fixture
+from scripts.lib.python_startup.message_guard_test_support import protect_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 

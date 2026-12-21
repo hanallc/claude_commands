@@ -32,7 +32,7 @@ class DeadlineTests(unittest.TestCase):
         atomic_file.write_text_atomic(config / "shutdown.conf",
             "# whole: 1..300\nstop_grace_seconds=2\n# whole: 1..300\nkill_grace_seconds=5\n")
         write_machine_config(config)
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config), "HOME": str(config)})))
         _ = self.enterContext(patch.object(time, "monotonic", lambda: self.now))
         _ = self.enterContext(patch.object(stop_resume, "monotonic", lambda: self.now))
 

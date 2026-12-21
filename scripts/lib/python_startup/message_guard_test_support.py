@@ -16,6 +16,9 @@ _live: tuple[str, ...] = ()
 _failures: list[str] = []
 _open_directory = ContextVar("open_directory", default=-1)
 _open = os.open
+_readlink = os.readlink
+_close = os.close
+_path_flag = getattr(os, "O_PATH", 0)
 
 
 def _open_at(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, mode: int = 0o777,
@@ -38,6 +41,22 @@ def _descriptor_path(descriptor: int) -> str:
     return f"/proc/self/fd/{descriptor}"
 
 
+def _resolved(path: str) -> str:
+    # The kernel resolves existing paths without the test's replacement file functions.
+    if _path_flag:
+        try:
+            descriptor = _open(path, _path_flag | os.O_CLOEXEC)
+            try:
+                target = _readlink(f"/proc/self/fd/{descriptor}")
+                if target.startswith("/") and not target.endswith(" (deleted)"):
+                    return target
+            finally:
+                _close(descriptor)
+        except (OSError, ValueError):
+            pass
+    return os.path.realpath(path)
+
+
 def _check(value: object, directory: object = -1) -> None:
     if isinstance(value, int):
         try:
@@ -51,7 +70,7 @@ def _check(value: object, directory: object = -1) -> None:
             path = os.path.join(_descriptor_path(directory), path)
     else:
         return
-    resolved = os.path.realpath(path)
+    resolved = _resolved(path)
     if not (resolved + "/").startswith(_live):
         return
     frame = sys._getframe(2)
