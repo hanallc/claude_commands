@@ -1940,7 +1940,12 @@ def _new_queue_row(entry: QueuedMessage) -> ReadableQueueRow:
 
 
 def _insert_queue_entry(rows: list[QueueRow], entry: QueuedMessage) -> None:
-    entry["turn_order"] = next_queue_order_locked().value
+    # Reader-only messages keep the ticket from the original send across retries.
+    # Messages that compete for transport need a new ticket at admission.
+    if "send_order" in entry and not entry.get("kept_after_busy") and not result_message(entry):
+        entry["turn_order"] = entry["send_order"]
+    else:
+        entry["turn_order"] = next_queue_order_locked().value
     insertion = len(rows)
     while insertion and isinstance(rows[insertion - 1], QueueRowNeedsInspection):
         insertion -= 1

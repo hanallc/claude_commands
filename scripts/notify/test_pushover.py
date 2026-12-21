@@ -447,7 +447,7 @@ class PushoverTests(unittest.TestCase):
             self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
             queued = send.queue_path(send.USER)
             queued.parent.mkdir(parents=True)
-            row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+            row = {"time": "now", "turn_order": 1, "from": push["source"], "to": send.USER, "key": push["key"],
                    "summary": "", "text": "Details", "reason": "fixture copy", "reference": reference}
             unrelated = {**row, "from": "different sender"}
             _ = queued.write_text(json.dumps(row) + "\n" + json.dumps(unrelated) + "\n")
@@ -469,7 +469,7 @@ class PushoverTests(unittest.TestCase):
         source = escalate.JOB
         queue = send.queue_path(send.USER)
         queue.parent.mkdir(parents=True)
-        old_row = {"time": "now", "from": source, "to": send.USER, "key": key, "summary": "", "text": "Details",
+        old_row = {"time": "now", "turn_order": 1, "from": source, "to": send.USER, "key": key, "summary": "", "text": "Details",
                    "reason": "fixture", "reference": old}
         new_row = {**old_row, "reference": new}
         unbound_row = {field: value for field, value in old_row.items() if field != "reference"}
@@ -803,7 +803,7 @@ class PushoverTests(unittest.TestCase):
         other_opening: silence.KeptPush = {**push, "reference": {**reference, "since": "earlier"}}
         queue = send.queue_path(send.USER)
         queue.parent.mkdir(parents=True)
-        row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+        row = {"time": "now", "turn_order": 1, "from": push["source"], "to": send.USER, "key": push["key"],
                "summary": "", "text": "Details", "reason": "fixture"}
         bound_row = {**row, "reference": reference}
         self.silence_on()
