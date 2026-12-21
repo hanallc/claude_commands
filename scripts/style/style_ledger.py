@@ -4289,18 +4289,7 @@ class Ledger:
     def _check_pin(self, ticket: str, rule: str, rule_blob: str) -> str:
         if self._ticket_writer is not None:
             definition = self._component_rule(rule)
-            request: dict[str, object] = {
-                "ticket": ticket, "rule": rule, "supplied": rule_blob, "current": definition.blob,
-                "identity": definition.judgment_identity, "history": {},
-            }
-            reply = json_object(_decision(self._ticket_writer, "pin", request))
-            if "missing" in reply:
-                pins = set(map(text, json_list(reply["missing"])))
-                request["history"] = rule_catalog.historical_identities(pins, definition)
-                reply = json_object(_decision(self._ticket_writer, "pin", request))
-                if "missing" in reply:
-                    raise ChangedBeforeLock("the ticket pin changed during validation")
-            return text(reply["blob"])
+            return self._record_pin(self._ticket_writer, ticket, definition, rule_blob)
         rows = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT rule_blobs,state FROM tickets WHERE id=?", (ticket,)).fetchall())
         if rows:
@@ -7994,8 +7983,6 @@ class Ledger:
     def _same_input_open_findings(self, rule: str, path: str, tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
         """Prove that a live finding and a clean judgment read the same rule and cell inputs."""
         definition = self._component_rule(rule)
-        if self._ticket_writer is not None:
-            return self._holding_inputs(self._ticket_writer, definition, path, tip, rule_blob)
         scope = _cell_scope(definition, path, tip)
         contradictions: list[str] = []
         for finding_id in self._open_cell_finding_ids(rule, path, tip.commit):
@@ -12042,16 +12029,48 @@ class Ledger:
         elif path not in tip.rust_files:
             raise LedgerError(f"{rule}: {path} is not an included Rust file")
 
+    def _record_rule(self, rule: str) -> Rule:
+        if self._ticket_writer is None:
+            self._catalog = self._load_rules()
+            return self._component_rule(rule)
+        checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
+        self._loaded_catalog = UnloadedRuleCatalog()
+        reply = _rule_request.read("rule_catalog", global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
+                                   repository=str(checkout.resolve()), names=[rule])
+        self._catalog = rule_catalog.load_rules(checkout, catalog=reply)
+        try:
+            return self._component_rule(rule)
+        finally:
+            self._loaded_catalog = UnloadedRuleCatalog()
+
+    @staticmethod
+    def _record_pin(writer: style_reader.TicketWriter, ticket: str, definition: Rule, rule_blob: str) -> str:
+        rule = definition.rule_id
+        request: dict[str, object] = {
+            "ticket": ticket, "rule": rule, "supplied": rule_blob, "current": definition.blob,
+            "identity": definition.judgment_identity, "history": {},
+        }
+        reply = json_object(_decision(writer, "pin", request))
+        if "missing" in reply:
+            pins = set(map(text, json_list(reply["missing"])))
+            request["history"] = rule_catalog.historical_identities(pins, definition)
+            reply = json_object(_decision(writer, "pin", request))
+            if "missing" in reply:
+                raise ChangedBeforeLock("the ticket pin changed during validation")
+        return text(reply["blob"])
+
     @contextmanager
-    def _record_write(self, ticket: str, rule: str, path: str, rule_blob: str, revision: int | None) -> Generator[int]:
+    def _record_write(self, ticket: str, definition: Rule, path: str, rule_blob: str, revision: int | None) -> Generator[int]:
         """Publish any verdict only while its ticket, pin and generation remain valid."""
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            _ = self._check_pin(ticket, rule, rule_blob)
+            rule = definition.rule_id
             if self._ticket_writer is not None:
+                _ = self._record_pin(self._ticket_writer, ticket, definition, rule_blob)
                 if not _decision(self._ticket_writer, "record-lock", ticket, path, revision):
                     raise ChangedBeforeLock("the ledger changed during record")
             else:
+                _ = self._check_pin(ticket, rule, rule_blob)
                 if self._connection.execute(
                     "SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?", (ticket, path),
                 ).fetchone():
@@ -12080,9 +12099,9 @@ class Ledger:
             return
         if input_scope == DeclaredInputScope.FILE and verdict not in SCOPED_VERDICTS:
             raise LedgerError(f"{verdict}: file input scope requires clean, exception or held")
-        self._catalog = self._load_rules()
-        definition = self._component_rule(rule)
-        rule_blob = self._check_pin(ticket, rule, rule_blob)
+        definition = self._record_rule(rule)
+        rule_blob = (self._record_pin(self._ticket_writer, ticket, definition, rule_blob)
+                     if self._ticket_writer is not None else self._check_pin(ticket, rule, rule_blob))
         path = self._path(path)
         revision = None
         if self._ticket_writer is not None:
@@ -12130,10 +12149,11 @@ class Ledger:
                     scope = _comparison_scope(input_scope, scope)
         fingerprint = (_read_fingerprint(tip, path, read_files) if isinstance(read_files, ReadFiles)
                        else self._fingerprint(tip, scope, path))
-        with self._record_write(ticket, rule, path, rule_blob, revision) as generation:
+        with self._record_write(ticket, definition, path, rule_blob, revision) as generation:
             if verdict in ("clean", "held"):
                 if verdict == "clean":
-                    contradictions = self._same_input_open_findings(rule, path, tip, rule_blob)
+                    contradictions = (self._holding_inputs(self._ticket_writer, definition, path, tip, rule_blob)
+                                      if self._ticket_writer is not None else self._same_input_open_findings(rule, path, tip, rule_blob))
                     if contradictions:
                         identities = ", ".join(contradictions)
                         raise LedgerError(f"{rule}: {path}: cannot record clean with open held rows: {identities}")
@@ -12240,9 +12260,9 @@ class Ledger:
             raise LedgerError("removed: file input scope requires clean, exception or held")
         if not isinstance(reads, NoReadFiles):
             raise LedgerError("removed: --reads requires clean, exception or held")
-        self._catalog = self._load_rules()
-        definition = self._component_rule(rule)
-        rule_blob = self._check_pin(ticket_id, rule, rule_blob)
+        definition = self._record_rule(rule)
+        rule_blob = (self._record_pin(self._ticket_writer, ticket_id, definition, rule_blob)
+                     if self._ticket_writer is not None else self._check_pin(ticket_id, rule, rule_blob))
         path = self._path(path)
         revision = self.selection_revision() if self._ticket_writer is not None else None
         if self._ticket_writer is not None:
@@ -12281,7 +12301,7 @@ class Ledger:
             else:
                 raise LedgerError(f"{path}: no commit of {ticket_id}'s own deletes it")
         scope = _cell_scope(definition, path, self._tip(deleting))
-        with self._record_write(ticket_id, rule, path, rule_blob, revision) as generation:
+        with self._record_write(ticket_id, definition, path, rule_blob, revision) as generation:
             # A removed row has no inputs. No tip matches its empty fingerprint.
             self._save_judgment(rule, rule_blob, scope, "", path, deleting, "removed", detail, ticket_id, worker,
                                 DeclaredInputScope.RULE, json.dumps(None), generation)
