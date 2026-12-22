@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 import uuid
 
+from scripts.list_stop.admission import admitted
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.production import hold_registry
 from scripts.production.hold_registry import Hold
@@ -85,6 +86,7 @@ class Arguments(argparse.Namespace):
     id: str = ""
 
 
+@admitted
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)

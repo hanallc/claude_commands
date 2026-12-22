@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from scripts.list_stop.admission import admitted
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.production import list_records, record_store, staff, the_list
 from scripts.production.development_roles import base_kind
@@ -134,6 +135,7 @@ class Arguments(argparse.Namespace):
     write: bool = False
 
 
+@admitted
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--write", action="store_true", help="save the repaired records")

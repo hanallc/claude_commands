@@ -16,6 +16,7 @@ from threading import Lock
 from typing import cast
 from unicodedata import category
 
+from scripts.list_stop.admission import admitted
 from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history, recorder_state
 from scripts.lib import conf, file_lock, process_start, transcripts, unit_runs, urgency
@@ -630,6 +631,7 @@ def recover_question(key: str) -> (
     return refresh_answer(key, waiting)
 
 
+@admitted
 def ask(key: str, parts: update_registration.QuestionParts, reference: str) -> behavior_check.Waiting:
     identities = update_registration.QuestionStaff.read()
     route = question_route(key)
