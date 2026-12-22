@@ -2228,33 +2228,24 @@ def require_retired_record_unchanged(identity: staff.StaffId, branch: staff.Park
         raise staff.StaffRefused(f"origin branch {branch.value} changed before record removal. Run agents retire {identity} again.")
 
 
-def retired_tip_is_merged(run: git_merge_tree.GitRunner, tip: str, target: str) -> bool:
-    return merged_branch.is_ancestor(run, tip, target) or git_merge_tree.leaves_target_unchanged(run, tip, target)
-
-
 def retired_branch_refusals(unit: RetiringUnit, tips: merged_branch.BranchTips, targets: merged_branch.BranchTips,
-                           *, settings: conf.ConfigRead) -> list[str]:
-    run = partial(retirement_git, unit, settings=settings)
+                           *, settings: conf.ConfigRead, proof: merged_branch.RetirementTargets) -> list[str]:
     unreadable = [f"cannot read {source} branch {unit.branch}: {reason}"
                   for source, reason in tips.failures()]
     if commits := tips.commits():
         target = unit.production.merge_branch
         target_commits = tuple(dict.fromkeys(tip for _, tip in targets.commits()))
-        if not target_commits:
-            reasons = ", ".join(f"{source}: {reason}" for source, reason in targets.failures())
-            return [*unreadable, f"cannot check branch {unit.branch} against {target}: {reasons or 'merge branch is absent'}"]
         for source, tip in commits:
-            errors: list[str] = []
-            for target_tip in target_commits:
-                try:
-                    if retired_tip_is_merged(run, tip, target_tip):
-                        break
-                except (OSError, subprocess.SubprocessError) as error:
-                    errors.append(str(error))
-            else:
-                if not errors:
-                    return [f"unmerged commits on {unit.branch} ({source})"]
-                unreadable.append(f"cannot check {source} branch {unit.branch}: {errors[0]}")
+            try:
+                if merged_branch.is_merged(proof.run, tip, proof.with_main(target_commits), allow_unchanged=True):
+                    continue
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                unreadable.append(f"cannot check {source} branch {unit.branch}: {error}")
+                continue
+            if not target_commits and not proof.main:
+                reasons = ", ".join(f"{name}: {reason}" for name, reason in targets.failures())
+                return [*unreadable, f"cannot check branch {unit.branch} against {target}: {reasons or 'merge branch is absent'}"]
+            return [f"unmerged commits on {unit.branch} ({source})"]
     if unreadable:
         return unreadable
     if (rebasing := retirement_rebase(unit, settings=settings)) is not None:
@@ -2278,7 +2269,7 @@ def retirement_dirty_paths(worktree: Path, *, settings: conf.ConfigRead,
 
 
 def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> RetirementCheck:
-    """Keep uncommitted work and branch content missing from the merge branch."""
+    """Keep uncommitted work and work absent from both the merge branch and origin main."""
     present = unit.worktree.is_dir()
     tips = merged_branch.BranchTips()
     detached_commit = ""
@@ -2315,12 +2306,13 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
     merge_branch = unit.production.merge_branch
     merge_tips = retirement_branch_tips(unit, merge_branch, settings=settings)
     merge_refs = [tip for _, tip in merge_tips.commits()]
-    if not merge_refs:
-        raise OSError(f"merge branch {merge_branch} is absent from origin and this clone")
-    merge_target = merge_refs[-1]
     run_git = partial(retirement_git, unit, settings=settings)
-    for tip in dict.fromkeys(refs):
-        commits = run_git("rev-list", "--max-count=1", tip, "--not", *merge_refs)
+    proof = merged_branch.RetirementTargets(merged_branch.main_proof_git(run_git))
+    if not merge_refs and not (refs and proof.main):
+        raise OSError(f"merge branch {merge_branch} is absent from origin and this clone")
+
+    def missing_commit(run: git_merge_tree.GitRunner, tip: str, targets: list[str], *options: str) -> str:
+        commits = run("rev-list", "--max-count=1", *options, tip, "--not", *targets)
         if commits.returncode:
             raise OSError(retirement_failure(commits))
         merge_ref = f"refs/heads/{merge_branch}"
@@ -2328,16 +2320,27 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
                 and retirement_local_tip(unit, merge_ref, settings=settings) != merge_tips.local):
             raise retirement_race(unit.staff_member, "The production changed before retirement",
                                   retirement_checkout_retained(unit.worktree))
-        if commits.stdout.strip() and not git_merge_tree.leaves_target_unchanged(
-                run_git, tip, merge_target, failure=retirement_failure):
-            reason = f"unmerged commits on {unit.branch or 'HEAD'}: {commits.stdout.splitlines()[0]}"
-            main_commits = run_git("rev-list", "--max-count=1", "--no-merges", tip, "--not", *merge_refs)
-            if main_commits.returncode:
-                raise OSError(retirement_failure(main_commits))
-            if main_commits.stdout.strip():
-                found.append(reason)
-                break
-            kept_work = kept_work or reason
+        return commits.stdout.strip()
+
+    for tip in dict.fromkeys(refs):
+        missing = missing_commit(run_git, tip, merge_refs)
+        if not missing:
+            continue
+        if merge_refs and git_merge_tree.leaves_target_unchanged(run_git, tip, merge_refs[-1], failure=retirement_failure):
+            continue
+        targets = merge_refs
+        if proof.main:
+            if merged_branch.is_merged(proof.run, tip, (proof.main,), allow_unchanged=True):
+                continue
+            targets = [*merge_refs, proof.main]
+            missing = missing_commit(proof.run, tip, targets)
+            if not missing:
+                continue
+        reason = f"unmerged commits on {unit.branch or 'HEAD'}: {missing}"
+        if missing_commit(proof.run, tip, targets, "--no-merges"):
+            found.append(reason)
+            break
+        kept_work = kept_work or reason
     return RetirementCheck(found, tips, detached_commit, kept_work, protection)
 
 
@@ -3351,9 +3354,10 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
 
     settings = conf.read("production")
 
-    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+    def peer_git(*arguments: str) -> subprocess.CompletedProcess[str]:
         return retirement_run(["git", "-C", str(repository), *arguments], settings=settings)
 
+    run = merged_branch.main_proof_git(peer_git)
     ref = f"refs/heads/{branch}"
     if run("check-ref-format", ref).returncode:
         raise ValueError(f"invalid branch name {branch!r}")
@@ -3366,7 +3370,7 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
             if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", target):
                 raise ValueError("invalid merge commit")
             merged_branch.require_commit(run, target)
-            if retired_tip_is_merged(run, tip, target):
+            if merged_branch.is_merged(run, tip, (target,), allow_unchanged=True):
                 return
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             errors.append(str(error))
@@ -4597,11 +4601,19 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
 
         run = partial(retirement_git, unit, settings=settings)
         tips = merged_branch.read_tips(run, unit.branch)
-        targets = (merged_branch.read_tips(run, unit.production.merge_branch)
+        branch = unit.production.merge_branch
+        # A peer can have the only copy of the unit branch. Send both targets in one request.
+        heads = merged_branch.AdvertisedHeads() if not local else None
+        proof = merged_branch.RetirementTargets(merged_branch.main_proof_git(run), heads=heads)
+        targets = (merged_branch.read_tips(proof.run, branch, heads=heads)
                    if tips.commits() or not local else merged_branch.BranchTips())
         merge_tips = tuple(dict.fromkeys(tip for _, tip in targets.commits()))
+        if heads:
+            main = heads.known_tip("refs/heads/main", "origin")
+            if main and main not in merge_tips:
+                merge_tips += (main,)
         peer = (unit_remote_command("retired-check", row, record, merge_tips=merge_tips) if not local else None)
-        refused = retired_branch_refusals(unit, tips, targets, settings=settings)
+        refused = retired_branch_refusals(unit, tips, targets, settings=settings, proof=proof)
         if refused:
             print("\n".join(f"refused: {reason}" for reason in refused))
         if refused or (peer is not None and peer["code"]):
