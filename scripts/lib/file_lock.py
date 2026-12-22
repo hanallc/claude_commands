@@ -1,4 +1,4 @@
-"""Hold an exclusive file lock for one operation."""
+"""Hold a file lock for one operation."""
 from __future__ import annotations
 
 import fcntl
@@ -25,7 +25,7 @@ LOCK_RETRY_SECONDS = 0.05
 # "fd:path fd:path", and the resumed process adopts each one instead of a new open of the path.
 HELD_FDS_ENV = "WAIT_HELD_FDS"
 
-# The locks that exclusive() holds now in this process: descriptor to path.
+# Map each held lock descriptor to its path.
 _held: dict[int, Path] = {}
 # The descriptors inherited through HELD_FDS_ENV that no exclusive() has adopted yet, by device_key.
 _inherited: dict[str, int] | None = None
@@ -174,13 +174,23 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
 @contextmanager
 def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
     """Release an acquired lock when the operation ends."""
+    yield from _lock(path, fcntl.LOCK_EX, wait=wait)
+
+
+@contextmanager
+def shared(path: Path) -> Generator[LockResult]:
+    """Take a shared lock without waiting."""
+    yield from _lock(path, fcntl.LOCK_SH, wait=False)
+
+
+def _lock(path: Path, mode: int, *, wait: bool) -> Generator[LockResult]:
     seconds = _wait_seconds.get() if wait else None
     deadline = None if seconds is None else time.monotonic() + seconds
     while True:
         with open_lock_file(path) as stream:
             try:
                 if deadline is None:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+                    fcntl.flock(stream.fileno(), mode | (0 if wait else fcntl.LOCK_NB))
                 else:
                     _wait_until(stream.fileno(), path, deadline)
             except BlockingIOError:

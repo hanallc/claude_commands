@@ -596,8 +596,13 @@ class RecordingTests(HanaShotTest):
         return code, output.getvalue(), errors.getvalue()
 
     def test_record_current_window(self) -> None:
+        old = self.timings.parent / "recordings" / "old.mp4"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        _ = old.write_bytes(b"original clip")
+        os.utime(old, (1, 1))
         code, output, errors = self.record()
         self.assertEqual(code, 0, errors)
+        self.assertEqual(old.read_bytes(), b"original clip")
         path = Path(output.strip())
         self.assertEqual(path.parent, self.timings.parent / "recordings")
         self.assertRegex(path.name, r"^recording-\d{8}T\d{12}\.mp4$")
@@ -639,6 +644,31 @@ class RecordingTests(HanaShotTest):
         self.assertEqual((code, output), (2, ""))
         self.assertIn("runs now", errors)
         self.assertFalse(self.fake.methods("world.mutate_components"))
+        self.assertFalse(self.fake.methods("brp_extras/start_recording"))
+
+    def test_recording_blocks_commands_that_move_the_camera(self) -> None:
+        views = self.scratch / "views.toml"
+        _ = views.write_text('[views.panel]\nmode = "pose"\nfocus = [1,2,3]\nradius = 9\n')
+        with hana_shot.recording_lock(self.port, "exclusive"):
+            for command in (
+                ["shot", "--mode", "home"],
+                ["pose", "set", "--radius", "9"],
+                ["views", "check", "--views-file", str(views), "--out", str(self.scratch / "check")],
+                ["views", "add", "fit", "--views-file", str(views), "--from-current", "--target", "name:Panel"],
+            ):
+                with self.subTest(command=command), redirect_stderr(io.StringIO()) as errors:
+                    code = hana_shot.main([*command, "--port", str(self.port)])
+                    self.assertEqual(code, 2, errors.getvalue())
+                    self.assertIn(f"port {self.port}", errors.getvalue())
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertEqual(self.fake.calls, [])
+
+    def test_record_refuses_during_a_shot(self) -> None:
+        args = hana_shot.arguments(["shot", "--port", str(self.port), "--mode", "home"])
+        with hana_shot.capture_instance(args, hana_shot_settings=conf.read("hana_shot")):
+            code, output, errors = self.record()
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn(f"port {self.port}", errors)
         self.assertFalse(self.fake.methods("brp_extras/start_recording"))
 
     def test_record_early_stop(self) -> None:

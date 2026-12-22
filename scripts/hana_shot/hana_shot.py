@@ -2196,18 +2196,14 @@ def prune_shots(directory: Path, *,
     max_age = hana_shot_settings.whole("max_age_seconds")
     max_bytes = hana_shot_settings.whole("shot_directory_bytes")
     kept: list[tuple[float, int, Path]] = []
-    recordings = directory.name == "recordings"
-    suffixes = (".mp4", ".webp") if recordings else (".png",)
-    for path in directory.iterdir():
-        if path.suffix not in suffixes or (recordings and not path.is_file()):
-            continue
+    for path in directory.glob("*.png"):
         try:
             details = path.stat()
         except OSError:
             continue
         if now - details.st_mtime > max_age:
             path.unlink(missing_ok=True)
-        elif not recordings:
+        else:
             kept.append((details.st_mtime, details.st_size, path))
     kept.sort()
     total = sum(size for _, size, _ in kept)
@@ -2218,22 +2214,32 @@ def prune_shots(directory: Path, *,
         total -= size
 
 
-def output_paths(out: str | None, labels: list[str], *, recording: bool = False,
+class CaptureOutput(StrEnum):
+    SHOT = "shots"
+    RECORDING = "recordings"
+
+    @property
+    def extension(self) -> str:
+        return ".png" if self is CaptureOutput.SHOT else ".mp4"
+
+
+def output_paths(kind: CaptureOutput, out: str | None, labels: list[str], *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> list[Path]:
-    extension = ".mp4" if recording else ".png"
-    if out is not None and out.endswith(extension) and not (recording and Path(out).expanduser().is_dir()):
+    extension = kind.extension
+    if out is not None and out.endswith(extension) and not (kind is CaptureOutput.RECORDING and Path(out).expanduser().is_dir()):
         if len(labels) != 1:
-            raise Refused("--out names one .png file; give a directory for several shots")
+            raise Refused(f"--out names one {extension} file. Give a directory for several {kind.value}.")
         path = Path(out).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         return [path]
     if out is None:
-        directory = cache_directory() / ("recordings" if recording else "shots")
+        directory = cache_directory() / kind.value
         directory.mkdir(parents=True, exist_ok=True)
-        prune_shots(directory, hana_shot_settings=hana_shot_settings)
+        if kind is CaptureOutput.SHOT:
+            prune_shots(directory, hana_shot_settings=hana_shot_settings)
         # Two recordings on different ports can start in the same second.
-        stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f" if recording else "%Y%m%dT%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f" if kind is CaptureOutput.RECORDING else "%Y%m%dT%H%M%S")
         names = [f"{label}-{stamp}" for label in labels]
     else:
         directory = Path(out).expanduser().resolve()
@@ -3263,11 +3269,31 @@ def with_overrides(shot: Shot, args: Arguments, *,
 
 
 @contextmanager
+def recording_lock(port: int, mode: Literal["shared", "exclusive"]) -> Generator[None]:
+    path = cache_directory() / f"recording-{port}.lock"
+    with ExitStack() as cleanup:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = cleanup.enter_context(file_lock.shared(path) if mode == "shared" else file_lock.exclusive(path, wait=False))
+        except OSError as exc:
+            if mode == "exclusive":
+                raise Failure(f"Cannot lock {path}: {exc}") from exc
+            # A recording needs this lock file, so no recording can run without it.
+            lock = file_lock.LockResult.ACQUIRED
+        if lock is file_lock.LockResult.BUSY:
+            raise Refused(f"Another Hana command runs now on port {port}. Try again when it ends.")
+        yield
+
+
+@contextmanager
 def capture_instance(args: Arguments, *, hana_shot_settings: conf.ConfigRead) -> Generator[Session]:
     """Use one session for the launch check and capture."""
     session = Session(Brp(args.port, settings=hana_shot_settings), args.remote, owner=args.owner)
-    with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner,
-                  scene=args.scene, hana_shot_settings=hana_shot_settings, capture_session=session):
+    with (
+        recording_lock(args.port, "shared"),
+        instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner,
+                 scene=args.scene, hana_shot_settings=hana_shot_settings, capture_session=session),
+    ):
         _ = session.start_capture()
         yield session
 
@@ -3281,7 +3307,8 @@ def run_shots(
         invocation.shot = shots[0]
     sha = git_sha(Path.cwd(), hana_shot_settings=hana_shot_settings)
     results: list[Result] = []
-    for shot, path in zip(shots, output_paths(out, [shot.label for shot in shots], hana_shot_settings=hana_shot_settings), strict=True):
+    paths = output_paths(CaptureOutput.SHOT, out, [shot.label for shot in shots], hana_shot_settings=hana_shot_settings)
+    for shot, path in zip(shots, paths, strict=True):
         invocation.shot = shot
         invocation.orientation = shot.orientation
         started_ns = time.time_ns()
@@ -3347,7 +3374,7 @@ class SavedRecording(TypedDict):
 
 
 def record_window(brp: Brp, path: Path, seconds: int) -> tuple[RecordingStarted, SavedRecording]:
-    stop = partial(brp.call, "brp_extras/stop_recording", timeout=brp.settings.number("recording_finish_seconds"))
+    stop = partial(brp.call, "brp_extras/stop_recording", timeout=brp.settings.number("recording_timeout_seconds"))
     # Defer signals during both calls so we collect exactly the result we own.
     with ExitStack() as cleanup:
         if current_thread() is main_thread():
@@ -3407,12 +3434,7 @@ def command_record(args: Arguments, *, settings: conf.ConfigRead) -> int:
         name = args.view[0]
         views = load_views(default_views_file(hana_shot_settings=settings), hana_shot_settings=settings)
         shot = shot_from_view(name, views.named(name), hana_shot_settings=settings)
-    lock_path = cache_directory() / f"recording-{args.port}.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # Take the lock before the camera moves, so a second recording cannot change the first one.
-    with file_lock.exclusive(lock_path, wait=False) as lock:
-        if lock is file_lock.LockResult.BUSY:
-            raise Refused(f"a recording of Hana on port {args.port} runs now; wait until it ends")
+    with recording_lock(args.port, "exclusive"):
         session = Session(Brp(args.port, settings=settings))
         try:
             session.wait_for_mac()
@@ -3422,7 +3444,7 @@ def command_record(args: Arguments, *, settings: conf.ConfigRead) -> int:
             elif session.macos:
                 keep_visible(session)
             label = shot.label if shot else "recording"
-            [path] = output_paths(args.out, [label], recording=True, hana_shot_settings=settings)
+            [path] = output_paths(CaptureOutput.RECORDING, args.out, [label], hana_shot_settings=settings)
             session.wait_for_mac()
             started, saved = record_window(session.brp, path.absolute(), args.seconds)
         finally:
@@ -3444,7 +3466,10 @@ def command_record(args: Arguments, *, settings: conf.ConfigRead) -> int:
 def command_pose(args: Arguments, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> int:
-    with instance(args.port, False, False, None, None, hana_shot_settings=hana_shot_settings) as brp:
+    with (
+        recording_lock(args.port, "shared") if args.action == "set" else nullcontext(),
+        instance(args.port, False, False, None, None, hana_shot_settings=hana_shot_settings) as brp,
+    ):
         session = Session(brp)
         state = session.start()
         if args.action == "set":
@@ -3641,7 +3666,10 @@ def views_add(args: Arguments, path: Path, *,
     mode = args.mode or ("fit" if args.target else "home")
     view["mode"] = mode
     if args.from_current:
-        with instance(args.port, False, False, None, None, hana_shot_settings=hana_shot_settings) as brp:
+        with (
+            recording_lock(args.port, "shared") if mode == "fit" else nullcontext(),
+            instance(args.port, False, False, None, None, hana_shot_settings=hana_shot_settings) as brp,
+        ):
             view.update(from_current(Session(brp), args, mode))
     else:
         assert shot is not None
@@ -3743,7 +3771,8 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
         with capture_instance(args, hana_shot_settings=hana_shot_settings) as session:
             sha = git_sha(path.parent, hana_shot_settings=hana_shot_settings)
             today = datetime.now().strftime("%Y-%m-%d")
-            for name, final in zip(names, output_paths(str(out), names, hana_shot_settings=hana_shot_settings), strict=True):
+            paths = output_paths(CaptureOutput.SHOT, str(out), names, hana_shot_settings=hana_shot_settings)
+            for name, final in zip(names, paths, strict=True):
                 view = views.named(name)
                 shot = with_overrides(shot_from_view(name, view, hana_shot_settings=hana_shot_settings),
                                       args, hana_shot_settings=hana_shot_settings)

@@ -87,8 +87,22 @@ class FileLockTests(unittest.TestCase):
             with file_lock.exclusive(path):
                 with file_lock.exclusive(path, wait=False) as result:
                     self.assertIs(result, file_lock.LockResult.BUSY)
+                with file_lock.shared(path) as reader:
+                    self.assertIs(reader, file_lock.LockResult.BUSY)
             with file_lock.exclusive(path, wait=False) as result:
                 self.assertIs(result, file_lock.LockResult.ACQUIRED)
+
+    def test_shared_locks_allow_two_readers_and_exclude_a_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "operation.lock"
+            with file_lock.shared(path) as first:
+                self.assertIs(first, file_lock.LockResult.ACQUIRED)
+                with file_lock.shared(path) as second:
+                    self.assertIs(second, file_lock.LockResult.ACQUIRED)
+                with file_lock.exclusive(path, wait=False) as writer:
+                    self.assertIs(writer, file_lock.LockResult.BUSY)
+            with file_lock.exclusive(path, wait=False) as writer:
+                self.assertIs(writer, file_lock.LockResult.ACQUIRED)
 
     def test_exclusive_acquires_a_write_only_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

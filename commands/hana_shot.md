@@ -44,5 +44,5 @@ Record the full primary window of a running test Hana for one or more whole seco
 ```
 
 Omit `--view` to keep the current view. A recording ignores the crop of a view.
-Use `--out` for an MP4 file or a folder. The default cache keeps recordings for seven days.
+Use `--out` for an MP4 file or a folder. Nothing removes recordings automatically.
 Use `--webp` to add a looping WebP copy with ffmpeg.
