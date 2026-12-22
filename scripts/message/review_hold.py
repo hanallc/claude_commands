@@ -206,6 +206,13 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
+# Match a JSON key at the start of a line, including escaped quotes.
+KEY_PREFIX = re.compile(rb'\n"[^"\\]*(?:\\.[^"\\]*)*":')
+KEY_SEARCH_LIMIT = 3
+
+
+def _key_prefix(key: str) -> bytes:
+    return b"\n" + json.dumps(key).encode("ascii") + b":"
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -245,14 +252,16 @@ class MessageKeyRecords(MutableMapping[str, object]):
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
         self.marked: set[str] = set()
+        self.positions: dict[str, int] = {}
 
     def _locate(self, key: str) -> None:
         if key in self.before:
             return
         value: object = None
         if self.text:
-            prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
+            prefix = _key_prefix(key)
             start = self.text.find(prefix)
+            self.positions[key] = start
             if start >= 0:
                 end = self.text.index(b"\n", start + 1)
                 value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
@@ -317,31 +326,50 @@ class MessageKeyRecords(MutableMapping[str, object]):
                     print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
         self.before.update(deepcopy(updates))
 
+    def _render_base(self, changes: dict[str, object]) -> bytes:
+        """Replace changed lines and copy each unchanged range once."""
+        if not self.text:
+            changes = {**self.changes, **changes}
+        parts: list[bytes | memoryview[int]] = [KEY_HEADER]
+        for key, value in changes.items():
+            if value is not None:
+                parts.extend((_key_line(key, value), b",\n"))
+
+        view = memoryview(self.text)
+        cursor = len(KEY_HEADER)
+        for start in self._line_starts(changes):
+            if cursor < start:
+                parts.append(view[cursor:start])
+            cursor = self.text.index(b"\n", start) + 1
+        if cursor < len(view) - len(KEY_FOOTER):
+            parts.append(view[cursor:-len(KEY_FOOTER)])
+        elif len(parts) > 1:
+            # Each preceding range includes its final comma and newline.
+            parts[-1] = parts[-1][:-2]
+        parts.append(KEY_FOOTER)
+        return b"".join(parts)
+
+    def _line_starts(self, changes: dict[str, object]) -> list[int]:
+        if not self.text:
+            return []
+        missing = changes.keys() - self.positions.keys()
+        if len(missing) > KEY_SEARCH_LIMIT:
+            prefixes = {_key_prefix(key) for key in changes}
+            return [match.start() + 1 for match in KEY_PREFIX.finditer(self.text) if match[0] in prefixes]
+        for key in missing:
+            prefix = _key_prefix(key)
+            self.positions[key] = self.text.find(prefix)
+        return sorted(self.positions[key] + 1 for key in changes if self.positions[key] >= 0)
+
     def _join(self, base: Path, path: Path, changes: dict[str, object]) -> None:
-        if self.text:
-            data = _joined_keys(self.text, changes)
-        else:
-            records = {**self.changes, **changes}
-            rows = [_key_line(key, value) for key, value in records.items() if value is not None]
-            data = KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+        data = self._render_base(changes)
         write_bytes_atomic(base, data)
         self.text = data
+        self.positions.clear()
         self.changes.clear()
         self.marked = {key for key, value in self.loaded.items() if _has_delivery_mark(value)}
         if path.exists():
             _remove_changes(path)
-
-
-def _joined_keys(text: bytes, changes: dict[str, object]) -> bytes:
-    """Decode only the key on each line. Copy unchanged records intact."""
-    decoder = json.JSONDecoder()
-    rows = [_key_line(key, value) for key, value in changes.items() if value is not None]
-    for line in text[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n"):
-        if line:
-            key, _ = cast(tuple[str, int], decoder.raw_decode(line.decode("ascii")))
-            if key not in changes:
-                rows.append(line)
-    return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
 
 
 def _apply_changes(records: dict[str, object], changes: dict[str, object]) -> None:
