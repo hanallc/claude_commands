@@ -98,6 +98,9 @@ def _holder_folder() -> Path:
 _RECORD_LOCK_SECONDS: ContextVar[float | None] = ContextVar("_RECORD_LOCK_SECONDS", default=None)
 
 
+COMMAND_LIMIT = "the command time limit ended before the restart record step"
+
+
 class RecordBusy(TimeoutError):
     """The restart record lock did not become available before the deadline."""
 
@@ -310,12 +313,14 @@ def update(*, started: list[str], pending: list[str]) -> None:
         if wait is None:
             fcntl.flock(lock, fcntl.LOCK_EX)
         else:
+            lock_deadline = time.monotonic() + wait
             try:
-                worker_lifecycle.acquire_flock(lock, deadline=time.monotonic() + wait)
+                worker_lifecycle.acquire_flock(lock, deadline=lock_deadline)
             except worker_lifecycle.OperationDeadlineExpired as error:
                 action = (f"remove {', '.join(started)} from" if started else
                           f"save {', '.join(pending)} to" if pending else "update")
-                raise RecordBusy(f"could not {action} the restart record: the record is busy") from error
+                reason = COMMAND_LIMIT if worker_lifecycle.effective_deadline() < lock_deadline else "the record is busy"
+                raise RecordBusy(f"could not {action} the restart record: {reason}") from error
         save([row for row in read() if row not in started] + pending)
 
 

@@ -1192,12 +1192,14 @@ def _plain_terminal_step(retry: str) -> str:
     return f"Nate opens a plain terminal without a staff session. Nate runs {retry} there."
 
 
-def _record_retry_step(retry: str) -> str:
+def _record_retry_step(retry: str, reason: str) -> str:
+    if reason.endswith(shutdown_record.COMMAND_LIMIT):
+        return _plain_terminal_step(retry)
     return "Nate waits for the command that holds the restart record lock to finish. " + _plain_terminal_step(retry)
 
 
 def _report_record_busy(key: str, name: str, error: shutdown_record.RecordBusy, retry: str) -> None:
-    step = _record_retry_step(retry)
+    step = _record_retry_step(retry, str(error))
     if (report := _BULK_REPORT.get()) is None:
         print(f"{name}: restart anomaly: {_error_reason(error)}. {step}", file=sys.stderr)
     else:
@@ -1300,7 +1302,7 @@ class WorkerRestoreReports:
                     if failure_actions.get(identity) is RestoreFailureAction.INSPECT_WORKER:
                         reason = reason.removesuffix(RestoreFailureAction.INSPECT_WORKER.value).rstrip()
                     if identity in record_busy and not bulk.reports_restart:
-                        step = _record_retry_step(replace(self.command, only=(identity,)).retry())
+                        step = _record_retry_step(replace(self.command, only=(identity,)).retry(), reason)
                         bulk.issues[identity] = FollowUp(label, reason, step, operator=True)
                     else:
                         bulk.failure(identity, label, reason)
@@ -3315,7 +3317,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         for member, error in record_save_failures.items():
             if isinstance(error, shutdown_record.RecordBusy):
                 reason = str(error)
-                step = _record_retry_step(resume_retry([member]))
+                step = _record_retry_step(resume_retry([member]), reason)
             else:
                 reason = f"Could not save the restart record. {_error_reason(error)}"
                 step = UNKNOWN_ERROR_STEP

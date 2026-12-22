@@ -1366,6 +1366,8 @@ The record holds only rows that a restart starts:
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
 - An id stays only after a failure that a retry can fix, such as an unreadable dispatch record.
 `shutdown_record.update` holds the record lock for each change.
+If the command time limit ends first, the error names that limit.
+If the lock wait ends first, the error says "the record is busy".
 Unscoped `held-sessions` prunes confirmed live entries after a complete liveness read.
 It checks current liveness again under each row lock.
 It saves the live tab positions and preserves recorded stopped rows.
