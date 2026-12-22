@@ -1738,9 +1738,9 @@ class ForYouTests(unittest.TestCase):
                 mismatch = rebuild_row.ComparedChanges("/nix/store/older", "b" * 40, "a" * 40, ())
                 reads = 0
 
-                def publish_after_read(cache: Path, watch: need.SourceWatch | None = None) -> dict[str, rebuild_row.CachedChanges]:
+                def publish_after_read(cache: Path) -> dict[str, rebuild_row.CachedChanges]:
                     nonlocal reads
-                    _ = cache, watch
+                    _ = cache
                     reads += 1
                     if reads == 1:
                         _ = path.write_text(json.dumps({machine: asdict(mismatch)}))

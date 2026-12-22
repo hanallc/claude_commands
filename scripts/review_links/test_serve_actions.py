@@ -2948,7 +2948,7 @@ const until=async(test,message)=>{
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1})
         read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
-                                     include_running_revision=False, watch=None,
+                                     include_running_revision=False,
                                      read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
@@ -3158,7 +3158,7 @@ const until=async(test,message)=>{
             status, _, body = self.head("/console/for-you.json?view=count")
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0})
-            fields = assignment.read_actions(remote=True).value
+            fields = assignment.read_actions(remote=True)
         jq = Path(rebuild_row.__file__).with_name("statusline.jq")
         result = subprocess.run(["jq", "-r", "--arg", "pwd", str(self.root), "--arg", "for_you", fields.other_count,
                                  "-f", str(jq)],

@@ -673,10 +673,8 @@ def _decode_recorded_changes(value: object) -> CachedChanges:
                            tuple(cast(list[str], paths)), compared_paths, legacy_commits)
 
 
-def _read_changes(cache: Path, watch: need.SourceWatch | None = None) -> dict[str, CachedChanges]:
+def _read_changes(cache: Path) -> dict[str, CachedChanges]:
     path = changes_path(cache)
-    if watch is not None:
-        watch.watch(path)
     try:
         value = cast(object, json.loads(path.read_text(encoding="utf-8")))
         if not isinstance(value, dict):
@@ -686,25 +684,17 @@ def _read_changes(cache: Path, watch: need.SourceWatch | None = None) -> dict[st
             try:
                 result[machine] = _decode_recorded_changes(changes)
             except (ValueError, KeyError, TypeError, RecursionError):
-                if watch is not None:
-                    watch.mark_incomplete()
+                continue
         return result
-    except FileNotFoundError:
-        if watch is not None and not watch.verified_absence(path):
-            watch.mark_incomplete()
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        if watch is not None:
-            watch.mark_incomplete()
-    return {}
+        return {}
 
 
-def read_recorded_changes(config: str | Path, *, watch: need.SourceWatch | None = None) -> dict[str, CachedChanges]:
+def read_recorded_changes(config: str | Path) -> dict[str, CachedChanges]:
     """Read both the current and legacy forms of the changes cache."""
     try:
-        return _read_changes(cache_path(config), watch)
+        return _read_changes(cache_path(config))
     except (OSError, ValueError, KeyError):
-        if watch is not None:
-            watch.mark_incomplete()
         return {}
 
 
@@ -738,22 +728,21 @@ def _with_saved_running_paths(answer: RebuildAnswer,
     return replace(answer, saved_running_paths=answer.saved_running_paths | paths)
 
 
-def read_compared_changes(config: str | Path, answer: RebuildAnswer, *,
-                          watch: need.SourceWatch | None = None) -> dict[str, ComparedChanges]:
+def read_compared_changes(config: str | Path, answer: RebuildAnswer) -> dict[str, ComparedChanges]:
     """Read change lists that match the two systems compared."""
     if not answer.configured_revision():
         return {}
-    return {machine: changes for machine, cached in read_recorded_changes(config, watch=watch).items()
+    return {machine: changes for machine, cached in read_recorded_changes(config).items()
             if (changes := matched_changes(answer, machine, cached)) is not None}
 
 
 def read(config: str | Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = time.time,
-         watch: need.SourceWatch | None = None, read_only: bool = False) -> RebuildAnswer:
+         read_only: bool = False) -> RebuildAnswer:
     """Combine cached comparisons and open rebuild needs. A read-only call leaves observations intact."""
-    answer = _read_cache(config, clock, watch=watch, read_only=read_only)
+    answer = _read_cache(config, clock, read_only=read_only)
     errors: list[str] = []
     try:
-        needs = tuple(need.read_needs(errors) if watch is None else need.read_needs(errors, watch=watch))
+        needs = tuple(need.read_needs(errors))
         machines = set(answer.machines) | {summary.newest["machine"] for summary in needs}
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         return replace(answer, needs=RebuildNeedsUnavailable(str(error)))
@@ -792,21 +781,18 @@ def _observation_lock(path: Path, report_close_failure: Callable[[Exception], No
 
 
 def _report_observation_failure(cache: Path, machine: str, error: Exception,
-                                report_failure: Callable[[str], None], watch: need.SourceWatch | None) -> None:
+                                report_failure: Callable[[str], None]) -> None:
     report_failure(f"rebuild observed needs: {cache}: {machine}: {error}")
-    if watch is not None:
-        watch.mark_incomplete()
 
 
 @contextmanager
-def _lock_observations(cache: Path, *, report_failure: Callable[[str], None] = _report_comparison_failure,
-                       watch: need.SourceWatch | None = None) -> Generator[set[str]]:
+def _lock_observations(cache: Path, *, report_failure: Callable[[str], None] = _report_comparison_failure) -> Generator[set[str]]:
     """Lock each machine in order and record failures through release."""
     unavailable: set[str] = set()
 
     def report_lock_failure(machine: str, error: Exception) -> None:
         unavailable.add(machine)
-        _report_observation_failure(cache, machine, error, report_failure, watch)
+        _report_observation_failure(cache, machine, error, report_failure)
 
     with ExitStack() as resources:
         for machine in MACHINES:
@@ -818,14 +804,10 @@ def _lock_observations(cache: Path, *, report_failure: Callable[[str], None] = _
         yield unavailable
 
 
-def _read_observed_need(path: Path, watch: need.SourceWatch | None) -> bool:
-    if watch is not None:
-        watch.watch(path)
+def _read_observed_need(path: Path) -> bool:
     try:
         data = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
-        if watch is not None and not watch.verified_absence(path):
-            raise
         return False
     if data is not True:
         raise ValueError("Invalid observed rebuild need.")
@@ -846,12 +828,11 @@ class ObservedMachineNeed:
 
 
 def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
-                          locked: bool, report_failure: Callable[[str], None],
-                          watch: need.SourceWatch | None = None) -> ObservedMachineNeed:
+                          locked: bool, report_failure: Callable[[str], None]) -> ObservedMachineNeed:
     comparison = machine_rebuild_need(answer, machine)
     try:
         path = observed_need_path(cache, machine)
-        observed = _read_observed_need(path, watch)
+        observed = _read_observed_need(path)
         comparison = machine_rebuild_need(answer, machine, observed_need=observed)
         if locked and machine not in answer.unreadable_comparisons:
             if observed and not comparison.needed:
@@ -859,18 +840,15 @@ def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
             elif not observed and comparison.needed and machine not in answer.compared:
                 atomic_file.atomic_sample(path, "true")
     except (OSError, ValueError, RecursionError) as error:
-        _report_observation_failure(cache, machine, error, report_failure, watch)
+        _report_observation_failure(cache, machine, error, report_failure)
         return ObservedMachineNeed(comparison.needed, True)
     return ObservedMachineNeed(comparison.needed, False)
 
 
-def _read_cache(config: str | Path, clock: Callable[[], float], *,
-                watch: need.SourceWatch | None = None, read_only: bool = False) -> RebuildAnswer:
+def _read_cache(config: str | Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
     """Read the configured comparison cache without evaluating systems."""
     try:
         source = conf.path(config)
-        if watch is not None:
-            watch.watch(source)
         cache = cache_path(config)
     except (OSError, ValueError, KeyError) as error:
         if not read_only:
@@ -878,17 +856,17 @@ def _read_cache(config: str | Path, clock: Callable[[], float], *,
         return RebuildAnswer((), False)
     if not read_only and not cache.exists():
         # Lock files beside a missing cache would change the folder that its watchers read.
-        answer = _read_cache_file(source, cache, clock, watch)
+        answer = _read_cache_file(source, cache, clock)
         if not answer.configured_revision():
             return answer
-    with (nullcontext(set[str]()) if read_only else _lock_observations(cache, watch=watch)) as unavailable:
-        answer = _read_cache_file(source, cache, clock, watch, read_only=read_only)
+    with (nullcontext(set[str]()) if read_only else _lock_observations(cache)) as unavailable:
+        answer = _read_cache_file(source, cache, clock, read_only=read_only)
         if answer.configured_revision():
-            answer = _with_saved_running_paths(answer, lambda: _read_changes(cache, watch))
+            answer = _with_saved_running_paths(answer, lambda: _read_changes(cache))
             compared: list[str] = []
             for machine in MACHINES:
                 result = _observe_machine_need(cache, machine, answer, locked=not read_only and machine not in unavailable,
-                                               report_failure=_report_comparison_failure, watch=watch)
+                                               report_failure=_report_comparison_failure)
                 if result.needed:
                     compared.append(machine)
                 if result.unavailable:
@@ -943,12 +921,9 @@ def _decode_machine_comparison(machine: str, marker: RebuildNeedMarker, *,
     return DecodedMachineComparison(marker is RebuildNeedMarker.VALID, outcome, reading, path)
 
 
-def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float],
-                     watch: need.SourceWatch | None, *, read_only: bool = False) -> RebuildAnswer:
+def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
     """Read the comparison cache without evaluating systems."""
     try:
-        if watch is not None:
-            watch.watch(cache)
         with cache.open(encoding="utf-8") as stream:
             lines = stream.read().splitlines()
             stamp = os.fstat(stream.fileno())
@@ -1141,7 +1116,7 @@ def write(config: str | Path, run: CommandRunner = command_output, *, clock: Cal
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
-        answer = _read_cache_file(source, cache, clock, None)
+        answer = _read_cache_file(source, cache, clock)
         if not answer.refresh_due:
             return
         began = time.time_ns()

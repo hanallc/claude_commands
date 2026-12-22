@@ -218,21 +218,6 @@ def _request(value: Mapping[str, object], names: Mapping[str, str], waiting_work
                           names.get(concerns, concerns), created_at, waiting_work(concerns), requester)
 
 
-def _watch_completed_requests(watch: need.SourceWatch) -> None:
-    """Track archive changes for the cache without reading completed requests."""
-    folder = need.needs_folder() / "done"
-    watch.watch(folder)
-    try:
-        for path in folder.iterdir():
-            if path.suffix == ".json":
-                watch.watch(path)
-    except FileNotFoundError:
-        if not watch.verified_absence(folder):
-            watch.mark_incomplete()
-    except OSError:
-        watch.mark_incomplete()
-
-
 def action_row(record: UserAction, requester: str, *, requesters: Requesters | None = None) -> ForYouRow:
     """Show the stored action with the close line for its kind."""
     kind = action_card_kind(record)
@@ -579,19 +564,6 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
         return paths
 
 
-def _open_phase_ids(folder: Path, watch: need.SourceWatch | None) -> list[str]:
-    if watch is None:
-        return recorder_state.read_open_phase_ids(folder)
-    path = folder / recorder_state.STATE_FILENAME
-    watch.watch(path)
-    try:
-        return recorder_state.open_phase_ids(recorder_state.read_state(path))
-    except FileNotFoundError:
-        if not watch.verified_absence(path):
-            raise
-        return []
-
-
 _actions_lock = Lock()
 _confirmed_open_actions: dict[Path, int] = {}
 _requests_lock = Lock()
@@ -615,7 +587,7 @@ def complete_github_actions(store: ActionStore, records: tuple[UserAction, ...])
     return tuple(completed.get(record.key, record) for record in records)
 
 
-def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableSource],
+def _read_actions(unavailable: list[UnavailableSource],
                   skipped_action: Callable[[Path, Exception], None] | None = None, *, for_console: bool = False,
                   read_only: bool = False,
                   ) -> tuple[tuple[UserAction, ...], CountPartRead[int]]:
@@ -634,14 +606,13 @@ def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableS
 
     with (nullcontext() if read_only else _actions_lock):
         folder = store.folder.absolute()
-        source_watch = watch.watch if watch is not None else None
         try:
             if for_console:
-                records = store.list(watch=source_watch, skipped=skip_action, allow_invalid_created_at=True)
+                records = store.list(skipped=skip_action, allow_invalid_created_at=True)
             elif skipped_action is not None:
-                records = store.list(watch=source_watch, skipped=skip_action)
+                records = store.list(skipped=skip_action)
             else:
-                records = store.list() if source_watch is None else store.list(watch=source_watch)
+                records = store.list()
         except (OSError, ValueError, RecursionError) as error:
             unavailable.append(UnavailableSource("actions", str(error)))
             if not read_only and folder in _confirmed_open_actions:
@@ -722,8 +693,7 @@ class RebuildOccurrence:
     found_at: str = ""
 
 
-def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool,
-                          watch: need.SourceWatch | None = None) -> RebuildOccurrence:
+def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool) -> RebuildOccurrence:
     """Keep the first detection time with the comparison card until the need ends."""
     generation = comparison_path(ActionStore().folder, machine)
 
@@ -742,8 +712,6 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
         return stamp, RebuildOccurrence(card_id, found_at if previous == card_id else "")
 
     if read_only:
-        if watch is not None:
-            watch.watch(generation)
         return current()[1]
 
     def needs_save(card: RebuildOccurrence) -> bool:
@@ -754,13 +722,10 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
         receipt = rebuild_clear_path(card.card_id)
         return receipt is not None and receipt.is_file()
 
-    # Avoid a lock file for an idle machine. A page can reuse an open card without a lock.
-    if closed or watch is None:
-        _, card = current()
-        if not needs_save(card):
-            if watch is not None:
-                watch.watch(generation)
-            return card
+    # Avoid a lock file for an idle machine, and reuse an open card without a lock.
+    _, card = current()
+    if not needs_save(card):
+        return card
 
     generation.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(generation.with_suffix(".lock")):
@@ -773,16 +738,12 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
                 found_at = datetime.now(timezone.utc).isoformat()
                 atomic_file.write_text_atomic(generation, f"{stamp}\n{card.card_id}\n{found_at}\n", new_file_mode=0o600)
                 card = RebuildOccurrence(card.card_id, found_at)
-        # Record the version that the status line uses before another writer can change it.
-        if watch is not None:
-            watch.watch(generation)
         return card
 
 
 def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
          include_running_revision: bool = True,
-         watch: need.SourceWatch | None = None,
          skipped_action: Callable[[Path, Exception], None] | None = None, for_console: bool = False,
          delivery_status: DeliveryStatus | None = None,
          read_only: bool = False,
@@ -794,8 +755,6 @@ def read(config: Path | None = None, *,
     names: dict[str, str] = {}
     members_by_reference: dict[str, staff.StaffRow] = {}
     try:
-        if watch is not None and members is None:
-            watch.watch(staff.record_path())
         if members is None:
             members = staff.local_snapshot() if read_only else staff.snapshot()
         for member in members.rows:
@@ -823,14 +782,13 @@ def read(config: Path | None = None, *,
                 holder = members_by_reference.get(str(member.parent.id), member)
             if isinstance(holder.run, staff.OpenRun):
                 try:
-                    work = ", ".join(_open_phase_ids(holder.run.path, watch)) or "Not recorded"
+                    work = ", ".join(recorder_state.read_open_phase_ids(holder.run.path)) or "Not recorded"
                 except (OSError, ValueError, RecursionError) as error:
                     unavailable.append(UnavailableSource(f"staff work {reference}", str(error)))
         work_by_reference[reference] = f"{name}: {work}"
         return work_by_reference[reference]
 
-    records, actions_count = _read_actions(watch, unavailable, skipped_action,
-                                          for_console=for_console, read_only=read_only)
+    records, actions_count = _read_actions(unavailable, skipped_action, for_console=for_console, read_only=read_only)
     senders = Requesters(members) if for_console and include_running_revision else None
     rows = [action_row(record, names.get(record.requested_by, record.requested_by), requesters=senders)
             for record in records]
@@ -839,21 +797,16 @@ def read(config: Path | None = None, *,
     refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status,
                                          requesters=senders, question_headers_only=question_headers_only)
     unavailable.extend(refusal_failures)
-    if watch is not None:
-        for path in sources:
-            watch.watch(path)
     rows.extend(refusal_rows)
 
     with (nullcontext() if read_only else _requests_lock):
         try:
-            answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch, read_only=read_only)
+            answer = rebuild if rebuild is not None else rebuild_row.read(config, read_only=read_only)
         except (OSError, ValueError, TypeError, RecursionError) as error:
             answer = rebuild_row.RebuildAnswer((), True, needs=rebuild_row.RebuildNeedsUnavailable(str(error)))
         pending, requests_count, needs = _read_rebuild_requests(answer.needs, names, waiting_work, unavailable,
                                                                 read_only=read_only)
     compared_count = _compared_machines(answer)
-    if watch is not None and not read_only:
-        _watch_completed_requests(watch)
 
     compared = compared_count.value
     working_directories: dict[str, str] = {}
@@ -887,7 +840,7 @@ def read(config: Path | None = None, *,
                 expected_path = saved.path
             try:
                 occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed,
-                                                             read_only=read_only, watch=watch)
+                                                             read_only=read_only)
             except (OSError, ValueError) as error:
                 unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
                 continue
@@ -897,8 +850,6 @@ def read(config: Path | None = None, *,
             unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
             continue
         if receipt is not None:
-            if watch is not None:
-                watch.watch(receipt)
             if receipt.is_file():
                 cleared.add(machine)
     cleared &= machines
@@ -907,7 +858,7 @@ def read(config: Path | None = None, *,
     changes: dict[str, rebuild_row.ComparedChanges] = {}
     if include_running_revision and machines:
         try:
-            changes = dict(rebuild_row.read_compared_changes(config, answer, watch=watch))
+            changes = dict(rebuild_row.read_compared_changes(config, answer))
         except (OSError, ValueError, KeyError, TypeError) as error:
             unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
     visible_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in machines)
@@ -954,15 +905,15 @@ def read_for_console(*, include_running_revision: bool = False,
 
 def read_for_status_line(config: Path | None = None, *,
                          rebuild: rebuild_row.RebuildAnswer | None = None,
-                         watch: need.SourceWatch | None = None, members: staff.StaffSnapshot | None = None,
+                         members: staff.StaffSnapshot | None = None,
                          read_only: bool = False) -> ForYouSnapshot:
     """Keep the comparison deadline when the action count is unavailable."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
     try:
         return read(config, rebuild=rebuild, members=members, include_running_revision=False,
-                    watch=watch, read_only=read_only)
+                    read_only=read_only)
     except RecursionError as error:
-        answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch, read_only=read_only)
+        answer = rebuild if rebuild is not None else rebuild_row.read(config, read_only=read_only)
         return ForYouSnapshot((), (UnavailableSource("For you", str(error)),), answer.machines, answer.refresh_due,
                               answer.comparison_deadline)
 

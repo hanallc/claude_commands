@@ -795,7 +795,7 @@ Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
 The status line counts open actions under `For you:` and excludes rebuilds.
 A zero count hides the row.
-`assignment.py` reads both rows before it replaces itself with jq.
+`assignment.py` writes the count to the shared rows for all sessions (see `docs/as-built/statusline.md`).
 The Mac requests `/console/for-you.json?view=count` for the counts without command text.
 The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
 `tailscale ip -4` returns the peer address.
@@ -901,7 +901,7 @@ The question cards show at the top of the open item, above the fields (List 1087
 
 The For you Type chip follows All.
 It uses the same action reader as the Needs me rows that stop work now.
-That reader excludes cleared rebuild cards from the Review chip and status line counts.
+That reader excludes cleared rebuild cards from the Review chip count.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
 The first row, **Asked at**, shows the original request time in the user's time zone.
@@ -4405,8 +4405,8 @@ The page uses WebGL and loads three.js from cdnjs.
 `/console/rebuilds.html` lists machines that require a rebuild and shows commit details.
 The status line on natedev starts the comparison refresh for Studio and the Rebuilds page.
 The `For you:` row shows the count of other open actions or `Unavailable` when the count fails.
-When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
-Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
+When the comparison expires, the shared read starts one refresh.
+The shared rows keep the previous count while the refresh runs if the read was complete.
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.
