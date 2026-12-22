@@ -174,6 +174,44 @@ class ReceiptTests(ListPageFixture):
             self.assertEqual(sent.call_count, 2)
             self.assertIn(repair.words, cast(str, sent.call_args.args[2]))
 
+    def post_studio_action(self, fields: dict[str, str], replay: bool) -> None:
+        server = self.server
+        headers = {"Origin": f"http://127.0.0.1:{server.server_port}", "Connection": "close",
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        if replay:
+            headers[send_hold.REPLAY_HEADER] = "1"
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.settimeout(TEST_HANG_GUARD_SECS)
+            peer.settimeout(TEST_HANG_GUARD_SECS)
+            connection = HTTPConnection("127.0.0.1", server.server_port)
+            connection.sock = client
+            connection.request("POST", studio_page.PAGE_PATH, urlencode(fields), headers)
+            server.finish_request(peer, ("127.0.0.1", 12345))
+            with connection.getresponse() as response:
+                self.assertEqual(response.status, 200, response.read()[:500])
+
+    def test_mark_read_clears_the_fault_only_after_separate_words_arrive(self) -> None:
+        server = self.server
+        cases: tuple[tuple[str, change_page.DeliveryOutcome | OSError], ...] = (
+            ("confirmed", change_page.DeliveryConfirmed()),
+            ("refused", change_page.FailedDelivery("attempt", self.root, "row", "Offline")),
+            ("unconfirmed", change_page.DeliveryUnconfirmed()),
+            ("error", OSError("Offline")),
+            ("absent", change_page.DeliveryConfirmed()),
+        )
+        for replay in (False, True):
+            for result, outcome in cases:
+                with self.subTest(replay=replay, result=result):
+                    item = self.add("Check totals")
+                    fields = self.fields(item, "read", words="" if result == "absent" else "Check totals.")
+                    with (patch.object(server, "verified_tailscale_address", server.bound_address),
+                          patch.object(server, "deliver_list_notice", side_effect=[outcome]) as send,
+                          patch.object(serve.ReviewLinksHandler, "clear_review_save_fault") as clear):
+                        self.post_studio_action(fields, replay)
+                    self.assertEqual(send.call_count, int(result != "absent"))
+                    self.assertEqual(clear.call_count, int(result in ("confirmed", "absent")))
+
     def test_studio_words_retry_only_the_missing_recipient(self) -> None:
         server = self.server
         for action, replay, result in (("read", False, "failed"), ("read", True, "sent"),
@@ -189,10 +227,6 @@ class ReceiptTests(ListPageFixture):
                         details=list_records.ChoiceDetails(("Today", "Tomorrow"), "We set the date."))
                     item = list_records.load(MORTY.id, item.id)
                 fields = self.fields(item, action, words="Check the totals.", until="delivered" if action == "park" else "")
-                headers = {"Origin": f"http://127.0.0.1:{server.server_port}", "Connection": "close",
-                           "Content-Type": "application/x-www-form-urlencoded"}
-                if replay:
-                    headers[send_hold.REPLAY_HEADER] = "1"
                 attempts: list[str] = []
 
                 def send(person: staff.StaffId, _sender: str, words: str, *, key: str) -> change_page.DeliveryOutcome:
@@ -208,16 +242,7 @@ class ReceiptTests(ListPageFixture):
                 with (patch.object(server, "verified_tailscale_address", server.bound_address),
                       patch.object(change_page, "send_to_staff", side_effect=send) as messages,
                       patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
-                    client, peer = socket.socketpair()
-                    with client, peer:
-                        client.settimeout(TEST_HANG_GUARD_SECS)
-                        peer.settimeout(TEST_HANG_GUARD_SECS)
-                        connection = HTTPConnection("127.0.0.1", server.server_port)
-                        connection.sock = client
-                        connection.request("POST", studio_page.PAGE_PATH, urlencode(fields), headers)
-                        server.finish_request(peer, ("127.0.0.1", 12345))
-                        with connection.getresponse() as response:
-                            self.assertEqual(response.status, 200, response.read()[:500])
+                    self.post_studio_action(fields, replay)
                     self.assertEqual(len(attempts), 1)
                     server.retry_studio_notices()
                     self.assertEqual(attempts, [attempts[0]] * 2)

@@ -1841,6 +1841,29 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(cell.lower().count("not sent to "), 1, cell)
                 self.assertIn(f"Not sent to {MORTY.name}.", cell)
 
+    def test_newer_park_alert_precedes_a_typed_tell_on_open_and_closed_rows(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Delivery notice")
+        tell = list_records.PageFeedback("a" * 32, "Check totals.", "alerted", DWIGHT.name,
+                                         typed_words=True, failed_recipients=(MORTY.id,))
+        park = list_records.PageFeedback("b" * 32, "Park until delivery.", "alerted", "sdlc", action="park")
+        entries = tuple(list_records.ItemChange(NOW, notice, list_records.PAGE_SOURCE) for notice in (tell, park))
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(item, log=(*item.log, *entries)))
+        for closed in (False, True):
+            with self.subTest(closed=closed), patch.object(the_list, "feedback_notice_time", return_value=NOW):
+                if closed:
+                    _ = the_list.close(MORTY.id, item.id, "Done.", source=MORTY.name)
+                    page = list_page.render_closed_rows(root)
+                else:
+                    page = self.render_card_fixture(root)
+                cell = without_role_colors(page.decode().split('<td data-label="State">', 1)[1].split('</td>', 1)[0])
+                self.assertEqual(cell.count(f"not sent to {MORTY.name}; sdlc told, "), 1, cell)
+                self.assertIn("13:00 EST", cell)
+                self.assertNotIn(f"{DWIGHT.name} told", cell)
+                self.assertEqual(cell.count(f"Not sent to {MORTY.name}."), 1, cell)
+
     def test_delivery_notices_color_staff_names_and_keep_the_recorded_words(self) -> None:
         item = self.add("Delivery notice")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")

@@ -5606,14 +5606,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         extra_words = (submission.words if isinstance(submission, list_page.ListActionWithWords)
                        and submission.words != delivery else None)
 
-        def deliver_extra_words() -> None:
+        studio_words = extra_words is not None and action in ("read", "park", "unpause")
+
+        def deliver_extra_words() -> change_page.DeliveryOutcome | None:
             if extra_words is None:
-                return
-            if action in ("read", "park", "unpause"):
-                _ = server.deliver_list_notice(review_actions.StudioNoticeDelivery(
+                return None
+            if studio_words:
+                return server.deliver_list_notice(review_actions.StudioNoticeDelivery(
                     extra_words.keeper, extra_words.identity, extra_words.request, server.delivery_status))
-            else:
-                list_page.deliver(extra_words)
+            list_page.deliver(extra_words)
+            return None
 
         if self.headers.get(send_hold.REPLAY_HEADER) == "1" and action != "tell":
             try:
@@ -5630,12 +5632,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 try:
                     self.json_response(200, reply)
                 finally:
-                    if extra_words is not None:
-                        try:
-                            deliver_extra_words()
-                        except OSError as error:
-                            print(f"review-links List words delivery: {error}", file=sys.stderr)
-                if not pending or isinstance(outcome, change_page.DeliveryConfirmed):
+                    try:
+                        words_outcome = deliver_extra_words()
+                    except OSError as error:
+                        print(f"review-links List words delivery: {error}", file=sys.stderr)
+                        words_outcome = change_page.DeliveryUnconfirmed()
+                if ((not pending or isinstance(outcome, change_page.DeliveryConfirmed))
+                        and (not studio_words or isinstance(words_outcome, change_page.DeliveryConfirmed))):
                     self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
         with server.item_delivery(pending or has_words) as check:
@@ -5648,8 +5651,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     try:
                         outcome = deliver_notice()
                     finally:
-                        deliver_extra_words()
-                    if not isinstance(delivery, review_actions.StudioNoticeDelivery) or isinstance(outcome, change_page.DeliveryConfirmed):
+                        words_outcome = deliver_extra_words()
+                    if ((not isinstance(delivery, review_actions.StudioNoticeDelivery)
+                         or isinstance(outcome, change_page.DeliveryConfirmed))
+                            and (not studio_words or isinstance(words_outcome, change_page.DeliveryConfirmed))):
                         self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
                 except OSError as error:
                     print(f"review-links delivery status: {error}", file=sys.stderr)

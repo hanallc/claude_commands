@@ -6266,16 +6266,16 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                     pictures[link.text] = None
     feedback = ("", "", "")
     notices = tuple(the_list.feedback_requests(item).values())
-    for notice in reversed(notices):
-        if notice.typed_words and notice.state == "alerted" and notice.alerted_to:
-            # The failure line already names the missing recipients.
-            feedback = ("", "", notice.alerted_to)
-            break
-    else:
-        if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-            notice = tuple(notice for notice in notices if notice.can_deliver())[-1]
-            if notice.state == "alerted" and not notice.studio_save_notice:
-                feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
+    if isinstance(sent := the_list.feedback_notice_time(item), datetime):
+        latest = next(notice for notice in reversed(notices) if notice.can_deliver())
+        if latest.state == "alerted" and not latest.studio_save_notice and not latest.typed_words:
+            feedback = (sent.isoformat(), latest.recipient_id(keeper), latest.alerted_to)
+    if not feedback[0]:
+        for notice in reversed(notices):
+            if notice.typed_words and notice.state == "alerted" and notice.alerted_to:
+                # The failure line already names the missing recipients.
+                feedback = ("", "", notice.alerted_to)
+                break
     question_kind = the_list.question_item(item)
     question_updates = (the_list.question_row_updates(item)
                         if isinstance(question_kind, list_records.QuestionItemKind) else ())
