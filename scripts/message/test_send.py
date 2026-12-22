@@ -3973,7 +3973,7 @@ class SendTests(SendFixture):
             for line in (self.root / "log.jsonl").read_text().splitlines(keepends=True):
                 self.assertTrue(line.endswith("\n"))
                 try:
-                    value: object = json.loads(line)
+                    value = cast(object, json.loads(line))
                 except json.JSONDecodeError:
                     # Only overlapping writes can leave fragments before the complete rows.
                     self.assertEqual(order, "during")
@@ -6088,7 +6088,7 @@ with open(sys.argv[1], "a") as log:
                                                                               "prompt": text}}), file=stream)
             with redirect_stdout(io.StringIO()) as result:
                 self.assertEqual(staff.main(["update-current-session", reader.current_session, current, "--json"]), 0)
-            self.staff_rows[current] = staff.StaffRow.from_json(json.loads(result.getvalue()))
+            self.staff_rows[current] = staff.StaffRow.from_json(cast(object, json.loads(result.getvalue())))
             with redirect_stderr(io.StringIO()) as errors:
                 _ = send.drain_release_requests(folder)
             self.assertIn(f"{source}:2", errors.getvalue())
