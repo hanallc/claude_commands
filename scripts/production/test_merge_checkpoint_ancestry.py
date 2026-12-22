@@ -327,6 +327,8 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                     self.executable(self.bin / "checkpoint-test", STUB + '''
 if "-E" not in args:
     print("    FAIL [  0.1s] (1/1) proof fixture_flake")
+    print(" Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped")
+    print("    FAIL [  0.1s] (1/1) proof fixture_flake")
     raise SystemExit(1)
 ''')
                     _ = (self.state / "fail-once-test-proof").touch()
