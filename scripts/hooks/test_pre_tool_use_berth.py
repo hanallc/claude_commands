@@ -42,6 +42,8 @@ class ClaudeBerthTests(unittest.TestCase):
     protected_tip = ""
     board_status = ""
     native_status = 0
+    fail_all_calls = False
+    fail_after_release = False
     release_failure: tuple[str, str] | OSError | subprocess.TimeoutExpired | None = None
 
     @override
@@ -73,6 +75,8 @@ class ClaudeBerthTests(unittest.TestCase):
                 return original(command, **options)
             environment = cast(dict[str, str], options.get("env") or os.environ)
             self.calls.append((command[1:], environment.get(work_name.SESSION_ENVIRONMENT, ""), options.get("input")))
+            if self.fail_all_calls and isinstance(self.release_failure, Exception):
+                raise self.release_failure
             if command[1] == "hook":
                 return subprocess.CompletedProcess(command, self.native_status, "", "")
             acquired = {"reservation_id": "r1", "coordination_run_id": "c1", "phase_start_head": self.head,
@@ -80,10 +84,14 @@ class ClaudeBerthTests(unittest.TestCase):
             if command[1] == "claim":
                 status, data = "claimed", acquired
             elif command[1] == "board":
+                if self.board_status == "unavailable":
+                    return subprocess.CompletedProcess(command, 1, "", "cannot confirm on board")
                 status = self.board_status or ("outstanding" if self.protected_tip else "active")
                 data = {"reservation_id": "r1", "lifecycle": {
                     "status": status, "protected_tip": self.protected_tip}}
             elif command[1] == "release":
+                if self.fail_after_release:
+                    self.board_status = "unavailable"
                 if isinstance(self.release_failure, Exception):
                     raise self.release_failure
                 if self.release_failure is not None:
@@ -404,7 +412,26 @@ class ClaudeBerthTests(unittest.TestCase):
                 with self.subTest(reason=reason):
                     self.release_failure = failure
                     refused(self.head, reason)
+            self.fail_all_calls = True
+            for failure, reason in (
+                (OSError("cargo-berth missing"), "cargo-berth missing"),
+                (subprocess.TimeoutExpired("cargo-berth", 1), "timed out"),
+            ):
+                with self.subTest(all_calls=reason):
+                    self.release_failure = failure
+                    refused(self.head, reason)
+            self.fail_all_calls = False
+            self.fail_after_release = True
+            with self.subTest(reason="release and board"):
+                self.release_failure = ("", "release refused")
+                refused(self.head, "release refused")
             self.release_failure = None
+            self.board_status = ""
+            with self.subTest(reason="board after release"):
+                refused(self.head, "cannot confirm on board")
+            self.fail_after_release = False
+            self.board_status = ""
+            self.protected_tip = ""
             pending = (phase.directory / phase_reservation.STATE_FILE).read_bytes()
             _ = subprocess.run(["git", "-C", str(self.repo), "switch", "--detach", base], check=True, capture_output=True)
             sibling = commit_repository(self.repo, "Other work", allow_empty=True)
