@@ -11402,7 +11402,7 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False)
 
 
 def release_legacy_review(session: str, membership: staff.StaffSnapshot, *, previous_session: str = "") -> Result:
-    row = membership.by_current_session(session) or membership.session_alias(session)
+    row = membership.session_member(session)
     if previous_session:
         previous = membership.by_current_session(previous_session)
         if row is not None and previous is not None and row.id != previous.id:
@@ -11859,11 +11859,21 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
     review_hold.prepare_message_keys(STATE)
     member = kept_member(identity)
-    with kept_turn(kept_owner(member)) as acquired:
-        if not acquired:
+    with ExitStack() as turns:
+        if not turns.enter_context(kept_turn(kept_owner(member))):
             return 0
-        row = member if isinstance(member, staff.StaffRow) else staff.authority_snapshot().by_current_session(member.conversation)
+        if isinstance(member, staff.StaffRow):
+            row = member
+        else:
+            membership = staff.authority_snapshot()
+            row = (membership.session_member(member.conversation) if isinstance(member, ConversationRecipient)
+                   else membership.by_current_session(member.conversation))
         lock_id = row.id if row is not None else identity
+        # Keep the native queue exclusive with pending and the member exclusive with other drains.
+        if isinstance(member, ConversationRecipient) and row is not None:
+            if not turns.enter_context(kept_turn(staff_queue_key(row.id))):
+                review_hold.mark_kept(identity)
+                return EXIT["failed"]
         if lock_id != identity:
             review_hold.mark_native_waiter(lock_id, identity)
         with review_hold.try_pause_lock(lock_id) as available:
@@ -12060,13 +12070,16 @@ class DirectorHandoff(Enum):
 
 def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends: int) -> DirectorHandoff:
     membership = staff.authority_snapshot()
-    row = member if isinstance(member, staff.StaffRow) else membership.by_current_session(member.conversation)
+    row = (member if isinstance(member, staff.StaffRow)
+           else membership.session_member(member.conversation) if isinstance(member, ConversationRecipient)
+           else membership.by_current_session(member.conversation))
     if isinstance(member, PeerMailbox):
         target = entry["to"]
         if target.startswith(STAFF_PREFIX):
             row = membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX)))
         else:
-            row = membership.by_current_session(target.removeprefix(SESSION_PREFIX).removeprefix(CODEX_PREFIX))
+            row = (membership.session_member(target.removeprefix(SESSION_PREFIX)) if target.startswith(SESSION_PREFIX)
+                   else membership.by_current_session(target.removeprefix(CODEX_PREFIX)))
     if isinstance(member, RemovedStaffMailbox) or row is None or (not sends and base_kind(row.kind) != "worker"):
         return DirectorHandoff.NO_DIRECTOR
     parent = membership.parent_of(row)
@@ -12397,6 +12410,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         result.outcome == "skipped" and is_once_accepted_skip(result.detail))
     event = "kept" if initial is not None and result.outcome in ("kept", "queued") else "delivered"
     park = False
+    absent_session = ""
     if worker_result and result.outcome in ("kept", "queued"):
         accepted = False
     if worker_result and isinstance(result, CanceledRunResult) and entry.get("result_director_accepted"):
@@ -12489,7 +12503,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             session = str(current.current_session) if current else entries[0].get("recipient_session", "")
         else:
             session = target.partition(":")[2] if target.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
-            current = membership.by_current_session(session) if session else None
+            current = (membership.session_member(session) if target.startswith(SESSION_PREFIX)
+                       else membership.by_current_session(session) if session else None)
         stopped_worker = (isinstance(result, KeptRecipientOffline) and current is not None
                           and base_kind(current.kind) == "worker")
         # A stopped worker still has a roster entry. The director takes the message below.
@@ -12498,7 +12513,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             removed = staff_target and current is None and complete
             unknown_session = removed and not session
             presence = RecipientPresence.UNRESOLVED
-            if current is None and session and membership.by_current_session(session) is None:
+            if current is None and session and (not staff_target or membership.by_current_session(session) is None):
                 presence = recipient_presence(target, session, membership)
             if not removed and presence is RecipientPresence.PEER_UNAVAILABLE:
                 presence = RecipientPresence.UNRESOLVED
@@ -12507,6 +12522,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             if not unknown_session and not all(checks):
                 return EXIT["failed"]
             reason = "no longer exists" if confirmed else "has no current staff record"
+            if confirmed and owner.startswith(SESSION_PREFIX):
+                absent_session = f"{owner} {reason}"
             for item in entries:
                 queue_delivery_notice(item, membership, reason)
             park = True
@@ -12566,6 +12583,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     continue
                 finished.append(row.message.copy())
                 if park:
+                    if absent_session and row.message["reason"].startswith("no live session answers to "):
+                        row.message["reason"] = absent_session
                     _ = row.message.pop("kept_after_busy", None)
                     if worker_result:
                         row.message["kept_receipt"] = receipt
@@ -12619,7 +12638,8 @@ def restore_session_retries(path: Path) -> list[QueueRow]:
             entry = row.message
             entry["kept_notice_at"] = datetime.fromisoformat(entry["time"]).timestamp() + delay
             entry["kept_after_busy"] = True
-            entry["kept_id"] = uuid.uuid4().hex
+            if "kept_id" not in entry:
+                entry["kept_id"] = uuid.uuid4().hex
             rows[index] = _new_queue_row(entry)
         _rewrite_queue(path, rows)
         return rows
@@ -13347,6 +13367,7 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
     if options.kept_entry is not None and target.startswith((SESSION_PREFIX, CODEX_PREFIX, STAFF_PREFIX)):
         identity = target.partition(":")[2]
         worker = (membership.by_id(staff.StaffId(identity)) if target.startswith(STAFF_PREFIX)
+                  else membership.session_member(identity) if target.startswith(SESSION_PREFIX)
                   else membership.by_current_session(identity))
         if worker is not None and base_kind(worker.kind) == "worker":
             for row in observed.entries:

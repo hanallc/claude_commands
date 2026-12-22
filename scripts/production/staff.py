@@ -1498,6 +1498,10 @@ class StaffSnapshot:
     def by_current_session(self, session_id: str) -> StaffRow | None:
         return self.rows_by_current_session.get(session_id)
 
+    def session_member(self, reference: str) -> StaffRow | None:
+        """Give an exact conversation priority over a member alias."""
+        return self.by_current_session(reference) or self.session_alias(reference)
+
     def session_alias(self, reference: str) -> StaffRow | None:
         """Return a member only when the address does not select an exact conversation."""
         if not reference or self.by_current_session(reference) is not None:
@@ -3071,7 +3075,8 @@ def current_session_target(target: str) -> str:
     """Resolve a retained member address when delivering to its live conversation."""
     if not target.startswith("session:"):
         return target
-    row = initial_snapshot().session_alias(target[8:])
+    membership = initial_snapshot()
+    row = membership.rows_by_id.get(StaffId(target[8:])) or membership.session_alias(target[8:])
     return "session:" + row.current_session if row is not None else target
 
 

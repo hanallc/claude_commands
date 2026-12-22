@@ -1275,18 +1275,18 @@ class SendTests(SendFixture):
             self.assertEqual(sum(row.get("kept_id", "") in alert for alert in alerts), 1)
         self.assertTrue(send.once_accepted(receipt))
 
-    def save_old_session(self, target: str, *, group: bool = False) -> Path:
+    def save_old_session(self, target: str, *, group: bool = False, overdue: bool = True) -> Path:
         mailbox = send.ConversationRecipient(send.machine(), target)
         message = send.Message(mailbox.address, "author", "", "Group report." if group else "Direct report.",
                                "producer-batch:" + "b" * 32 if group else None, review_batch=group, once_per_key=group)
         send.enqueue(message, f"no live session answers to {mailbox.address}, so it is kept under that name",
-                     send.now() - timedelta(days=1), mailbox=mailbox)
+                     send.now() - timedelta(days=int(overdue)), mailbox=mailbox)
         path = send.queue_for(mailbox.address)
         rows = send.read_queue(path)
         if group:
             rows[-1]["notice_targets"] = "staff:first staff:second"
         else:
-            rows[-1]["kept_id"] = "original-id"
+            rows[-1]["kept_id"] = "original-id" if overdue else target
         _ = path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return path
 
@@ -1297,7 +1297,11 @@ class SendTests(SendFixture):
               mock.patch.object(send, "now", return_value=start) as clock, redirect_stderr(io.StringIO())):
             for minutes in (0, 1, 15, 16, 17, 31):
                 clock.return_value = start + timedelta(minutes=minutes)
-                deadlines = send.release_waiting_batches()
+                groups: send.ReleaseGroups = {}
+                deadlines = send.release_waiting_batches(collect_into=groups)
+                for tasks in groups.values():
+                    for task in tasks:
+                        task()
                 _ = send.next_kept_notice(deadlines)
 
     def test_parked_session_keeps_one_notice_until_return(self) -> None:
@@ -1311,6 +1315,7 @@ class SendTests(SendFixture):
             self.assertEqual(len(parked), 2)
             self.assertFalse(any(send.active_kept(row) for row in parked))
             self.assertEqual(parked[0].get("kept_id"), "original-id")
+            self.assertEqual({row["reason"] for row in parked}, {"session:lost no longer exists"})
             for _scan in range(2):
                 _ = send.release_waiting_batches()
                 self.assertEqual(send.read_queue(path), parked)
@@ -1328,13 +1333,14 @@ class SendTests(SendFixture):
         for case in ("pause", "lock"):
             with self.subTest(case=case), mock.patch.object(review_hold, "start_kept_delivery"):
                 self.relayed.clear()
+                self.staff_rows.clear()
                 row = self.pause_recipient()
-                member = replace(row, id=staff.StaffId("original-" + case))
+                member = replace(row, id=staff.StaffId(case + "-original"))
                 del self.staff_rows["recipient"]
                 active = replace(member, paused=staff.Active())
                 self.staff_rows[member.id] = member if case == "pause" else active
                 target = member.id if case == "pause" else member.id[:9]
-                path = self.save_old_session(target)
+                path = self.save_old_session(target, overdue=False)
                 with ExitStack() as stack:
                     if case == "lock":
                         stack.enter_context(review_hold.pause_lock(member.id))
@@ -1349,6 +1355,7 @@ class SendTests(SendFixture):
                 self.assertEqual(send.read_queue(path), [])
 
     def test_saved_staff_address_waits_for_offline_member(self) -> None:
+        self.session("author", "author")
         self.staff_member("replacement", "Member")
         member = replace(self.staff_rows.pop("replacement"), id=staff.StaffId("original-member"))
         self.staff_rows[member.id] = member
@@ -1377,6 +1384,18 @@ class SendTests(SendFixture):
         third = Event()
         held = Event()
         attempted = Event()
+        collision = Event()
+        release = send.release_kept
+
+        def guarded_release(identity: staff.StaffId, retries: dict[staff.StaffId, float] | None, *, ready: bool = False) -> None:
+            try:
+                release(identity, retries, ready=ready)
+            finally:
+                # Free the other task even if this task never reaches the collision.
+                third.set()
+                held.set()
+                attempted.set()
+
         submit = send.send_kept
         order = send.new_queue_order
         notices: list[str] = []
@@ -1384,10 +1403,10 @@ class SendTests(SendFixture):
 
         def overlap(entry: send.QueuedMessage, receipt: str) -> send.Result:
             if entry["to"] == other.to:
-                _ = third.wait()
+                self.assertTrue(third.wait(TEST_HANG_GUARD_SECS))
                 with send.locked():
                     held.set()
-                    _ = attempted.wait()
+                    self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
             return submit(entry, receipt)
 
         def count(address: str, receiver: str, text: str, key: str, *, succeeded: bool | None = None,
@@ -1399,7 +1418,9 @@ class SendTests(SendFixture):
             if len(notices) != 3 or third.is_set():
                 return order()
             third.set()
-            _ = held.wait()
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            self.assertFalse(attempted.is_set())
+            collision.set()
             try:
                 return order()
             finally:
@@ -1407,9 +1428,11 @@ class SendTests(SendFixture):
 
         with (mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO()),
               mock.patch.object(send, "send_kept", new=overlap), mock.patch.object(send, "send_delay_notice", new=count),
+              mock.patch.object(send, "release_kept", new=guarded_release),
               mock.patch.object(send, "new_queue_order", new=collide)):
             _ = send.release_waiting_batches()
         self.assertTrue(attempted.is_set())
+        self.assertTrue(collision.is_set())
         self.assertEqual(len(notices), 3)
         key = notices[2]
         self.assertNotIn(key, [item.key for item in self.relayed])
