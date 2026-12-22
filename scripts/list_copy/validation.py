@@ -361,6 +361,7 @@ class Pages:
     def move_up(self, item: Item, owner: staff.StaffId) -> dict[str, object]:
         with self.active():
             before = queue_order.read(owner)
+            saved = item.record
             self.open_tab()
             self.page.press('[data-studio-view-button="org-chart"]')
             self.page.press(f'[data-org-person="{owner}"]')
@@ -374,6 +375,7 @@ class Pages:
             order = "return [...document.querySelectorAll('[data-org-part=Queued] [data-org-row]')].map(row => row.dataset.orgRow);"
             immediate = self.page.script(order)
             wait_for("The queue order did not change.", lambda: queue_order.read(owner) != before)
+            wait_for("The item did not save the move.", lambda: item.record != saved)
             later = self.page.script(order)
             self.finish()
             return {"immediate": immediate, "later": later}
