@@ -781,11 +781,15 @@ class CodexCommandTests(unittest.TestCase):
                 self.assertEqual(codex_launch_bypasses("launcher.sh", source), [f"launcher.sh:2: {command}"])
 
     def test_interactive_launch_adds_the_flag_once_and_preserves_subcommands(self) -> None:
-        for request in ([], ["resume", "thread"], ["fork", "thread"], ["--no-daemon"], ["-c", "a=b"]):
+        for request in ([], ["resume", "thread"], ["fork", "thread"], ["--no-daemon"], ["-c", "a=b"],
+                        ["--model", "--remote"], ["-c", "--remote=fixture"], ["--", "--remote", "prompt"],
+                        ["--", "--remote=prompt"], ["--cloud", "--env", "review"]):
             with self.subTest(request=request):
                 command = member_launch.codex_command(request, operation="interactive")
                 self.assertEqual(command.arguments.count("--no-daemon"), 1)
-        for request in (["exec", "task"], ["--model", "m", "mcp", "list"], ["--version"], ["app-server"]):
+        for request in (["exec", "task"], ["--model", "m", "mcp", "list"], ["--version"], ["app-server"],
+                        ["--remote", "ws://fixture"], ["resume", "--remote=ws://fixture", "--last"],
+                        ["--env", "sandbox-name", "exec", "task"]):
             with self.subTest(request=request):
                 self.assertEqual(member_launch.codex_command(request, operation="interactive").arguments, request)
 

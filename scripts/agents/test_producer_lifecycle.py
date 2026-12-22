@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.production import list_records
 from scripts.agents import cast as producer_cast
@@ -508,6 +508,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         write_staff_launch_accounts(self.root)
         self.config = self.root / "configuration"
+        _ = write_config_fixture(self.config / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=1\n")
         _ = write_config_fixture(self.config / "staff.conf", f"producer_folder_root={self.root / 'documents'}\n")
         self.registry = self.config / "models.conf"
         _ = write_registry(self.registry, {'roles': {'producer': 'claude:sonnet:high'}})
@@ -970,6 +971,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(pane_reader.HerdrReader, "panes", return_value=[pane]) as panes,
               patch.object(herdr.Herdr, "scan_row_panes", return_value=herdr.RowPaneScan({row.id: [pane]}, [])) as scan,
               patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneAtShell()),
               patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close_tab,
               patch.object(shutdown_record, "remove_started") as forget,
               patch.object(staff, "require_stopped")):
@@ -1125,6 +1127,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(restart, "stop_row", return_value=True) as stop,
               patch.object(herdr, "shared_session", return_value="fixture"),
               patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneAtShell()),
               patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close_tab,
               patch.object(staff, "require_stopped"),
               patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
@@ -1138,6 +1141,46 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertNotIn("producer-pane", pane_record.read_strict("fixture"))
         for path in paths:
             self.assertFalse(path.exists(), str(path))
+
+    def test_retirement_waits_for_the_wrapper_to_leave_the_foreground(self) -> None:
+        source = self.list_producer()
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        pane = {"pane_id": "producer-pane", "terminal_id": "terminal"}
+        wrapper = {"process_info": {"shell_pid": 10, "foreground_process_group_id": 20,
+                   "foreground_processes": [{"pid": 20, "name": "python3", "argv": ["python3", "relaunch.py"]}]}}
+        shell: dict[str, object] = {"process_info": {"shell_pid": 10, "foreground_process_group_id": 10, "foreground_processes": []}}
+        for name, delayed in (("dwight", True), ("jim", False)):
+            row = producer_creation.admit_clone(name, fixture_runtime_id(name),
+                staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
+            elapsed = 0.0
+
+            def advance(seconds: float) -> None:
+                nonlocal elapsed
+                elapsed += seconds
+
+            with (patch.object(restart, "read_row_panes", return_value=[(row, "producer-pane")]),
+                  patch.object(restart, "stop_row", return_value=True),
+                  patch.object(herdr, "shared_session", return_value="fixture"),
+                  patch.object(herdr.Herdr, "pane_row", return_value=pane),
+                  patch.object(herdr.Herdr, "result", return_value=wrapper) as info,
+                  patch.object(herdr, "_startup_processes", return_value=herdr.PaneAtShell()),
+                  patch.object(herdr.Herdr, "_close_pane", return_value=True) as close,
+                  patch.object(herdr.Herdr, "panes", return_value=[]),
+                  patch.object(herdr, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+                  patch.object(staff, "require_stopped")):
+                if delayed:
+                    code, _, errors = command("retire", row.name)
+                    self.assertEqual(code, 2, errors)
+                    self.assertIn("producer-pane", errors)
+                    self.assertIn("python3", errors)
+                    self.assertEqual(elapsed, 3.0)
+                    close.assert_not_called()
+                    self.assertEqual(staff.snapshot().by_id(row.id), row)
+                info.side_effect = [wrapper, wrapper, shell, shell] if delayed else [shell, shell]
+                self.assertEqual(command("retire", row.name), (0, f"{name}: retired\n", ""))
+                close.assert_called_once_with("producer-pane")
+                if not delayed:
+                    self.assertEqual(elapsed, 0.0)
 
     def test_producer_retirement_cleans_up_a_clone_without_a_handoff(self) -> None:
         source = self.list_producer()

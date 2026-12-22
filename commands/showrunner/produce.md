@@ -178,7 +178,7 @@ When you have no text for nate, end the turn with `—` alone.
     row holds its id. That row has the ID in `page.list.owner` of `config/console.conf`.
 - **The showrunner decides, without asking the user:**
   - merges and their order;
-  - holds and landing calls. Only Nate through the holds registry and
+  - landing calls. Only Nate through the holds registry and
     `quota_alert` can limit worker, Codex or account capacity.
   - which unit ports what;
   - packaging;
@@ -239,7 +239,7 @@ When you have no text for nate, end the turn with `—` alone.
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
   - **Who decides a shared resource:**
-    - a contested Mac window or build hold: the lowest showrunner whose
+    - a contested Mac window: the lowest showrunner whose
       subtree holds every production that wants it. Two of your own units
       are yours to settle; your unit and a sibling production's go to your
       parent;
@@ -247,8 +247,9 @@ When you have no text for nate, end the turn with `—` alone.
       productions promoting;
     - disk room and quota: the root, always. This covers disk and quota planning.
       Worker limits follow the holds registry and `quota_alert`.
-  - **Hold the Mac only on nate's explicit request; never reserve it with words.**
-    Quote his words with the place and the time.
+  - **Hold or block a build target only on nate's explicit request; never reserve it with words.**
+    This rule covers each `/build:hold` hold and each `/build:mac block`.
+    Put his quoted words, with the place and the time, in the reason.
     A go from nate for a Mac run means a normal queued run, not a Mac hold.
     Source: nate, in a producer session, 2026-11-23 about 12:14 PST: "yes a hold has
     to be explicitly requested by me - but i don't know how you are making
@@ -357,8 +358,9 @@ When you have no text for nate, end the turn with `—` alone.
   never poll.
 - A ruling that parks, stops or replaces work names the runs to cancel in
   the same turn under <WorkerRuns/> in `/unit:direct`.
-- **Helpers.** On an enrolled showrunner, assign `review` or `astra-reviewer` with
-  `/showrunner:worker`. Keep orders and replies in the existing run directory.
+- **Helpers.** On an enrolled showrunner, assign `review` with `/showrunner:worker`.
+  For a high end design or review, start a fresh job under
+  `docs/direct/ad_hoc_design_roles.md`. Keep orders and replies in the existing run directory.
   Respect the worker limit when assigning reviews in parallel. End each helper
   after reading its report. Send write orders to a unit or the serving merge unit.
   Before enrollment, stop each built-in helper after reading its report.

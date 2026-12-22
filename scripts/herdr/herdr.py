@@ -55,7 +55,7 @@ from scripts.lib.agent_program import is_agent_process, is_claude_process as is_
 from scripts.lib import agent_scope
 from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix
 from scripts.lib import legacy_identity
-from scripts.lib import process_start
+from scripts.lib import process_start, process_stop
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
@@ -2373,19 +2373,34 @@ class Herdr(pane_reader.HerdrReader):
         identity = pane_reader.json_text(pane.get("pane_id"), "pane id")
         if not isinstance(self.pane_activity(identity), PaneAtShell):
             limit = conf.read("shutdown").number("own_pane_shell_seconds")
-            if not self._shell_within(identity, limit):
+            if isinstance(self._shell_within(identity, limit), PaneRunning):
                 raise OwnPaneNotAtShell(member.name, str(member.current_session), identity, limit)
         return ExistingPane(identity, pane_reader.json_text(pane.get("terminal_id"), "terminal id"))
 
-    def _shell_within(self, pane: str, seconds: float) -> bool:
-        """Read the pane until it is at the shell or the time passes."""
+    def wait_for_shell_after_stop(self, pane: str) -> None:
+        """Wait for the wrapper to release the foreground before the close checks the target."""
+        settings = conf.read("shutdown")
+        seconds = worker_lifecycle.stop_budget(float(settings.text("stop_grace_seconds")),
+                                               float(settings.text("kill_grace_seconds")), daemon_client=False)
+        try:
+            activity = self._shell_within(pane, seconds)
+        except HerdrFailure as error:
+            if error.code == "pane_not_found":
+                return
+            raise
+        if isinstance(activity, PaneRunning):
+            programs = ", ".join(activity.commands) or "unknown program"
+            raise HerdrFailure(f"pane {pane} still has foreground work after the stop: {programs}")
+
+    def _shell_within(self, pane: str, seconds: float) -> PaneAtShell | PaneRunning:
+        """Return the last observation when the shell takes the foreground or the time expires."""
         end = time.monotonic() + operation_deadline.remaining(seconds)
-        while not isinstance(self.pane_activity(pane), PaneAtShell):
+        while isinstance(activity := self.pane_activity(pane), PaneRunning):
             remaining = end - time.monotonic()
             if remaining <= 0:
-                return False
+                break
             time.sleep(min(PANE_POLL_SECONDS, remaining))
-        return True
+        return activity
 
     def producer_row_tab(self, row_id: str, title: str, workspace: str,
                          *, record: staff.StaffSnapshot | ReadStaffAtUse = _READ_STAFF_AT_USE) -> NewTab | ExistingPane:
@@ -5414,9 +5429,28 @@ def _codex_conversations(scan: pane_reader.CodexProcessScan, wanted: str) -> Cod
                 add_unknown(pid, "Codex thread unknown")
     if wanted in live:
         return CodexConversations(live, ())
+
+    def exited(pid: int) -> bool:
+        # Only the candidate's own process record can prove its exit.
+        if pane_reader.platform() == "darwin":
+            try:
+                _ = pane_reader.darwin_process_identity(pid)
+            except pane_reader.DarwinProcessGone:
+                return True
+            except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                return False
+        else:
+            try:
+                _ = (process_root / str(pid) / "stat").stat()
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            except OSError:
+                return False
+        return False
+
     return CodexConversations(live, tuple(
         entry if isinstance(entry, str) else f"{_process_display_name(entry[0])} ({entry[1]})"
-        for entry in unknown))
+        for entry in unknown if isinstance(entry, str) or not exited(entry[0])))
 
 
 def read_conversation(identity: str, kind: str = "", *,
@@ -6113,6 +6147,7 @@ class IdleRestartSource:
     kind: Literal["claude", "codex"]
     pid: int
     started: str
+    end_observations: Callable[[], None]
 
     def check_idle(self) -> None:
         """Read the composer and current state on the selected terminal."""
@@ -6195,8 +6230,8 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
                 or key in {"ANTHROPIC_API_KEY", "SHELL", "TMUX", "TMUX_PANE"}):
             del base_env[key]
     base_env.update(environment)
-    for identity in ("STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
-        _ = base_env.pop(identity, None)
+    for key in ("STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", process_stop.DETACHED_SLICE_ENV):
+        _ = base_env.pop(key, None)
     for key in unset_environment:
         _ = base_env.pop(key, None)
     return pane_reader.child_environment(base_env)
@@ -6441,7 +6476,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             removals = (prepared.unset_environment | {
                 "STAFF_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
                 "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
-                pane_launch.CLAUDE_FORK_NAME_ENV,
+                pane_launch.CLAUDE_FORK_NAME_ENV, process_stop.DETACHED_SLICE_ENV,
             }) - {"TERM", "COLORTERM"}
             script += ("for legacy_label in $(env); do case $legacy_label in SHOWRUNNER_*=*) "
                       'unset "${legacy_label%%=*}";; esac; done; '

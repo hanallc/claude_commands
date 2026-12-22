@@ -712,7 +712,7 @@ window.fetch=withDeliveredSeenResponse(async (path,options={})=>{
         self.browser_actions(initial, setup, probe, reduced_motion=True, window_size=(1280, 720))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_new_item_retry_refreshes_without_revealing_the_saved_row(self) -> None:
+    def test_browser_new_item_repeated_send_refreshes_without_revealing_the_saved_row(self) -> None:
         root = self.root / "reviews"
         for number in range(1, 25):
             _ = self.add(f"List item {number}", number=number)
@@ -772,24 +772,23 @@ window.fetch=async (path,options={})=>{
   check(!dialog.querySelector('[data-capture-slot]').hidden && !dialog.querySelector('[data-taking]').hidden &&
         !send.disabled,'Send is available while the screenshot is pending.');
   let address,top;
-  for(let attempt=1;attempt<=2;attempt++){
-   send.click();
-   await until(dialog,()=>dialog.open && !dialog.querySelector('.new-item-error').hidden && !send.disabled,
-               'Retry after send '+attempt);
-   check(sends.length===attempt && send.textContent==='Retry' && !cancel.hidden && !cancel.disabled &&
-         dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
-         'A failed send offers only Retry and Cancel and locks the words.');
-   if(attempt===1){address=location.href;top=scrollY;}
-   else check(location.href===address && scrollY===top,'A failed retry keeps the List address and scroll position.');
-  }
-  check(top>0,'The List has scrolled before the last retry.');
   send.click();
+  for(let attempt=1;attempt<=2;attempt++){
+   await until(dialog,()=>sends.length===attempt && dialog.open && send.textContent==='Sending…' && !cancel.disabled,
+               'the wait after send '+attempt);
+   check(send.disabled && !cancel.hidden && dialog.querySelector('.new-item-error').hidden &&
+         dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
+         'A failed send shows no error, offers Cancel and locks the words.');
+   if(attempt===1){address=location.href;top=scrollY;}
+   else check(location.href===address && scrollY===top,'A repeated Send keeps the List address and scroll position.');
+  }
+  check(top>0,'The List has scrolled before the last Send.');
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
   await until(document.body,()=>row() && !row().hidden,'the saved row');
   await frame();
   check(captures.length===1 && captures[0] && sends[0]?.capture_key===captures[0] &&
         sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
-        'Both retries use the original draft and capture key.');
+        'Both repeated sends use the original draft and capture key.');
   check(!dialog.open && !recordIsOpen(row()),'The save closes the dialog and keeps the row closed.');
   check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
  }catch(error){failures.push(String(error));}
@@ -1214,6 +1213,35 @@ window.fetch=(path,options)=>{
   'The fresh status shows the failure on more lines.');
  check(later.picturesHeight===earlier.picturesHeight,'The picture tabs keep their height.');
 ''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the first refresh.")
+    def test_browser_reads_the_new_version_at_once_when_the_first_page_is_old(self) -> None:
+        _ = self.add("Read the kept page", number=1)
+        current = self.render_card_fixture(self.root / "reviews", include_counts=False).decode().replace(
+            "data-page-facts ", 'data-page-facts data-studio-etag="W/&quot;first&quot;" ', 1)
+        old = current.replace("data-page-facts ", "data-page-facts data-studio-old ", 1)
+        setup = r"""<script>
+window.pageReads=[];
+const fixtureFetch=window.fetch;
+window.fetch=(path,options)=>{
+ if(path!==location.pathname) return Promise.resolve(Response.json({}));
+ pageReads.push(new Headers(options.headers).get('If-None-Match'));
+ return Promise.resolve(new Response(null,{status:304,headers:{ETag:'W/"first"'}}));
+};
+</script>"""
+        probe = r"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ for(let i=0;i<50 && pageReads.length<EXPECTED;i++) await new Promise(resolve=>setTimeout(resolve,20));
+ await new Promise(resolve=>setTimeout(resolve,200));
+ if(JSON.stringify(pageReads)!==JSON.stringify(Array(EXPECTED).fill('W/"first"'))) failures.push('Page reads: '+JSON.stringify(pageReads));
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+});
+</script>"""
+        for state, markup, reads in (("old", old, 1), ("current", current, 0)):
+            with self.subTest(page=state):
+                self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
     def test_browser_coalesces_refreshes_until_typing_stops(self) -> None:
@@ -5092,8 +5120,9 @@ assert.equal(fuzzyMatches(half+'b',[half+'c']),true);
 assert.equal(fuzzyPairs.comparisons.size,0);
 checkCache();
 '''
-        result = subprocess.run([node, '--max-old-space-size=32', '-e', probe], cwd=self.root,
-                                capture_output=True, text=True, timeout=40)
+        # A background compile job holds the last search array until it ends. Compile on the main thread.
+        result = subprocess.run([node, '--max-old-space-size=32', '--no-concurrent-recompilation', '-e', probe],
+                                cwd=self.root, capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

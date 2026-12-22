@@ -534,19 +534,21 @@ class QueuePlaceTests(unittest.TestCase):
 
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)
+            destination = replace(request.constraints.candidates[0].destination, provider="scaler", target="claude-aws")
+            aws = placement.CandidateEligibility(destination, placement.TemporaryExclusion(placement.AWS_SPENDING_CHECK_WAIT))
             local = placement.CandidateEligibility(local_candidate(fixture).destination,
-                                                   placement.FixedExclusion("AWS is on"))
-            checking, full = (
-                wire.PlacementWait(request.episode, request.since, 1, (local, placement.CandidateEligibility(
-                    replace(request.constraints.candidates[0].destination, provider="scaler", target="claude-aws"),
-                    placement.TemporaryExclusion(reason))))
-                for reason in (placement.AWS_SPENDING_CHECK_WAIT, placement.CLOUD_SLOTS_FULL_REASON))
-            answers = [checking, full, checking, full, client.LeftQueue()]
+                                                   placement.TemporaryExclusion("AWS is on"))
+            check = wire.PlacementWait(request.episode, request.since, 1, (aws, local))
+            slots_full = replace(aws, eligibility=placement.TemporaryExclusion(placement.CLOUD_SLOTS_FULL_REASON))
+            full = replace(check, eligibility=(slots_full, local))
+            free_natedev = replace(check, eligibility=(slots_full, replace(local, eligibility=placement.AllowedHost())))
+            answers = [check, full, check, full, free_natedev, client.LeftQueue()]
             with (mock.patch.object(queue, "time", fixture.clock),
                   mock.patch.object(client, "acquire_placement", side_effect=answers),
                   mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
                 self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
-            self.assertEqual(log.getvalue().splitlines(), ["queue: claude-aws: cloud slots full"])
+            self.assertEqual(log.getvalue().splitlines(),
+                             ["queue: all targets excluded · claude-aws: cloud slots full · natedev: AWS is on"])
 
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request

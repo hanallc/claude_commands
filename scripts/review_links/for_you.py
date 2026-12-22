@@ -61,6 +61,8 @@ class KnownOpenCount:
 
 
 class ForYouCountPart(StrEnum):
+    STAFF = "staff"
+    LIST = "List"
     ACTIONS = "actions"
     REFUSAL_QUESTIONS = "refusal questions"
     REBUILD_REQUESTS = "rebuild requests"

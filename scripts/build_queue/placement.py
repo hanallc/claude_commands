@@ -720,14 +720,19 @@ def waits_for_capacity(reason: str) -> bool:
             or re.match(r"\d+ of [1-9]\d* .+ runs on ", reason) is not None)
 
 
-def all_targets_excluded(candidates: tuple[CandidateEligibility, ...]) -> AllTargetsExcluded | None:
-    """An empty reading or pending evidence cannot establish that every target is excluded."""
+def all_targets_excluded(candidates: tuple[CandidateEligibility, ...], *, name_full_cloud_slots: bool = False
+                         ) -> AllTargetsExcluded | None:
+    """An empty reading or pending evidence cannot establish that every target is excluded.
+
+    A capacity wait gives no answer. name_full_cloud_slots also names full AWS gate slots, so a run log shows
+    that wait in place of the reason before it.
+    """
     exclusions: list[TargetExclusion] = []
     for candidate in candidates:
         state = candidate.eligibility
         if not isinstance(state, (FixedExclusion, TemporaryExclusion)):
             return None
-        if waits_for_capacity(state.reason):
+        if waits_for_capacity(state.reason) and not (name_full_cloud_slots and state.reason == CLOUD_SLOTS_FULL_REASON):
             return None
         exclusions.append(TargetExclusion(candidate.destination.target, state.reason))
     return AllTargetsExcluded(tuple(dict.fromkeys(exclusions))) if exclusions else None

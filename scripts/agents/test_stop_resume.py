@@ -1016,6 +1016,21 @@ class StopResumeTests(unittest.TestCase):
                         arguments = world.arguments[-1]
                         window = arguments.index("--autocompact")
                         self.assertEqual(arguments[window + 1], "300000")
+                    elif interruption == "complete":
+                        activity = case.client.pane_activity
+                        reads: list[str] = []
+
+                        def delayed_shell(pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
+                            if pane == old_pane and not world.active:
+                                reads.append(pane)
+                                if len(reads) == 1:
+                                    return herdr.PaneRunning(("python3",))
+                            return activity(pane)
+
+                        with (patch.object(case.client, "pane_activity", side_effect=delayed_shell),
+                              patch.object(herdr, "time", Mock(wraps=time, monotonic=lambda: case.clock.elapsed, sleep=case.advance))):
+                            result = resume_dwight()
+                        self.assertEqual(reads, [old_pane, old_pane])
                     else:
                         result = resume_dwight()
                     self.assertIsInstance(result, stop_resume.ClaudeUp, result)
@@ -11709,7 +11724,7 @@ class MoveNowTests(unittest.TestCase):
             move.independent_unit = not proof.startswith("late")
             with ExitStack() as launch:
                 if proof.startswith("late"):
-                    _ = launch.enter_context(patch.object(stop_resume, "monotonic", side_effect=[1.0, 1.0, 22.0]))
+                    _ = launch.enter_context(patch.object(stop_resume, "monotonic", side_effect=[1.0, 1.0, 1.0, 1.0, 22.0]))
                 _ = stop_resume._start_session(tab, entry, "claude3", message)  # pyright: ignore[reportPrivateUsage]
             return self.up(session)
 
@@ -11827,6 +11842,12 @@ class MoveNowTests(unittest.TestCase):
                 self.assertEqual(result, stop_resume.ResumePending(identity, "claude3", "never started"))
                 request_row, failure = moves.read_moves()
                 self.assertEqual(failure["kind"], "failed")
+                failed, = saved_move_progress().members
+                self.assertIsInstance(failed.state, moves.MemberMoveFailed)
+                for step in (moves.MoveStep.EXIT_TO_SUBMIT, moves.MoveStep.COMMAND_SUBMIT,
+                             moves.MoveStep.TRANSCRIPT_OFFSETS, moves.MoveStep.PROGRESS_PUBLISH):
+                    self.assertGreaterEqual(failed.step_times[step], 0)
+                self.assertNotIn(moves.MoveStep.NATIVE_PROOF, failed.step_times)
                 complete()
                 relay.assert_not_called()
                 target = moves.ClaudeMoveTarget(identity, folder)
@@ -11904,7 +11925,11 @@ class MoveNowTests(unittest.TestCase):
             assert isinstance(member.state, moves.MemberMoved)
             self.assertEqual(member.state, moves.MemberMoved(member.state.ended, member.state.elapsed, target="claude3"))
             for step in (moves.MoveStep.PROMPT_RETIRE, moves.MoveStep.PANE_PROOF, moves.MoveStep.COMMAND_SUBMIT,
-                         moves.MoveStep.NATIVE_PROOF, moves.MoveStep.NATIVE_START, moves.MoveStep.COUNT):
+                         moves.MoveStep.NATIVE_PROOF, moves.MoveStep.NATIVE_START, moves.MoveStep.COUNT,
+                         moves.MoveStep.ADMISSION_TO_STOP, moves.MoveStep.DELIVERY_LOCK_WAIT,
+                         moves.MoveStep.DIRECTOR_RELEASE, moves.MoveStep.PROGRESS_LOCK_WAIT,
+                         moves.MoveStep.PROGRESS_FILE_LOCK_WAIT, moves.MoveStep.PROGRESS_PUBLISH,
+                         moves.MoveStep.TRANSCRIPT_OFFSETS, moves.MoveStep.EXIT_TO_SUBMIT):
                 self.assertGreaterEqual(member.step_times[step], 0)
         else:
             self.assertIsInstance(member.state, moves.MemberMoveFailed)
@@ -12086,6 +12111,8 @@ class MoveNowTests(unittest.TestCase):
             self.assertEqual(set(row.step_times), {
                 moves.MoveStep.ROW_LOCK, moves.MoveStep.CLAIM, moves.MoveStep.SOURCE_READ,
                 moves.MoveStep.FIRST_SIGNAL, moves.MoveStep.CONFIRMED_EXIT,
+                moves.MoveStep.ADMISSION_TO_STOP, moves.MoveStep.DELIVERY_LOCK_WAIT,
+                moves.MoveStep.DIRECTOR_RELEASE, moves.MoveStep.PROGRESS_LOCK_WAIT,
             })
             self.assertTrue(stopped)
             return self.up(session, target)
@@ -12401,6 +12428,7 @@ class MoveNowTests(unittest.TestCase):
         self.assertIsInstance(row.state, moves.MemberMoveFailed)
         self.assertEqual(set(row.step_times), {
             moves.MoveStep.ROW_LOCK, moves.MoveStep.CLAIM, moves.MoveStep.SOURCE_READ, moves.MoveStep.FIRST_SIGNAL,
+            moves.MoveStep.ADMISSION_TO_STOP, moves.MoveStep.DELIVERY_LOCK_WAIT, moves.MoveStep.PROGRESS_LOCK_WAIT,
         })
         self.assertGreater(row.step_times[moves.MoveStep.FIRST_SIGNAL], 0)
 

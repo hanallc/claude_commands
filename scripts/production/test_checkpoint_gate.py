@@ -510,9 +510,9 @@ class PackageStepFixture:
             '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\nexclude = ["crates/solo", "vendor/wesl"]\n')
         self.paths = tuple(self.write_package(f"crates/{name}") for name in ("alpha", "beta", "gamma"))
         self.steps = self.select_steps()
-        self.joined = ["bash", self.verify, "test", "alpha", "+", "test", "beta", "+", "test", "gamma"]
+        self.joined = ["bash", self.verify, "test", "alpha,beta,gamma"]
         self.beta_red = subprocess.CompletedProcess(self.joined, 1, "  FAIL [  0.1s] (1/1) beta unit_red\n",
-            "verify.sh: step result: test alpha exit=0\nverify.sh: step result: test beta exit=1\n")
+            "  Summary [ 0.1s] 3 tests run: 2 passed, 1 failed\nerror: test run failed\n")
 
     def write_package(self, path: str) -> str:
         folder = self.production.checkout / path
@@ -674,7 +674,7 @@ class CheckpointPackageTests(unittest.TestCase):
                     _ = checkpoint_gate.run_test_steps(fixture.production, fixture.steps, frozenset(), frozenset(), fixture.log)
 
                 self.assertEqual(run.call_args_list, [
-                    mock.call(["bash", fixture.verify, "test", "alpha", "+", "test", "gamma"], cwd=root,
+                    mock.call(["bash", fixture.verify, "test", "alpha,gamma"], cwd=root,
                               capture_output=True, text=True, check=False, pass_fds=()),
                     mock.call(["bash", fixture.verify, "test", "beta"], cwd=beta, capture_output=True, text=True,
                               check=False, pass_fds=()),
@@ -871,6 +871,69 @@ class CheckpointPackageTests(unittest.TestCase):
         self.assertIn("Package tests passed for solo", output)
         self.assertIn(f"Example failed in {package}", output)
 
+    def test_joined_reds_keep_each_crates_tests_and_status(self) -> None:
+        fixture = PackageStepFixture(self)
+        root = fixture.production.checkout
+        steps = [checkpoint_gate.CheckpointTestStep(f"package {name}", ["bash", fixture.verify, "test", name], root)
+                 for name in ("tui_pane", "tui_pane_extra", "gamma")]
+        result = subprocess.CompletedProcess([], 101, "  FAIL [ 1.0s] (1/3) tui_pane_extra::bin/tool second\n",
+                                             "  FAIL [ 1.0s] (2/3) tui_pane::tests first\n  Summary [ 1.0s] 3 tests run: 2 failed\n")
+        with mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+            result, subprocess.CompletedProcess([], 0, "", ""),
+        ]) as run:
+            rows = list(checkpoint_gate.package_test_results(steps, root, fixture.log))
+        self.assertEqual([step for step, _ in rows], steps)
+        self.assertEqual([answer.returncode for _, answer in rows], [101, 101, 0])
+        self.assertEqual([checkpoint_gate.failed_tests(answer.stdout + answer.stderr) for _, answer in rows],
+                         [{"first"}, {"second"}, set()])
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["tui_pane,tui_pane_extra,gamma", "gamma"])
+
+    def test_joined_red_requires_a_result_for_remaining_packages(self) -> None:
+        fixture = PackageStepFixture(self)
+        red = "  FAIL [ 1.0s] (1/3) alpha known\n"
+        partial = "  Summary [ 1.0s] 3/10 tests run: 1 failed\n"
+        memory = ("  FLAKY 2/2 [ 0.1s] beta crash\nkilled for memory: cargo nextest run; retrying once\n"
+                  + red + "  FAIL [ 1.0s] (2/3) beta crash\n  Summary [ 1.0s] 3 tests run: 2 failed\n")
+        for case, output, remaining in (
+            ("slow", "  SLOW [> 0.030s] beta slow\n  PASS [ 0.040s] beta slow\n  FAIL [ 0.010s] (2/2) alpha known\n", "beta,gamma"),
+            ("partial", red + partial, "beta,gamma"),
+            ("signal", red + "  SIGSEGV [ 1.0s] (2/3) beta crash\n", "gamma"),
+            ("unknown", red + "  FAIL [ 1.0s] (2/3) other unknown\n", "beta,gamma"),
+            ("memory", memory, "beta,gamma"),
+        ):
+            with self.subTest(case=case):
+                error = subprocess.CompletedProcess([], 1, output, "")
+                passed = subprocess.CompletedProcess([], 0, "", "")
+                with mock.patch.object(checkpoint_gate, "run_test_command",
+                                       side_effect=[error, passed, passed, passed]) as run:
+                    rows = list(checkpoint_gate.package_test_results(fixture.steps, fixture.production.checkout, fixture.log))
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [fixture.joined, ["bash", fixture.verify, "test", remaining]])
+                self.assertEqual([step for step, _ in rows], fixture.steps)
+                self.assertEqual([answer.returncode for _, answer in rows], [1, int(case == "signal"), 0])
+                self.assertEqual([checkpoint_gate.failed_tests(answer.stdout) for _, answer in rows],
+                                 [{"known"}, set(), set()])
+
+    def test_batch_names_both_red_packages(self) -> None:
+        fixture = PackageStepFixture(self)
+        output = "  FAIL [ 1.0s] (1/2) alpha one\n  FAIL [ 1.0s] (2/2) beta two\n  Summary [ 1.0s] 2 tests run: 2 failed\n"
+        with (mock.patch.object(checkpoint_gate, "run_test_command", return_value=subprocess.CompletedProcess([], 1, output, "")),
+              self.assertRaises(checkpoint_gate.RedCheckpointTests) as red):
+            _ = checkpoint_gate.run_test_steps(fixture.production, fixture.steps[:2], frozenset(), frozenset(), fixture.log,
+                                               retry_failed_steps=False)
+        self.assertEqual(red.exception.red, (checkpoint_gate.RedStep(fixture.steps[0], frozenset({"one"})),
+                                             checkpoint_gate.RedStep(fixture.steps[1], frozenset({"two"}))))
+
+    def test_joined_build_error_runs_each_package_alone(self) -> None:
+        fixture = PackageStepFixture(self)
+        error = subprocess.CompletedProcess([], 101, "", "error[E0001]: build error\n")
+        passed = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[error, passed, error, passed]) as run:
+            rows = list(checkpoint_gate.package_test_results(fixture.steps, fixture.production.checkout, fixture.log))
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [fixture.joined, *(step.command for step in fixture.steps)])
+        self.assertEqual(rows, list(zip(fixture.steps, (passed, error, passed), strict=True)))
+
     def test_red_step_list_names_the_failed_package(self) -> None:
         fixture = PackageStepFixture(self)
         with (mock.patch.object(subprocess, "run", return_value=fixture.beta_red) as run,
@@ -883,14 +946,14 @@ class CheckpointPackageTests(unittest.TestCase):
 
     def test_step_list_runs_remaining_packages_and_retries_the_flake(self) -> None:
         fixture = PackageStepFixture(self)
-        beta, gamma = fixture.steps[1].command, fixture.steps[2].command
+        beta = fixture.steps[1].command
         with mock.patch.object(subprocess, "run", side_effect=[
-            fixture.beta_red, subprocess.CompletedProcess(gamma, 0, "", ""), subprocess.CompletedProcess(beta, 0, "", ""),
+            fixture.beta_red, subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess(beta, 0, "", ""),
         ]) as run:
             result = checkpoint_gate.run_test_steps(fixture.production, fixture.steps, frozenset({"beta"}),
                                                     frozenset(), fixture.log)
         self.assertEqual([call.args[0] for call in run.call_args_list],
-                         [fixture.joined, gamma, beta])
+                         [fixture.joined, [*beta[:-1], "alpha,gamma"], beta])
         self.assertEqual([call.kwargs["cwd"] for call in run.call_args_list],
                          [fixture.production.checkout, fixture.production.checkout, fixture.steps[1].folder])
         self.assertEqual(result, "package alpha, package beta, package gamma")

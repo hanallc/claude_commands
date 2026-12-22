@@ -103,9 +103,6 @@ class LeaseStatus:
     state: LeaseState
     owner: str = ""
 
-    def text(self) -> str:
-        return f"{self.state.value} ({self.owner})" if self.owner else self.state.value
-
 
 @dataclass(frozen=True)
 class GateDetails:
@@ -264,6 +261,15 @@ MOVE_TERMINAL_REQUIRED = "--go needs a terminal for the typed yes. Nothing moved
 REMOTE_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/disks/cleanup_old_folders.py --host-list"
 MAC_UNREACHABLE = "mac unreachable"
 PROC_ROOT = "/proc"
+# Keep PWD evidence distinct from the working directory in the sort order.
+PWD_USE = "uses it in PWD"
+PROGRAM_USE_ACTIONS = {
+    tmp_sweep.WORKS_IN: "works in this folder",
+    tmp_sweep.ROOTS_IN: "has its root in this folder",
+    tmp_sweep.MAPS_FILE: "maps a file in this folder",
+    tmp_sweep.HOLDS_FILE: "holds a file open in this folder",
+    tmp_sweep.WRITES_FILE: "holds a file open for writing in this folder",
+}
 DIGEST = re.compile(r"[0-9a-f]{64}")
 CONFIG_SECTION = re.compile(r'\[([a-zA-Z0-9-]+)(?:\.([a-zA-Z0-9.-]+)|[ \t]+"((?:[^"\\]|\\.)*)")?\]')
 CONFIG_KEY = re.compile(r"[a-zA-Z][a-zA-Z0-9-]*")
@@ -1767,11 +1773,20 @@ class CleanupProcessReview:
     pwd_failure: removal_guard.Kept | NoUseFound = NoUseFound.CLEAR
     unreadable_processes: tuple[tuple[int, str], ...] = ()
     gate_paths: GatePathUse = GatePathUse.CLEAR
+    program_names: tuple[tuple[int, str], ...] = ()
 
     def all_uses(self) -> Iterator[tuple[str, int, str]]:
         yield from self.paths
         for path, pid in self.pwd_users:
-            yield str(path), pid, "uses it in PWD"
+            yield str(path), pid, PWD_USE
+
+    def use_reason(self, pid: int, action: str) -> str:
+        if action == PWD_USE:
+            action = tmp_sweep.WORKS_IN
+        name = next((name for number, name in self.program_names if number == pid), None)
+        if name is None:
+            name = process_name(pid)
+        return f"the program {table_text(name)} (pid {pid}) {PROGRAM_USE_ACTIONS.get(action, action)}"
 
 
 class ProcessCheckRequest(TypedDict):
@@ -1791,6 +1806,7 @@ class ProcessCheckResult(TypedDict):
     pwd_failure: str
     unreadable: tuple[tuple[int, str], ...]
     gate_paths: str
+    program_names: tuple[tuple[int, str], ...]
 
 
 class WorkerReview(TypedDict):
@@ -1841,7 +1857,7 @@ def message_rows(raw: object, columns: tuple[type[str] | type[int], ...]) -> Ite
         yield fields
 
 
-def unreadable_records(raw: object) -> tuple[tuple[int, str], ...]:
+def process_name_records(raw: object) -> tuple[tuple[int, str], ...]:
     return tuple((cast(int, pid), cast(str, name)) for pid, name in message_rows(raw, (int, str)))
 
 
@@ -1886,8 +1902,9 @@ class WorkerChannel:
             tuple((Path(cast(str, path)), cast(int, pid))
                   for path, pid in message_rows(fields.get("pwd_users"), (str, int))),
             removal_guard.Kept(pwd_failure) if pwd_failure else NoUseFound.CLEAR,
-            unreadable_records(fields.get("unreadable")),
+            process_name_records(fields.get("unreadable")),
             GatePathUse(gate_paths),
+            program_names=process_name_records(fields.get("program_names")),
         )
 
 
@@ -2171,7 +2188,7 @@ def read_process_use(paths: Sequence[Path], *, check_links: bool,
             if ignored_fds else tmp_sweep.lsof_paths(prefix, require_complete=True, same_user_only=True))
     if not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return CleanupProcessReview(path_failure=failure, pwd_failure=pwd_failure)
-    return CleanupProcessReview(tuple(uses.paths), pwd_failure=pwd_failure)
+    return CleanupProcessReview(tuple(uses.paths), pwd_failure=pwd_failure, program_names=tuple(uses.commands.items()))
 
 
 def answer_process_check(channel: WorkerChannel, request: dict[str, object]) -> None:
@@ -2190,12 +2207,15 @@ def answer_process_check(channel: WorkerChannel, request: dict[str, object]) -> 
         worker_fds=tmp_sweep.WorkerRemovalDescriptors(pid, frozenset(cast(list[int], fds))),
         gate_root=Path(gate) if gate else GateRootNotSelected.NOT_SELECTED,
     )
+    # Read names in the process table that supplied the paths.
+    pids = {number for _, number, _ in uses.all_uses()}
     result: ProcessCheckResult = {
         "kind": "process-result", "paths": uses.paths, "pwd_users": tuple((str(path), pid) for path, pid in uses.pwd_users),
         "path_failure": uses.path_failure.reason if isinstance(uses.path_failure, removal_guard.Kept) else "",
         "pwd_failure": uses.pwd_failure.reason if isinstance(uses.pwd_failure, removal_guard.Kept) else "",
         "unreadable": uses.unreadable_processes,
         "gate_paths": uses.gate_paths.value,
+        "program_names": tuple((number, process_name(number)) for number in sorted(pids)),
     }
     channel.send(result)
 
@@ -2214,7 +2234,7 @@ def find_process_use(path: Path, uses: CleanupProcessReview, *, sidecars: tuple[
     sidecar_names = frozenset(map(str, sidecars))
     for name, pid, action in sorted(uses.all_uses()):
         if name in sidecar_names or any(name == folder or name.startswith(folder + "/") for folder in folders):
-            return removal_guard.Kept(f"pid {pid} {action}")
+            return removal_guard.Kept(uses.use_reason(pid, action))
     return NoUseFound.CLEAR
 
 
@@ -2239,7 +2259,7 @@ def check_worktree_link(checked: CheckedCleanup, uses: CleanupProcessReview,
         pids = [pid for path, pid in uses.pwd_users if path.is_relative_to(checked.path)]
         if pids:
             pid = min(pids)
-            return removal_guard.Kept(f"pid {pid} {removal_guard.single_line(process_name(pid))} uses the link in PWD")
+            return removal_guard.Kept(uses.use_reason(pid, PWD_USE))
         if isinstance(membership, removal_guard.Kept):
             return membership
         for row in membership.all_rows:
@@ -2262,7 +2282,7 @@ def review_worktree_folder(checked: CheckedCleanup, uses: CleanupProcessReview,
     path = checked.path
     for name, pid, action in sorted(uses.all_uses(), key=lambda use: (use[2] != tmp_sweep.WORKS_IN, use)):
         if Path(name).is_relative_to(path):
-            reason = f"pid {pid} {action}"
+            reason = uses.use_reason(pid, action)
             if isinstance(membership, staff.StaffSnapshot):
                 row = membership.by_worktree(Machine.NATEDEV.value, Path(name))
                 reason += f"; staff row {removal_guard.single_line(row.name)}" if row is not None else "; no staff row found"
@@ -3706,83 +3726,94 @@ def remove_remote(review: HostList, run_ssh: SshRunner) -> int:
     return answer.returncode
 
 
-def show_gate_totals(review: HostList, mode: CleanupMode) -> None:
-    groups: dict[tuple[str, str], list[int | None]] = {}
-    kept: dict[str, list[int | None]] = {}
-    for row in review.rows:
-        if isinstance(row.gate, GateDetails):
-            if isinstance(row.outcome, WouldMove):
-                verdict = GATE_MOVE_LABEL
-            elif isinstance(row.outcome, WouldRemove):
-                verdict = "would remove"
-            elif row.outcome == GATE_IF_NAMED:
-                verdict = GATE_IF_NAMED.reason
-            else:
-                verdict = "kept"
-                kept.setdefault(row.outcome.reason, []).append(row.size)
-            groups.setdefault((row.gate.kind, verdict), []).append(row.size)
-    show_moves = mode is CleanupMode.MOVE_GATE_GIT and review.machine is Machine.NATEDEV
-    if groups or show_moves:
-        def total(label: str, sizes: list[int | None]) -> str:
-            gib = sum(size or 0 for size in sizes) / (1 << 30)
-            unknown = sizes.count(None)
-            note = f", {unknown} sizes unknown" if unknown else ""
-            return f"{label}: {len(sizes)} ({gib:.3f} GiB{note})"
+ListSizeUnit = Literal["MiB", "GiB"]
 
-        test_sizes = [size for kind in TEST_GATE_KINDS for size in groups.get((kind, GATE_IF_NAMED.reason), [])]
-        totals = [total(f"t and targeted-test {GATE_IF_NAMED.reason}", test_sizes)]
-        moves = [size for (_, verdict), sizes in groups.items() if verdict == GATE_MOVE_LABEL for size in sizes]
-        if moves or show_moves:
-            totals.append(total(GATE_MOVE_LABEL, moves))
-        for kind, verdict in sorted(groups, key=lambda group: (group[0] not in TEST_GATE_KINDS, group)):
-            totals.append(total(f"{kind} {verdict}", groups[kind, verdict]))
-        totals.extend(total(f"kept ({table_text(reason)})", sizes) for reason, sizes in sorted(kept.items()))
-        print(f"Gate rows on {review.machine.value}: " + "; ".join(totals))
+
+def list_size(size: int | None, unit: ListSizeUnit) -> str:
+    if size is None:
+        return "unknown"
+    unit_bytes = 1 << (30 if unit == "GiB" else 20)
+    return f"<0.01 {unit}" if size * 100 < unit_bytes else f"{size / unit_bytes:.2f} {unit}"
+
+
+def show_list_total(reviews: Sequence[HostList], mode: CleanupMode) -> ListSizeUnit:
+    moving = mode is CleanupMode.MOVE_GATE_GIT
+    approved = WouldMove if moving else WouldRemove
+    verdict = "would move from memory to disk" if moving else "would be removed"
+    rows = [row for review in reviews for row in review.rows]
+    sizes = [row.size for row in rows if isinstance(row.outcome, approved)]
+    total = sum(size for size in sizes if size is not None)
+    unit: ListSizeUnit = "GiB" if total * 100 >= 1 << 30 else "MiB"
+    if sizes:
+        unknown = sizes.count(None)
+        note = f" ({unknown} with unknown size)" if unknown else ""
+        print(f"{folder_count(len(sizes))}, {list_size(total, unit)}, {verdict}{note}")
+    else:
+        print(f"No folders {verdict}.")
+    staying = len(rows) - len(sizes)
+    if staying:
+        print(f"{folder_count(staying)} {'stays' if staying == 1 else 'stay'}")
+    return unit
+
+
+def row_result(row: Row, now_ns: int) -> str:
+    outcome = row.outcome
+    use = "no program use found"
+    if isinstance(outcome, WouldMove):
+        result = f"{GATE_MOVE_LABEL}: new place {str(outcome.target)!r}; {use}"
+    elif isinstance(outcome, WouldRemove):
+        result = f"would remove: {use}"
+    elif outcome == GATE_IF_NAMED:
+        result = f"stays: the cleanup settings do not name it; {use}"
+    else:
+        reason = outcome.reason.removeprefix("kept: ")
+        if outcome.reason.startswith("kept: "):
+            configured, marker, error = reason.rpartition(", list only")
+            if marker and (not error or error.startswith("; ")):
+                reason = f"{configured}; this tool never removes it{error}"
+        if reason.startswith(GIT_KEEP_REASON):
+            reason = "holds Git work; the owner saves it first" + reason[len(GIT_KEEP_REASON):]
+        reason = reason.replace("cannot read the process PWD list", "cannot read the working directories of programs")
+        result = f"stays: {reason}"
+    if row.git:
+        result += f", {row.git}"
+    if row.sidecars:
+        result += f"; includes {', '.join(map(repr, row.sidecars))}"
+    if isinstance(row.gate, GateDetails):
+        for lease in row.gate.leases:
+            if lease.state is LeaseState.DEAD:
+                result += f"; lease ended ({lease.owner})"
+        if isinstance(row.gate.newest_ns, int):
+            days = (now_ns - row.gate.newest_ns) // (86_400 * 10**9)
+            age = "today" if days <= 0 else f"{days} {'day' if days == 1 else 'days'} ago"
+            result += f"; last changed {age}"
+    return table_text(result)
 
 
 def show(local: HostList, mac: HostList | MacListUnavailable | LocalListOnly, *,
          mode: CleanupMode = CleanupMode.STANDARD) -> None:
+    reviews = (local, mac) if isinstance(mac, HostList) else (local,)
+    unit = show_list_total(reviews, mode)
     uid = os.geteuid()
     if uid == 0:
-        print("Use check: processes of all users.")
+        print("Programs checked: all users.")
     else:
         try:
             user = pwd.getpwuid(uid).pw_name
         except KeyError:
             user = str(uid)
-        print(f"Use check: processes of {user} only; other users' processes are not checked.")
+        print(f"Programs checked: {user} only. Programs of other users are not checked.")
     if local.unreadable_processes:
         reason = incomplete_scan_reason(local.unreadable_processes)
         print(reason[0].upper() + reason[1:])
-    print("Machine\tPlace\tBytes\tResult")
-    reviews = (local, mac) if isinstance(mac, HostList) else (local,)
+    print("Machine\tPlace\tSize\tResult")
+    now_ns = time.time_ns()
     for review in reviews:
         for row in review.rows:
-            if isinstance(row.outcome, WouldMove):
-                reason = f"{GATE_MOVE_LABEL} at {str(row.outcome.target)!r}"
-            else:
-                reason = row.outcome.reason if isinstance(row.outcome, removal_guard.Kept) else "would remove"
-            if row.git:
-                reason = f"{reason}, {row.git}"
-            if row.sidecars:
-                reason = f"{reason}; includes {', '.join(map(repr, row.sidecars))}"
-            if isinstance(row.gate, GateDetails):
-                gate = row.gate
-                newest = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(gate.newest_ns // 10**9))
-                          if isinstance(gate.newest_ns, int) else gate.newest_ns.value)
-                leases = ", ".join(lease.text() for lease in gate.leases) or LeaseState.ABSENT.value
-                reason += f"; kind={gate.kind}; newest={newest}; lease={leases}; use={gate.use}"
-            size = row.size if row.size is not None else "unknown"
-            print(f"{review.machine.value}\t{str(row.path)!r}\t{size}\t{table_text(reason)}")
+            print(f"{review.machine.value}\t{str(row.path)!r}\t{list_size(row.size, unit)}\t{row_result(row, now_ns)}")
     if isinstance(mac, MacListUnavailable):
-        print(f"mac\t-\tunknown\t{table_text(mac.message())}")
-    for review in reviews:
-        total = sum(row.size or 0 for row in review.rows)
-        note = " measured (some sizes unknown)" if any(row.size is None for row in review.rows) else ""
-        print(f"{review.machine.value} total: {total} bytes{note}")
-        show_gate_totals(review, mode)
-    if isinstance(mac, MacListUnavailable):
-        print("mac total: unknown")
+        detail = f" ({table_text(mac.detail)})" if mac.detail else ""
+        print(f"The Mac did not answer{detail}. This list has no folders of the Mac.")
 
 
 def table_text(text: str) -> str:
@@ -3874,7 +3905,6 @@ def finish_cleanup(args: Arguments, local: HostList, run_ssh: SshRunner, apply_l
         approval = digest((approval, MAC_UNREACHABLE))
     if args.go is CleanupRequest.LIST:
         show(local, mac)
-        print(f"Digest: {approval}")
         show_apply_command(local, mac, approval, host_list=args.host_list)
         return 0
     if isinstance(mac, MacListUnavailable):
@@ -3911,9 +3941,6 @@ def finish_gate_move(args: Arguments, local: HostList,
     folders = folder_count(len(moves))
     gib = sum(row.size or 0 for row in moves) / (1 << 30)
     if args.go is CleanupRequest.LIST:
-        unknown = sum(row.size is None for row in moves)
-        note = f" (size unknown for {unknown})" if unknown else ""
-        print(f"{folders}, {gib:.2f} GiB{note}, would move from memory to disk.")
         print(MOVE_COMMAND)
         return 0
     _ = sys.stdout.flush()
@@ -4048,7 +4075,7 @@ def run_masked_cleanup(command: Sequence[str], args: Arguments, run_ssh: SshRunn
         channel = WorkerChannel(cast(TextIO, child.stdout), cast(TextIO, child.stdin))
         report = receive_worker_report(channel, "review")
         local = HostList(Machine.NATEDEV, decode_cleanup_rows(report.get("rows"), Machine.NATEDEV),
-                         unreadable_records(report.get("unreadable")))
+                         process_name_records(report.get("unreadable")))
         if args.go is CleanupRequest.LIST:
             finish_worker(child, channel)
 

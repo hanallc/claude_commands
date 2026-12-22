@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
@@ -399,7 +399,7 @@ def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
 
 
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
-                   counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
+                   counts: Mapping[str, Counter[str]], *, needs_me: bool, open_ask: bool, agent_question: bool,
                    open_followup: bool, parked: bool, matches_tags: bool, late: bool = False) -> bool:
     chips = (chip,)
     membership = conversation_membership(entry.item)
@@ -410,6 +410,10 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
             chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
     if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
+    if needs_me and ListChip.NEEDS_ME not in chips:
+        chips += (ListChip.NEEDS_ME,)
+    elif not needs_me and ListChip.NEEDS_ME in chips:
+        chips = tuple(value for value in chips if value is not ListChip.NEEDS_ME) or (ListChip.PARKED,)
     if late:
         chips += (ListChip.LATE,)
     effective = next((choice for choice in chips if choice == selected["show"]), chips[0])
@@ -2079,6 +2083,9 @@ def report_state_time(item: list_records.ListItem, today: datetime) -> str:
 
 
 NEXT_STEP_COMMAND_LABEL = "Run this command:"
+NEXT_STEP_COMMAND = re.compile(
+    r"`[^`\n]+`|(?<![\w`])(?P<label>(?i:run) this command:)(?:[ \t]*`(?P<command>[^`\n]+)`(?!`)(?:\.(?![\w.]))?)?"
+)
 NEXT_STEP_FENCE = re.compile(
     r"(?m)^[ \t]*(?P<marker>(?P<char>`|~)(?P=char){2,})[^\n]*\n"
     + r"(?:(?P<body>[\s\S]*?)^[ \t]*(?P=marker)(?P=char)*[ \t]*(?=\n|$)|[\s\S]*\Z)"
@@ -2087,6 +2094,11 @@ NEXT_STEP_FENCE = re.compile(
 
 def next_step_in_panel(item: list_records.ListItem) -> bool:
     return item.state is list_records.ItemState.CLOSED or awaits_check(item)
+
+
+def _next_step_command(before: str, command: str, after: str = "") -> str:
+    box = '<div class="list-command">' + page_frame.copy_code_block(command) + '</div>'
+    return item_text_html(before, paragraphs=True) + box + item_text_html(after, paragraphs=True)
 
 
 class ListProgress(NamedTuple):
@@ -2103,14 +2115,25 @@ class ListProgress(NamedTuple):
             return '<p>' + self.repair_producer_html + ' repairs it again</p>'
         original = self.next_step or "Not recorded"
         label = NEXT_STEP_COMMAND_LABEL
-        if label not in original:
+        if " this command:" not in original:
             return item_text_html(original, paragraphs=True)
         text = original.replace("\r\n", "\n").replace("\r", "\n")
         fences = list(NEXT_STEP_FENCE.finditer(text))
+
+        def in_fence(position: int) -> bool:
+            return any(fence.start() <= position < fence.end() for fence in fences)
+
+        labels = [match for match in NEXT_STEP_COMMAND.finditer(text) if match["label"]]
+        if len(labels) == 1 and not in_fence(labels[0].start()):
+            match = labels[0]
+            if match["command"] and match["command"].strip():
+                return _next_step_command(text[:match.end("label")], match["command"], text[match.end():])
+        if label not in text:
+            return item_text_html(original, paragraphs=True)
         paragraphs: list[str] = []
         start = 0
         for blank in change_browser.BLANK_LINE.finditer(text):
-            if any(fence.start() <= blank.start() < fence.end() for fence in fences):
+            if in_fence(blank.start()):
                 continue
             paragraphs.append(text[start:blank.start()])
             start = blank.end()
@@ -2124,9 +2147,7 @@ class ListProgress(NamedTuple):
             elif (block := page_frame.CODE_BLOCK.fullmatch(command)) and block[2] is not None:
                 command = block[2]
             if command.strip():
-                prose = item_text_html(text[:start], paragraphs=True)
-                code = page_frame.copy_code_block(command)
-                return prose + '<div class="list-command">' + code + '</div>'
+                return _next_step_command(text[:start], command)
         return item_text_html(original, paragraphs=True)
 
 
@@ -3324,16 +3345,18 @@ def validation_result(report: list_records.ListReport, number: int, review: revi
 
 def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, *,
                            change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
-    report = item.report
-    if (not isinstance(report, list_records.ListReport) or report.evidence_key in change_keys
-            or (review := reviews.get(report.evidence_key)) is None):
-        return ''
-    words = review_items.list_reply(review)
-    if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
-        # The report already shows the native investigation answer.
-        words = ''
-    details = review_page.answer_section(words) if words else ''
-    return details + validation_result(report, item.number, review)
+    for report in list_records.item_reports(item):
+        if report.evidence_key in change_keys or (review := reviews.get(report.evidence_key)) is None:
+            continue
+        words = review_items.list_reply(review)
+        if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
+            # The report already shows the native investigation answer.
+            words = ''
+        details = review_page.answer_section(words) if words else ''
+        details += validation_result(report, item.number, review)
+        if details:
+            return details
+    return ''
 
 
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
@@ -3352,8 +3375,9 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
         if event.who == 'nate' and event.words.partition(':')[0] == 'validate':
             problem = review_items.validation_problem(change, item.number, review_items.ValidationLogStart(index + 1))
             return review_page.section('Validation result', problem) if problem else ''
-    if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == change.key:
-        return validation_result(item.report, item.number, change)
+    for report in list_records.item_reports(item):
+        if report.kind is list_records.ReportKind.VALIDATION and report.evidence_key == change.key:
+            return validation_result(report, item.number, change)
     return ''
 
 
@@ -3408,7 +3432,12 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
 
 def review_version(item: list_records.ListItem) -> str:
     key = item.report.evidence_key if isinstance(item.report, list_records.ListReport) else ''
-    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews, key)), quote=True)
+    version: tuple[object, ...] = (str(item.updated), len(item.log), item.reviews, key)
+    if item.later_reports:
+        # Keep the report words out of the page data.
+        history = json.dumps([asdict(report) for report in item.later_reports])
+        version += (hashlib.sha256(history.encode()).hexdigest(),)
+    return html.escape(json.dumps(version), quote=True)
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
@@ -3790,7 +3819,7 @@ OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-t
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, pictures: PictureLinkStore, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
-              open_question: bool, open_followup: bool, open_ask: bool, asked_after_park: bool = False,
+              open_question: bool, open_followup: bool, open_ask: bool, needs_me: bool, asked_after_park: bool = False,
               agent_question: bool = False,
               visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
               replies: UnreadItemReplies, schedule: DisplayedSchedule, mark: TopPriorityMark,
@@ -3825,6 +3854,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(list_records.item_type(item)),
         "state": item.state.value, "marks": json.dumps(list_records.ordered_marks(item.marks)),
+        "needs-me": str(needs_me).lower(),
+        "unpark-needs-me": str(the_list.needs_nate(item, names.members, parked=False, asked_after_park=False)
+                               if parked else needs_me).lower(),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "reply-chip": reply.chip.value, "reply-pill": pill or "",
         "unpark-reply-chip": unparked_reply.chip.value, "unpark-reply-pill": unparked_reply.state_pill or "",
@@ -4072,6 +4104,8 @@ class SavedActionState(TypedDict):
     unread_sort: float
     item_state: str
     item_marks: NotRequired[str]
+    needs_me: NotRequired[str]
+    unpark_needs_me: NotRequired[str]
     parked: str
     parked_until: str
     check_html: str
@@ -4180,6 +4214,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "item_state": item.state.value,
                                "late_reason": the_list.late_reason(item, local_today, zone=zone),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
+                               "needs_me": str(the_list.needs_nate(item, members, parked=parked, asked_after_park=asked_after_park)).lower(),
+                               "unpark_needs_me": str(the_list.needs_nate(item, members, parked=False, asked_after_park=False)).lower(),
                                "parked": str(parked).lower(), "parked_until": parked_until,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
@@ -5838,7 +5874,7 @@ def linked_closed_row(entry: ListRecord, index: int, *, names: staff_names.Staff
     return item_rows(
         entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
-        open_question=False, open_followup=False, open_ask=False,
+        open_question=False, open_followup=False, open_ask=False, needs_me=False,
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
         links=links, reply=reply, unparked_reply=reply, facts=facts)
@@ -6075,6 +6111,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         replies = projected_replies(row_facts, linked_changes)
         change_keys = linked_changes.keys
         asked_after_park = parked and row_facts["asked_after_park"]
+        needs_me = the_list.needs_nate(entry.item, members, parked=parked, asked_after_park=asked_after_park)
         open_ask = bool(the_list.needs_me_asks(entry.item, members))
         agent_question = the_list.has_open_question_to_nate(entry.item)
         open_followup = row_facts["followup"]
@@ -6098,7 +6135,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
             and selection.eligible(entry, search_text, search, parked=parked, pill=reply.state_pill)
-            and count_list_row(entry, chip, selection.selected, chip_totals, open_ask=open_ask,
+            and count_list_row(entry, chip, selection.selected, chip_totals, needs_me=needs_me, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
                                parked=parked and not asked_after_park,
                                matches_tags=matches_tags, late=bool(late_reason)))
@@ -6116,7 +6153,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True
         row = item_rows(entry, names, today, index, secret, row_reviews, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
-                        search_text=search_text, parked=parked, asked_after_park=asked_after_park,
+                        search_text=search_text, parked=parked, needs_me=needs_me, asked_after_park=asked_after_park,
                         open_question=open_question, open_followup=open_followup,
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
                         replies=replies, schedule=schedule, mark=mark,
@@ -7442,12 +7479,14 @@ function primaryMark(state,marks){
 }
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
+let stopQuestions=new Set();
 function listRowChip(data){
  if(data.state==='Closed') return data.replyChip==='answered' ? 'answered' : 'closed';
- if(data.replyChip) return data.replyChip;
+ if(data.replyChip && data.replyChip!=='needs-me') return data.replyChip;
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(parked) return 'parked';
- return itemMarks(data).map(mark=>chipByMark[mark]).find(Boolean) ?? chipByState[data.state];
+ if(data.needsMe==='true') return 'needs-me';
+ return itemMarks(data).map(mark=>chipByMark[mark]).find(value=>value && value!=='needs-me') ?? chipByState[data.state];
 }
 // Keep the row in place, but count it under its current state.
 function listFilterMatch(data,chips,show){
@@ -7458,16 +7497,20 @@ function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
  const chips=data.lateReason && data.state==='Working' ? [chip,'late'] : [chip];
- if(data.conversationChip || data.state==='Closed') return chips;
- const parked=isParked(data) && data.askedAfterPark!=='true';
- if(data.agentQuestion==='true'){
-  if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
-  else if(chip==='answered' && (data.openAsk==='true' || !parked)){
-   chips[0]='question';
-   if(data.openAsk==='true') chips.push('needs-me');
+ if(data.state==='Closed') return chips;
+ if(!data.conversationChip){
+  const parked=isParked(data) && data.askedAfterPark!=='true';
+  if(data.agentQuestion==='true'){
+   if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
+   else if(chip==='answered' && (data.openAsk==='true' || !parked)) chips[0]='question';
   }
+  if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
  }
- if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
+ if(data.needsMe==='true' && chip!=='parked'){
+  // A refusal has its own question row. A Go on the same item is a separate decision.
+  if(stopQuestions.has(data.key)) return chips.filter(value=>value!=='needs-me');
+  if(!chips.includes('needs-me')) chips.push('needs-me');
+ }
  return chips;
 }
 const questionType=''' + json.dumps(type_value(list_records.ItemType.QUESTION)) + r''';
@@ -8651,6 +8694,8 @@ async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason
 }
 
 function applyListReply(item,result){
+ if(typeof result.needs_me==='string') item.dataset.needsMe=result.needs_me;
+ if(typeof result.unpark_needs_me==='string') item.dataset.unparkNeedsMe=result.unpark_needs_me;
  if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
  if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
  if(typeof result.conversation_chip==='string') item.dataset.conversationChip=result.conversation_chip;
@@ -8967,7 +9012,15 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  itemRoot:()=>listOverlay,dialog:()=>reviewDialog,seconds:()=>content.dataset.refreshSeconds,
  // A Studio card host shows one item, so it reads no rows.
  enabled:!window.frameElement?.hasAttribute('data-studio-card-host'),
- changed:({held})=>{
+ savedGo:(key,result)=>{
+  const row=rowIn(content,key) ?? pendingStudioRows.get(resolveListKey(content,key));
+  if(!row) return;
+  applyListReply(row,result);
+  if(typeof result.item_marks==='string') row.dataset.marks=result.item_marks;
+  if(typeof result.open_ask==='string') row.dataset.openAsk=result.open_ask;
+ },
+ changed:({held,questions})=>{
+  stopQuestions=new Set(questions.map(key=>resolveListKey(content,key)));
   tableView.apply(false);
   window.frameElement?.dispatchEvent(new CustomEvent('for-you-snapshot',{bubbles:true,detail:{held}}));
  },
@@ -9063,9 +9116,23 @@ const tableView=createRecordTable({content:()=>content,
    }
   }
   const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
-  if(needsMe && stops.count()) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+stops.count());
   const waiting=active.show==='needs-me';
-  stops.show(waiting);
+  const byKey=stops.count() ? new Map(rows.map(row=>[row.dataset.key,row.dataset])) : new Map();
+  const producerRow=filterControl.row(content,'producer'),typeRow=filterControl.row(content,'type');
+  function addStop(row,value){
+   for(const button of filterControl.buttons(row)){
+    if(['all',value].includes(filterControl.value(button))) filterControl.setCount(button,Number(button.dataset.filterCount)+1);
+   }
+  }
+  const visibleStops=stops.show(waiting,key=>{
+   const data=byKey.get(resolveListKey(content,key));
+   const producerMatches=!active.filters.producer || active.filters.producer===decodeURIComponent(data?.producer ?? '');
+   const typeMatches=!active.type || active.type===data?.itemType;
+   if(waiting && typeMatches) addStop(producerRow,data && staffChipPrefix+data.producer);
+   if(waiting && producerMatches) addStop(typeRow,data?.itemType);
+   return producerMatches && typeMatches;
+  });
+  if(needsMe && visibleStops) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+visibleStops);
   waitsHeading().hidden=!waiting;
   waitsHeading().querySelector('[data-waits-count]').textContent=String(count);
   showQuestionChips(active.type);
@@ -9100,15 +9167,15 @@ const tableView=createRecordTable({content:()=>content,
   return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,
- counts:(items,count,{counts,keys})=>{
-  // A question that stops work now also has its own row. Count it once, as a row that stops work now.
-  const stopKeys=stops.listKeys(),waitChips=['needs-me','question','answered'];
-  const twice=items.filter(item=>stopKeys.has(item.dataset.key) && !closedHidden(item.dataset) &&
-   listFilterChips(item.dataset).some(chip=>waitChips.includes(chip))).length;
-  const waits=Math.max(0,waitChips.reduce((sum,chip)=>sum+(counts.show[chip] ?? 0),0)-twice),now=stops.count();
-  return count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
-   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+
-   (now+waits)+' need you'+(now ? ': '+now+' stop work now · '+waits+' wait for you' : '');
+ counts:(items,count,{show,keys})=>{
+  const now=stops.count(),waiting=show==='needs-me';
+  const waits=items.filter(item=>listFilterChips(item.dataset).includes('needs-me')).length;
+  const total=now+waits;
+  const urgent=now ? ' · '+now+' stop work now' : '';
+  if(waiting) return (total===1 ? '1 thing needs you' : total+' things need you')+urgent;
+  const all=items.filter(item=>!closedHidden(item.dataset)).length+
+   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length);
+  return count+' of '+all+' items shown · '+total+' need you'+urgent;
  },
 });
 function listOwnsFocus(){
@@ -9632,13 +9699,14 @@ function bindFeedbackForm(form,view=tableView){
   showListReadFailure(notice,linkedReviewDrafts.get(key));
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
-  const confirmation=()=>({state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
+  const confirmation=()=>({needsMe:item.dataset.needsMe,state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
    conversationChip:item.dataset.conversationChip,replyChip:item.dataset.replyChip,replyPill:item.dataset.replyPill,unread:item.dataset.unread==='true',
    unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
    unreadSort:JSON.parse(item.dataset.sortValues)[7]});
   let confirmed=confirmation();
   const syncConfirmed=(metadataOnly=false)=>{
    item.dataset.state=confirmed.state;
+   item.dataset.needsMe=confirmed.needsMe;
    if(confirmed.marks!==undefined) item.dataset.marks=confirmed.marks;
    item.dataset.parked=confirmed.parked;
    if(confirmed.conversationChip!==undefined) item.dataset.conversationChip=confirmed.conversationChip;
@@ -9664,6 +9732,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
+   if(typeof result.needs_me==='string') confirmed.needsMe=result.needs_me;
    if(confirmed.state==='Closed' || result.parked==='true'){
     delete item.dataset.unparkShow;
     delete item.dataset.unparkMatch;
@@ -9688,6 +9757,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(typeof result.reply_chip==='string') confirmed.replyChip=result.reply_chip;
    if(typeof result.reply_pill==='string') confirmed.replyPill=result.reply_pill;
+   if(typeof result.unpark_needs_me==='string') item.dataset.unparkNeedsMe=result.unpark_needs_me;
    if(typeof result.unpark_reply_chip==='string') item.dataset.unparkReplyChip=result.unpark_reply_chip;
    if(typeof result.unpark_reply_pill==='string') item.dataset.unparkReplyPill=result.unpark_reply_pill;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
@@ -10117,6 +10187,7 @@ function bindFeedbackForm(form,view=tableView){
     if(parkedDetail) parkedDetail.hidden=true;
     if(parkedNote) parkedNote.hidden=true;
     item.dataset.parked='false';
+    item.dataset.needsMe=item.dataset.unparkNeedsMe;
     item.dataset.replyChip=item.dataset.unparkReplyChip;
     item.dataset.replyPill=item.dataset.unparkReplyPill;
     showListState(item,item.dataset.state);
@@ -12753,6 +12824,9 @@ window.consoleNavigate=place=>{
 };
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
+// The server sent a kept page that is out of date. This read waits for the new version.
+if(studioStatus.dataset.studioOld!==undefined)
+ void pageRefresh.refresh(true).then(()=>{delete studioStatus.dataset.studioOld;});
 restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;

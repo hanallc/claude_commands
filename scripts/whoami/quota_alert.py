@@ -1593,7 +1593,7 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
     profiles = _worker_default_profiles()
     if profiles and all(profile.family != family for profile in profiles):
-        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
+        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for worker.implement")
     return None
 
 
@@ -3525,9 +3525,15 @@ def _earlier_future_reset(source: refusals.KnownReset | refusals.NoResetKnown,
 
 
 @dataclass(frozen=True)
+class NoRefusalPushRequired:
+    """This refusal needs no new phone alert."""
+
+
+@dataclass(frozen=True)
 class RoutedRefusal:
     lines: list[str]
     outcome: RefusalOutcome
+    phone: PushDelivery | NoRefusalPushRequired = NoRefusalPushRequired()
 
 
 def stopped_worker_relay(worker: str, outcome: RefusalOutcome) -> str:
@@ -3563,24 +3569,23 @@ def blocked(notes: list[AgentNote], refusing_account: agent_accounts.RefusingCod
     now = now or datetime.now(timezone.utc)
     readings = resolve_codex_readings(selection, now=now)
     routed = _route_refusal(refusing_account, now, readings=readings, window=window, refused_at=refused_at)
-    if isinstance(routed, RefusalNotHandled):
-        return routed
-    if not isinstance(stopped, StoppedWorker):
-        return RefusalRecordedAndRouted(routed.lines)
-    key = (RelayOnceKey(f"quota-refusal:{stopped.worker}:{refused_at.at.astimezone(timezone.utc).isoformat()}")
-           if test_role and isinstance(refused_at, RefusedAt) else None)
-    error = relay(f"session:{stopped.session_id}", stopped_worker_relay(stopped.worker, routed.outcome), key)
-    prefix = f"quota relay {stopped.worker} -> {stopped.session_id}: "
-    if not error:
-        return RefusalRecordedAndRouted([f"{prefix}sent", *routed.lines])
-    if test_role and error.startswith("QUEUED:"):
-        return RefusalRecordedAndRouted([f"{prefix}{error}", *routed.lines])
-    return RefusalNotHandled([f"{prefix}not delivered: {error}", *routed.lines])
+    lines = routed.lines
+    if isinstance(stopped, StoppedWorker):
+        key = (RelayOnceKey(f"quota-refusal:{stopped.worker}:{refused_at.at.astimezone(timezone.utc).isoformat()}")
+               if test_role and isinstance(refused_at, RefusedAt) else None)
+        error = relay(f"session:{stopped.session_id}", stopped_worker_relay(stopped.worker, routed.outcome), key)
+        prefix = f"quota relay {stopped.worker} -> {stopped.session_id}: "
+        if error and not (test_role and error.startswith("QUEUED:")):
+            return RefusalNotHandled([f"{prefix}not delivered: {error}", *lines])
+        lines = [f"{prefix}{error or 'sent'}", *lines]
+    if isinstance(routed.phone, (PushFailed, PushUnconfirmed)):
+        return RefusalNotHandled(lines)
+    return RefusalRecordedAndRouted(lines)
 
 
 def _route_refusal(refusing_account: agent_accounts.RefusingCodexAccount,
                    now: datetime, *, readings: CodexAlertPassReadings, window: refusals.RefusalWindow,
-                   refused_at: RefusedAt | RefusalTimeUnknown) -> RoutedRefusal | RefusalNotHandled:
+                   refused_at: RefusedAt | RefusalTimeUnknown) -> RoutedRefusal:
     """Record a provider refusal and apply the current quota policy."""
     from scripts.accounts import accounts
 
@@ -3738,14 +3743,14 @@ def _route_refusal(refusing_account: agent_accounts.RefusingCodexAccount,
     push_delivery = tell_user(delivery.push.rendered)
     log.append(f"quota refusal {name} -> user: {_push_outcome(push_delivery)}")
     if not isinstance(push_delivery, PushSent):
-        return RefusalNotHandled(log)
+        return RoutedRefusal(log, outcome, push_delivery)
     with state_file() as state:
         notices = state.setdefault("refusal_notices", {})
         delivery.notice["push"] = stamp
         notices[home] = delivery.notice
         if name in state["episodes"]:
             state["episodes"][name]["refusal_push"] = stamp
-    return RoutedRefusal(log, outcome)
+    return RoutedRefusal(log, outcome, push_delivery)
 
 
 def refresh(notes: list[AgentNote], here: str | None, now: datetime | None = None, *,

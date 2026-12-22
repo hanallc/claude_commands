@@ -4401,7 +4401,7 @@ class _TemporaryFolderRequest:
     request: UniqueBuildFolder | BuildFolderSpec
     cleanup: ExitStack
     keep_on_exit: Callable[[], bool] | Literal["remove"]
-    delete: StageHandOff | None = None
+    delete: RemovalTreeAction | None = None
 
 
 @dataclass(frozen=True)
@@ -5077,12 +5077,21 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
         return alias, real, build
     if (gate := gate_root_for(path) or _standalone_gate_root(path)) is not None:
         return gate, gate, build
+
+    def removal_roots() -> list[Path]:
+        roots = (inherited_temporary_parent(), Path.home(),
+                 *folder_publication.configured_removal_roots("system", "scratch", "copies", "workspace", "session"))
+        return sorted(set(roots), key=lambda root: -len(root.parts))
+
     if isinstance(requested, Path):
         root = requested.absolute()
-        return root, root.resolve(), build
-    roots = (inherited_temporary_parent(), Path.home(),
-             *folder_publication.configured_removal_roots("system", "scratch", "copies", "workspace", "session"))
-    for alias in sorted(set(roots), key=lambda root: -len(root.parts)):
+        real = root.resolve()
+        if not path.is_relative_to(root):
+            for alias in removal_roots():
+                if alias in path.parents and alias.resolve() == real:
+                    return alias, real, build
+        return root, real, build
+    for alias in removal_roots():
         alias = alias.absolute()
         if path.is_relative_to(alias) and path != alias:
             return alias, alias.resolve(), build
@@ -7410,7 +7419,7 @@ def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os
                       release_hold: ExitStack | None = None,
                       release_stage: Path | None = None,
                       keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove",
-                      gate: Path | None = None, delete: StageHandOff | None = None) -> None:
+                      gate: Path | None = None, delete: RemovalTreeAction | None = None) -> None:
     if _locks.get(descriptor) != path:
         return
     retry_release: os.stat_result | None = None
@@ -7607,7 +7616,8 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
 def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec, *,
                            keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove",
                            command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY,
-                           detached_removal: bool = False) -> Generator[Path]:
+                           detached_removal: bool = False,
+                           delete: RemovalTreeAction | None = None) -> Generator[Path]:
     """Remove private work on exit unless the caller keeps it for the next sweep.
 
     With detached_removal, a removal service deletes the renamed folder after every hold of this call ends.
@@ -7617,7 +7627,9 @@ def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec, *,
         if hand_off is not None:
             # The first callback runs last, after the folder lock and the publication names are free.
             _ = cleanup.callback(hand_off.start)
-        allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit, hand_off)
+        if hand_off is not None and delete is not None:
+            raise ValueError("A temporary folder can have only one removal action")
+        allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit, hand_off if hand_off is not None else delete)
         if not isinstance(command_use, AllocateFolderOnly):
             path = create_build_folder(allocation, command_use=command_use)
         else:
