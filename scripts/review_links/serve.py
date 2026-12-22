@@ -1997,7 +1997,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         current = the_list.list_record_keys()
                 except (OSError, ValueError) as error:
                     print(f"review-links Delivered refresh: {error}", file=sys.stderr)
-                    current = frozenset[str]()
+                    current = None
                 # The old page keeps its drafts until it sees a new script version.
                 upgrade = (f'<meta http-equiv="refresh" content="0; url={STUDIO_DELIVERED_PLACE}">'
                            + '<meta data-page-status data-script-version="studio-delivered">'
