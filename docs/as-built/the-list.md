@@ -609,6 +609,20 @@ A Plan belongs to the producer and needs a plan document first.
 A Bug or Enhancement needs a mockup first.
 An owner change sends a message to the former owner. A Queued item leaves its queue.
 
+The menu changes only the selected item. The owner move calls `make_plan` with the item numbers in sequence order.
+An empty sequence leaves the Plan **New**.
+For each item, including Delivered and Closed items, `make_plan` sets `part_of`.
+In the same save, it removes any After link to the Plan and records the reason in the item log.
+It keeps all other links. It clears the start delay if it removes the last After link.
+It clears the Blocked mark only if the item waited for the Plan and all remaining links are After links to Delivered or Closed items.
+The item keeps its state. The conversion starts no work and sends no message to the item owner.
+The final save sets the Plan to **Queued** and records the request and time in the log.
+A Queued Plan takes no place in the owner's queue. `plan_state.counted` calculates the state that the List shows.
+After a stop, repeat the same request with the same sequence.
+The operation skips items that already name the Plan and have no After link to it.
+It stops if the log shows completion for that request or the item is Closed or no longer a Plan.
+Closing the Plan leaves its items unchanged.
+
 ## Plan approval
 
 The caller holds List admission while `plan_approval.approve` applies one button to a revision.
