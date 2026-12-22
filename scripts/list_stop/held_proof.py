@@ -24,7 +24,7 @@ from typing import cast
 
 from scripts.list_copy import manifest
 from scripts.list_copy.box import INSTALLED, SEALED
-from scripts.list_copy.inside import LIST_TOOL, PY, PageServer, ScriptedRole, box_browser
+from scripts.list_copy.inside import LIST_TOOL, PY, PageServer, box_browser, proof_roles
 from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, Page, need, wait_for
 from scripts.list_stop import admission, list_stop
 from scripts.production import list_records, the_list
@@ -216,8 +216,7 @@ class HeldProof:
 
 @contextmanager
 def held_proof(checks: Checks) -> Generator[HeldProof]:
-    settings = manifest.read_proof()
-    producer, member = ScriptedRole.named(settings.producer), ScriptedRole.named(settings.member)
+    producer, member = proof_roles()
     operations = Operations(checks, "heldproof" + secrets.token_hex(4), producer, member)
     server = PageServer()
     try:
