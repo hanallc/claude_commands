@@ -615,7 +615,9 @@ It reuses the totals while the preview terms, input versions, resolved pricing s
 It checks the resolved history database and its WAL before and during the spending locks.
 It checks the database version again after it reads the WAL version to detect a checkpoint between the reads.
 An expiry or another time change that affects the totals causes the child to calculate them again.
-The availability child releases the decoded ended bookings after each calculation.
+The spending check keeps separate totals for each daily limit scope.
+The times of the granted gates that the check adds move with the preview, so a later check reuses the totals.
+Both checks keep the price of each ended booking until the booking, its launch, a bill, a Spot price or a price setting changes.
 It releases the old decoded ledger rows when it first reads the compact format.
 It reuses the in-memory journal tail until it can read those rows from the disk index.
 
