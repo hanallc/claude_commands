@@ -1714,6 +1714,44 @@ def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[in
     return job_environment, descriptors
 
 
+MEASURE_MODULES = {
+    "test_mac_return_receipts.py", "test_mac_return_restart.py", "test_mac_return.py",
+    "test_offload_lifecycle.py", "test_offload_mirror.py", "test_offload_forward.py",
+    "test_offload_commands.py", "test_offload_probe.py", "test_offload_claims.py",
+    "test_offload_cleanup.py", "test_offload_cleanup_leftovers.py", "test_failed_probe_mark.py",
+    "test_floor_sweep.py",
+}
+
+
+@dataclass
+class ProcessTotals:
+    count: int = 0
+    cpu_ns: int = 0
+    import_ns: int = 0
+
+
+def report_cpu(module: str, folder: Path) -> None:
+    totals: dict[str, ProcessTotals] = {}
+    try:
+        with (folder / "offload-cpu.tsv").open(errors="replace") as records:
+            for line in records:
+                try:
+                    kind, cpu, imports = line.split()
+                    elapsed, loaded = int(cpu), int(imports)
+                except ValueError:
+                    continue
+                row = totals.setdefault(kind, ProcessTotals())
+                row.count += 1
+                row.cpu_ns += elapsed
+                row.import_ns += loaded
+    except OSError:
+        pass
+    for kind, row in sorted(totals.items(), key=lambda item: -item[1].cpu_ns)[:25]:
+        duration = f"{row.import_ns / 1e9:.6f}" if row.import_ns else "-"
+        print(f"MEASURE {module} kind={kind} count={row.count} cpu_s={row.cpu_ns / 1e9:.6f} import_s={duration}")
+    print(f"MEASURE {module} recorded_s={sum(row.cpu_ns for row in totals.values()) / 1e9:.6f}", flush=True)
+
+
 def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
                    environment: dict[str, str], log: Path, *,
                    kind: GateJobKind = GateJobKind.TEST_MODULE, container: bool = False) -> RunningGateJob:
@@ -1725,6 +1763,12 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
         try:
             with cancellation.defer_cleanup_signals():
                 job_environment, descriptors = gate_child_environment(environment, COMMAND_LOCKS.get(), kind=kind)
+                if suite == "mac_test" and module in MEASURE_MODULES and kind is GateJobKind.TEST_MODULE:
+                    try:
+                        (log.parent / "offload-cpu.tsv").touch(mode=0o600, exist_ok=False)
+                        job_environment["OFFLOAD_CPU_FOLDER"] = str(log.parent.absolute())
+                    except OSError:
+                        pass
                 prepared = None
                 recovery = ACTIVE_GATE_RECOVERY.get()
                 if container and kind is GateJobKind.TEST_MODULE:
@@ -1906,6 +1950,8 @@ def finish_gate_job(job: RunningGateJob, status: int) -> GateJobResult:
         captured += f"\n{job.module}: a test attempted to write live configuration at {path or '(path unavailable)'}\n"
     times = (gate_record.TimingNotApplicable() if job.kind is not GateJobKind.TEST_MODULE
              else gate_record.read_module_times(job.log.parent / "test-times.json"))
+    if job.suite == "mac_test" and job.module in MEASURE_MODULES and job.kind is GateJobKind.TEST_MODULE:
+        report_cpu(f"{job.suite}/{job.module}", job.log.parent)
     job.folder_cleanup.close()
     if job.killed_for:
         captured = f"{job.killed_for}\n{captured}"

@@ -45,7 +45,7 @@ GATE_PARENT_SOURCE_FD = runtime_test_proof.GATE_PARENT_SOURCE_FD
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
-    from typing import Literal, Protocol, overload
+    from typing import Literal, Never, Protocol, overload
     from unittest import TestCase
     from unittest.suite import BaseTestSuite
 
@@ -135,9 +135,75 @@ def _selection_inputs(paths: list[str]) -> tuple[tuple[str, ...], str, bool, str
     return tuple(paths), os.environ.get("PYTHONPATH", ""), "PYTHONPATH" in os.environ, directory
 
 
+def _cpu_kind(script: str) -> str:
+    name = os.path.basename(script)
+    if name == "-m" and "-m" in sys.orig_argv:
+        name = "-m_" + sys.orig_argv[sys.orig_argv.index("-m") + 1]
+    if name in {"fixed-folder-holder", "offload.py", "mac_test.py", "module_run.py", "pgrep", "lsof", "-m_unittest"}:
+        return name
+
+    import re
+
+    if name == "-c" and "-c" in sys.orig_argv:
+        program = sys.orig_argv[sys.orig_argv.index("-c") + 1]
+        if "print_slot_processes" in program:
+            return "print_slot_processes"
+        name = "-c_" + re.sub(r"""['"][^'"]*['"]|/[^\s,;)]+""", "", program)
+    name = re.sub(r"[0-9a-fA-F]{7,}|[0-9]+", "", name)
+    return re.sub(r"[^a-zA-Z_.-]+", "_", name)[:100] or "stdin"
+
+
+def _measure_cpu(folder: str, script: str) -> None:
+    import atexit
+
+    original = os.getpid()
+    exit_now = os._exit
+    path = os.path.join(folder, "offload-cpu.tsv")
+    imported = 0
+
+    def import_done(_code: CodeType, _offset: int, _result: object) -> None:
+        nonlocal imported
+        imported = time.process_time_ns()
+
+    # Measure through the last module load. This includes work before a late import.
+    loader = vars(sys.modules["_frozen_importlib"]).get("_find_and_load_unlocked")
+    code = getattr(loader, "__code__", None)
+    monitor = sys.monitoring
+    if isinstance(code, CodeType) and monitor.get_tool(4) is None:
+        monitor.use_tool_id(4, "offload CPU")
+        _ = monitor.register_callback(4, monitor.events.PY_RETURN, import_done)
+        monitor.set_local_events(4, code, monitor.events.PY_RETURN)
+
+    def record() -> None:
+        try:
+            cpu = time.process_time_ns()
+            fork = os.getpid() != original
+            imports = 0 if fork else imported
+            kind = "fork-" + _cpu_kind(sys.argv[0]) if fork and sys.argv else _cpu_kind(script)
+            line = f"{kind}\t{cpu}\t{imports}\n".encode()
+            fd = os.open(path, os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                _ = os.write(fd, line)
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
+
+    def measured_exit(status: int) -> Never:
+        record()
+        exit_now(status)
+
+    _ = atexit.register(record)
+    os._exit = measured_exit
+
+
 def select_checkout(arguments: list[str]) -> str:
     """Select the script checkout, working checkout, or helper checkout once."""
     state = sys.modules.setdefault("_devtools_checkout", ModuleType("_devtools_checkout"))
+    folder = os.environ.get("OFFLOAD_CPU_FOLDER")
+    if folder and not state.__dict__.get("measuring_cpu"):
+        state.__dict__["measuring_cpu"] = True
+        _measure_cpu(folder, arguments[0] if arguments else "")
     if not hasattr(state, "__path__"):
         state.__path__ = []
     selected = next(iter(state.__path__), "")
