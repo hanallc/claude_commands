@@ -11,7 +11,7 @@ from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.aws_target.aws_cli import AwsUnavailable
-from scripts.aws_target import admin_secrets, aws_trial, deploy, gate_source, ledger, plan_identity, plan_run, teardown, test_deploy
+from scripts.aws_target import admin_secrets, aws_trial, deploy, gate_source, ledger, plan_identity, plan_run, test_deploy
 from scripts.aws_target.config import DeploymentSettings
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import account_stack_lock
@@ -752,7 +752,7 @@ shared_usd_per_month=1
                 reply.stdout = json.dumps(body)
             return reply
 
-        removal = frozenset(('gate-old',)) if command == 'remove-images' else teardown.NO_IMAGE_REMOVAL
+        removal = frozenset(('gate-old',)) if command == 'remove-images' else None
         subject = deploy.Deployment(self.settings, directory, self.root / command, execute=execute, clock=clock,
                                     image_removal=removal)
         credentials = admin_secrets.AdminCredentials('fixture-key', 'fixture-secret', 'fixture-id', 'fixture-oauth')
