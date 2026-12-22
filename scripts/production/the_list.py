@@ -2514,6 +2514,32 @@ def _report_handoff_failures(failures: list[tuple[Path, Exception]], saved: Hand
         on_read_error(path, error, match)
 
 
+def _keep_handoff_stamp(path: Path, before: str) -> None:
+    """Record the new folder stamp when the index held the stamp from before the write; the caller holds the index lock."""
+    stamps = _read_handoff_stamps()
+    if stamps is not None and stamps.get(str(path), "") == before:
+        _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
+
+
+@contextmanager
+def _counter_write(store: record_store.NumberedRecords) -> Generator[None]:
+    """Keep the handoff index current while the number counter changes.
+
+    The counter is in the List folder, so its write changes the folder stamp and no row. Without the new stamp,
+    the next reader rebuilds the index from every row while each List save waits for it.
+    """
+    path = folder(_index_keeper(store.owner))
+    with exclusive(_handoff_index_lock()):
+        before = _folder_stamp(path)
+        yield
+        _keep_handoff_stamp(path, before)
+
+
+def _reserve_number(store: record_store.NumberedRecords, number: int) -> None:
+    with _counter_write(store):
+        store.reserve_number(number)
+
+
 def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None:
     """Keep the handoff index equal to the saved row; the caller holds the List lock of the row.
 
@@ -2524,8 +2550,8 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
     key, row = _handoff_key(keeper, item.id), _handoff_row(keeper, item)
     path = folder(keeper)
     with exclusive(_handoff_index_lock()):
-        index, stamps = _read_handoff_index(), _read_handoff_stamps()
-        if index is None or stamps is None:
+        index = _read_handoff_index()
+        if index is None or _read_handoff_stamps() is None:
             _ = _rebuilt_handoff_index([])
             return
         rows = dict(index["rows"])
@@ -2534,8 +2560,7 @@ def _record_handoffs(keeper: staff.StaffId, item: ListItem, before: str) -> None
         else:
             rows[key] = row
         _write_handoff_index({"version": HANDOFF_INDEX_VERSION, "rows": rows})
-        if stamps.get(str(path), "") == before:
-            _write_handoff_stamps({**stamps, str(path): _folder_stamp(path)})
+        _keep_handoff_stamp(path, before)
 
 
 def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = None,
@@ -2753,7 +2778,7 @@ def create_records(keeper: staff.StaffId, items: Sequence[ListItem]) -> None:
         if items:
             _require_active_producers((item.producer for item in items), staff.authority_snapshot())
         if pending:
-            store.reserve_number(max(pending))
+            _reserve_number(store, max(pending))
         for item in items:
             _save(store, item)
 
@@ -2902,7 +2927,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         _check_links(item.number, changes, require_related=require_related,
                      read_dependency=lambda number: read_reference(number, scope=assigned_to))
         _require_active_producers((item.producer,), staff.authority_snapshot())
-        store.reserve_number(chosen)
+        _reserve_number(store, chosen)
         if before_save is not None:
             before_save(chosen)
         _save(store, item)
@@ -2964,7 +2989,7 @@ def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source
         item = _change_item(store.next_number(), title, owner, review_key, source, kind, route, requested_by=requested_by)
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
-            store.reserve_number(item.number)
+            _reserve_number(store, item.number)
             _save(store, item)
         return item.id
 
@@ -3136,7 +3161,7 @@ def file_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId,
                               "item_type": item_type}, reviews=(review_key,), requested_by=requested_by)
             _require_active_producers((item.producer,), staff.authority_snapshot())
             if isinstance(reserved, NextNumber):
-                store.reserve_number(destination.number)
+                _reserve_number(store, destination.number)
             destination = _save_review_reservation(reservation, destination)
             with _assign_review_keys(store, item.id, item.reviews, rows):
                 _save(store, item)
@@ -3828,7 +3853,8 @@ def _allocated_destination(allocation: ExchangeAllocation, reservation: Path) ->
 
 def _finish_exchange_allocation(store: record_store.NumberedRecords, destination: list_destination.ListDestination,
                                 reservation: Path, journal: Path) -> None:
-    store.finish_exchange_number(destination.number)
+    with _counter_write(store):
+        store.finish_exchange_number(destination.number)
     _save_exchange_reservation(reservation, destination, "new")
     journal.unlink()
     sync_folder(journal.parent)
@@ -4150,7 +4176,7 @@ def allocate_question(asker: staff.StaffId, members: staff.StaffSnapshot) -> Pat
     store = item_store(report_route(asker, members).keeper)
     with _list_allocation(store):
         number = store.next_number()
-        store.reserve_number(number)
+        _reserve_number(store, number)
     return store.path(f"L{number}")
 
 
@@ -4598,9 +4624,15 @@ def _report_destination(rows: tuple[ScannedListRow, ...], evidence_key: str,
     return candidates[0] if candidates else investigation.NoListDestination.ABSENT
 
 
+def _report_rows(evidence_key: str, scope: str | NoReportScope) -> tuple[ScannedListRow, ...]:
+    """Read only the rows that can hold this report or a link to it."""
+    return list_records.scan_list_records(naming=tuple(key for key in (evidence_key, scope) if key))
+
+
 def verify_report_destination(destination: list_destination.ListDestination, report: ListReport) -> None:
     with record_store.list_destination_lock():
-        row = _report_destination(list_records.scan_list_records(), report.evidence_key, report.submission_scope)
+        row = _report_destination(_report_rows(report.evidence_key, report.submission_scope),
+                                  report.evidence_key, report.submission_scope)
         if (not isinstance(row, ScannedListRow) or not same_destination(row.destination, destination)
                 or not isinstance(row.item.report, ListReport) or row.item.report.kind is not report.kind):
             raise ListError(f"Cannot confirm the report source for L{destination.number}.")
@@ -4610,14 +4642,14 @@ def has_legacy_bug_report(evidence_key: str, scope: str) -> bool:
     """Check whether the List write of a legacy Bug move already succeeded."""
     return any(isinstance(report := entry.item.report, ListReport) and report.kind is ReportKind.BUG
                and (report.evidence_key == evidence_key or scope and report.submission_scope == scope)
-               for entry in list_records.scan_list_records())
+               for entry in _report_rows(evidence_key, scope))
 
 
 def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> list_destination.ListDestination:
     """Select a marker number without reserving it before the source check."""
     store = item_store(keeper)
     with record_store.list_destination_lock():
-        existing = _report_destination(list_records.scan_list_records(), evidence_key)
+        existing = _report_destination(_report_rows(evidence_key, NoReportScope.NATIVE_RECORD), evidence_key)
         if isinstance(existing, ScannedListRow):
             return existing.destination
         with store.locked(check=store.require_list_keeper):
@@ -4715,7 +4747,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             existing = verdict.target
             reserved = verdict.target.destination
         else:
-            rows = list_records.scan_list_records()
+            rows = _report_rows(report.evidence_key, report.submission_scope)
             existing = _report_destination(rows, report.evidence_key, report.submission_scope,
                                            requires_closed_link=requires_closed_link)
             reserved = NextNumber.AVAILABLE
@@ -4809,7 +4841,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                                      reviews=reviews, requested_by=requested_by), report=report)
             _require_active_producers((item.producer,), members)
             if isinstance(reserved, NextNumber):
-                store.reserve_number(chosen)
+                _reserve_number(store, chosen)
         if verdict is not None:
             reviews = tuple(dict.fromkeys((*item.reviews, report.evidence_key)))
             item = _with_change_verdict(replace(item, reviews=reviews), report.evidence_key, verdict.words)
@@ -7819,7 +7851,7 @@ def reserve_change_backfill_numbers(keeper: staff.StaffId, count: int, occupied:
         if f"L{number}" not in occupied and not os.path.lexists(store.path(f"L{number}")):
             numbers.append(number)
         number += 1
-    store.reserve_number(numbers[-1])
+    _reserve_number(store, numbers[-1])
     return numbers
 
 
