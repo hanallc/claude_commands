@@ -7469,17 +7469,8 @@ class Ledger:
         if not paths:
             return BindingCarryForward()
         groups = self._rust_binding_renames(ticket, paths, checkpoint)
-        edits: list[dict[str, object]] = []
-        for path in paths:
-            before, after = self._file_at(ticket["base"], path), self._file_at(checkpoint, path)
-            if not isinstance(before, bytes) or not isinstance(after, bytes):
-                continue
-            original, edited = before.decode(errors="replace"), after.decode(errors="replace")
-            pairs = groups[path]
-            alignment = binding_rename_check(path, original, edited, pairs)
-            edits.append({"path": path, "before": original, "after": edited, "lines": edited.splitlines(),
-                          "pairs": [(pair.line, pair.text, pair.old, pair.new) for pair in pairs],
-                          "explained": alignment.explained, "line_map": alignment.line_map})
+        edits = [{"path": path, "pairs": [(pair.line, pair.text, pair.old, pair.new) for pair in groups[path]]}
+                 for path in paths]
         judgments, sites = json_list(_decision(writer, "checkpoint", {"bindings": paths}))
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
         result = self._ticket_coverage(checkpoint={**request, "bindings": {"carry": {

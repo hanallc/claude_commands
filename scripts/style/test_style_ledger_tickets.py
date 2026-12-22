@@ -3322,21 +3322,40 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_blocked_merge(self) -> None:
-        original = "fn label() {\n    map(|g| g + 1)\n}\n"
+        original = "fn label() {\n    map(|g| g + 1)\n}\n// \ufffd\n"
         ledger, issue, base = self.binding_ticket(original, ((2, "g", "checkout_info"),))
         types = self.rule("carry-types", "tier: C\nfamily: types\ninput_scope: file\n")
-        ledger.record(types, self.sources[0], base, self.blob(types), "clean", ticket="outside", worker="judge")
-        self.write(self.sources[0], original.replace("g", "checkout_info"))
+        path = self.sources[0]
+        ledger.ticket_add("2001", ticket_owner_id("types"), "read", "types", "crates/alpha", [path], [types])
+        with legacy_overlapping_tickets():
+            ledger.ticket_assign("2001", "main")
+        _ = ledger.ticket_base("2001")
+        site = original.splitlines()[1]
+        _ = ledger.hold(types, path, 2, site, "type", "u32", "Count", self.blob(types), "2001")
+        ledger.record(types, path, base, self.blob(types), "held", ticket="2001", worker="judge")
+        ledger.ticket_drop("2001")
+        edited = original.replace("g", "checkout_info")
+        self.write(path, edited)
         renamed = self.commit("Rename the closure parameter")
+        reflow = edited.replace("    map", "\n    map")
+        _ = (self.repo / path).write_bytes(reflow.replace("\n", "\r\n", 3).encode().replace(b"\xef\xbf\xbd", b"\xff"))
+        shifted = self.commit("Move the binding and keep the decoded comment")
+        self.write(path, edited.replace("// \ufffd", "// changed"))
+        comment = self.commit("Change an unrelated comment")
+        self.write(path, edited.replace("+ 1", "+ 2"))
+        token = self.commit("Change an unrelated token")
         self.write(self.sources[0], original.replace("label()", "label(checkout_info: usize)"))
         checkpoint = self.commit("Add the conflicting parameter")
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
 
         def exercise(copy: style_ledger.Ledger) -> None:
-            for commit, count in ((renamed, 1), (checkpoint, 0)):
+            for commit, count in ((renamed, 1), (shifted, 1), (comment, 0), (token, 0), (checkpoint, 0)):
                 carry = copy.binding_carry_forward(copy.ticket_get("1"), commit)
                 self.assertEqual(len(carry.verdicts), count)
+                line = 3 if commit == shifted else 2
+                expected = [(line, site.replace("g", "checkout_info"))] if count else []
+                self.assertEqual([(move.line, move.text) for move in carry.findings], expected)
             failures = copy.ticket_merge("1")
             assert isinstance(failures, tuple)
             self.assertEqual(len(failures), 1)
@@ -3799,8 +3818,12 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         replies: list[str] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
-            for _ in range(2):
-                copy.check_ticket_pipeline("1002")
+            for shared in (False, True):
+                with (_rule_request.session() if shared else nullcontext(),
+                      mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request):
+                    copy.check_ticket_pipeline("1002")
+                    if shared and style_config.ticket_source() is style_config.ReaderSource.RUST:
+                        self.assertEqual([call.args[0] for call in request.call_args_list].count("pipeline"), 1)
             with closing(sqlite3.connect(copy.database)) as db:
                 plan = cast(str, db.execute("SELECT plan FROM ticket_reservations WHERE ticket='1001'").fetchone()[0])
                 with db:
