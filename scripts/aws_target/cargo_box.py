@@ -117,7 +117,7 @@ def run_guest(root: Path, task: dict[str, object], links: Mapping[str, object],
     commit, tree = ledger.text(task, 'cargo_commit'), ledger.text(task, 'cargo_tree')
     source = gate_box.restore_current_files(work, {'commit': commit, 'tree': tree,
         'source_sha256': str(links['cargo_sha256'])}, {'origin_main': commit, 'origin_main_tree': tree},
-        lambda _, path: get('cargo_source', path))
+        lambda _, path: get('cargo_source', path), cargo_source=True)
     budget = float(str(links['expires'])) - time.time() - settings.number('result_margin_s')
     return run(source, task, root / 'gate.log', debug=settings.value('cargo_test.debug_info', conf.on_off),
                seconds=min(budget, float(str(links['module_time_limit_s']))),

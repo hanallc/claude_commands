@@ -1031,6 +1031,7 @@ The deployed ledger still uses version 2.
 Gate deployment verifies the pinned Linux tool paths in the Nix binary cache.
 It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
 New gates use form C to transfer the current files in a source pack.
+Each gate checkout uses the origin URL of the tested repository.
 Deployments without these paths use the public repository at `clone_url`.
 For these deployments, the controller sends an incremental bundle for commits beyond `origin/main`.
 Saved launches keep their source method.

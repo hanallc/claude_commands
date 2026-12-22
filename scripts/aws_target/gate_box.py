@@ -540,7 +540,7 @@ class GuestSourceRejected(ValueError):
 
 
 def restore_current_files(root: Path, links: Mapping[str, str], request: dict[str, object],
-                          get: Callable[[str, Path], None]) -> Path:
+                          get: Callable[[str, Path], None], *, cargo_source: bool = False) -> Path:
     """Verify the source and check out the requested trees."""
     repo = root / 'repo'
     package = root / 'current-files.pack'
@@ -554,6 +554,8 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
             raise GuestSourceRejected('GuestSourceRejected: the requested commit or tree differs')
 
     try:
+        if not cargo_source and not links.get('origin', '').strip():
+            raise GuestSourceRejected('GuestSourceRejected: missing origin URL')
         origin_main = str(request['origin_main'])
         revisions: dict[str, tuple[str, str]] = {}
         if request.get('task') == 'paired':
@@ -597,6 +599,8 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
                 # Share the objects and preserve the shallow history in each checkout.
                 _ = (checkout / '.git/objects/info/alternates').write_text(str(repo.resolve() / '.git/objects') + '\n')
                 _ = (checkout / '.git/shallow').write_text(shallow)
+            if not cargo_source:
+                _ = git(checkout, 'remote', 'add', 'origin', links['origin'])
             _ = git(checkout, 'update-ref', 'refs/remotes/origin/main', origin_main)
             _ = git(checkout, 'checkout', '--detach', commit)
         return root / 'changed' if request.get('task') == 'paired' else repo

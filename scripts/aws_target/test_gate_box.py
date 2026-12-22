@@ -31,6 +31,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_box, 
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.test_aws_trial import unpack_boot_script as unpack_boot_script
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.build_queue import queue_view
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_stat import process_fields
@@ -747,6 +748,7 @@ curl() {
             gate_source.archive(repo, root, (candidate, main))
             archive = root / gate_source.SOURCE_ARCHIVE
             links = {'commit': candidate, 'tree': gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'),
+                     'origin': 'https://example.invalid/team/project.git',
                      'source_sha256': gate_source.archive_sha256(archive)}
             request: dict[str, object] = {'origin_main': main,
                 'origin_main_tree': gate_source.git(repo, 'rev-parse', main + '^{tree}')}
@@ -767,6 +769,30 @@ curl() {
                 input=f'{previous}\n{historical_blob}\n', text=True, capture_output=True, check=True)
             self.assertEqual(lookup.stdout.splitlines(), [f'{previous} missing', f'{historical_blob} missing'])
             self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
+
+            paired = root / 'paired'
+            paired.mkdir()
+            paired_request: dict[str, object] = {
+                **request, 'task': 'paired',
+                'base': {'commit': main, 'tree': request['origin_main_tree']},
+                'changed': {'commit': candidate, 'tree': links['tree']},
+            }
+            changed = gate_box.restore_current_files(paired, links, paired_request, get)
+            # Load the queue reader without starting the Mac process scan.
+            reader: dict[str, object] = {}
+            script = queue_view.mac_build_script().partition('\n')[2]
+            exec(script.partition('print(json.dumps(read_reading()))')[0], reader)
+            repository_name = cast(Callable[[str], str], reader['repository_name'])
+            for worktree in (checkout, paired / 'base', changed):
+                with self.subTest(checkout=worktree.name, reader='queue'):
+                    self.assertEqual(repository_name(str(worktree)), 'project')
+                with self.subTest(checkout=worktree.name, reader='git'):
+                    self.assertEqual(gate_source.git(worktree, 'remote', 'get-url', 'origin'), links['origin'])
+
+            missing = root / 'missing'
+            missing.mkdir()
+            with self.assertRaises(gate_box.GuestSourceRejected):
+                _ = gate_box.restore_current_files(missing, {k: v for k, v in links.items() if k != 'origin'}, request, get)
 
             for field, diagnostic in (('source_sha256', 'source checksum'),
                                       ('tree', 'commit or tree'), ('origin_main_tree', 'commit or tree')):

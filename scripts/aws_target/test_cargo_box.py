@@ -208,14 +208,19 @@ class CargoBoxTests(unittest.TestCase):
             links = {'commit': str(task[prefix + 'commit']), 'tree': str(task[prefix + 'tree']),
                      'source_sha256': gate_source.archive_sha256(archive)}
             revision: dict[str, object] = {'origin_main': links['commit'], 'origin_main_tree': links['tree']}
+            if name == 'guest':
+                links['origin'] = str(task['origin'])
             def download(_name: str, destination: Path, path: Path = archive) -> None:
                 _ = shutil.copyfile(path, destination)
             box = root / (name + '-box')
             box.mkdir()
-            checkout = gate_box.restore_current_files(box, links, revision, download)
+            checkout = gate_box.restore_current_files(box, links, revision, download, cargo_source=name == 'cargo')
             self.assertEqual((checkout / name).read_text(), name)
+            if name == 'cargo':
+                self.assertEqual(gate_source.git(checkout, 'remote'), '')
             with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
-                _ = gate_box.restore_current_files(box, {**links, 'source_sha256': 'bad'}, revision, download)
+                _ = gate_box.restore_current_files(box, {**links, 'source_sha256': 'bad'}, revision, download,
+                                                   cargo_source=name == 'cargo')
 
     def test_nextest(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))

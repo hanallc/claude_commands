@@ -269,6 +269,7 @@ The build queue enforces nine cloud slots and shows remote progress.
 
 The route selects targeted modules on natedev.
 When the gate deployment record has `source_tool_paths`, the route uploads a source pack of the tested commit and `origin/main`.
+Each gate checkout uses the origin URL of the tested repository.
 The worker removes the pack after the run settles.
 When the record has no `source_tool_paths`, the box clones the public HTTPS URL from `clone_url` in `cloud_gate.conf`.
 The route then bundles only commits outside natedev's `origin/main`.
