@@ -1168,25 +1168,42 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.write(path, "pub fn changed() {}\n")
         self.set_tip(self.commit("Change one judged input"))
         self.write(current, (self.repo / current).read_text() + "\n// New comment\n")
-        commented = self.commit("Add a comment to a judged file")
+        self.write("rustfmt.toml", '[format]\nignore = ["**/other.rs", "generated/"]\n')
+        self.write("other.rs", "fn other() {}\n")
+        self.write("generated/file.rs", "fn generated() {}\n")
+        self.write("crates/alpha/inner/Cargo.toml", '[package]\nname = "inner"\n')
+        self.write("crates/alpha/Cargo.toml", '[package]\nname = "alpha"\n[dependencies.inner]\npath = "inner"\n')
+        commented = self.commit("Add a comment and inventory inputs")
         seed = self.ledger()
+
+        case = self
+
+        class History(style_ledger.Ledger):
+            def check(self) -> None:
+                definition = self._rule(rule)
+                tip = self._synced_tip()
+                for name, expected in ((path, "stale"), (current, "current")):
+                    case.assertEqual(self._judgment_state(definition, name, tip)[0], expected)
+                inventory = self._tip(commented)
+                case.assertEqual(inventory.crate("crates/alpha/inner/src/lib.rs"), "crates/alpha/inner")
+                case.assertEqual(inventory.crate("README.md"), ".")
+                case.assertEqual(inventory.rust_files, (path, case.sources[2]))
+                case.assertEqual(self.rust_files("crates/alpha"), (path, current))
+                row = self._judgments(rule, current)[0]
+                case.assertTrue(self._finding_rule_matches(row.rule_blob, definition, compared_blob=definition.blob))
+                case.assertFalse(self._judged_commit_missing(row.commit))
+                removed = replace(row, verdict="removed", commit=commented)
+                for present, retained in ((True, ()), (False, (removed, row))):
+                    case.assertEqual(self._rows_after_removals((removed, row), commented, lambda commit: present), retained)
+                for judgment in (row, replace(row, reads=style_ledger.ReadFiles((current,)))):
+                    for family in ("names", "modules"):
+                        case.assertEqual(self._judgment_inputs_match(judgment, self._tip(commented),
+                                         style_ledger.CellInputScope.FILE, current, cast(rules.Family, family)), family == "modules")
 
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)
-            definition = copy._rule(rule)
-            tip = copy._synced_tip()
-            for name, expected in ((path, "stale"), (current, "current")):
-                self.assertEqual(copy._judgment_state(definition, name, tip)[0], expected)
-            row = copy._judgments(rule, current)[0]
-            self.assertTrue(copy._finding_rule_matches(row.rule_blob, definition, compared_blob=definition.blob))
-            self.assertFalse(copy._judged_commit_missing(row.commit))
-            removed = replace(row, verdict="removed", commit=commented)
-            for present, retained in ((True, ()), (False, (removed, row))):
-                self.assertEqual(copy._rows_after_removals((removed, row), commented, lambda commit: present), retained)
-            for judgment in (row, replace(row, reads=style_ledger.ReadFiles((current,)))):
-                for family in ("names", "modules"):
-                    self.assertEqual(copy._judgment_inputs_match(judgment, copy._tip(commented),
-                                     style_ledger.CellInputScope.FILE, current, cast(rules.Family, family)), family == "modules")
+            with closing(History(self.repo, copy.database, access=style_ledger.LedgerAccess.READ_ONLY)) as reader:
+                reader.check()
             self._check_coverage_rollback(copy, lambda: tuple(copy.cells(rule)))
             for _ in range(2):
                 cells = tuple(copy.cells(rule))
@@ -1381,16 +1398,23 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         legacy = self.rule("legacy", "mechanism: llm\n")
         replies: list[list[tuple[int, str, str]]] = []
 
+        case = self
+
+        class Catalog(style_ledger.Ledger):
+            def check(self) -> None:
+                case.assertIn(legacy, self.unclassified_rules())
+                case.assertEqual(self._component_rule(partial + "#uncovered").tier, "C")
+                for invalid, reason in ((legacy, "unclassified"), ("absent", "unknown"), (rule + "#uncovered", "unknown")):
+                    with case.assertRaisesRegex(style_ledger.LedgerError, f"{reason} rule {invalid}"):
+                        _ = self._component_rule(invalid)
+
         def exercise(copy: style_ledger.Ledger) -> None:
             def record() -> None:
                 copy.record(rule, path, base, pin, "clean", ticket="1", worker="judge",
                             input_scope=style_ledger.DeclaredInputScope.RULE, reads=(other, other))
 
-            self.assertIn(legacy, copy.unclassified_rules())
-            self.assertEqual(copy._component_rule(partial + "#uncovered").tier, "C")
-            for invalid, reason in ((legacy, "unclassified"), ("absent", "unknown"), (rule + "#uncovered", "unknown")):
-                with self.assertRaisesRegex(style_ledger.LedgerError, f"{reason} rule {invalid}"):
-                    _ = copy._component_rule(invalid)
+            with closing(Catalog(self.repo, copy.database, access=style_ledger.LedgerAccess.READ_ONLY)) as reader:
+                reader.check()
             with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket absent"):
                 _ = copy.pinned_rule_texts("absent")
             with copy.rules_from_checkout(self.repo):

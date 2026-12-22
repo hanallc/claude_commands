@@ -2352,8 +2352,14 @@ class RepositoryTip:
     entries: dict[str, TreeEntry]
     read_objects: tuple[str, ...]
 
+    @cached_property
+    def _inventory_source(self) -> style_config.ReaderSource:
+        return style_config.ticket_source()
+
     def crate(self, path: str) -> str:
         """The innermost crate directory that holds path, as a decision's crate is."""
+        if self._inventory_source is style_config.ReaderSource.RUST:
+            return _inventory_owner(self.crate_dirs, path)
         return next((directory for directory in self.crate_dirs if _under(path, directory)), ".")
 
 
@@ -2431,7 +2437,46 @@ def _strings(value: object) -> tuple[str, ...]:
     return tuple(item for item in cast(list[object], value) if isinstance(item, str))
 
 
+@lru_cache(maxsize=1)
+def _inventory_writer() -> style_reader.TicketWriter:
+    """Use a separate connection for Git inventories that have no ledger."""
+    connection = sqlite3.connect(":memory:", check_same_thread=False)
+    try:
+        return style_reader.TicketWriter(connection)
+    except BaseException:
+        connection.close()
+        raise
+
+
+@lru_cache(maxsize=8192)
+def _inventory_owner(directories: tuple[str, ...], path: str) -> str:
+    return text(_decision(_inventory_writer(), "rule-tree-owner", directories, path))
+
+
+def _table_items(data: dict[str, object]) -> Iterator[tuple[str, object]]:
+    for key, value in data.items():
+        if isinstance(value, dict):
+            yield from _table_items(cast(dict[str, object], value))
+        else:
+            yield key, value
+
+
+def _inventory_table(data: dict[str, object]) -> dict[str, object]:
+    """Use null for TOML dates and floats in the JSON request."""
+    def encode(value: object) -> object:
+        if isinstance(value, dict):
+            return _inventory_table(cast(dict[str, object], value))
+        if isinstance(value, list):
+            return [encode(item) for item in cast(list[object], value)]
+        return value if isinstance(value, (str, bool, int)) else None
+
+    return {key: encode(value) for key, value in data.items()}
+
+
 def _ignored_paths(data: dict[str, object]) -> tuple[str, ...]:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        items = list(_table_items(_inventory_table(data)))
+        return tuple(cast(list[str], _decision(_inventory_writer(), "rule-tree-ignore", items)))
     paths: list[str] = []
     for key, value in data.items():
         if key in ("ignore", "ignored", "exclude", "excludes", "ignored_paths", "ignore_paths"):
@@ -2442,6 +2487,12 @@ def _ignored_paths(data: dict[str, object]) -> tuple[str, ...]:
 
 
 def _is_ignored(path: str, patterns: tuple[str, ...]) -> bool:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return bool(_decision(_inventory_writer(), "rule-tree-ignored", path, patterns))
+    return _python_ignored(path, patterns)
+
+
+def _python_ignored(path: str, patterns: tuple[str, ...]) -> bool:
     if "vendor" in PurePosixPath(path).parts[:-1]:
         return True
     return any(
@@ -2477,6 +2528,9 @@ TIP_CONFIG_PATHS = (".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"
 
 def _tip_input_blobs(blobs: dict[str, str]) -> dict[str, str]:
     """Select every blob read to construct a repository tip."""
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        selected = cast(list[str], _decision(_inventory_writer(), "rule-tree-inputs", list(blobs)))
+        return {path: blobs[path] for path in selected}
     return {path: blob for path, blob in blobs.items()
             if PurePosixPath(path).name == "Cargo.toml" or path in TIP_CONFIG_PATHS}
 
@@ -2489,6 +2543,22 @@ def _check_ref_format(repo: Path, name: str) -> None:
 def _read_tip(repo: Path, commit: str) -> RepositoryTip:
     """A full commit name fixes its tip, so one process reads each tip once."""
     return _tip(repo, commit, reader_source=style_config.ReaderSource.PYTHON)
+
+
+def _inventory_members(contents: dict[str, str], blobs: dict[str, str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    writer = _inventory_writer()
+    tables: dict[str, dict[str, object]] = {}
+    while True:
+        plan = json_object(_decision(writer, "rule-tree-members", list(contents), tables))
+        if "read" not in plan:
+            break
+        for path in cast(list[str], plan["read"]):
+            tables[path] = _inventory_table(_table(tomllib.loads(contents[path])))
+    patterns: list[str] = []
+    for path in cast(list[str], plan["configs"]):
+        patterns.extend(_ignored_paths(_table(tomllib.loads(contents[path]))))
+    files = cast(list[str], _decision(writer, "rule-tree-files", list(blobs), patterns))
+    return tuple(cast(list[str], plan["directories"])), tuple(files)
 
 
 def _tip(repo: Path, commit: str, *,
@@ -2512,13 +2582,16 @@ def _tip(repo: Path, commit: str, *,
     blobs = {path: entry.object for path, entry in entries.items() if entry.kind == "blob"}
     inputs = _tip_input_blobs(blobs)
     contents = {path: content.decode(errors="replace") for path, content in blob_contents(repo, inputs)}
-    manifests = {path: text for path, text in contents.items() if PurePosixPath(path).name == "Cargo.toml"}
-    directories = tuple(member.directory for member in rule_catalog.workspace_members(manifests))
-    ignored: list[str] = []
-    for config in TIP_CONFIG_PATHS:
-        if config in blobs:
-            ignored.extend(_ignored_paths(_table(tomllib.loads(contents[config]))))
-    files = tuple(sorted(path for path in blobs if path.endswith(".rs") and not _is_ignored(path, tuple(ignored))))
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        directories, files = _inventory_members(contents, blobs)
+    else:
+        manifests = {path: text for path, text in contents.items() if PurePosixPath(path).name == "Cargo.toml"}
+        directories = tuple(member.directory for member in rule_catalog.workspace_members(manifests))
+        ignored: list[str] = []
+        for config in TIP_CONFIG_PATHS:
+            if config in blobs:
+                ignored.extend(_ignored_paths(_table(tomllib.loads(contents[config]))))
+        files = tuple(sorted(path for path in blobs if path.endswith(".rs") and not _python_ignored(path, tuple(ignored))))
     read_objects = (commit, tree, *(sys.intern(entry.object) for entry in inventory.values() if entry.kind == "tree"),
                     *(sys.intern(blob) for blob in inputs.values()))
     return RepositoryTip(commit, tree, blobs, directories, files, entries, read_objects)
@@ -13027,6 +13100,8 @@ class Ledger:
 
     def rust_files(self, crate: str) -> tuple[str, ...]:
         tip = self._synced_tip()
+        if self._ticket_writer is not None:
+            return tuple(cast(list[str], _decision(self._ticket_writer, "rule-tree-crate", tip.crate_dirs, tip.rust_files, crate)))
         return tuple(path for path in tip.rust_files if tip.crate(path) == crate)
 
     def listed_sites(self, rule: str, crate: str | None = None) -> tuple[ListedSite, ...]:
@@ -13544,7 +13619,7 @@ class Ledger:
             + "AND NOT EXISTS (SELECT 1 FROM active_judgments active WHERE active.id=j.id) LIMIT 1", (rule.rule_id, path),
         ).fetchone() is not None
         branch = self._style_branch()
-        facts: list[dict[str, object]] = [{} for row in rows]
+        facts: list[dict[str, object]] = [{} for _ in rows]
         request = {"rows": [(row.verdict, row.declared_scope) for row in rows], "inactive": inactive,
                    "path": path, "directory": tip.crate(path),
                    "tier": rule.tier, "scope": rule.input_scope, "facts": facts}
