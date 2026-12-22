@@ -7,16 +7,17 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
-from typing import override
+from typing import cast, override
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_records as records
 from scripts.production import list_settings as settings
-from scripts.production import list_exchange, queue_order, record_store, repeat_rule, staff, test_the_list, the_list
+from scripts.production import change_routing, delivery_state, list_exchange, queue_order, record_store, repeat_rule
+from scripts.production import staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.production.test_the_list import BOB, MORTY, START
-from scripts.review_links import list_page, staff_names
+from scripts.review_links import answer_sources, decision_items, list_page, review_events, review_items, review_page, staff_names
 from scripts.review_links.validation_log import ValidationLogStart
 
 KEEPER = MORTY.id
@@ -267,13 +268,188 @@ done_when_length: "0"
         keys = KEEPER, item.id
         for result in ("command", records.ReportVerdict.NOT_FIXED, records.ReportVerdict.WORKS):
             with self.action("deliver", item):
-                _ = the_list.deliver(*keys, the_list.DeliveryFacts("Read it.", "Studio.", "It opens."), source="morty")
+                facts = the_list.DeliveryFacts("Read it.", "Studio.", "It opens.")
+                previous = records.load(*keys).proofs
+                _ = the_list.deliver(*keys, facts, source="morty")
+                proofs = records.load(*keys).proofs
+                self.assertEqual(proofs[:-1], previous)
+                proof = proofs[-1]
+                self.assertNotIn(proof.id, {old.id for old in previous})
+                self.assertEqual(proof, records.ListProof(proof.id, START, "morty", facts.proof, ""))
+                fields = self.originals[item.id].fields
+                expected = cast(list[object], json.loads(fields["proofs"]))
+                expected.append({"id": proof.id, "time": START.isoformat(), "source": "morty",
+                                 "words": facts.proof, "link": ""})
+                fields["proofs"] = json.dumps(expected)
+                with self.assertRaises(records.ListError) as repeated:
+                    _ = the_list.deliver(*keys, facts, source="morty")
+                self.assertEqual(str(repeated.exception), the_list.FIXED_DELIVERY)
+                self.assertEqual(records.load(*keys).proofs, proofs)
             with self.action(result, item):
                 if isinstance(result, records.ReportVerdict):
                     _ = the_list.check_report(*keys, result, "I checked the page.", request=uuid4().hex,
                                               revision=records.load(*keys).repair_revision)
                 else:
                     _ = the_list.not_fixed(*keys, "The title is wrong.", "Try again.", source="morty")
+
+    def test_failed_verdicts(self) -> None:
+        item = self.fixture.add()
+        first = records.ListReport(records.ReportKind.CHANGE, "runner/C1", "Check the margin.")
+        second = records.ListReport(records.ReportKind.CHANGE, "runner/C2", "Check the title.")
+        destination = the_list.file_change_verdict_report(item.id, first.evidence_key, first.words, title=item.title)
+        for words in (second.words, "The title is still wrong."):
+            self.assertEqual(the_list.file_change_verdict_report(item.id, second.evidence_key, words, title=item.title),
+                             destination)
+            saved = records.load(KEEPER, item.id)
+            self.assertEqual(saved.report, first)
+            self.assertEqual(saved.later_reports, (replace(second, words=words),))
+        saved = records.load(KEEPER, item.id)
+        for report, history in ((first, [first.words]), (second, [second.words, "The title is still wrong."])):
+            self.assertEqual([event.words for event in records.change_verdicts(saved, report.evidence_key)], history)
+            self.assertEqual(the_list.moved_report_candidate(KEEPER, report.evidence_key), destination)
+
+    def test_later_report_update(self) -> None:
+        item = self.fixture.add()
+        self.store.write(item.id, *format_record(self.store.read(item.id)))
+        before = records.load(KEEPER, item.id)
+        bug, validation = before.later_reports
+        changed = replace(bug, words="Read the width again.")
+        destination = the_list.file_report(KEEPER, changed, item.title, owner=item.owner, producer=item.producer,
+                                           unit=item.unit, source="morty", retry=the_list.ReportRetry.UPDATE)
+        self.assertEqual(destination.number, item.number)
+        after = records.load(KEEPER, item.id)
+        self.assertEqual(after.report, before.report)
+        self.assertEqual(after.later_reports, (changed, validation))
+        self.assertEqual(after.proofs, before.proofs)
+        self.assertTrue(the_list.has_legacy_bug_report("old/B2", "scope"))
+        self.assertNotEqual(list_page.review_version(before), list_page.review_version(after))
+        self.assertNotIn(changed.words, list_page.review_version(after))
+        for report in records.item_reports(after):
+            the_list.verify_report_destination(destination, report)
+        zone = ZoneInfo("America/New_York")
+        keys = ("sdlc/C7", "sdlc/B2", "scope", "sdlc/V2")
+        wanted = answer_sources.ReviewHandoffKeys({key: key for key in keys}, {key: (key,) for key in keys})
+        matched = wanted.read(None, zone, the_list.ReviewHandoffIndex(zone))
+        for key in keys:
+            row, = matched[key].reports
+            self.assertEqual(row.destination, destination)
+            self.assertEqual([report.words for report in records.item_reports(row.item)], ["-", "-", "-"])
+
+    def test_scoped_links(self) -> None:
+        item = self.fixture.add()
+        first = records.ListReport(records.ReportKind.BUG, "investigation/I2", "First.", "shared")
+        second = replace(first, evidence_key="investigation/I3", words="Second.")
+        third = replace(first, evidence_key="investigation/I4", submission_scope="other", original_evidence_key="I1")
+        item = replace(item, reviews=("runner/C1", first.evidence_key), report=first)
+        self.assertEqual(review_page.review_detail_keys(item), item.reviews)
+        item = replace(item, later_reports=(second, third))
+        self.assertEqual(records.report_with_key(item, second.evidence_key, "shared"), second)
+        self.assertEqual(records.report_with_key(item, "missing", "shared"), first)
+        self.assertEqual(review_page.review_detail_keys(item), (*item.reviews, second.evidence_key, third.evidence_key))
+        keys = review_page.ListReviewKeys.for_items((item,))
+        self.assertEqual(keys.open, {"runner/C1", review_page.ListReportReview("investigation/I2", "shared"),
+                                     review_page.ListReportReview("investigation/I3", "shared"),
+                                     review_page.ListReportReview("investigation/I4", "other")})
+        links = review_page.saved_item_links([the_list.ListReviewRow(KEEPER, item, "")], ())
+        for key in ("I1", "investigation/I3", "investigation/I4", "shared", "other"):
+            self.assertEqual(links[key], links["runner/C1"])
+
+    def test_closed_later_proposals(self) -> None:
+        item = self.fixture.add()
+        first = records.ListReport(records.ReportKind.BUG, "B1", "Check the page.")
+        proposals: list[records.ListReport] = []
+        for name in ("left", "right"):
+            path = self.fixture.root / f"{name}.md"
+            _ = path.write_text("---\nstatus: closed\n---\n")
+            proposals.append(records.ListReport(records.ReportKind.PROPOSAL, f"proposal/{path}", name))
+        the_list.save_item(self.store, replace(item, report=first, later_reports=tuple(proposals)))
+        destination, = decision_items.closed_proposals(set())
+        self.assertEqual(destination[0].number, item.number)
+        self.assertEqual(decision_items.closed_proposals({report.evidence_key for report in proposals}), [])
+
+    def test_linked_failure_history(self) -> None:
+        for case in ("ordinary", "append", "elsewhere", "empty", "first", "later"):
+            with self.subTest(case=case):
+                item = self.fixture.add()
+                key = f"runner/C{item.number}"
+                first = records.ListReport(records.ReportKind.BUG, "bug/" + item.id, "First.")
+                linked = records.ListReport(records.ReportKind.CHANGE, key, "Check the title.")
+                if case == "elsewhere":
+                    other = self.fixture.add()
+                    the_list.save_item(self.store, replace(other, report=first, later_reports=(linked,)))
+                earlier = replace(linked, words="Earlier.", original_evidence_key=f"old/C{item.number}")
+                expected = (linked,) if case == "append" else ()
+                if case == "first":
+                    item = replace(item, report=earlier)
+                elif case == "later":
+                    item = replace(item, report=first, later_reports=(earlier,))
+                    expected = (replace(earlier, words=linked.words),)
+                elif case != "ordinary":
+                    item = replace(item, report=first)
+                the_list.save_item(self.store, replace(item, reviews=(key,)))
+                words = "" if case == "empty" else linked.words
+                for attempt in ("list-first", "list-first", "list-second"):
+                    the_list.apply_linked_change_fault(KEEPER, item.id, key, attempt, words)
+                saved = records.load(KEEPER, item.id)
+                self.assertEqual(saved.report, item.report)
+                self.assertEqual(saved.later_reports, expected)
+                self.assertEqual([event.words for event in records.change_verdicts(saved, key)], [words, words] if words else [])
+
+    def test_delivery_with_a_used_proof_id(self) -> None:
+        item = self.fixture.add(changes={"state": records.ItemState.WORKING})
+        old = records.ListProof(f"{item.id}/delivery/{len(item.log)}", START, "morty", "Earlier.", "")
+        the_list.save_item(self.store, replace(item, proofs=(old,)))
+        _ = the_list.deliver(KEEPER, item.id, the_list.DeliveryFacts("Open it.", "Studio.", "It opens."), source="morty")
+        previous, added = records.load(KEEPER, item.id).proofs
+        self.assertEqual(previous, old)
+        self.assertNotEqual(added.id, old.id)
+        self.assertEqual(added.words, "It opens.")
+
+    def test_later_validation_result(self) -> None:
+        item = self.fixture.add()
+        self.store.write(item.id, *format_record(self.store.read(item.id)))
+        saved = records.load(KEEPER, item.id)
+        log = (review_events.ReviewLog(START, "runner", "Check found a problem: Old result."),
+               review_events.ReviewLog(START, "runner", "Check the page."),
+               review_events.ReviewLog(START, "runner", "Check found a problem: The page closed."))
+        assignment = change_routing.ChangeAssignment(change_routing.StaffRoutedChange(OWNER.id, RUNNER.id, "sdlc"),
+                                                     self.fixture.root / "production.md")
+        source = review_items.ChangeSource(self.fixture.root / "changes.md", {"Review log": review_events.encode(log)},
+                                           assignment, delivery_state.DeliverySlots(delivery_state.NoDelivery(),
+                                                                                    delivery_state.NoDelivery()))
+        change = review_items.ReviewItem("sdlc/V2", "V2", review_items.ReviewType.CHANGE, RUNNER.id, OWNER.id,
+                                         "Keep the page open", review_items.ReviewState.DONE,
+                                         review_items.ReviewTimes(START, START), log, (), source)
+        reviews, = list_page.linked_review_rows(self.fixture.root, staff.snapshot(), {change.key: change},
+                                                 (saved,), defer_missing=True)
+        for markup in (list_page.linked_validation_result(saved, reviews[change.key]),
+                       list_page.review_links(saved, reviews, START)):
+            self.assertIn("The page closed.", markup)
+            self.assertNotIn("Old result.", markup)
+
+    def test_join_keeps_both_keys_of_a_later_report(self) -> None:
+        item = self.fixture.add()
+        self.store.write(item.id, *format_record(self.store.read(item.id)))
+        before = records.load(KEEPER, item.id)
+        bug, validation = before.later_reports
+        folder = self.fixture.root / "reviews"
+        names = change_routing.ListRowRemap(folder / "change-review - joined.md",
+                                            {folder / "change-review - sdlc.md": {"V2": "C9"}}, {})
+        updates = the_list.remap_change_item_keys(names, {"joined/C9": "sdlc/V2"}, None)
+        path = self.store.path(item.id)
+        _ = path.write_bytes(updates[path])
+        _ = the_list.update(KEEPER, item.id, {"title": "Check the join"}, source="morty")
+        saved = records.load(KEEPER, item.id)
+        self.assertEqual(saved.report, before.report)
+        self.assertEqual(saved.later_reports, (bug, replace(validation, evidence_key="joined/C9",
+                                                            original_evidence_key="sdlc/V2")))
+        self.assertEqual(json.loads(self.store.read(item.id).fields["later_report_review_keys"]), ["", "joined/C9"])
+
+        zone = ZoneInfo("America/New_York")
+        keys = ("sdlc/V2", "joined/C9")
+        wanted = answer_sources.ReviewHandoffKeys({key: key for key in keys}, {key: (key,) for key in keys})
+        matched = wanted.read(None, zone, the_list.ReviewHandoffIndex(zone))
+        self.assertEqual(set(matched), {"joined/C9"})
 
     def test_links(self) -> None:
         item = self.fixture.add(changes={"state": records.ItemState.WORKING})
@@ -461,11 +637,13 @@ done_when_length: "0"
         item = self.fixture.add()
         before = self.store.path(item.id).read_bytes()
         local = START.replace(tzinfo=None)
+        first = records.ListReport(records.ReportKind.BUG, "B1", "First.")
         invalid = [
+            replace(item, later_reports=(first,)),
             replace(item, design=records.DesignStarted("run", local)),
             replace(item, proofs=(records.ListProof("id", START, "nate", " ", ""),)),
-            replace(item, later_reports=(records.ListReport(records.ReportKind.BUG, "B1", " "),)),
-            replace(item, later_reports=(records.ListReport(records.ReportKind.VALIDATION, "V1", "Check.",
+            replace(item, report=first, later_reports=(records.ListReport(records.ReportKind.BUG, "B1", " "),)),
+            replace(item, report=first, later_reports=(records.ListReport(records.ReportKind.VALIDATION, "V1", "Check.",
                                                             validation_log=ValidationLogStart(-2)),)),
         ]
         for event in (records.QueueDone(""), records.StepStarted("id", -1, "tool", "worker", records.WorkStep.DESIGN, START),
@@ -481,7 +659,13 @@ done_when_length: "0"
     def test_bad_values_do_not_become_unknown(self) -> None:
         item = self.fixture.add()
         fields, body = format_record(self.store.read(item.id))
+        missing = fields.copy()
+        del missing["report"]
+        self.store.write(item.id, missing, body)
+        with self.assertRaisesRegex(records.ListError, "later reports require a first report"):
+            _ = records.load(KEEPER, item.id)
         for name, value in (("part_of", str(item.number)), ("working_count", "-1"),
+                            ("later_report_review_keys", '["C1"]'),
                             ("later_reports", '[["Bug","B1"," "]]'),
                             ("later_reports", '[["Validation","V1","Check.",-2]]'),
                             ("design", '{"value":"started"}')):
