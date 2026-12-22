@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
+from scripts.style.ledger_test_support import has_ticket_extension as _has_ticket_extension, python_coverage_fact as _python_coverage_fact
 from scripts.style.ledger_test_support import MOVED_FILE, PARENT, PARENT_FILE, TWIN, TWIN_FILE
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
@@ -40,19 +41,6 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 
 from scripts.style.ledger_test_support import (remove_finding_anchor_schema, remove_generation_schema, LedgerTestCase, LedgerStatus, style_unit_id)
-
-
-def _python_coverage_fact(line: str) -> bool:
-    """Only Python coverage reads the stored cells, their dependencies, ancestry witnesses and scope comparisons."""
-    return (line.startswith(('INSERT INTO "refill_cells" ', 'INSERT INTO "refill_cell_ancestors" ',
-                             """INSERT INTO "refill_dependencies" VALUES('refill_cells',"""))
-            or (line.startswith('INSERT INTO "refill_inputs" ') and line.split(",", 2)[1] == "'scope_comparison'"))
-
-
-def _has_ticket_extension() -> bool:
-    binary = os.environ.get("STYLE_READER_BINARY")
-    suffix = ".dylib" if sys.platform == "darwin" else ".so"
-    return bool(binary and Path(binary).resolve().with_name("libcargo_style_ticket" + suffix).is_file())
 
 
 @final
@@ -143,42 +131,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = style_reader.reader_binary(use="ticket")
         with closing(sqlite3.connect(":memory:")) as db, self.assertRaisesRegex(style_reader.ReaderError, "different builds"):
             _ = style_reader.TicketWriter(db)
-
-    def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
-                               exercise: Callable[[style_ledger.Ledger], None], *, coverage: bool = False,
-                               resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], None]] | None = None) -> None:
-        """Use a fresh copy for each writer or pair of writers. Exclude the random revision and optional Python coverage facts."""
-        self._use_reader_protocol()
-        snapshots: list[list[str]] = []
-        write = style_reader.TicketWriter.write
-        recorded_at = datetime.now(timezone.utc).isoformat()
-
-        def run(source: style_config.ReaderSource, database: Path, expected: tuple[str, ...],
-                operation: Callable[[style_ledger.Ledger], None]) -> list[str]:
-            with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                  mock.patch.object(style_ledger, "_now", return_value=recorded_at),
-                  mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
-                  closing(style_ledger.Ledger(self.repo, database)) as ledger):
-                before = ledger.revision()
-                operation(ledger)
-                self.assertNotEqual(ledger.revision(), before)
-                self.assertEqual(tuple(cast(str, call.args[1]) for call in writer.call_args_list),
-                                 expected if source is style_config.ReaderSource.RUST else ())
-                return sorted(line for line in self.ledger_contents(ledger)
-                              if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
-                              and not (coverage and _python_coverage_fact(line)))
-
-        sources = (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST)
-        for second in sources if resume else (None,):
-            for first in sources:
-                database = self.root / (f"{first.value}-{second.value}.sqlite" if second else f"{first.value}.sqlite")
-                with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
-                    original.backup(copy)
-                rows = run(first, database, actions, exercise)
-                if resume and second:
-                    rows = run(second, database, *resume)
-                snapshots.append(rows)
-                self.assertEqual(snapshots[0], rows, (first, second))
 
     @contextmanager
     def _proof_change(self, copy: style_ledger.Ledger, sql: str, *values: str) -> Generator[None]:
@@ -1287,7 +1239,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             calls: list[str] = []
             with copy.selection_write():
                 _ = db.execute("DELETE FROM refill_cells")
-                db.set_trace_callback(calls.append)
+                self.ticket_sql = calls
                 try:
                     for scan in range(2):
                         calls.clear()
@@ -1306,7 +1258,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                             for action, expected in (("lookup-lint", 1), ("lookup-versions", 1 - scan), ("save-lint", 1 - scan)):
                                 self.assertEqual(sum(action in sql for sql in calls), expected)
                 finally:
-                    db.set_trace_callback(None)
+                    self.ticket_sql = None
 
         self.compare_ticket_writers(seed, ("lint",) * 3, exercise, coverage=True)
 
@@ -5515,10 +5467,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
     def git_read_failure(self) -> style_ledger.GitReadFailed:
         return style_ledger.GitReadFailed(("git", "-C", str(self.repo), "rev-parse"), 128, "fatal: PRIVATE GIT STDERR")
-
-    def ledger_contents(self, ledger: style_ledger.Ledger) -> tuple[str, ...]:
-        with closing(sqlite3.connect(ledger.database)) as connection:
-            return tuple(connection.iterdump())
 
     def assert_git_refusal(self, ledger: style_ledger.Ledger, context: str, operation: Callable[[], object]) -> None:
         before = self.ledger_contents(ledger)
