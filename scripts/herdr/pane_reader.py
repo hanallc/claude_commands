@@ -1785,8 +1785,8 @@ class LivePanePlaces:
             self.shells_read = True
             client = HerdrReader(self.session)
             observed = pane_observations.get()
-            if (observed is not None and placement_pids.get() is not None
-                    and worker_lifecycle.effective_deadline(math.inf) == math.inf):
+            if observed is not None and (not isinstance(observed, MovePaneReads) or (
+                    placement_pids.get() is not None and worker_lifecycle.effective_deadline() == math.inf)):
                 client.read_shell_process_batch(observed)
             for pane in self.panes:
                 try:

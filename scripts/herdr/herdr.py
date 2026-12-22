@@ -5414,9 +5414,28 @@ def _codex_conversations(scan: pane_reader.CodexProcessScan, wanted: str) -> Cod
                 add_unknown(pid, "Codex thread unknown")
     if wanted in live:
         return CodexConversations(live, ())
+
+    def exited(pid: int) -> bool:
+        # Only the candidate's own process record can prove its exit.
+        if pane_reader.platform() == "darwin":
+            try:
+                _ = pane_reader.darwin_process_identity(pid)
+            except pane_reader.DarwinProcessGone:
+                return True
+            except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+                return False
+        else:
+            try:
+                _ = (process_root / str(pid) / "stat").stat()
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            except OSError:
+                return False
+        return False
+
     return CodexConversations(live, tuple(
         entry if isinstance(entry, str) else f"{_process_display_name(entry[0])} ({entry[1]})"
-        for entry in unknown))
+        for entry in unknown if isinstance(entry, str) or not exited(entry[0])))
 
 
 def read_conversation(identity: str, kind: str = "", *,
@@ -6113,6 +6132,7 @@ class IdleRestartSource:
     kind: Literal["claude", "codex"]
     pid: int
     started: str
+    end_observations: Callable[[], None]
 
     def check_idle(self) -> None:
         """Read the composer and current state on the selected terminal."""

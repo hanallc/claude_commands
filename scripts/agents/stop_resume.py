@@ -2680,6 +2680,7 @@ def _stop(session: str, kind: str = "", *,
                         idle_restart.check_idle()
                     except herdr.IdleRestartBecameBusy as error:
                         return IdleRestartBusy(identity, str(error))
+                    idle_restart.end_observations()
                 _signal_process(live.pid, signal.SIGTERM)
                 first_signal = monotonic()
                 read_deadline = min(first_signal + budget, worker_lifecycle.effective_deadline())
