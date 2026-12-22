@@ -857,6 +857,15 @@ A replay supplies its own records and always uses them.
 The targeted gate keeps the caller's build log, and it writes its own gate record there. Each test module has its own private build log.
 Only a direct test run (`start_test_run`) moves an unset `BUILDLOG_DIR` into its run folder.
 
+An affected gate selects its test modules before it asks the queue for a place, so it holds no machine during the selection.
+`first_step.admitted_run` runs `scripts/production/early_selection.py` from the source snapshot. The process ends before the request.
+It saves the modules and the name of its inputs in `assignment.json.early-selection`.
+The inputs are the tree, the base, the changed paths, the module list, the declared scan roots and the read records.
+After the grant, the gate reads the inputs again, which takes a few seconds. With equal inputs it uses the saved modules.
+If main, the test records or the checkout changed during the wait, the gate selects again.
+A failed early selection, a dirty checkout or an old source without the program also makes the gate select after the grant.
+A retry on another machine still uses the modules of the first attempt.
+
 Selection prints `affected: N of M modules (base <commit>, <user-zone time>), K changed files, selected in S s`.
 The same line gives cache hits, cache misses, part times, and the cache lock result.
 A hit uses cached facts. A miss requires a source read.
