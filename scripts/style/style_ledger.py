@@ -5137,17 +5137,19 @@ class Ledger:
         only a row of this ticket after them judges it (_rows_after_removals).
         """
         ticket = self._ticket(id)
+        if self._ticket_writer is not None:
+            cells = cast(list[tuple[str, str, int, int, object]], _decision(self._ticket_writer, "checkpoint", {"missing": id}))
+            paths = dict.fromkeys(path for _, path, _, removed, _ in cells if removed)
+            gaps = self._history(self._ticket_writer, {"gaps": {
+                "tip": tip, "cells": cells, "present": [path for path in paths if exists(path)]}})
+            return tuple(UnjudgedTicketCell(rule, path) for rule, path in cast(list[tuple[str, str]], gaps))
         if ticket["kind"] == "proposal":
             return ()
         unjudged: list[UnjudgedTicketCell] = []
-        if self._ticket_writer is not None:
-            candidates = cast(list[tuple[str, str, int | None, int | None]], _decision(self._ticket_writer, "checkpoint", {"missing": id}))
-        else:
-            candidates = [(rule, path, None, None) for rule, path in sorted(self._ticket_cells(ticket))]
         commit = ""
-        for rule, path, owned, removed in candidates:
-            rows = self._judgments(rule, path) if removed != 0 else ()
-            judged = bool(owned) if owned is not None else any(row.ticket == id for row in rows)
+        for rule, path in sorted(self._ticket_cells(ticket)):
+            rows = self._judgments(rule, path)
+            judged = any(row.ticket == id for row in rows)
             if any(row.verdict == "removed" for row in rows) and exists(path):
                 if not commit:
                     commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
@@ -6188,41 +6190,62 @@ class Ledger:
         return frozenset(ReservedPath(entry["path"], ReservationRole.WIDENED) for entry in ticket["widened"])
 
     def _pipeline_history(self, **inputs: object) -> object:
-        request = {"operation": "pipeline", "repo": str(self.repo), **inputs}
         command = ("cargo-style", "ticket-work")
         try:
-            command = (str(style_reader.reader_binary(use="ticket")), "ticket-work")
-            result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
+            if _rule_request.in_setup():
+                reply = _rule_request.read("pipeline", repo=str(self.repo), **inputs)
+            else:
+                command = (str(style_reader.reader_binary(use="ticket")), "ticket-work")
+                request = {"operation": "pipeline", "repo": str(self.repo), **inputs}
+                result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
+                if result.returncode:
+                    raise GitReadFailed(command, result.returncode, result.stderr.strip())
+                return cast(object, json.loads(result.stdout))
         except (OSError, style_reader.ReaderError) as error:
             raise GitReadFailed(command, -1, str(error)) from error
-        if result.returncode:
-            raise GitReadFailed(command, result.returncode, result.stderr.strip())
-        return cast(object, json.loads(result.stdout))
+        if "refusal" in reply:
+            raise GitReadFailed(command, 2, text(reply["refusal"]))
+        return reply["result"]
 
     def _pipeline_snapshot(self, pair: dict[str, object]) -> None:
         """Capture local work only for a branch that the unit has checked out."""
-        from scripts.agents import remote
-
         if "git" in pair:
             raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], pair["git"])),
                                 cast(int, pair["status"]), str(pair["stderr"]))
         if "failure" in pair:
             raise LedgerError(str(pair["failure"]))
         for work in cast(list[dict[str, object]], pair["tickets"]):
-            if not work["assigned"]:
+            selected = work.get("tree")
+            if selected is None:
                 continue
-            location = self.unit_row(text(work["unit"])).worktree
-            tree = (location.path if isinstance(location, staff.PresentWorktree)
-                    and location.machine == remote.local_machine() else self.repo)
-            if tree.is_dir() and _git(tree, "rev-parse", "--symbolic-full-name", "HEAD") == work["branch"]:
-                plan = self._decode_reservation(json_object(work["plan"]))
-                paths = self._reserve_references(plan, frozenset(cast(list[str], pair["commits"]))).paths
-                work["end"] = style_footprint.worktree_commit(tree, style_footprint.TicketSourcePaths(tuple(sorted(paths))))
+            if isinstance(selected, dict):
+                result = cast(dict[str, object], selected)
+                failure = json_object(result["failure"])
+                raise GitReadFailed(("git", "-C", text(result["repo"]), *cast(list[str], failure["git"])),
+                                    number(failure["status"]), text(failure["stderr"]))
+            plan = self._decode_reservation(json_object(work["plan"]))
+            paths = self._reserve_references(plan, frozenset(cast(list[str], pair["commits"]))).paths
+            work["end"] = style_footprint.worktree_commit(Path(text(selected)), style_footprint.TicketSourcePaths(tuple(sorted(paths))))
 
     def _check_ticket_pipelines(self, unit: str = "", *, resume: str = "") -> None:
         """Check each peer pair with an open ticket under the caller's write lock."""
         if self._ticket_writer is not None:
             rows = cast(list[dict[str, object]], _decision(self._ticket_writer, "pipeline-pairs", str(self.repo), unit, resume))
+            from scripts.agents import remote
+
+            worktrees = [work for pair in rows for work in cast(list[dict[str, object]], pair.get("tickets", []))
+                         if work.get("snapshot") is not None]
+            if worktrees:
+                branches = [cast(tuple[str, str], work["snapshot"]) for work in worktrees]
+                locations: dict[str, tuple[str, str]] = {}
+                for name in dict.fromkeys(name for name, _ in branches):
+                    location = self.unit_row(name).worktree
+                    if isinstance(location, staff.PresentWorktree):
+                        locations[name] = (str(location.machine), str(location.path))
+                trees = json_list(_decision(self._ticket_writer, "pipeline-snapshots", str(self.repo),
+                                            str(remote.local_machine()), locations, branches))
+                for work, tree in zip(worktrees, trees, strict=True):
+                    work["tree"] = tree
             batch: list[dict[str, object]] = []
 
             def check_prepared() -> None:
@@ -6809,11 +6832,12 @@ class Ledger:
 
     def _ticket_merge_predecessors(self, ticket: TicketRecord) -> tuple[str, ...]:
         """Return waiting checkpoints that the ticket's checkpoint contains."""
+        if self._ticket_writer is not None:
+            showrunner = bool(ticket["checkpoint"]) and self.unit_row(ticket["unit"]).kind == "showrunner"
+            candidates = _decision(self._ticket_writer, "pipeline-merge", ticket["unit"], ticket["id"], ticket["checkpoint"], showrunner)
+            return tuple(cast(list[str], self._pipeline_history(predecessors=candidates))) if candidates else ()
         if not ticket["checkpoint"] or self.unit_row(ticket["unit"]).kind == "showrunner":
             return ()
-        if self._ticket_writer is not None:
-            candidates = _decision(self._ticket_writer, "pipeline-merge", ticket["unit"], ticket["id"], ticket["checkpoint"])
-            return tuple(cast(list[str], self._pipeline_history(predecessors=candidates))) if candidates else ()
         peers = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT id,checkpoint FROM tickets WHERE unit=? AND id<>? AND state='checkpointed' ORDER BY length(id),id",
             (ticket["unit"], ticket["id"]),
@@ -6883,7 +6907,9 @@ class Ledger:
                 raise LedgerError(f"{id}: expected a {required_state} ticket, found {ticket['state']}")
             if target in ("dropped", "merged"):
                 self._check_publication_mutation(id)
-            if target == "checkpointed":
+            if target == "checkpointed" and self._ticket_writer is not None:
+                _ = _decision(self._ticket_writer, "checkpoint", {"publication": [id, ticket["branch"], commit, reservation]})
+            elif target == "checkpointed":
                 publication = self.pending_publication(ticket["branch"])
                 if (isinstance(publication, PendingPublication) and publication.ticket == id
                         and (commit, *reservation) != (publication.commit, publication.session_dir, publication.phase)):
@@ -6900,7 +6926,9 @@ class Ledger:
             if already:
                 return True
             if target == "checkpointed":
-                if ticket["state"] == "checkpointed" and ticket["checkpoint"] != commit:
+                if self._ticket_writer is not None:
+                    _ = self._history(self._ticket_writer, {"progress": [id, ticket["state"], ticket["checkpoint"], commit, ticket["branch"]]})
+                elif ticket["state"] == "checkpointed" and ticket["checkpoint"] != commit:
                     if not self._is_ancestor(ticket["checkpoint"], commit):
                         raise LedgerError(f"{id}: checkpointed at {ticket['checkpoint']}")
                     branch_tip = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
@@ -6930,7 +6958,7 @@ class Ledger:
         def attempt() -> TicketMergeResult:
             snapshot = target == "assigned" and self._ticket_snapshot_available()
             planning = target == "checkpointed" and self._ticket_snapshot_available()
-            revision = self.revision() if snapshot or planning else None
+            revision = self.revision() if snapshot or planning or (target == "merged" and self._ticket_writer is not None) else None
             ticket = self._ticket(id)
             predecessors.clear()
             if arrived(ticket):
@@ -6941,9 +6969,12 @@ class Ledger:
             proofs: tuple[dict[str, object], ...] = ()
             if target == "merged":
                 at_checkpoint = False
-                if findings and self._ticket_writer is not None:
-                    proofs, at_checkpoint = self._merge_proofs(findings, checkpoint, self._style_branch_name())
-                if not at_checkpoint:
+                if self._ticket_writer is not None:
+                    branch_name = self._style_branch_name()
+                    if findings:
+                        proofs, at_checkpoint = self._merge_proofs(findings, checkpoint, branch_name)
+                    _ = self._history(self._ticket_writer, {"merge_branch": [id, checkpoint, branch_name, at_checkpoint]})
+                else:
                     style_branch, branch_tip = self._style_branch_tip()
                     if not branch_tip or not self._is_ancestor(checkpoint, branch_tip):
                         raise LedgerError(f"{id}: checkpoint {checkpoint[:7]} is not on {style_branch or 'the style branch'}")
@@ -6957,8 +6988,12 @@ class Ledger:
                     prepared = self._decode_reservation(saved)
             if target == "checkpointed" and prepared is None:
                 plan = self.open_ticket_reservation(ticket)
-                base = ticket["base"] or plan.base
-                if checkpoint != base:
+                if self._ticket_writer is not None:
+                    base, inspect_paths = self._checkpoint_base(self._ticket_writer, ticket, plan, checkpoint, False)
+                else:
+                    base = ticket["base"] or plan.base
+                    inspect_paths = checkpoint != base
+                if inspect_paths:
                     actual = self.ticket_changed_paths({**ticket, "base": base}, checkpoint)
             if proofs:
                 checks = tuple((finding.finding_id, self._built_evidence(row))
@@ -6991,12 +7026,25 @@ class Ledger:
                 # A removal recorded since the read moves the boundary that decides which verdicts carry.
                 if (current != ticket or changed
                         or (building and self.filed_build_findings(id) != findings)
-                        or (building and self.binding_carry_forward(ticket, checkpoint) != carry)
+                        or (building and self._ticket_writer is None and self.binding_carry_forward(ticket, checkpoint) != carry)
                         or (isinstance(restamps, CheckpointRestamps)
                             and (self.latest_ticket_judgments(id) != restamps.latest
                                  or self._removals(restamps.latest) != restamps.removals))):
                     raise ChangedBeforeLock(f"{id}: the ticket changed while it became {target}; rerun")
-                if target == "merged":
+                if target == "merged" and self._ticket_writer is not None:
+                    release_error = None
+                    try:
+                        pending = self._capture_holder_releases(ticket)
+                    except _HolderReleaseCheckRefused as error:
+                        pending = None
+                        release_error = str(error)
+                    action, holder_release_pending = cast(tuple[str, str], _decision(
+                        self._ticket_writer, "pipeline-release", id, pending is not None, release_error))
+                    if action == "defer":
+                        assert pending is not None
+                        self._connection.rollback()
+                        return pending
+                elif target == "merged":
                     try:
                         pending = self._capture_holder_releases(ticket)
                     except _HolderReleaseCheckRefused as error:
@@ -7075,8 +7123,15 @@ class Ledger:
                 return MergedWithPendingHolderRelease(tuple(not_built), holder_release_pending)
             return tuple(not_built)
 
-        result = retry_on_change(attempt)
-        if target == "dropped" and required_state != "queued":
+        if self._ticket_writer is not None and target in ("checkpointed", "merged") and not self._connection.in_transaction:
+            with _rule_request.session(_requirements(self._ticket_writer)):
+                result = retry_on_change(attempt)
+        else:
+            result = retry_on_change(attempt)
+        if target == "dropped" and self._ticket_writer is not None:
+            if _decision(self._ticket_writer, "pipeline-cleanup", id, required_state == "queued"):
+                self._drop_ticket_phases(self._ticket(id))
+        elif target == "dropped" and required_state != "queued":
             ticket = self._ticket(id)
             if ticket["branch"]:
                 self._drop_ticket_phases(ticket)
@@ -7089,10 +7144,15 @@ class Ledger:
             "id": ticket["id"], "checkpoint": ticket["checkpoint"], "revision": self.revision(),
             "recorded_at": _now(), "restamps": [asdict(row) for row in verdicts], "checks": results,
             "moves": [{"identity": item.finding.finding_id, "path": item.finding.path, "old_line": item.finding.line,
-                       "from_commit": self._coordinate_commit(item.finding), "line": item.line, "text": item.text}
+                       "from_commit": cast(FindingAnchor, self._finding_anchors[item.finding]).commit, "line": item.line, "text": item.text}
                       for item in carry.findings],
         })
         return failures
+
+    @staticmethod
+    def _checkpoint_base(writer: style_reader.TicketWriter, ticket: TicketRecord, plan: TicketReservation,
+                         commit: str, publish: bool) -> tuple[str, bool]:
+        return cast(tuple[str, bool], _decision(writer, "checkpoint", {"base": [ticket["base"], plan.base, commit, publish]}))
 
     def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
                             previous: TicketReservation, actual: frozenset[str],
@@ -7383,17 +7443,53 @@ class Ledger:
         ticket = self._ticket(id)
         reservation = (session_dir, phase)
         # A reference may need resolving, but the stored hash and reservation prove an exact repeat without Git.
-        previous = ticket["checkpoint"] if ticket["state"] == "checkpointed" else commit
-        if self._ticket_arrived(ticket, "checkpointed", previous, reservation=reservation) and commit == previous:
+        if self._ticket_writer is not None:
+            repeat, resolve = cast(tuple[bool, bool], _decision(self._ticket_writer, "checkpoint", {"probe": [id, commit, reservation]}))
+        else:
+            previous = ticket["checkpoint"] if ticket["state"] == "checkpointed" else commit
+            repeat = self._ticket_arrived(ticket, "checkpointed", previous, reservation=reservation) and commit == previous
+            resolve = not ticket["checkpoint"] or commit != ticket["checkpoint"]
+        if repeat:
             _ = self.open_ticket_reservation(ticket)
             self.check_blocked_needs(ticket)
             return
-        if not ticket["checkpoint"] or commit != ticket["checkpoint"]:
+        if resolve:
             commit = _git(self.repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
         _ = self._ticket_transition(id, "checkpointed", commit, reservation=reservation)
 
+    def _binding_carry(self, writer: style_reader.TicketWriter, ticket: TicketRecord, checkpoint: str) -> BindingCarryForward:
+        if not _decision(writer, "checkpoint", {"binding_start": [ticket["base"], ticket["finding_ids"]]}):
+            return BindingCarryForward()
+        inputs = [(item.path, item.kind, item.before, item.after, item.line, item.text)
+                  for item in self.named_held(ticket["finding_ids"])]
+        request: dict[str, object] = {"commit": checkpoint, "family": "types", "judgments": []}
+        selection = self._ticket_coverage(checkpoint={**request, "bindings": {"paths": {
+            "base": ticket["base"], "files": ticket["files"], "edits": inputs}}})
+        paths = cast(list[str], selection["paths"])
+        if not paths:
+            return BindingCarryForward()
+        groups = self._rust_binding_renames(ticket, paths, checkpoint)
+        edits = [{"path": path, "pairs": [(pair.line, pair.text, pair.old, pair.new) for pair in groups[path]]}
+                 for path in paths]
+        judgments, sites = json_list(_decision(writer, "checkpoint", {"bindings": paths}))
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        result = self._ticket_coverage(checkpoint={**request, "bindings": {"carry": {
+            "base": ticket["base"], "paths": edits, "policy": str(policy), "judgments": judgments, "findings": sites}}})
+        carried = cast(list[tuple[int, str, str]], result["carried"])
+        rows = cast(list[tuple[str, int, str, str]], result["moves"])
+        findings = self._requested_findings(tuple(row[0] for row in rows)) if rows else ()
+        moves: list[CarriedTypesFinding] = []
+        for finding, (_, line, value, commit) in zip(findings, rows, strict=True):
+            self._finding_anchors[finding] = FindingAnchor(commit, finding.path, finding.line)
+            moves.append(CarriedTypesFinding(finding, line, value))
+        return BindingCarryForward(tuple(CarriedVerdict(key, CellInputScope(scope), digest)
+                                         for key, scope, digest in carried), tuple(moves))
+
     def binding_carry_forward(self, ticket: TicketRecord, checkpoint: str) -> BindingCarryForward:
         """Carry types inputs only when the ticket's whole path change is a proven binding rename."""
+        if self._ticket_writer is not None:
+            with _rule_request.session(_requirements(self._ticket_writer)):
+                return self._binding_carry(self._ticket_writer, ticket, checkpoint)
         if not ticket["base"]:
             return BindingCarryForward()
         renames: dict[str, list[BindingRename]] = {}
@@ -7411,18 +7507,12 @@ class Ledger:
                            if isinstance(f.state, Unfiled | Filed) and base_rule(f.rule) in definitions)
         verdicts: list[CarriedVerdict] = []
         moves: list[CarriedTypesFinding] = []
-        by_path: dict[str, list[tuple[int, str, str, str, str, Verdict, str, str, str, str]]] = {}
-        if self._ticket_writer is not None:
-            selected = cast(list[tuple[str, int, str, str, str, str, Verdict, str, str, str, str]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
-            for selected_row in selected:
-                by_path.setdefault(selected_row[0], []).append(selected_row[1:])
-        groups = self._rust_binding_renames(ticket, tuple(renames), checkpoint) if self._ticket_writer is not None else None
         for path in ticket["files"]:
             if path not in base.blobs or path not in tip.blobs or base.blobs[path] == tip.blobs[path]:
                 continue
             if path not in renames:
                 continue
-            pairs = groups[path] if groups is not None else self._binding_renames(ticket, path, checkpoint)
+            pairs = self._binding_renames(ticket, path, checkpoint)
             if not pairs:
                 continue
             key = (ticket["id"], path, checkpoint)
@@ -7436,10 +7526,7 @@ class Ledger:
             proof = self._binding_proofs[key]
             if not proof.explained or not any(isinstance(check, AppliedInCode) for check in proof.checks.values()):
                 continue
-            if self._ticket_writer is not None:
-                rows = by_path.get(path, [])
-            else:
-                rows = cast(list[tuple[int, str, str, str, str, Verdict, str, str, str, str]], self._connection.execute(
+            rows = cast(list[tuple[int, str, str, str, str, Verdict, str, str, str, str]], self._connection.execute(
                     'SELECT j.id,j.rule,j.rule_blob,j.input_fingerprint,j."commit",j.verdict,j.input_scope,j.declared_scope,j.read_files,j.ticket FROM active_judgments j WHERE j.path=? AND j.id=(SELECT newest.id FROM active_judgments newest '
                     + 'WHERE newest.rule=j.rule AND newest.path=j.path ORDER BY newest.recorded_at DESC,newest.id DESC LIMIT 1) '
                     + 'ORDER BY j.id',
@@ -7567,37 +7654,28 @@ class Ledger:
         return result
 
     def _carry_ids(self, writer: style_reader.TicketWriter, ticket: TicketRecord, checkpoint: str,
-                   latest: tuple[TicketJudgment, ...], removals: frozenset[tuple[int, str, str, str, str]]) -> set[int]:
-        boundaries: dict[tuple[str, str], list[str]] = {}
-        for _, _, rule, path, commit in sorted(removals):
-            boundaries.setdefault((rule, path), []).append(commit)
-        candidates: list[dict[str, object]] = []
-        for row in latest:
-            if row.verdict == "removed" or row.commit == checkpoint:
-                continue
-            candidates.append({"id": row.judgment_id, "commit": row.commit,
-                               "paths": (row.path, *row.reads.paths) if isinstance(row.reads, ReadFiles) else (row.path,),
-                               "removals": boundaries.get((row.rule, row.path), [])})
-        if not candidates:
-            return set()
-        return set(cast(list[int], self._history(writer, {"carry": {
-            "base": ticket["base"], "end": checkpoint, "judgments": candidates}})))
+                   latest: tuple[TicketJudgment, ...], removals: frozenset[tuple[int, str, str, str, str]]) -> tuple[list[object], bool]:
+        judgments = [{"id": row.judgment_id, "rule": row.rule, "path": row.path, "verdict": row.verdict,
+                      "commit": row.commit, "declared": row.declared_scope,
+                      "reads": row.reads.paths if isinstance(row.reads, ReadFiles) else None} for row in latest]
+        return cast(tuple[list[object], bool], self._history(writer, {"carry": {
+            "base": ticket["base"], "end": checkpoint, "state": ticket["state"], "kind": ticket["kind"],
+            "judgments": judgments, "removals": sorted(removals)}}))
 
     def checkpoint_restamps(self, ticket: TicketRecord, checkpoint: str) -> CheckpointRestamps | NoRestamps:
         """The verdicts of this ticket that carry across edits made only by this ticket."""
-        if not ticket["base"] or not self._is_ancestor(ticket["base"], checkpoint):
+        if self._ticket_writer is not None:
+            if not self._history(self._ticket_writer, {"restamp": [ticket["base"], checkpoint]}):
+                return NoRestamps()
+        elif not ticket["base"] or not self._is_ancestor(ticket["base"], checkpoint):
             return NoRestamps()
         latest = self.latest_ticket_judgments(ticket["id"])
         removals = self._removals(latest)
         if self._ticket_writer is not None:
-            selected = self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
-            if not selected:
+            inputs, check_branch = self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
+            if not inputs:
                 return CheckpointRestamps(latest, removals, ())
-            inputs = [{"id": row.judgment_id, "rule": row.rule, "path": row.path,
-                       "file": row.declared_scope == DeclaredInputScope.FILE,
-                       "reads": row.reads.paths if isinstance(row.reads, ReadFiles) else None}
-                      for row in latest if row.judgment_id in selected]
-            branch = self._style_branch_name() if ticket["state"] == "assigned" and ticket["kind"] in ("read", "listed") else ""
+            branch = self._style_branch_name() if check_branch else ""
             result = self._ticket_coverage(checkpoint={"commit": checkpoint, "family": ticket["family"],
                                                        "judgments": inputs, "branch": branch})
             rows = cast(list[tuple[int, str, str]], result["carried"])
@@ -7764,7 +7842,9 @@ class Ledger:
 
     def _check_checkpoint_cells(self, ticket: str, commit: str) -> None:
         missing = self.unjudged_ticket_cells(ticket, commit, lambda path: not isinstance(_file_blob(self._tip(commit), path), MissingFile))
-        if missing:
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "checkpoint", {"require": [ticket, [(cell.rule, cell.path) for cell in missing]]})
+        elif missing:
             raise LedgerError(f"{ticket}: unjudged cells: " + ", ".join(f"{cell.rule} {cell.path}" for cell in missing))
 
     @_ticket_operation("prepare publication")
@@ -7786,7 +7866,11 @@ class Ledger:
             if not valid:
                 raise LedgerError(f"{id}: ticket changed during verification; repeat checkpoint")
             self._check_checkpoint_cells(id, publication.commit)
-            actual = self.ticket_changed_paths({**ticket, "base": ticket["base"] or checked_plan.base}, publication.commit)
+            if self._ticket_writer is not None:
+                base, _ = self._checkpoint_base(self._ticket_writer, ticket, checked_plan, publication.commit, True)
+            else:
+                base = ticket["base"] or checked_plan.base
+            actual = self.ticket_changed_paths({**ticket, "base": base}, publication.commit)
             if self._ticket_source is style_config.ReaderSource.RUST:
                 updated = self._reservation_change(ticket, checked_plan, locked=True, checkpoint=publication.commit,
                                                    actual=sorted(actual))
