@@ -430,6 +430,14 @@ def check_question_orders(keeper: staff.StaffId, asked: AskedChange, proof: Proo
                                                      the_list.now() + timedelta(days=2))
         return [order.question.question_id for order in orders]
 
+    # A change with no item in its table has receipts with the change key.
+    receipts = list_records.item_store(keeper).folder() / ".question-reminders"
+    saved = sorted(receipts.glob(f"*-{asked.question_id}-*"))
+    moved = [path.rename(path.with_name(asked.key.replace("/", "-") + path.name[path.name.index("-"):])) for path in saved]
+    later = question_orders(keeper, the_list.now(), 72)
+    proof.check("receipts with the change key also stop a second order, and the job keeps them",
+                len(saved) == 2 and not any(asked.question_id in name for _, name in later)
+                and all(path.exists() for path in (*saved, *moved)), 0)
     answer(asked.question_id)
     second = ask("Which shape does this change use?")
     proof.check(f"a new question on the moved {asked.key} waits for its orders", second in waiting(), 0)

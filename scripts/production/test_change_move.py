@@ -435,6 +435,11 @@ class ChangeMoveTests(ListPageFixture):
             list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
             self.assertEqual([question.question_id for _, question in item_changes.open_questions(saved)], [SLOT])
             self.assertEqual(orders(ASKED + timedelta(days=1)), [])
+            # A change with no item in its table has receipts with the change key.
+            receipts = store.folder() / ".question-reminders"
+            earlier = [path.rename(path.with_name(path.name.replace(item.id, "sdlc-C1"))) for path in receipts.iterdir()]
+            self.assertEqual(orders(ASKED + timedelta(days=1)), [])
+            self.assertEqual((len(earlier), len(list(receipts.iterdir()))), (2, 4))
             for end in ("answer", "verdict"):
                 with self.subTest(end=end):
                     if end == "answer":

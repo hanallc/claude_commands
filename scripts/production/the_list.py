@@ -7157,6 +7157,15 @@ def _delivery_question_order(store: record_store.NumberedRecords, key: str, row:
     return change_question_order(store, key, row.get("Item", ""), question, owner, members, moment)
 
 
+def _keep_change_receipts(receipts: Path, key: str, item_id: str, question: question_record.Question) -> None:
+    """Copy the receipts that name the change to the name of its item. The old files stay."""
+    for reminder in QuestionReminder:
+        earlier = _question_receipt(receipts, key.replace("/", "-"), question, reminder)
+        receipt = _question_receipt(receipts, item_id, question, reminder)
+        if earlier.exists() and not receipt.exists():
+            write_text_atomic(receipt, earlier.read_text(), new_file_mode=0o600)
+
+
 def _moved_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
                                   moment: datetime) -> list[QuestionOrder]:
     """Read the open questions on changes from the conversations of their List items."""
@@ -7171,7 +7180,10 @@ def _moved_change_question_orders(store: record_store.NumberedRecords, members: 
             item = list_records.load(store.owner, path.stem)
             for key, question in item_changes.open_questions(item):
                 owner = _change_question_owner(item_changes.cells(item, key), members)
-                if owner is not None and (order := change_question_order(store, key, item.id, question, owner, members, moment)):
+                if owner is None:
+                    continue
+                _keep_change_receipts(_question_receipts(store.folder()), key, item.id, question)
+                if order := change_question_order(store, key, item.id, question, owner, members, moment):
                     due.append(order)
         except (ListError, ValueError, OSError) as error:
             print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
