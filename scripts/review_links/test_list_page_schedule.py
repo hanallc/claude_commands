@@ -3504,17 +3504,21 @@ window.scheduleChecks=(async function*(){
  check(first?.get('until')==='2026-11-23T14:00:00.000Z','The first click sends the deadline');
  now=Date.parse('2026-11-30T14:01:00Z');
  words.value='Edited words';words.dispatchEvent(new Event('input',{bubbles:true}));
- await loseParkPost();
+ losePost();
+ lostHold=null; // The server still has the hold.
+ await waitForAction(()=>requests.length===2);
  const replay=requests[1];
  check(notice.hidden && !form.querySelector('[value="retry-park"]'),
   'The pending retry shows no failure line or Retry Park button');
  check(replay?.toString()===first.toString() && replay.get('words')==='Original words' && words.value==='Edited words',
   'The automatic retry sends the original request and keeps the edited draft');
- losePost();await flush();await finishRowMotion();
+ finishPost({parked:'true',parked_until:'Nov 23 09:00 EST'});
+ await waitForAction(()=>!form.dataset.sending);
+ await finishRowMotion();
  const above=document.querySelector('[data-hidden-action-status]');
- check(requests.length===2 && !notice.hidden &&
-  notice.textContent==='Save not confirmed: Fixture lost response' && above.hidden,
-  'The final failure shows one notice');
+ check(requests.length===2 && notice.hidden && above.hidden && words.value==='Edited words',
+  'The confirmed retry keeps the later words and shows no error.');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
  toggle.click();
  check(week.querySelector('small').textContent==='Mon 09:00','Next week stays available as a relative choice');
  week.click();
@@ -3571,7 +3575,7 @@ window.scheduleChecks=(async function*(){
  check(first?.get('until')==='2026-12-04T00:30:00.000Z','The first save sends the chosen instant');
  now=Date.parse('2026-12-05T13:00:00Z');
  finishPost({status:503,reason:'The park reply is unavailable.'});
- await flush();await flush();
+ await waitForAction(()=>requests.length===2);
  check(requests.length===2 && requests[1].toString()===first.toString(),
   'The automatic retry after a service error uses the same ID and instant');
  if(requests.length===2){finishPost({parked:'false',parked_until:''});await flush();}
@@ -4585,22 +4589,22 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
 '''.replace('REOPENED_PAGE', reopened), add_item=False, markup=before)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_shows_a_lost_remove_notice_when_its_details_are_closed(self) -> None:
+    def test_browser_shows_a_remove_refusal_when_its_details_are_closed(self) -> None:
         self.browser_action_sequence('''
  show('working');
  submit('remove');
  check(row.hidden,'the row leaves Working during Remove');
  check(document.querySelector('[data-record-motion]'),'Remove starts its exit animation');
  await finishRowMotion();
- losePost();await flush();
+ finishPost({reason:'Fixture refuses Remove'});await waitForAction(()=>!form.dataset.sending);
  await finishRowMotion();
- check(!row.hidden && row.dataset.unread==='true' && row.dataset.unread==='true',
-  'a lost Remove restores the row and unread mark');
+ check(!row.hidden && row.dataset.unread==='true',
+  'a refused Remove restores the row and unread mark');
  row.querySelector('.list-row').click();
- check(!recordIsOpen(row),'the user can close the details after a lost response');
+ check(!recordIsOpen(row),'the user can close the details after a refusal');
  const hiddenStatus=document.querySelector('[data-hidden-action-status]');
- check(!hiddenStatus.hidden && hiddenStatus.textContent==='Item 1: Save not confirmed: Fixture lost response',
-  'the table shows the lost response while the details are closed');
+ check(!hiddenStatus.hidden && hiddenStatus.textContent==='Item 1: Fixture refuses Remove',
+  'the table shows the refusal while the details are closed');
  row.querySelector('.list-toggle').click();
  check(hiddenStatus.hidden && form.querySelector('[data-send-status]').getClientRects().length>0,
   'opening the details shows the inline notice only');
@@ -4608,23 +4612,23 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  check(!hiddenStatus.hidden,'closing the details restores the notice above the table');
  row.querySelector('.list-toggle').click();
  submit('remove');finishPost({reason:'Fixture refuses Remove'});await flush();
- check(row.dataset.state==='Working' && row.dataset.unread==='true' && row.dataset.unread==='true',
+ check(row.dataset.state==='Working' && row.dataset.unread==='true',
   'a refused Remove retry restores the last saved unread state');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_switching_rows_moves_a_lost_remove_notice(self) -> None:
+    def test_browser_switching_rows_moves_a_remove_refusal(self) -> None:
         _ = self.add("Test List action retries", number=1)
         _ = self.add("Second List item", number=2)
         self.browser_action_sequence('''
  show('all');
  submit('remove');
  await finishRowMotion();
- losePost();await flush();
+ finishPost({reason:'Fixture refuses Remove'});await waitForAction(()=>!form.dataset.sending);
  await finishRowMotion();
  const above=document.querySelector('[data-hidden-action-status]');
  const inline=form.querySelector('[data-send-status]');
- const message='Save not confirmed: Fixture lost response';
+ const message='Fixture refuses Remove';
  const inlineOnly=()=>above.hidden && inline.textContent===message && inline.getClientRects().length>0;
  const aboveOnly=()=>!above.hidden && above.textContent==='Item 1: '+message && !inline.getClientRects().length;
  check(inlineOnly(),'The open row has the notice in its details.');
@@ -4644,16 +4648,16 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  for(const item of [row,second]){
   if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
   submit('remove',recordDetails(item).querySelector('[data-feedback-form]'));
-  losePost();await flush();
+  finishPost({reason:'Fixture refuses Remove'});await waitForAction(()=>!recordDetails(item).querySelector('[data-feedback-form]').dataset.sending);
   item.querySelector('.list-row').click();
  }
  const status=document.querySelector('[data-hidden-action-status]');
- const message=number=>'Item '+number+': Save not confirmed: Fixture lost response';
+ const message=number=>'Item '+number+': Fixture refuses Remove';
  const shows=number=>!status.hidden && status.textContent.includes(message(number));
  check(!shows(1) && shows(2),'only the latest hidden notice appears above the table');
  row.querySelector('.list-toggle').click();
  check(!shows(1) && shows(2),'opening row one preserves the latest notice');
- check(form.querySelector('[data-send-status]').textContent==='Save not confirmed: Fixture lost response',
+ check(form.querySelector('[data-send-status]').textContent==='Fixture refuses Remove',
   'row one shows its notice inline');
  row.querySelector('.list-toggle').click();
  check(!shows(1) && shows(2),'Closing row one does not restore the older notice.');
@@ -4667,13 +4671,17 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  form.elements.words.value='Which check passed?';
  form.elements.words.dispatchEvent(new Event('input'));
  const attempt=submit('question');
- finishPost({status:503,reason:'Fixture delivery status unavailable'});await flush();
- check(form.querySelector('[data-send-status]').textContent===
-  'Save not confirmed: Fixture delivery status unavailable','a service error leaves the save unconfirmed');
- const retry=submit('question');
- check(retry.id===attempt.id && retry.token===attempt.token,'the retry uses the original signature');
- finishPost({item_state:'Working',parked:'false'});await flush();
- check(form.elements.words.value==='','the confirmed reply clears the question');
+ finishPost({status:503,reason:'Fixture delivery status unavailable'});
+ await waitForAction(()=>requests.length===2);
+ const retry=requests[1];
+ check(!row.hidden && row.dataset.unread==='false' && form.dataset.sending &&
+  form.querySelector('[data-send-status]').hidden && document.querySelector('[data-hidden-action-status]').hidden,
+  'The question stays in progress without an error.');
+ check(retry.get('request')===attempt.id && retry.get('token')===attempt.token &&
+  retry.get('words')==='Which check passed?' && retry.toString()===requests[0].toString(),
+  'The automatic retry keeps the original signature and words.');
+ finishPost({item_state:'Working',parked:'false'});await waitForAction(()=>!form.dataset.sending);
+ check(requests.length===2 && form.elements.words.value==='','The confirmed retry clears the question.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
