@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
@@ -2843,7 +2843,8 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if origin is list_records.NoQuestionItem.ORDINARY and not list_records.item_reports(item):
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
                                                            list_records.native_question_origins(item.filed_exchanges))
-                    if the_list.project_question_migration(item, submission_question=origin) != item:
+                    model = list_settings.read_model(list_records.folder(entry.keeper))
+                    if the_list.project_question_migration(item, model=model, submission_question=origin) != item:
                         try:
                             the_list.migrate_question_item(entry.keeper, item.id, origin)
                         except (OSError, ValueError) as error:

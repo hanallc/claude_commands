@@ -429,7 +429,7 @@ class AnswerSourceTests(unittest.TestCase):
                  ((prompt, followup), the_list.QuestionFiling.HISTORY, list_records.ItemState.CLOSED))
         for exchanges, filing, state in cases:
             with self.subTest(answer=type(exchanges[1].answer).__name__, filing=filing):
-                self.assertIs(the_list.question_filing_state(exchanges, filing), state)
+                self.assertIs(the_list.question_filing_state(exchanges, filing, model=list_settings.Model.OLD), state)
 
     def cut_native_question(self, name: str, *, waiting: bool = False, answered: bool = False
                             ) -> update_registration.QuestionRecord:
@@ -3542,7 +3542,7 @@ class AnswerSourceTests(unittest.TestCase):
         inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)
         exchanges = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in inventory.exchanges)
         self.assertTrue(exchanges)
-        projected = the_list.project_question_migration(closed, exchanges,
+        projected = the_list.project_question_migration(closed, exchanges, model=list_settings.Model.OLD,
             submission_question=inventory.exchanges[0].question_origin)
         self.assertIs(projected.state, list_records.ItemState.ANSWERED)
         self.assertEqual(list_records.load(KEEPER.id, identity), closed)
