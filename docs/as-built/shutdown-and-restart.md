@@ -878,6 +878,7 @@ An empty labeled shell does not count as a live session.
 Adoption by name checks the launch arguments for a bound profile. Only cast checks the live conversation during adoption.
 It records that session as `current_session` and preserves its account and working folder.
 It records the configured producer folder as the document location.
+It saves the proved account home in the staff row before it publishes the pane binding.
 It publishes a retained binding when the live session has a proved pane.
 Two live sessions cause refusal before any staff write or launch.
 An unproved live session also causes refusal.
