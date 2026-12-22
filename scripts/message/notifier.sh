@@ -633,7 +633,7 @@ cmd_tick() {
   done
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
     local -a queues=("${XDG_STATE_HOME:-$HOME/.local/state}/message/queue"/*.jsonl(N))
-    if (( ${#queues} )) && grep -Fl -e '"result_context"' -e 'Detached run result.' -e 'kept-handoff:kept' -- "${queues[@]}" >/dev/null; then
+    if (( ${#queues} )) && grep -Fq -e '"result_context"' -e 'Detached run result.' -e 'kept-handoff:kept' -- "${queues[@]}" >/dev/null; then
       launch_job "message-reply-timers" "$PY" "$SEND" check-reply-timers --results-only || log_error "message timer check failed"
     fi
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends

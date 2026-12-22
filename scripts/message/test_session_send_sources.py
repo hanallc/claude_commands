@@ -15,7 +15,7 @@ SENDER_MODULE = "scripts.message.send"
 WRAPPER_MODULE = "scripts.message.session_send"
 SENDER_PATH = "message/send.py"
 RELEASE_COMMANDS = {"release-producer-batch", "release-director-batch", "release-legacy-review"}
-SHELL_CONTROL_COMMANDS = {"clear-check", "repeat-notices", "scheduled-target", '"$job"'}
+SHELL_CONTROL_COMMANDS = {"check-reply-timers", "clear-check", "repeat-notices", "scheduled-target", '"$job"'}
 
 
 def literal(node: ast.AST) -> str:
