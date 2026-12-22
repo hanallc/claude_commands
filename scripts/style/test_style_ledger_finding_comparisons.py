@@ -1,11 +1,11 @@
 """Compare finding decisions and saved rows on copies of the same ledger."""
 
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from unittest import mock
 
-from scripts.style import refill_cells, refill_facts, rules, style_config, style_next_adapter, style_plan, style_reader
+from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_config, style_next_adapter, style_plan, style_reader
 import sqlite3
 
 from scripts.style import style_ledger as ledger
@@ -296,4 +296,322 @@ class FindingComparisons(LedgerTestCase):
                 return before, after, copy.superseded_findings({rule: definition}), copy.superseded_findings({})
 
         self.compare_ticket_writers(seed, (), exercise, proves=(
-            "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"))
+            "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"))
+
+    def test_saved_cells(self) -> None:
+        def exercise(copy: ledger.Ledger) -> object:
+            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+            with closing(sqlite3.connect(copy.database)) as db:
+                if rust:
+                    _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+
+                def scan(paths: tuple[str, ...]) -> object:
+                    cells = refill_cells.JudgmentCells(facts, "synced")
+                    answers = tuple(cells.result(
+                        "rule", path, lambda _: path, lambda _: True, lambda: ("open", ""),
+                        lambda: refill_cells.CellDependencies(()), crate="alpha", family="names", tier="C")
+                                    for path in paths)
+                    cells.finish(("rule",), None)
+                    return answers
+
+                first = scan(self.sources[:2])
+                second = scan(self.sources[:2])
+                with db:
+                    _ = db.execute("BEGIN IMMEDIATE")
+                    last = scan(self.sources[:1])
+                return first, second, last, facts.source_versions()
+
+        self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=(
+            "lookup-cells", "lookup-cell", "save-cell", "save-domain", "lookup-versions"))
+
+    def test_locked(self) -> None:
+        rule = self.rule("locked")
+        lint = self.rule("lint", "tier: A\nmechanism: clippy\n")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+
+        def exercise(copy: ledger.Ledger) -> object:
+            copy.lint_record(self.initial_tip, "clippy", True, {self.sources[0]: 1})
+            with copy.selection_write():
+                return tuple((tuple(copy.cells(rule)), tuple(copy.cells(lint))) for _ in range(2))
+
+        self.compare_ticket_writers(self.ledger(), ("lint",), exercise, coverage=True, proves=(
+            "lookup-lint", "save-lint", "save-history", "save-versions"))
+
+    def test_site(self) -> None:
+        seed, finding, _, tip = self.site_with_comment_checkpoint()
+
+        def read(copy: ledger.Ledger) -> object:
+            with copy.selection_write(), copy.selection_effect():
+                return copy.finding_site(finding, tip), copy.finding_site(replace(finding, text="stale"), tip)
+
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
+            "decide-search-follow",))
+
+    def test_correction(self) -> None:
+        rule = self.rule("correction")
+        path = self.sources[0]
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip, "main")
+        seed.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+        seed.ticket_assign("1", "main")
+        _ = seed.ticket_base("1")
+        seed.record(rule, path, self.initial_tip, self.blob(rule), "clean", ticket="1", worker="judge")
+        finding = seed.hold(rule, path, 1, "pub fn value() -> u32 { 1 }", "restructure", "before", "after",
+                            self.blob(rule), "1")
+        seed.file_held(finding.finding_id, self.root / "decision.md")
+        seed.ticket_checkpoint("1", self.initial_tip)
+        _ = seed.ticket_merge("1")
+
+        def exercise(copy: ledger.Ledger) -> object:
+            preview = copy.correct_clean_to_held("1", rule, path, mode=ledger.HeldCellCorrectionMode.PREVIEW)
+            return preview, copy.correct_clean_to_held("1", rule, path), copy.correct_clean_to_held("1", rule, path)
+
+        self.compare_ticket_writers(seed, ("correct",), exercise, proves=("decide-finding-cell",))
+
+    def test_record(self) -> None:
+        seed, rule, base = self.removed_ticket()
+        path = self.sources[0]
+        blob = self.blob(rule)
+        _ = self.hold_finding(rule, 1, ticket="1")
+
+        def exercise(copy: ledger.Ledger) -> object:
+            def record(verdict: ledger.Verdict, pin: str) -> None:
+                copy.record(rule, path, base, pin, verdict, ticket="1", worker="judge",
+                            input_scope=ledger.DeclaredInputScope.RULE)
+
+            bad = self.refusal(lambda: record("clean", "0" * 40))
+            record("held", blob)
+            return bad, self.refusal(lambda: record("clean", blob)), copy.latest_held_judgments()
+
+        self.compare_ticket_writers(seed, ("generation", "record", "generation"), exercise, proves=(
+            "decide-pin", "decide-rule-select", "decide-finding-live", "decide-finding-inputs"))
+
+    def test_rename(self) -> None:
+        seed, _, _, ids, tip = self.checkpointed_decision_ticket()
+
+        def read(copy: ledger.Ledger) -> object:
+            with copy.selection_write():
+                finding = copy.named_held(ids)[0]
+                return copy.applied_check(finding, self.initial_tip), copy.applied_check(finding, tip)
+
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-proof-rows/rename_proofs",))
+
+    def test_share(self) -> None:
+        rule = self.rule("share")
+        seed = self.ledger()
+        for identity, owner in (("1", "names"), ("2", "types")):
+            seed.ticket_add(identity, ticket_owner_id(owner), "read", "names", ".", list(self.sources[:2]), [rule])
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET kind='proposal',state='checkpointed',base=?,branch='main',checkpoint=?",
+                           (self.initial_tip, self.initial_tip))
+
+        def exercise(copy: ledger.Ledger) -> object:
+            copy.bulk_share_checkpoint(())
+            denied = self.refusal(lambda: copy.bulk_share_checkpoint(("2", "missing")))
+            copy.bulk_share_checkpoint(("2", "1"))
+            return denied
+
+        self.compare_ticket_writers(seed, ("share-checkpoint",), exercise, proves=("decide-proof-share",))
+
+    def test_yield(self) -> None:
+        _ = self.yield_proposal((self.sources[0], "type", "u8", "u16"), (self.sources[2], "type", "u8", "u16"))
+
+        def exercise(copy: ledger.Ledger) -> object:
+            return copy.ticket_yield("7001", self.sources[2]), copy.ticket_yield("7001", self.sources[2])
+
+        self.compare_ticket_writers(self.ledger(), ("yield-path", "reservation"), exercise, proves=(
+            "decide-proof-rows/yield_path",))
+
+    def test_private_build(self) -> None:
+        seed, _, _, ids, tip = self.checkpointed_decision_ticket()
+        _ = seed.ticket_merge("1")
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
+
+        def exercise(copy: ledger.Ledger) -> object:
+            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+                copy.mark_built(ids[0])
+                first = copy.named_held(ids)
+                return first, copy.recheck_merged_findings(), copy.recheck_merged_findings(), copy.named_held(ids)
+
+        def batch(copy: ledger.Ledger) -> object:
+            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+                result = copy.mark_built_at_merge(ids, tip, ledger.NotReadByPerson())
+                denied = self.refusal(lambda: copy.mark_built_at_merge(ids, tip, ledger.NotReadByPerson()))
+                return result, denied
+
+        self.compare_ticket_writers(seed, ("build-change",) * 2, exercise, proves=(
+            "decide-proof-rows/build/mark_built", "decide-proof-rows/recheck_merged", "decide-finding-recheck"))
+        self.compare_ticket_writers(seed, ("build-change",), batch, proves=("decide-proof-rows/build/mark_built_at_merge",))
+
+    def test_effect(self) -> None:
+        seed, _, finding = self.site_fixture()
+        base = seed.synced_commit()
+        source = (self.repo / PARENT_FILE).read_text()
+        tip = self.commit_tip(seed, {PARENT_FILE: "// Lead comment.\n" + source})
+        anchor = {"commit": base, "path": PARENT_FILE, "line": 2}
+
+        def exercise(copy: ledger.Ledger) -> object:
+            context = style_next_adapter.EffectContext(copy, self.repo)
+
+            def apply(line: int) -> None:
+                claim = {"finding_id": finding.finding_id, "anchor": {"status": "anchored", **anchor},
+                         "declaration": {"status": "finding_site"},
+                         "site_evidence": {"status": "unchanged", "site": {"path": PARENT_FILE, "line": line},
+                                           "anchor": anchor}}
+                with copy.selection_write():
+                    style_next_adapter.apply_effects(context, [{"kind": "follow_declarations", "tip": tip,
+                                                               "outcomes": [claim], "finding_ids": [finding.finding_id]}])
+
+            with self.assertRaises(style_next_adapter.StaleSelection) as error:
+                apply(4)
+            apply(3)
+            return str(error.exception), copy.named_held((finding.finding_id,))
+
+        self.compare_ticket_writers(seed, ("follow",), exercise, proves=("decide-follow-candidates", "decide-follow-proof"))
+
+    def test_schema(self) -> None:
+        def read(copy: ledger.Ledger) -> object:
+            def version() -> int:
+                with closing(ledger.Ledger(self.repo, copy.database, access=ledger.LedgerAccess.READ_ONLY)) as reader:
+                    return reader.revision()
+
+            current = version()
+            with closing(sqlite3.connect(copy.database)) as db:
+                with db:
+                    _ = db.execute("UPDATE schema_version SET version=999")
+                try:
+                    return current, self.refusal(version)
+                finally:
+                    with db:
+                        _ = db.execute("UPDATE schema_version SET version=?", (max(ledger.MIGRATIONS),))
+
+        self.compare_ticket_writers(self.ledger(), (), read, read_only=True, proves=("decide-rule-schema",))
+
+    def test_modules(self) -> None:
+        seed, rule, finding = self.site_fixture(family="modules")
+        definition = next(item for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        text = (self.repo / finding.path).read_text()
+        comment = self.commit_tip(seed, {finding.path: "// Leading comment\n" + text})
+        code = self.commit_tip(seed, {finding.path: text.replace("791", "792")})
+
+        def read(copy: ledger.Ledger) -> object:
+            cache = ledger.GitReadCache(self.repo)
+            held = copy.newest_held_judgment(rule, finding.path)
+            return tuple(copy.decline_outcome(held, finding.path, definition, cache.tip(tip), [finding], False)
+                         for tip in (comment, code))
+
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-rule-changes", "decide-rule-code"))
+
+    def test_membership(self) -> None:
+        rule = self.rule("membership", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
+        extra = ledger.ListedSite(rule, self.sources[0], "crates/alpha", 77, "extra")
+
+        def exercise(copy: ledger.Ledger) -> object:
+            log = copy.database.parent / ledger.MEMBERSHIP_DIFFERENCES
+            offset = len(log.read_text()) if log.exists() else 0
+            with mock.patch.object(copy, "_rust_listed_sites", return_value={extra}):
+                copy.set_tip(self.initial_tip)
+            return log.read_text()[offset:], copy.listed_sites(rule)
+
+        with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
+            self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip"), exercise, proves=("lookup-membership",))
+
+    def test_traits(self) -> None:
+        traits = self.rule("traits", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
+                           + "  kind: single_impl_traits\n  surface: whole\n")
+        regex = self.rule("regex", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
+                          + "  kind: regex\n  pattern: value\n  surface: whole\n")
+        self.write(self.sources[1], "pub trait Example {}\n")
+        tip = self.commit("Add a trait")
+
+        def exercise(copy: ledger.Ledger) -> object:
+            copy.set_tip(self.initial_tip)
+            before = copy.listed_sites(traits), copy.listed_sites(regex)
+            copy.set_tip(tip)
+            return before, copy.listed_sites(traits), copy.listed_sites(regex)
+
+        self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip") * 2, exercise, proves=(
+            "lookup-partitions", "lookup-traits", "save-traits"))
+
+    def test_summary(self) -> None:
+        seed, _, finding = self.site_fixture()
+        identity = finding.finding_id
+
+        def read(copy: ledger.Ledger) -> object:
+            with closing(sqlite3.connect(copy.database)) as db:
+                rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+                if rust:
+                    _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+                results = refill_findings.FindingResults(facts, refill_findings.SearchIndex())
+
+                def load() -> object:
+                    return results.load_follow_outcome(identity, (), lambda _: True, lambda _: False)
+
+                before = load()
+                with db:
+                    results.store(identity, "synced", (), (ledger.DeclarationInPlace(finding),),
+                                  facts.source_versions(), (), (), ())
+                return before, load()
+
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("lookup-footprint-follow-outcome",))
+
+    def test_reuse(self) -> None:
+        seed = self.ledger()
+        identity = self.renamed_parent(seed)
+        tip = self.commit_tip(seed, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+
+        def exercise(copy: ledger.Ledger) -> object:
+            with copy.follow_outcomes():
+                first = copy.declaration_reading([identity], lambda _: True)
+                second = copy.declaration_reading([identity], lambda _: True)
+                return first, second, copy.follow_declarations([identity], tip, lambda _: True, reading=second)
+
+        self.compare_ticket_writers(seed, ("follow",), exercise, proves=(
+            "decide-follow-cache", "decide-follow-reuse", "decide-follow-publication"))
+
+    def test_binding(self) -> None:
+        source = "fn work() {\n    let old = 1;\n    consume(old);\n}\n"
+        seed, _, base = self.binding_ticket(source, ((2, "old", "new"),))
+        rule = self.rule("types", "tier: C\nfamily: types\ninput_scope: file\n")
+        self.record(rule, self.sources[0], base)
+        tip = self.commit_tip(seed, {self.sources[0]: source.replace("old", "new")})
+
+        def read(copy: ledger.Ledger) -> object:
+            with copy.selection_write():
+                ticket = copy.ticket_get("1")
+                return copy.binding_carry_forward(ticket, base), copy.binding_carry_forward(ticket, tip)
+
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-proof-rows/binding_renames",))
+
+    def test_checkpoint(self) -> None:
+        seed, _, _, ids, _ = self.checkpointed_decision_ticket()
+
+        def exercise(copy: ledger.Ledger) -> object:
+            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+                merged = copy.ticket_merge("1")
+                return merged, copy.named_held(ids)
+
+        self.compare_ticket_writers(seed, ("merge",), exercise, proves=("decide-proof-rows/build/checkpoint",))
+
+    def test_release(self) -> None:
+        seed, issue = self.widen_ticket()
+        seed.ticket_drop("1")
+        seed.set_tip(self.initial_tip, "main")
+        first, second = seed.proposal_findings(issue)
+        ids = first.finding_id, second.finding_id
+        seed.ticket_add("2", ticket_owner_id("names"), "proposal", "names", "crates/alpha", list(self.sources[:2]),
+                        [first.rule], proposal=str(issue), finding_ids=ids)
+        seed.ticket_assign("2", "main")
+
+        def exercise(copy: ledger.Ledger) -> object:
+            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+                refused = copy.ticket_refuse("2", ids[:1], "holder", "unrelated")
+                released = copy.bulk_release("2", {ids[1]: "blocked"})
+                return refused, released
+
+        self.compare_ticket_writers(seed, ("refuse", "refuse"), exercise, proves=(
+            "decide-proof-rows/ticket_refuse", "decide-proof-rows/bulk_release"))
