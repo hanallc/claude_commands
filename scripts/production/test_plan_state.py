@@ -13,7 +13,7 @@ from scripts.production.list_records import (
     EtaStatus, FieldChange, ItemChange, ItemState, ItemType, ListItem, NoSchedule, NoTimestamp,
     PlanApproved, RequestedBy, ScheduledRun,
 )
-from scripts.production.plan_state import counted
+from scripts.production.plan_state import approved, counted, was_delivered
 
 OWNER = staff.StaffId("00000000-0000-4000-8000-000000000001")
 NOW = datetime(2026, 12, 22, tzinfo=UTC)
@@ -36,6 +36,9 @@ class PlanStateTests(unittest.TestCase):
         delivery = ItemChange(NOW, FieldChange("Updated", {"state": ItemState.DELIVERED}), "owner")
         working = replace(TASK, state=ItemState.WORKING)
         second = replace(CLOSED, number=43)
+        queued = ItemChange(NOW, FieldChange("Updated", {"state": ItemState.QUEUED}), "nate")
+        queued_then_closed = replace(PLAN, state=ItemState.CLOSED, closed=NOW, closing_words="Done.", log=(queued,))
+        self.assertTrue(approved(queued_then_closed))
         for case, plan, items in (
             ("approved", replace(new, log=(approval,)), (working, second)),
             ("open", PLAN, (TASK, second)),
@@ -45,6 +48,7 @@ class PlanStateTests(unittest.TestCase):
             ("unrelated", PLAN, (replace(working, part_of=40),)),
             ("reopened", replace(PLAN, state=ItemState.DELIVERED), (replace(TASK, state=ItemState.NEW),)),
             ("closed plan", replace(PLAN, state=ItemState.CLOSED, closed=NOW, closing_words="Done."), (working,)),
+            ("closed plan after a queued state", queued_then_closed, (working,)),
             ("unapproved", new, (CLOSED,)),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
@@ -63,6 +67,9 @@ class PlanStateTests(unittest.TestCase):
                 summaries = {row.number: row.summary for row in the_list.list_folder_projections(OWNER).rows}
                 self.assertEqual(counted(summaries[plan.number], (summaries[item.number] for item in items)),
                                  counted(plan, items))
+                self.assertEqual(approved(summaries[plan.number]), approved(plan))
+                for item in items:
+                    self.assertEqual(was_delivered(summaries[item.number]), was_delivered(item))
 
     def test_working_takes_priority_after_log_approval(self) -> None:
         approval = ItemChange(NOW, PlanApproved("v7", "Add to queue"), "nate")

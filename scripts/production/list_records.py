@@ -36,6 +36,9 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
+AFTER_CONDITION = "Delivered"
+
+
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
 
 
