@@ -26,7 +26,7 @@ from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    change_page, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
+    change_page, console_down, console_theme, for_you, new_item_dialog, page_frame, quota_badge, record_table, review_link,
     review_legacy, review_submissions, save_outbox,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
@@ -997,8 +997,11 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
                .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
                .replace("/* Tooltip style. */", console_theme.TOOLTIP_STYLE))
+    content = content.replace("/* Outage style. */", console_down.STYLE)
+    content = content.replace("<!-- OUTAGE -->", console_down.VIEW)
     rebuilds_path = rebuilds.path if isinstance(rebuilds, AvailablePage) else ""
     settings = conf.read("review_links")
+    content = content.replace("/* Outage script. */", console_down.script(settings))
     content = content.replace("<!-- REBUILDS -->", f'data-url="{html.escape(rebuilds_path, quote=True)}"')
     content = content.replace("<!-- SHELL -->", f'data-refresh-seconds="{settings.number("page_refresh_seconds")}" '
                               + f'data-frame-retry-seconds="{settings.number("frame_retry_seconds")}" '
@@ -1180,6 +1183,7 @@ color:var(--muted);text-decoration:none;font-weight:550;white-space:nowrap}
 .frame-area{flex:1;min-height:0;position:relative}
 .frame-area iframe{position:absolute;inset:0;display:block;border:0;width:100%;height:100%;background:var(--page)}
 .frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}
+/* Outage style. */
 #page-unavailable{height:100%}
 #page-unavailable #review-new-item .new-item-page-capture{display:none}
 .unavailable-owners{position:absolute;inset:16px 24px auto;display:flex;justify-content:flex-end}
@@ -1241,10 +1245,12 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <div class="empty"><h3>Not available</h3><p>This page is not available. Try another page or open a new console link.</p></div>
 <!-- UNAVAILABLE OWNERS --></section></div></main>
 </div>
+<!-- OUTAGE -->
 <script>
 <!-- NAV BADGES SCRIPT -->
 (() => {
   const shell = document.getElementById('console-shell');
+  /* Outage script. */
   const toggle = document.getElementById('nav-toggle');
   const mobileToggle = document.getElementById('mobile-nav-toggle');
   const phone = matchMedia('/* Phone query */');
@@ -1430,10 +1436,13 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       }
     });
     frame.addEventListener('console-document-ready', connectDocument);
+    const slowLoad = outage.watchLoad();
     frame.addEventListener('load', () => {
+      clearTimeout(slowLoad);
       let loaded = false;
       try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}
       if (!loaded) {
+        outage.check();
         // Retry a browser error page at the latest place.
         clearTimeout(retry);
         retry = setTimeout(() => {
@@ -1485,7 +1494,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     };
     view.fetch = (...request) => {
       const method = String(request[1]?.method ?? request[0]?.method ?? 'GET').toUpperCase();
-      return method === 'GET' || method === 'HEAD' ? send.apply(view, request) : countedSend(request);
+      return outage.watch(method === 'GET' || method === 'HEAD' ? send.apply(view, request) : countedSend(request));
     };
     doc.addEventListener('input', event => work.typed.add(event.target), true);
     doc.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') watchFrame(event.target); }, true);

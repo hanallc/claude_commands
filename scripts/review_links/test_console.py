@@ -79,7 +79,7 @@ class ConsoleTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="console-test-")))
         self.configuration = self.root / "config"
         self.configuration.mkdir()
-        for stem in ("console", "review_links", "change_review"):
+        for stem in ("console", "review_links", "change_review", "user_zone"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
                                          self.configuration / f"{stem}.conf")
         _ = write_config_fixture(self.configuration / "console.conf",

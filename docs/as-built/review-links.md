@@ -609,8 +609,8 @@ A reload or a shared link opens each page at its recorded place.
 The console takes a recorded place only when its path is the configured path of that page; otherwise it opens the configured URL.
 A place equal to the configured URL removes its `at.<id>` key.
 The console reads a frame's place when the frame loads and at each `hashchange` in the frame.
-A frame load that fails, such as a refused connection, shows the browser's error page.
-The console then loads the frame's last place again after `frame_retry_seconds` in `config/review_links.conf`, which starts at 2 seconds.
+If a frame fails to load, the console retries its last place after `frame_retry_seconds` (2 seconds).
+The console checks its health before it shows the outage page.
 A page that changes its place with `history.replaceState` posts `console-place` to its parent, so the console reads the place again.
 
 A page in a hidden frame can pause its refresh: `window.frameElement?.hidden === true` while the frame is hidden.
@@ -5745,7 +5745,37 @@ The first Start write has the same limit until the feedback write.
 The check cannot reconstruct an expired receipt or the original page detail.
 A recovered List reply can set `detail_unavailable` so the page can read the item again.
 
-## Console outage alert
+## Console outage page and alert
+
+### Health check
+
+The browser and the watch use `GET /console/health` without a token.
+The server replaces `.review-link-holds/health` and syncs the file and its folder.
+It returns HTTP 200 with `{"ok": true}` on success.
+If the write or sync fails, it returns HTTP 503 with `{"code": "console_down"}`.
+The check runs independently of page builds, saves and List stops.
+
+### Outage page
+
+A tab that already has the console can show the outage page without the server.
+A new tab shows the browser error page if it cannot reach the server.
+A slow page request starts a health check.
+A pending save or a List stop alone does not show the outage page.
+
+The browser counts consecutive health failures from the first refused connection, broken connection or `console_down` reply.
+For a connected request without an answer, the browser waits `console_down.no_answer_seconds` (60 seconds) before it starts the count.
+It keeps that request open and starts another check.
+After `console_down.after_seconds` (10 seconds) of failures, the outage page covers the console.
+Any HTTP 200 health reply clears the count, even if it arrives late.
+A slow server or a short restart can thus finish without an outage page.
+
+The page shows the outage time and tells the user that builds repairs the console.
+It adds `console_down.ask_minutes` (15 minutes) to the outage time to show when to ask builds in Herdr.
+If the browser has a stored press, the page shows its button, item, time and whether it includes words.
+The browser checks health every `frame_retry_seconds` (2 seconds) during the outage.
+After HTTP 200, it sends the stored entries and restores the page with its boxes and scroll position.
+
+### Outage alert
 
 Every 15 seconds, the notifier starts `console_watch.py` on the console machine if the previous watch has stopped.
 The watch allows two seconds to connect.

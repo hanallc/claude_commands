@@ -66,6 +66,48 @@ from scripts.review_links.review_links_test_support import (
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
+    def test_console_health_replaces_one_file_in_the_hold_folder(self) -> None:
+        folder = self.root / send_hold.HOLD_FOLDER
+        first = self.request("/console/health")
+        self.assertEqual((first.status, cast(object, json.loads(first.body))), (200, {"ok": True}))
+        probe, = folder.iterdir()
+        data = probe.read_bytes()
+        self.assertTrue(data)
+        _ = probe.write_bytes(b"old")
+        second = self.request("/console/health")
+        self.assertEqual((second.status, second.body), (200, first.body))
+        self.assertEqual(list(folder.iterdir()), [probe])
+        self.assertEqual(probe.read_bytes(), data)
+
+    def test_console_health_reports_a_read_only_hold_folder(self) -> None:
+        folder = self.root / send_hold.HOLD_FOLDER
+        folder.mkdir(exist_ok=True)
+        self.addCleanup(folder.chmod, folder.stat().st_mode)
+        folder.chmod(0o500)
+        reply = self.request("/console/health")
+        self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (503, {"code": "console_down"}))
+
+    def test_console_health_answers_during_a_page_build(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        pages = self.server.console_pages
+
+        def busy_pages() -> tuple[console.ConsolePage, ...]:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return pages()
+
+        with patch.object(self.server, "console_pages", busy_pages), ThreadPoolExecutor(max_workers=1) as requests:
+            page = requests.submit(self.request, "/console/")
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                reply = self.request("/console/health")
+                self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (200, {"ok": True}))
+                self.assertFalse(page.done())
+            finally:
+                release.set()
+            self.assertEqual(page.result().status, 200)
+
     def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
         from scripts.buildlog import filesystem
         from scripts.disks import capacity, measure
