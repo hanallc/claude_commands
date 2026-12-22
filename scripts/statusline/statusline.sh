@@ -111,7 +111,8 @@ case $state in
   "start "*)
     # The first session that creates the claim starts one refresh. The refresh removes the claims.
     if (set -C && : > "$shared_folder/claim-${state#start }") 2>/dev/null; then
-      make_shared_rows 2>/dev/null &
+      # The refresh closes the output of this draw. A reader waits until each process that holds it ends.
+      { exec >/dev/null 2>&1; make_shared_rows; } &
     fi
     ;;
 esac

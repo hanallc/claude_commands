@@ -1012,11 +1012,16 @@ class RoleTests(RoleFixture):
         render = self.cache_shell()
         expected = render(UNIT.id, "/bin/sh")
         path = shared_rows(self.home)
+        hold = self.home / "python-hold"
         for index, shell in enumerate(SHELLS, 2):
             with self.subTest(shell=shell):
                 old = time.time() - 8
                 self.edit_rows(at=old)
+                hold.touch()
                 self.assertEqual(render(UNIT.id, shell), expected)
+                self.assertEqual(cast(dict[str, float], json.loads(path.read_text(encoding="utf-8")))["at"], old,
+                                 "The line waited for the read")
+                hold.unlink()
                 deadline = time.monotonic() + 20
                 while cast(dict[str, float], json.loads(path.read_text(encoding="utf-8")))["at"] == old \
                         or list(path.parent.glob("claim-*")):

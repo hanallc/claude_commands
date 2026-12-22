@@ -265,7 +265,10 @@ class RoleFixture(ConfiguredShellTests):
         _ = (adhoc / WORKER.id).write_text("2", encoding="utf-8")
         launcher = self.home / "python-fixture"
         _ = launcher.write_text(
-            f'#!/bin/sh\nprintf "Python\\n" >> "$HOME/python-invocations"\nexec {shlex.quote(sys.executable)} "$@"\n',
+            '#!/bin/sh\nprintf "Python\\n" >> "$HOME/python-invocations"\n'
+            # A test makes the file python-hold to keep one read open, for 20 seconds at most.
+            + 'turns=0\nwhile [ -e "$HOME/python-hold" ] && [ "$turns" -lt 200 ]; do sleep 0.1; turns=$((turns + 1)); done\n'
+            + f'exec {shlex.quote(sys.executable)} "$@"\n',
             encoding="utf-8")
         launcher.chmod(0o700)
         seed_interpreter_cache(self.home / ".cache", launcher)
