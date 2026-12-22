@@ -3503,7 +3503,7 @@ def scan_list_records(*, require_root: bool = False,
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
     rows: list[ScannedListRow] = []
-    path = record_store.state_root()
+    path = record_store.list_root()
     seen: set[Path] = set()
     held = _held_items.get()
     zone = kept_zone() if held is not None else None

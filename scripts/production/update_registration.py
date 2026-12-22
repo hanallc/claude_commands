@@ -1235,7 +1235,7 @@ def question_link(record: QuestionRecord) -> Path:
 def list_question_paths(owner: staff.StaffId, sources: list[Path] | None = None) -> Iterator[Path]:
     if not owner:
         return
-    folder = state_root() / "list-question-links" / owner
+    folder = record_store.list_root() / "list-question-links" / owner
     for link in source_paths(folder, "*", sources=sources):
         identity = link.name.removeprefix(".wrap-")
         if QuestionId.parse(identity) is None:
