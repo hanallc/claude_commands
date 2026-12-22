@@ -84,8 +84,13 @@ class Reservation:
     protected_tip: str = ""
     merge_extent: MergeExtent = MergeEmpty()
     source_kind: str = "explicit"
-    # The time of the last claim, widen, renewal or release, in ns since the epoch; None when the board states none.
+    # The time of the last claim, widen, renewal or plain release, in ns since the epoch; None when the board states
+    # none. A cargo-berth can omit the time of a kept or an abandoned release.
     last_activity_ns: int | None = None
+
+    def covers(self, path: str | Path) -> bool:
+        """Whether a scope has this path, in every stage; a released reservation blocks nothing and still covers it."""
+        return _blocks(self.scopes, path)
 
     def blocks(self, path: str | Path) -> bool:
         return self.edit_blocking_status == "blocking" and _blocks(self.scopes, path)

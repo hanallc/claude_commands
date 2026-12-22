@@ -28,9 +28,12 @@ cargo-berth widens or claims a changed path itself.
 When the response sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
 Any other response goes to the worker as context.
 When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read.
-It reads `cargo-berth board` and gives the earlier check only two kinds of changed path.
+The earlier check gets each new changed path and applies the refusals that need no claim.
+The hook reads `cargo-berth board`, and only two kinds of path go to `cargo-berth check`.
 The first kind is a path that a reservation of another worktree blocks.
 The second kind is a path that this worktree released and then wrote again; the check claims it.
+A plain, a kept (`--keep-work`) and an abandoned release all count.
+When the board is not readable, each new changed path goes to `cargo-berth check`.
 When the response has no `berth.stop` (an older cargo-berth, a failed call or output that is not readable), the hook runs the earlier check.
 That check gives the changed paths from `git status` to `berth_edit_check.check_edit`, and a refusal stops the turn.
 The hook runs in a director session and in each unit worker pane; a worker pane has `CARGO_BERTH_SESSION_ID` and no `CLAUDE_CODE_SESSION_ID`.

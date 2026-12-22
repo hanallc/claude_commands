@@ -18,6 +18,9 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    It reads the board, which claims no path. Two kinds of path go to `cargo-berth check`: a path that a reservation
    of another worktree blocks, whose refusal stops the worker's turn, and a path that this worktree released
    and then wrote again, which the check claims. A released path with no later write is not claimed.
+   The release can be a plain, a kept (`--keep-work`) or an abandoned one. For the last two, a cargo-berth that
+   does not state the release time states the last claim, so a write between that claim and the release also counts.
+   With no readable board, the hook gives all new changed paths to the earlier check, as in step 5.
 5. When the answer does not state `berth.stop` (an older cargo-berth, a failed call or output that is not
    readable), the hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
    checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
@@ -157,8 +160,8 @@ def _paths_to_check(root: str, paths: list[str]) -> tuple[list[str], dict[str, i
         if any(entry.blocks_foreign(path) for entry in foreign):
             asked.append(path)
             continue
-        holders = [entry for entry in own if entry.blocks(path)]
-        if not holders or any(entry.lifecycle != "outstanding" for entry in holders):
+        holders = [entry for entry in own if entry.covers(path)]
+        if not holders or any(entry.lifecycle == "active" for entry in holders):
             continue
         changed = change_time(root, path)
         releases = [entry.last_activity_ns for entry in holders if entry.last_activity_ns is not None]
@@ -172,8 +175,8 @@ def _paths_to_check(root: str, paths: list[str]) -> tuple[list[str], dict[str, i
 def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) -> None:
     """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
 
-    `check_edit` claims a path that no reservation has. With `silent`, only the paths of `_paths_to_check`
-    go to cargo-berth, and every path gets the other refusals.
+    `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
+    `_paths_to_check` go to cargo-berth, and every path gets the other refusals.
     """
     import json
     from pathlib import Path
@@ -198,16 +201,14 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) 
     def absolute(paths: list[str]) -> list[str]:
         return [str(Path(root) / path) for path in paths]
 
-    found = _paths_to_check(root, new) if silent else (new, dict[str, int]())
-    asked, released = found or (list[str](), dict[str, int]())
-    answer = berth_edit_check.check_edit(fields, root, absolute(new), asked=absolute(asked) if silent else None)
+    found = _paths_to_check(root, new) if silent else None
+    asked, released = found or (None, dict[str, int]())
+    answer = berth_edit_check.check_edit(fields, root, absolute(new),
+                                         asked=None if asked is None else absolute(asked))
     if answer.reason:
         _legacy_stop(answer.reason)
         return
-    if found is None and os.environ.get(berth_bound.BOUND_PHASE_ENVIRONMENT) == "1":
-        _legacy_stop(berth_edit_check.BOUND_LEDGER_UNREADABLE + ".")
-        return
-    if found is None or answer.ledger_unread:
+    if answer.ledger_unread:
         return
     try:
         write_text_atomic(record, json.dumps({**checked, **dict.fromkeys(new, CHECKED), **released}, sort_keys=True))

@@ -200,6 +200,10 @@ Do not dispatch until this contract reaches one of its four persisted states.
    One example is a path that no files list covers.
    It reads the board. A path that another worktree blocks goes to `cargo-berth check`.
    A path that this worktree released and then wrote again also goes there, and the check claims it.
+   This applies to a plain, a kept (`--keep-work`) and an abandoned release.
+   For the last two, the board can state the time of the last claim and not of the release.
+   A write between that claim and the release then also goes to the check.
+   When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn.
    The shell hook needs separate registration.

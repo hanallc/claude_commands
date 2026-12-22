@@ -14,9 +14,6 @@ from scripts.production import staff
 from scripts.production.development_roles import base_kind
 
 
-BOUND_LEDGER_UNREADABLE = "binding reservation ledger is unreadable"
-
-
 @dataclass(frozen=True)
 class EditCheck:
     """Return the refusal or the action for an allowed edit."""
@@ -147,7 +144,7 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
             continue
         if answer.status in phase_reservation.FAILS_OPEN:
             if bound:
-                return EditCheck(BOUND_LEDGER_UNREADABLE)
+                return EditCheck("binding reservation ledger is unreadable")
             ledger_unread |= answer.status == phase_reservation.LEDGER_UNREADABLE
             continue
         if answer.status != phase_reservation.CLEAR:

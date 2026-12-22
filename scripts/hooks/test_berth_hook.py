@@ -30,7 +30,6 @@ from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
     fixture_runtime_id, fixture_unit_location, isolated_staff_file, showrunner_relationship,
 )
-from scripts.hooks import berth_edit_check
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib.test_berth_board import envelope as board_envelope
@@ -597,20 +596,21 @@ class BerthHookTests(unittest.TestCase):
         # List 5974: a read-only command in a worktree with changed files. The board read claims no path.
         self.assert_silent_success_claims_nothing(board_envelope())
 
-    def own_board(self, lifecycle: dict[str, object], last_activity: str) -> dict[str, object]:
+    def own_board(self, lifecycle: dict[str, object], last_activity: str, status: str = "blocking") -> dict[str, object]:
         """This worktree holds src. The holder root is a symlink to the worktree root."""
         alias = self.root / "alias"
         if not alias.is_symlink():
             alias.symlink_to(self.repo)
         text = json.dumps(board_envelope(lifecycle=lifecycle)).replace("/tmp/worker", str(alias)).replace("src/module", "src")
         text = text.replace('"source": ', f'"freshness": {{"status": "fresh", "last_activity_at": "{last_activity}"}}, "source": ')
+        text = text.replace('"edit_blocking_status": "blocking"', f'"edit_blocking_status": "{status}"')
         return cast(dict[str, object], json.loads(text))
 
-    def released_now(self) -> dict[str, object]:
+    def released_now(self, lifecycle: dict[str, object] | None = None, status: str = "blocking") -> dict[str, object]:
         """This worktree released src after the last change of src/lib.rs, which is still not committed."""
         changed = (self.repo / "src" / "lib.rs").lstat().st_ctime_ns
         release = datetime.fromtimestamp(0, UTC) + timedelta(microseconds=changed // 1000 + 1)
-        return self.own_board({"stage": "outstanding", "protected_tip": HEAD}, release.isoformat())
+        return self.own_board(lifecycle or {"stage": "outstanding", "protected_tip": HEAD}, release.isoformat(), status)
 
     def test_a_silent_success_does_not_claim_a_file_that_this_worktree_holds(self) -> None:
         self.assert_silent_success_claims_nothing(self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z"))
@@ -631,6 +631,22 @@ class BerthHookTests(unittest.TestCase):
                 before = len(self.berth_calls())
                 self.assertEqual(self.shell_hook().stdout, "")
                 self.assertEqual([call["argv"] for call in self.berth_calls()][before:], [["hook", "post-tool-use"]])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
+
+    def test_a_kept_or_abandoned_release_counts_as_a_release(self) -> None:
+        # List 5974: these releases end the block. A read claims nothing, and a write of the next session is claimed.
+        lib = self.repo / "src" / "lib.rs"
+        for kind in ("kept_on_branch", "abandoned"):
+            with self.subTest(kind=kind):
+                _ = lib.write_text(f"fn {kind}() {{}}\n")
+                released = self.released_now({"stage": "released", "disposition": {"kind": kind, "evidence": "why"}},
+                                             status="clear")
+                self.assert_silent_success_claims_nothing(released, write=False)
+                self.forget_checked_files()
+                _ = lib.write_text(f"fn {kind}_again() {{}}\n")
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
                 self.forget_checked_files()
                 _ = self.state(AWAITING)
 
@@ -705,19 +721,28 @@ class BerthHookTests(unittest.TestCase):
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
         self.assert_silent_stop("the Berth owner is not available")
 
-    def test_a_silent_success_stops_a_bound_role_with_no_readable_board(self) -> None:
-        # Every other refusal is absent here, so only the missing board can stop the turn.
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+    def test_a_silent_success_with_no_readable_board_keeps_the_earlier_check(self) -> None:
+        # The answer of `board` has no board facts here, so each changed path goes to `cargo-berth check`, which passes.
+        lib = self.repo / "src" / "lib.rs"
         decide = cast(Callable[[str], int], runpy.run_path(str(SHELL_HOOK))["decide"])
         payload = json.dumps({"tool_name": "Bash", "session_id": "codex-thread-1", "cwd": str(self.repo)})
         for bound in ("1", "0"):
             with self.subTest(bound=bound):
+                _ = lib.write_text(f"fn b{bound}() {{}}\n")
                 self.environment[phase_reservation.BOUND_PHASE_ENVIRONMENT] = bound
+                self.environment["UNIT_RUN_DIR"] = str(self.session_dir)
+                before = len(self.berth_calls())
                 output = io.StringIO()
+                # The fixture has no test role, so the work name of the bound role is given here.
                 with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(output), \
-                        mock.patch.object(berth_edit_check, "check_edit", return_value=berth_edit_check.EditCheck()):
+                        mock.patch.object(phase_reservation, "phase_berth_session",
+                                          return_value=work_name.legacy_work_name(DIRECTOR, "15")):
                     self.assertEqual(decide(payload), 0)
-                self.assertEqual(berth_edit_check.BOUND_LEDGER_UNREADABLE in output.getvalue(), bound == "1")
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual([call["argv"] for call in self.berth_calls()][before:],
+                                 [["hook", "post-tool-use"], ["board", "--json"], ["check", "src/lib.rs", "--json"]])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
 
     def test_a_silent_success_keeps_the_stop_for_an_unconfirmed_release(self) -> None:
         _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))

@@ -87,10 +87,10 @@ class HookWrapperTests(InstalledFrontEndFixture):
                        "UNIT_RUN_DIR": str(run_directory)}
         _ = environment.pop("CLAUDE_CODE_SESSION_ID", None)
 
-        def after_command() -> dict[str, object]:
+        def after_command(thread: str = "fixture-thread") -> dict[str, object]:
             completed = subprocess.run(
                 [str(SCRIPTS_ROOT / "hooks/post-tool-use-berth.py")],
-                input=json.dumps(self.post_bash_payload_for(repository, "fixture-thread")),
+                input=json.dumps(self.post_bash_payload_for(repository, thread)),
                 capture_output=True, text=True, env=environment, cwd=repository, check=False,
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -115,6 +115,17 @@ class HookWrapperTests(InstalledFrontEndFixture):
         claimed_again = reservations()
         self.assertEqual(len(cast(list[object], claimed_again)), 2)
         self.assertEqual((after_command(), reservations()), ({}, claimed_again))
+
+        # A kept and an abandoned release count too. The next session writes the file again, and the hook claims it.
+        for number, option in enumerate(("--keep-work", "--abandon")):
+            with self.subTest(option=option):
+                live = cast(list[str], reservations())[-1]
+                _ = self.engine_command(repository, ["release", live, option, "--why", "The fixture ends.", "--json"],
+                                        session_id="fixture-worker")
+                count = len(cast(list[object], reservations()))
+                _ = (repository / "src/lib.rs").write_text(f"pub fn next_session_{number}() {{}}\n", encoding="utf-8")
+                self.assertEqual(after_command(f"fixture-thread-{number}"), {})
+                self.assertEqual(len(cast(list[object], reservations())), count + 1)
 
         holder = self.fixture_root / "holder"
         _ = self.git_command(repository, ["worktree", "add", "--quiet", "-b", "holder", str(holder)])
