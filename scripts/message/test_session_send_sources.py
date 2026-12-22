@@ -229,6 +229,16 @@ def sender_bypasses(path: Path, relative: str, source: str, tree: ast.Module | N
 
 
 class SessionSendTests(unittest.TestCase):
+    def test_only_the_notifier_can_check_reply_timers_directly(self) -> None:
+        notifier = "message/notifier.sh"
+        other = "message/other.sh"
+        setup = 'SEND=$root/message/send.py\n'
+        check = setup + '"$PY" "$SEND" check-reply-timers --results-only'
+        direct = setup + '"$PY" "$SEND" --to fixture --text hello'
+        self.assertEqual(sender_bypasses(Path(notifier), notifier, check), [])
+        self.assertEqual(sender_bypasses(Path(other), other, check), [f"{other}:2"])
+        self.assertEqual(sender_bypasses(Path(notifier), notifier, direct), [f"{notifier}:2"])
+
     def test_source_check_finds_command_aliases_and_module_invocations(self) -> None:
         source = (
             'from scripts.message import session_send as wrapper, send as sender\n'

@@ -397,9 +397,17 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         home.mkdir(exist_ok=True)
         queue = home / ".local/state/message/queue"
         queue.mkdir(parents=True, exist_ok=True)
-        for row in ({"reason": "busy"}, {"reason": "Detached run result."},
-                    {"key": "kept-handoff:kept-attempt:one"}, {"key": "kept-handoff:kept:two", "text": "Detached run: two"},
-                    {"result_context": {"role": "source", "after_stop": False}}):
+        for row, dangling in (
+            ({"reason": "busy"}, ""),
+            ({"reason": "Detached run result."}, ""),
+            ({"key": "kept-handoff:kept-attempt:one"}, ""),
+            ({"key": "kept-handoff:kept:two", "text": "Detached run: two"}, ""),
+            ({"result_context": {"role": "source", "after_stop": False}}, ""),
+            ({"reason": "Detached run result."}, "a.jsonl"),
+            ({"reason": "Detached run result."}, "z.jsonl"),
+        ):
+            if dangling:
+                (queue / dangling).symlink_to(queue / "missing")
             _ = (queue / "worker.jsonl").write_text(json.dumps(row) + "\n")
             calls.unlink(missing_ok=True)
             result = subprocess.run(["zsh", str(SCRIPT), "tick"], env=self.owned.environment({
@@ -407,7 +415,9 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
                 "NOTIFIER_STATE_DIR": "", "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
             }), capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
-            with self.subTest(row=row):
+            if dangling:
+                (queue / dangling).unlink()
+            with self.subTest(row=row, dangling=dangling):
                 if row.get("reason") == "busy":
                     self.assertNotIn("send.py", calls.read_text())
                     continue
