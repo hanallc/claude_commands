@@ -1403,8 +1403,14 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
                 validation = {**previous, **validation}
                 if not current:
                     validation["completed_validation"] = attempt
+        elif previous and not current:
+            validation = {**previous, **validation}
+        if "waiting_why" not in fields:
+            _ = validation.pop("waiting_why", None)
         if validation:
             details["validation"] = validation
+        elif previous:
+            _ = details.pop("validation", None)
         if tags := saved.get("feedback_ids"):
             details["feedback_ids"] = list(dict.fromkeys([*details.get("feedback_ids", []), *tags]))
         item = replace(item, record_details={**item.record_details, key: details})
@@ -1426,12 +1432,12 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
                 event = review_events.ReviewLog(datetime.now(user_zone()), "nate", words, request)
                 item = replace(item, log=(*item.log, change_move.event(key, event)))
                 log = (*log, event)
-        if question:
-            tag = question["question_id"]
-            events = tuple(event for event in log if event.feedback_request_id in (tag, answer_log_id(tag)))
-            pairs = change_move.exchanges(key, path, cells, data, events, item, staff.snapshot())
-            item = change_move.conversation(item, pairs)
-        return item
+        if not question:
+            return change_move.conversation(item, ())
+        tag = question["question_id"]
+        events = tuple(event for event in log if event.feedback_request_id in (tag, answer_log_id(tag)))
+        pairs = change_move.exchanges(key, path, cells, data, events, item, staff.snapshot())
+        return change_move.conversation(item, pairs)
 
     item_changes.edit_change(path, row, edit)
 
@@ -3375,6 +3381,12 @@ def apply_saved_linked_verdict(cleanup: change_review.PendingVerdictCleanup, sta
             with status.locked():
                 slots = status.slots(page, cleanup.row)
                 validation = slots.validation
+                if item_changes.moved():
+                    raw = change_routing.delivery_slots(status.path(page, cleanup.row)).validation
+                    if isinstance(validation, NoDelivery):
+                        validation = raw
+                    elif not isinstance(raw, NoDelivery) and raw.attempt != target.validation_attempt:
+                        validation = NoDelivery()
                 if not isinstance(validation, NoDelivery) and validation.attempt == target.validation_attempt:
                     updated = replace(slots, validation=NoDelivery())
                     if updated.waits_for_user(False):

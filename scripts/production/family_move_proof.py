@@ -39,7 +39,7 @@ from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
 from scripts.nightly_review import candidates
-from scripts.production import change_move, change_review, change_routing, new_records, next_item, obsolete_records
+from scripts.production import change_move, change_review, change_routing, delivery_state, new_records, next_item, obsolete_records
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production import item_changes
 from scripts.production.item_refs import NoWorkListItem, Visible, WorkListItem
@@ -538,6 +538,93 @@ def changed_paths(step: str, before: dict[str, backup.Entries], after: dict[str,
                 print(step, roots.get(name, Path(name)) / path, flush=True)
 
 
+_WAITING_ITEMS = {"L1950", "L1951", "L1980", "L1990", "L2067", "L2085"}
+
+
+def _waiting_changes(plan: family_move.Plan) -> dict[str, str]:
+    """An answer before the move can remove a question from the waiting set."""
+    waiting: dict[str, str] = {}
+    root = change_routing.review_root()
+    for row in plan.moved():
+        if row["item"] not in _WAITING_ITEMS:
+            continue
+        path = change_routing.delivery_path(root, Path(row["path"]), row["key"].partition("/")[2])
+        question = change_routing.delivery_slots(path).question
+        if isinstance(question, delivery_state.OpenQuestion):
+            waiting[row["item"]] = row["key"] + "/question:" + question.question_id
+    return waiting
+
+
+def _show_marks(plan: family_move.Plan, step: str) -> None:
+    for identity in sorted(_WAITING_ITEMS):
+        item = list_records.load(plan.keeper, identity)
+        # action_state uses item_reply with the same attention flags as the List page.
+        state = list_page.action_state(plan.keeper, item)
+        pill = list_page.ListChip(state["reply_pill"]) if state["reply_pill"] else None
+        print(f"{identity} {step}  chip {state['reply_chip']!r}  state {list_page.shown_state(item, pill)}", flush=True)
+
+
+def _close_change(plan: family_move.Plan, proof: Proof, server: serve.ReviewLinksServer) -> None:
+    keeper = plan.keeper
+    path = next(Path(row["path"]) for row in plan.moved() if row["key"] == "linus/C2045")
+    table = path.read_bytes()
+    members = staff.snapshot()
+    owner = staff.showrunner_owner("linus", members).id
+    production = change_review.production_doc("linus", record=members)
+    item = the_list.add(keeper, "Close a change during validation", owner=owner, source="proof", changes={})
+    row = item_changes.save(path, item.id, "Show the queue.", {
+        "merge": "", "live": change_review.today().isoformat(), "check": "Check the queue.", "image": "",
+        "production": owner, "producer": owner, "from_record": True, "listing": path.name,
+        "request": secrets.token_hex(16), "entry": 1, "urgency": ""}, False)
+    key = row["#"]
+    attempt = secrets.token_hex(32)
+    change_page.save_change_slots(path, key, {
+        "question": {"question_id": secrets.token_hex(12), "text": "Which queue?", "answer": "The build queue."},
+        "answered_by": owner, "answered_at": the_list.now().isoformat(),
+        "validation": {"state": "sent", "attempt": attempt, "feedback": "Check the queue.", "recipients": [owner]}})
+    opened = list_records.load(keeper, item.id)
+    details = cast(new_records.ChangeDetails, opened.record_details[key])
+    pending = item_changes.pending_validation(details)
+    proof.check("the open check has a conversation and no verdict",
+                opened.state is not list_records.ItemState.CLOSED and opened.conversation is not None
+                and opened.conversation.turn is not list_exchange.ConversationTurn.CLOSED
+                and pending is not None and pending.get("attempt") == attempt and verdict_words(opened, key) == ("", ()), 0)
+    if not proof.passed:
+        return
+    prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper, opened), list_page.form_secret(server.root))
+    fields = {"keeper": keeper, "id": item.id, "request": prefix, "token": token,
+              "action": "remove", "words": "", "until": ""}
+
+    def close() -> bool:
+        result = request(server, list_page.PAGE_PATH, fields, {})
+        if check := result.get("delivery"):
+            server.await_item_delivery(str(check))
+        return result.get("state") == "sent"
+
+    sent = close()
+    saved = list_records.load(keeper, item.id)
+    details = cast(new_records.ChangeDetails, saved.record_details[key])
+    validation = details.get("validation", {})
+    day = details.get("verdict", {}).get("date")
+    proof.check("the List close ends the conversation and completes one check with Works",
+                sent and saved.state is list_records.ItemState.CLOSED and saved.conversation is not None
+                and saved.conversation.turn is list_exchange.ConversationTurn.CLOSED
+                and validation.get("attempt") == validation.get("completed_validation") == attempt
+                and validation.get("result") == "works" and bool(day)
+                and verdict_words(saved, key) == ("works", ("works",)), 0)
+    file = list_records.item_store(keeper).path(item.id)
+    before = file.read_bytes()
+    proof.check("the same close request leaves the item unchanged", close() and file.read_bytes() == before, 0)
+    retry = change_review.save_verdict(path, key, "works", production, validation_id=attempt)
+    proof.check("the validation retry returns the saved date without a second write",
+                isinstance(retry, change_review.VerdictSaved) and any(f"already has this verdict ({day})" in line
+                for line in retry.lines) and file.read_bytes() == before, 0)
+    conflict = change_review.save_verdict(path, key, VERDICT, production, validation_id=attempt)
+    proof.check("different words conflict with the saved verdict and leave the item and table unchanged",
+                isinstance(conflict, change_review.VerdictRefused) and f'has the verdict "works" from {day}' in conflict.reason
+                and file.read_bytes() == before and path.read_bytes() == table, 0)
+
+
 def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> None:
     """Use the page handlers and the Undo store. Stop delivery only at the staff boundary."""
     root = review_link.review_root()
@@ -561,11 +648,16 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> No
 
     recovered = Event()
     recover = list_page.recover_pending
+    startup_notices: set[str] = set()
 
     def startup(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
                 stopping: Callable[[], bool]) -> None:
         before = content(plan.family)
-        recover(ledger, send_notice=send_notice, stopping=stopping)
+        def track(notice: list_page.ListFeedbackDelivery) -> object:
+            startup_notices.add(notice.identity)
+            return send_notice(notice)
+
+        recover(ledger, send_notice=track, stopping=stopping)
         changed_paths("List startup recovery changed", before, content(plan.family))
         recovered.set()
 
@@ -630,6 +722,15 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> No
                 proof.timed("server startup completes the answer after release",
                             lambda: recovered.wait(120) and not claim.path.exists())
                 check_released(plan.family, proof)
+                if changes and proof.passed:
+                    waiting = _waiting_changes(plan)
+                    prompts = [message.words for identity, prompt in waiting.items()
+                               if (thread := list_records.load(plan.keeper, identity).conversation)
+                               for message in thread.messages if message.id == prompt]
+                    proof.check("server startup sends no notice for the waiting changes",
+                                startup_notices.isdisjoint(waiting) and len(prompts) == len(waiting)
+                                and not any(prompt in text for prompt in prompts for text in deliveries), 0)
+                    _close_change(plan, proof, server)
             if not proof.passed:
                 return
 
@@ -1336,6 +1437,20 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
                     and target.keeper == plan.keeper and target.item.number == destination, 0)
 
     items = {identity: list_records.load(plan.keeper, identity) for identity in {row["item"] for row in plan.moved()}}
+    _show_marks(plan, "after release")
+    waiting = _waiting_changes(plan)
+    for identity, prompt in waiting.items():
+        item = items[identity]
+        thread = item.conversation
+        proof.check(f"{identity} stays New and waits for its producer",
+                    item.state is list_records.ItemState.NEW and thread is not None and thread.turn == item.producer
+                    and prompt not in thread.cancelled and prompt not in thread.replies()
+                    and [m.recipient for m in thread.messages if m.id == prompt] == [item.producer], 0)
+    closed = [item for item in items.values() if item.state is list_records.ItemState.CLOSED and item.conversation]
+    proof.check(f"all {len(closed)} Closed items have a closed conversation",
+                all(item.conversation and item.conversation.turn is list_exchange.ConversationTurn.CLOSED for item in closed), 0)
+    due = the_list.due_question_reminders(list_records.item_store(plan.keeper), the_list.now())
+    proof.check("the waiting changes need no question reminders", not any(item.id in waiting for item, _, _ in due), 0)
     stored = {row["key"] for row in plan.records if row["item"] == family_move.STORED}
     saved: dict[str, str] = {}
     original = cast(family_move.Inventory, json.loads(family_move.inventory_path(plan.family).read_bytes()))
@@ -1393,6 +1508,8 @@ def main() -> int:
     claim = stop_answer(initial)
     verdict = stop_verdict(initial) if family is Family.CHANGES else None
     plan = family_move.make_plan(family)
+    if family is Family.CHANGES:
+        _show_marks(plan, "before the move")
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
     feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
     pictures = change_move.picture_files() if family is Family.CHANGES else {}

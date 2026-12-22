@@ -1949,6 +1949,7 @@ class _PendingItemBinding(TypedDict):
 
 
 class _PublicationJournal(TypedDict):
+    complete: NotRequired[bool]
     bindings: list[_PendingItemBinding]
     reported_warnings: list[str]
     requester: NotRequired[staff.StaffId | list_exchange.Nate]
@@ -2028,7 +2029,10 @@ class _ItemPublication:
         self.journals: dict[Path, _PublicationJournal] = {}
         for path in intent.files:
             stored = cast(_PublicationJournal | list[_PendingItemBinding], json.loads(path.read_text(encoding="utf-8")))
-            self.journals[path] = {"bindings": stored, "reported_warnings": []} if isinstance(stored, list) else stored
+            if isinstance(stored, list):
+                self.journals[path] = {"bindings": stored, "reported_warnings": []}
+            elif path == self.path or not stored.get("complete"):
+                self.journals[path] = stored
         self.retry = self.path in self.journals
         self.journal: _PublicationJournal = self.journals.get(self.path, journal)
         prior = self.journal["bindings"]
@@ -2130,9 +2134,15 @@ class _ItemPublication:
         if not self.preview:
             holders = item_changes.index().holders
             for path in self.recovered.union(self.sources.values()):
-                if all(self.legacy.get((path, b["row"]), b["row"]) in holders for b in self.journals[path]["bindings"]):
+                journal = self.journals[path]
+                if not all(self.legacy.get((path, b["row"]), b["row"]) in holders for b in journal["bindings"]):
+                    continue
+                if path == self.path:
                     path.unlink()
                     sync_folder(path.parent)
+                else:
+                    journal["complete"] = True
+                    self.persist(path)
         if self.retry or self.manual and self.saved and self.bindings:
             written = {row_id(row): row for row in rows}
             return [_join_cells(_cell(value) for value in self.saved[i].values()) if i in self.saved
@@ -5317,7 +5327,10 @@ def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
         if _is_linked_verdict(event):
             if event.explicit_fault:
                 verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words)
-                cell_is_logged = True
+                try:
+                    cell_is_logged = date.fromisoformat(row.get("Date", "")) <= event.time.astimezone(user_zone()).date()
+                except ValueError:
+                    cell_is_logged = True
             elif event.words.startswith(VALIDATION_FAULT_PREFIX) and item_changes.moved():
                 verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
             else:
@@ -6826,6 +6839,39 @@ class SavedValidationResult(VerdictAlreadyRecorded):
     clear_delivery: bool
 
 
+def _validation_result_day(details: new_records.ChangeDetails, attempt: new_records.ChangeValidation,
+                           events: tuple[review_events.ReviewLog, ...]) -> str:
+    """Use the request ID first. A page verdict can have a separate ID."""
+    identity = attempt.get("attempt", "")
+    words = attempt.get("result", "")
+    for event in reversed(events):
+        if (event.feedback_request_id == LIST_VERDICT_MARK + identity
+                or event.feedback_request_id == identity and event.words.startswith(VALIDATION_FAULT_PREFIX)):
+            return event.time.date().isoformat()
+
+    request = next((i for i, event in enumerate(events) if event.feedback_request_id == identity), None)
+    if request is not None:
+        interval = events[request + 1:]
+    else:
+        try:
+            start = datetime.fromisoformat(attempt.get("handed_at", ""))
+            interval = tuple(event for event in events if event.time >= start)
+        except (TypeError, ValueError):
+            interval = ()
+    for event in interval:
+        if _is_linked_verdict(event):
+            if event.words == words:
+                return event.time.date().isoformat()
+        elif event.words.startswith(WITHDRAWAL_PREFIX) or event.words.partition(": ")[0] == "validate":
+            break
+
+    saved = list(details.get("earlier_verdicts", []))
+    if current := details.get("verdict"):
+        saved.append(current)
+    dates = [entry["date"] for entry in saved if entry["words"] == words]
+    return dates[0] if len(dates) == 1 and dates[0] else "date unavailable"
+
+
 def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots, validation_id: str,
                             path: Path, row: str, verdict: str, *, lines: list[str] | None = None
                             ) -> VerdictAlreadyRecorded | VerdictConflict | None:
@@ -6840,41 +6886,30 @@ def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots,
         attempt = item_changes.validation_attempt(details, validation_id)
         if not attempt or attempt.get("completed_validation") != validation_id:
             return None
-        if result := attempt.get("result"):
-            cells = item_changes.cells(item, key)
-            events = review_events.decode(cells["Review log"])
-            day = next((event.time.date().isoformat() for event in reversed(events)
-                        if event.feedback_request_id == LIST_VERDICT_MARK + validation_id
-                        or event.feedback_request_id == validation_id and event.words.startswith(VALIDATION_FAULT_PREFIX)),
-                       "date unavailable")
-            if result != verdict:
-                return VerdictConflict(result, day)
-            clear_delivery = False
-            if attempt is details.get("validation"):
-                fields = delivery_state.read_fields(delivery) if delivery.exists() else {}
-                pending = delivery_state.decode_validation(fields.get("validation"))
-                newer = isinstance(pending, delivery_state.DeliveryIntent) and pending.attempt != validation_id
-                clear_delivery = not newer and fields.get(COMPLETED_VALIDATION) != validation_id
-            return SavedValidationResult(result, day, row_merge(cells), clear_delivery)
-        completed = attempt.get("completed_validation")
-    else:
-        try:
-            completed = delivery_state.read_fields(delivery).get(COMPLETED_VALIDATION)
-        except (OSError, ValueError):
+        if not (result := attempt.get("result")):
             return None
+        cells = item_changes.cells(item, key)
+        day = _validation_result_day(details, attempt, review_events.decode(cells["Review log"]))
+        if result != verdict:
+            return VerdictConflict(result, day)
+        clear_delivery = False
+        if attempt is details.get("validation") and delivery.exists():
+            fields = delivery_state.read_fields(delivery)
+            pending = delivery_state.decode_validation(fields.get("validation"))
+            newer = isinstance(pending, delivery_state.DeliveryIntent) and pending.attempt != validation_id
+            clear_delivery = not newer and fields.get(COMPLETED_VALIDATION) != validation_id
+        return SavedValidationResult(result, day, row_merge(cells), clear_delivery)
+    try:
+        completed = delivery_state.read_fields(delivery).get(COMPLETED_VALIDATION)
+    except (OSError, ValueError):
+        return None
     if completed != validation_id:
         return None
     if lines is None:
-        if item_changes.moved():
-            saved_row = item_changes.index().entries.get(path.name, {}).get(item_changes.row_key(path, row))
-            if not saved_row:
-                return None
-            lines = _item_lines(saved_row)
-        else:
-            lines = read(path).splitlines(keepends=True)
+        lines = read(path).splitlines(keepends=True)
     for _, _, cells in _row_locations(path, lines, row, (REVIEWED,)):
         saved, day = _plain(cells.get('Verdict', '')), _plain(cells.get('Date', ''))
-        if lands(saved) or item_changes.moved():
+        if lands(saved):
             if saved == verdict:
                 return VerdictAlreadyRecorded(saved, day, row_merge(cells))
             return VerdictConflict(saved, day)
@@ -6964,7 +6999,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             result = _edit(path, production, day,
                            lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
                            lambda _: f'verdict {local_row}', publish=publish, row=local_row,
-                           report_warning=warnings.append, validation=(attempt, verdict))
+                           report_warning=warnings.append, validation=(cleanup.list_target.validation_attempt, verdict))
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report, validation_id=validation_id)

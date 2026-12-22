@@ -5,17 +5,18 @@ import json
 import os
 from contextvars import Context
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib import urgency
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
-from scripts.production import list_records as records, list_settings, new_records, old_changes, record_store, the_list
+from scripts.production import list_exchange, list_records as records, list_settings, new_records, old_changes, record_store, the_list
 from scripts.production.item_refs import Visible
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
-from scripts.review_links import change_page, image_store, review_actions, review_events
+from scripts.review_links import change_page, image_store, review_actions, review_events, review_later
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 
 
@@ -342,6 +343,125 @@ class ItemWrites(ListPageFixture):
                           (review.LIST_VERDICT_MARK + "next", "Fine now.")])
         repeat("next attempt complete")
 
+    def test_change_question_turn(self) -> None:
+        native = self.native()
+
+        def ask(tag: str) -> None:
+            change_page.save_change_slots(self.path, native, {"question": {
+                "question_id": tag, "text": QUESTION,
+                "delivery": {"state": "pending", "attempt": tag, "recipients": [OWNER.id]}}})
+            item = self.saved()
+            assert item.conversation
+            self.assertEqual(item.conversation.turn, item.producer)
+
+        ask(SLOT)
+        change_page.save_change_slots(self.path, native, {
+            "question": {"question_id": SLOT, "text": QUESTION, "answer": ANSWER},
+            "answered_by": OWNER.id, "answered_at": MOMENT.isoformat()})
+        replied = self.saved()
+        assert replied.conversation
+        self.assertEqual(replied.conversation.turn, list_exchange.ConversationTurn.NATE)
+        ask("second-question")
+        change_page.save_change_slots(self.path, native, {"validation": {
+            "attempt": "check", "state": "pending", "feedback": "Check blue.", "recipients": [OWNER.id]}})
+        checked = self.saved()
+        assert checked.conversation
+        self.assertEqual(checked.conversation.turn, list_exchange.ConversationTurn.NATE)
+        self.assertIn(list_exchange.exchange_message_id(checked.filed_exchanges[-1]), checked.conversation.cancelled)
+
+    def check_receipt(self, native: str, attempt: str, words: str, day: str) -> None:
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        before = self.saved()
+        data = delivery.read_bytes() if delivery.exists() else None
+        success = review.save_verdict(self.path, native, words, self.root, validation_id=attempt)
+        assert isinstance(success, review.VerdictSaved)
+        self.assertIn(f"already has this verdict ({day})", success.lines[0])
+        batch = self.root / "batch.json"
+        _ = batch.write_text(json.dumps([{"op": "verdict", "production": "Studio", "row": native,
+                                         "list": str(self.path), "verdict": words, "validation": attempt}]))
+        with patch.object(review, "production_doc", return_value=self.root):
+            self.assertEqual(review.batch(batch), success.lines)
+        conflict = review.save_verdict(self.path, native, "not works: Red.", self.root, validation_id=attempt)
+        assert isinstance(conflict, review.VerdictRefused)
+        self.assertIn(f'has the verdict "{words}" from {day}', conflict.reason)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(delivery.read_bytes() if delivery.exists() else None, data)
+
+    def test_migrated_validation(self) -> None:
+        native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
+        attempt = "5373d860ff3a990f544e584e212d37ca5fcd7f626508f0add8e6c3660aea1b01"
+        words = "works (validated by the showrunner: on main, a cloud row opens)"
+        fields = {"completed_validation": attempt, "handed_at": "2026-12-03T20:03:59.878342-05:00"}
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        _ = delivery.write_text(json.dumps({**fields, "validation": None}))
+
+        def migrate(item: records.ListItem, key: str) -> records.ListItem:
+            facts = change_move.details(self.path, {"Verdict": words, "Date": "2026-12-03"}, {**fields, "validation": None})
+            details = {**item.record_details[key], "verdict": facts.get("verdict"), "validation": facts.get("validation"),
+                       "earlier_validations": [{"attempt": "old", "completed_validation": "old"}]}
+            return replace(item, record_details={**item.record_details, key: details})
+
+        item_changes.edit_change(self.path, native, migrate)
+        old = review.save_verdict(self.path, native, words, self.root, validation_id="old")
+        assert isinstance(old, review.VerdictRefused)
+        self.assertIn("no open question", old.reason)
+        self.check_receipt(native, attempt, words, "2026-12-03")
+        stamp = datetime.fromisoformat("2026-12-04T12:00:00-05:00")
+        self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", stamp, self.root))
+        self.check_receipt(native, attempt, words, "2026-12-03")
+        review.reopen_row(self.path, native, "Try again.", stamp, self.root)
+        change_page.save_change_slots(self.path, native, {"validation": {
+            "attempt": "later", "state": "pending", "feedback": "Check red.", "recipients": [OWNER.id]}})
+        review.record_review_log(self.path, native, words, self.root, feedback_request_id=review.LIST_VERDICT_MARK + "later")
+        self.check_receipt(native, attempt, words, "2026-12-03")
+
+    def test_page_validation(self) -> None:
+        native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        delivery = change_routing.delivery_path(root, self.path, native)
+        fields: change_page.StoredDeliverySlots = {"waiting_why": "Check the switch.", "validation": {
+            "attempt": SLOT, "state": "pending", "feedback": "Check blue.", "recipients": [OWNER.id]}}
+        change_page.save_change_slots(self.path, native, fields)
+        _ = delivery.write_text(json.dumps(fields))
+        review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        target = review.LinkedVerdictTarget(MORTY.id, self.identity, "page", SLOT)
+        cleanup = replace(review.PendingVerdictCleanup.for_row(root, self.path, native), verdict="works", list_target=target)
+        cleanup.save()
+        result = review.save_verdict(self.path, native, "works", self.root, cleanup=cleanup)
+        self.assertIsInstance(result, review.VerdictSaved)
+        saved = self.saved()
+        event = review_events.decode(item_changes.cells(saved, native)["Review log"])[-1]
+        self.assertEqual(event.feedback_request_id, review.LIST_VERDICT_MARK + "page")
+        day = event.time.date().isoformat()
+        expected = {**fields.get("validation", {}), "completed_validation": SLOT, "result": "works"}
+        self.assertEqual(saved.record_details[native].get("validation"), {**expected, "waiting_why": "Check the switch."})
+        change_page.apply_saved_linked_verdict(cleanup, status)
+        self.assertEqual(self.saved().record_details[native].get("validation"), expected)
+        self.assertNotIn(native, review_later.times())
+        self.assertFalse(delivery.exists())
+        self.check_receipt(native, SLOT, "works", day)
+        self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
+        self.check_receipt(native, SLOT, "works", day)
+        review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
+        for attempt in ("replaced", "next"):
+            fields["validation"] = {"attempt": attempt, "state": "pending", "feedback": "Check red.", "recipients": [OWNER.id]}
+            change_page.save_change_slots(self.path, native, fields)
+            _ = delivery.write_text(json.dumps(fields))
+        before = self.saved()
+        data = delivery.read_bytes()
+        change_page.apply_saved_linked_verdict(cleanup, status)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(delivery.read_bytes(), data)
+        self.check_receipt(native, SLOT, "works", day)
+        details = cast(new_records.ChangeDetails, before.record_details[native])
+        replaced = item_changes.validation_attempt(details, "replaced")
+        assert replaced
+        self.assertNotIn("result", replaced)
+        self.assertEqual(item_changes.finish_validation(before, native, "replaced", "works"), before)
+
     def test_validation_history(self) -> None:
         native = self.native()
         first: change_page.StoredDeliverySlots = {
@@ -422,6 +542,14 @@ class ItemWrites(ListPageFixture):
                                      review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected))
                     entry, = review_events.decode(projected["Review log"])
                     self.assertEqual(entry.words, expected)
+                    if form == "item":
+                        dated = replace(entry, time=datetime.fromisoformat("2026-12-01T12:00:00-05:00"))
+                        row = {"Review log": review_events.encode((dated,)), "Verdict": "works"}
+                        for day in ("2026-12-01", "", "unknown"):
+                            self.assertEqual(review.current_verdict({**row, "Date": day}),
+                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words))
+                        self.assertEqual(review.current_verdict({**row, "Date": "2026-12-02"}),
+                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works"))
                     self.assertEqual(len(records.change_verdicts(saved, key)), int(form == "item"))
                     self.assertEqual(records.item_reports(saved), records.item_reports(published))
                     self.assertEqual((saved.reviews, saved.producer), (published.reviews, published.producer))

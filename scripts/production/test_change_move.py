@@ -14,7 +14,7 @@ from scripts.message import session_send
 from scripts.production import change_move as move, change_routing, list_exchange as exchange
 from scripts.production import list_records as r, list_settings, new_records, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
-from scripts.review_links import console, list_page, review_events
+from scripts.review_links import change_page, console, list_page, review_events
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
 from scripts.review_links.validation_log import ValidationLogStart
 
@@ -221,6 +221,26 @@ class ChangeMoveTests(ListPageFixture):
                     move.verify(KEY, self.path, replace(saved, record_details={
                         KEY: {**saved.record_details[KEY], "validation": slot}}), item, staff.snapshot())
 
+        words = "works (validated by the showrunner: on main, a cloud row stays in Queued)"
+        completed = "5373d860ff3a990f544e584e212d37ca5fcd7f626508f0add8e6c3660aea1b01"
+        for case, later in (("completed", ()), ("withdrawn", (review_events.ReviewLog(ANSWERED, "nate", "Withdrawn: old"),)),
+                            ("replaced", (review_events.ReviewLog(ANSWERED, "nate", "works", "list-verdict:later"),))):
+            with self.subTest(case=case):
+                item = self.add("Check the cloud row")
+                values = row("C1", item, verdict=words, events=later)
+                values["Date"] = "2026-12-03"
+                _ = self.path.write_text(table(values))
+                prior = {"completed_validation": completed, "waiting_why": "Check the queue.", "handed_at": ASKED.isoformat()}
+                _ = self.delivery(validation=None, **prior)
+                saved = self.save(item, self.history(item))
+                expected = {**prior, "attempt": completed, "result": words} if not later else prior
+                self.assertEqual(saved.record_details[KEY].get("validation"), expected)
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                if not later:
+                    with self.assertRaisesRegex(r.ListError, "wrong validation"):
+                        move.verify(KEY, self.path, replace(saved, record_details={
+                            KEY: {**saved.record_details[KEY], "validation": prior}}), item, staff.snapshot())
+
     def test_shared_item_resumes_after_the_first_change(self) -> None:
         item = self.add("Check two switches", number=2014)
         validation = ListReport(ReportKind.VALIDATION, KEY, "Check both settings.", validation_log=ValidationLogStart(3))
@@ -325,6 +345,59 @@ class ChangeMoveTests(ListPageFixture):
             with self.subTest(ids=ids), self.assertRaises(r.ListError):
                 changed = replace(merged, record_details={KEY: {**details, "feedback_ids": ids}})
                 move.verify(KEY, self.path, changed, original, staff.snapshot())
+
+    def test_change_question_turns(self) -> None:
+        closed = exchange.ConversationTurn.CLOSED
+        for case, state in (("waiting", ItemState.NEW), ("closed", ItemState.CLOSED),
+                            ("answered", ItemState.WORKING), ("existing", ItemState.WORKING)):
+            with self.subTest(case=case):
+                item = self.add("Check the question", ItemState.WORKING if case == "closed" else state)
+                if case == "closed":
+                    item = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
+                _ = self.path.write_text(table(row("C1", item, verdict="works", events=(ASK,))))
+                question = {"question_id": SLOT, "text": QUESTION}
+                if case == "answered":
+                    question["answer"] = ANSWER
+                _ = self.delivery(question=question)
+                if case == "existing":
+                    prompt = exchange.Message(KEY + "/question:" + SLOT, exchange.Nate.USER, QUESTION, ASKED, source_slot=SLOT)
+                    thread = exchange.Conversation(exchange.ConversationOrigin.FROM_NATE, prompt.id, closed, (prompt,))
+                    item = replace(item, conversation=thread)
+                    self.assertEqual(move.conversation(item, ()), item)
+                    store = r.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
+                saved = self.save(item, self.history(item))
+                thread = saved.conversation
+                assert thread is not None
+                prompt = thread.messages[0]
+                self.assertIs(saved.state, state)
+                self.assertEqual(prompt.recipient, None if case == "answered" else item.producer)
+                self.assertNotIn(prompt.id, thread.cancelled)
+                self.assertEqual(thread.turn, closed if case == "closed" else
+                                 exchange.ConversationTurn.NATE if case == "answered" else item.producer)
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                if case == "waiting":
+                    for wrong in (replace(thread, turn=closed), replace(thread, turn=exchange.ConversationTurn.NATE,
+                                  messages=(replace(prompt, recipient=None),))):
+                        with self.assertRaises(r.ListError):
+                            move.verify(KEY, self.path, replace(saved, conversation=wrong), item, staff.snapshot())
+                    pair, = saved.filed_exchanges
+                    ended = replace(pair, answer=exchange.QuestionWithoutAnswer.CLOSED)
+                    cleared = move.conversation(replace(saved, filed_exchanges=(ended,)), ())
+                    assert cleared.conversation is not None
+                    self.assertIn(prompt.id, cleared.conversation.cancelled)
+                    self.assertIs(cleared.conversation.turn, exchange.ConversationTurn.NATE)
+                    replacement = replace(pair, exchange_id="question:next")
+                    changed = move.conversation(replace(saved, filed_exchanges=(ended,)), (replacement,))
+                    assert changed.conversation is not None
+                    self.assertEqual(changed.conversation.cancelled, frozenset({prompt.id}))
+                    self.assertEqual(changed.conversation.turn, item.producer)
+        self.assertEqual(the_list.due_question_reminders(r.item_store(MORTY.id), MOMENT), [])
+        with patch.object(change_page, "deliver") as send, patch.object(change_page, "send_to_staff") as staff_send:
+            list_page.recover_pending(self.root / "reviews", send_notice=self.fail)
+            send.assert_not_called()
+            staff_send.assert_not_called()
 
     def test_slot_answer_takes_its_author_and_time_from_the_log(self) -> None:
         feedback = review_events.ReviewLog(ASKED, "nate", "feedback: " + QUESTION)

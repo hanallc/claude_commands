@@ -159,6 +159,9 @@ Review reads verdicts from the details and the item log.
 A receipt and its verdict identify one attempt, even when Review also recorded that attempt.
 An unchecked or failed change keeps the item open when nate finishes another report.
 The item keeps questions and replies in filed exchanges and the conversation.
+The producer of the item is the recipient of a waiting change question. The conversation turn follows the usual List rule.
+Each validation keeps its own attempt ID and result. A repeat of a validation gives that saved result.
+A completed publication deletes the file of its own request. An older file of the same request stays with the mark `complete`.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
 A withdrawal keeps the history and destination.
@@ -450,6 +453,7 @@ The List rejects later reports without a first report.
 The List searches all reports by key, scope or kind. An exact key takes priority over a shared scope.
 Review uses the current key and submission scope for handoff. Saved links also keep the original key.
 On the moved route, a failed change keeps its publication report and records the fault in the log.
+A verdict cell with a later date than the fault replaces the fault.
 On the source route, a failed change adds its report after the existing reports unless another item holds it.
 On the source route, a linked failure with words adds a report only if the item already has a report.
 On that route, a linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.

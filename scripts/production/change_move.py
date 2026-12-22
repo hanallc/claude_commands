@@ -212,6 +212,25 @@ def slot_digest(key: str, path: Path) -> str:
     return _slots(path, _row(key, path).cells["#"]).digest
 
 
+def _completed_check(row: dict[str, str], validation: dict[str, object]) -> bool:
+    """A completed slot without an attempt needs evidence from its original verdict."""
+    if (not validation.get("completed_validation") or validation.get("attempt") or validation.get("result")
+            or not row.get("Verdict") or not tables.lands(row["Verdict"])):
+        return False
+    try:
+        handed = datetime.fromisoformat(str(validation.get("handed_at", "")))
+    except ValueError:
+        handed = None
+    for event in review_events.decode(row.get("Review log", "")):
+        if handed and handed.tzinfo and event.time.tzinfo and event.time < handed:
+            continue
+        if (event.feedback_request_id.startswith(tables.LIST_VERDICT_MARK)
+                or event.words.startswith((tables.WITHDRAWAL_PREFIX, tables.VALIDATION_FAULT_PREFIX))
+                or event.who == tables.BACKFILL_CLOSER):
+            return False
+    return True
+
+
 def details(path: Path, row: dict[str, str], slots: dict[str, object]) -> new_records.ChangeDetails:
     merged = row.get("Merged", "")
     live = merged.partition("·")[0].strip()
@@ -235,6 +254,8 @@ def details(path: Path, row: dict[str, str], slots: dict[str, object]) -> new_re
     for name in ("waiting_why", "handed_at", "completed_validation"):
         if name in slots:
             validation[name] = slots[name]
+    if _completed_check(row, validation):
+        validation.update(attempt=validation["completed_validation"], result=row["Verdict"])
     if validation or "validation" in slots:
         details["validation"] = cast(new_records.ChangeValidation, cast(object, validation))
     return details
@@ -433,10 +454,16 @@ def delivers(item: ListItem, history: ChangeHistory) -> bool:
             and any(_pending(_attach(item, change), change.report.evidence_key) for change in history.changes))
 
 
+def _change_questions(pairs: tuple[ex.FiledExchange, ...]) -> dict[str, ex.FiledExchange]:
+    return {ex.exchange_message_id(pair): pair for pair in pairs
+            if item_changes.native(pair.source_key) or re.fullmatch(r"[^/]+/[CAD]\d+", pair.source_key)}
+
+
 def conversation(item: ListItem, pairs: tuple[ex.FiledExchange, ...]) -> ListItem:
-    if not pairs:
+    merged = the_list.MovedQuestion(pairs).merged(item) if pairs else item.filed_exchanges
+    questions = _change_questions(merged)
+    if not pairs and (not item.conversation or not questions):
         return item
-    merged = the_list.MovedQuestion(pairs).merged(item)
     wanted = {ex.exchange_message_id(pair) for pair in pairs}
     conversation = item.conversation or ex.Conversation(ex.ConversationOrigin.FROM_NATE, "", ex.ConversationTurn.NATE, ())
     saved = {message.id: message for message in conversation.messages}
@@ -459,7 +486,21 @@ def conversation(item: ListItem, pairs: tuple[ex.FiledExchange, ...]) -> ListIte
                 conversation = replace(conversation, first=conversation.first or message.id,
                                        messages=(*conversation.messages, message))
                 saved[message.id] = message
-    return replace(item, filed_exchanges=merged, conversation=conversation)
+    # A live save can close a previous question without adding a new pair.
+    cancelled = set(conversation.cancelled)
+    messages_with_recipients: list[ex.Message] = []
+    for message in conversation.messages:
+        if pair := questions.get(message.id):
+            if pair.answer is ex.QuestionWithoutAnswer.OPEN and message.recipient is None:
+                message = replace(message, recipient=item.producer)
+            elif pair.answer is ex.QuestionWithoutAnswer.CLOSED and message.recipient is not None:
+                cancelled.add(message.id)
+        messages_with_recipients.append(message)
+    conversation = replace(conversation, messages=tuple(messages_with_recipients), cancelled=frozenset(cancelled))
+    turn = conversation.next_turn(end=item.state is lr.ItemState.CLOSED)
+    if turn is ex.ConversationTurn.NATE and conversation.turn is ex.ConversationTurn.CLOSED:
+        turn = ex.ConversationTurn.CLOSED
+    return replace(item, filed_exchanges=merged, conversation=replace(conversation, turn=turn))
 
 
 def _attach(item: ListItem, change: Publication) -> ListItem:
@@ -571,12 +612,33 @@ def _check_original(item: ListItem, original: ListItem) -> None:
         if key not in item.record_details or any(current.get(k) != v for k, v in details.items()
                                                  if k not in ("validation", "feedback_ids")):
             raise ListError(f"{item.id}: original details changed for {key}.")
-    if original.conversation:
-        old = original.conversation
-        if (not item.conversation or item.conversation.messages[:len(old.messages)] != old.messages
-                or item.conversation.first != old.first or item.conversation.origin != old.origin
-                or item.conversation.turn != old.turn or old.cancelled != item.conversation.cancelled):
-            raise ListError(f"{item.id}: original conversation changed.")
+    old = original.conversation
+    thread = item.conversation
+    questions = _change_questions(item.filed_exchanges)
+    if not questions:
+        if thread != old:
+            raise ListError(f"{item.id}: unrelated conversation changed.")
+    elif thread:
+        cancelled = set(old.cancelled if old else ())
+        if old:
+            prior_messages: list[ex.Message] = []
+            for message in old.messages:
+                if pair := questions.get(message.id):
+                    if pair.answer is ex.QuestionWithoutAnswer.OPEN and message.recipient is None:
+                        message = replace(message, recipient=item.producer)
+                    if pair.answer is ex.QuestionWithoutAnswer.CLOSED and message.recipient is not None:
+                        cancelled.add(message.id)
+                prior_messages.append(message)
+            if (thread.messages[:len(old.messages)] != tuple(prior_messages)
+                    or thread.first != old.first or thread.origin != old.origin):
+                raise ListError(f"{item.id}: original conversation changed.")
+        expected = thread.next_turn(end=item.state is lr.ItemState.CLOSED)
+        if old and old.turn is ex.ConversationTurn.CLOSED and expected is ex.ConversationTurn.NATE:
+            expected = ex.ConversationTurn.CLOSED
+        if thread.turn != expected or thread.cancelled != frozenset(cancelled):
+            raise ListError(f"{item.id}: wrong conversation turn or cancelled questions.")
+    elif old:
+        raise ListError(f"{item.id}: original conversation missing.")
     for prior, saved in zip(original.filed_exchanges, item.filed_exchanges):
         if (prior.source_key != saved.source_key or prior.exchange_id != saved.exchange_id
                 or prior.source != saved.source or prior.question != saved.question
@@ -701,6 +763,12 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
                 or prompt.time != pair.asked_at or prompt.source_slot != binding.slot_id):
             raise ListError(f"{key}: wrong question for {identity}.")
         answer = pair.answer
+        prior = next((m for m in original.conversation.messages if m.id == message_id), None) if original.conversation else None
+        recipient = prior.recipient if prior else None
+        if answer is ex.QuestionWithoutAnswer.OPEN:
+            recipient = recipient or item.producer
+        if prompt.recipient != recipient:
+            raise ListError(f"{key}: wrong recipient for {identity}.")
         if identity in logged:
             source = logged[identity]
             if (source.question != pair.question or source.asked_at != pair.asked_at
@@ -785,6 +853,8 @@ def verify(key: str, path: Path, item: ListItem, original: ListItem, members: st
     validation = dict(cast(dict[str, object], original.record_details.get(key, {}).get("validation", {})))
     incoming = dict(cast(dict[str, object], slots.get("validation") or {}))
     incoming.update({k: slots[k] for k in ("handed_at", "waiting_why", "completed_validation") if k in slots})
+    if _completed_check(row, incoming):
+        incoming.update(attempt=incoming["completed_validation"], result=row["Verdict"])
     for name, value in incoming.items():
         if name in validation and validation[name] != value:
             raise ListError(f"{key}: conflicting validation for {name}.")

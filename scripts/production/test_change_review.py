@@ -4614,14 +4614,28 @@ class ActionTest(unittest.TestCase):
         with (mock.patch.object(the_list, "save_item", side_effect=OSError("before save")),
               self.assertRaisesRegex(OSError, "before save")):
             _ = publish([first, second])
+        folder = change_routing.review_root() / ".change-publication"
+        journal, = folder.glob("*.json")
         later, = publish([second])
-        earlier, = publish([replace(first, item=replace(first.item, change="Open the panel"))])
+        partial = cast(dict[str, object], json.loads(journal.read_text()))
+        self.assertNotIn("complete", partial)
+        changed = replace(first, item=replace(first.item, change="Open the panel"))
+        earlier, = publish([changed])
         base = change_review.row_id(earlier)
         self.assertEqual(change_review.row_id(later), base + "-2")
         saved = list_records.load(KEEPER_ID, work.id)
         self.assertEqual([item_changes.cells(saved, key)["Change"] for key in (base, base + "-2")],
                          ["Open the panel", "Hide the panel"])
-        self.assertEqual(list((change_routing.review_root() / ".change-publication").glob("*.json")), [])
+        self.assertEqual(list(folder.glob("*.json")), [journal])
+        completed = cast(dict[str, object], json.loads(journal.read_text()))
+        self.assertIs(completed.pop("complete"), True)
+        self.assertEqual(completed["reported_warnings"], partial["reported_warnings"])
+        self.assertEqual([binding["row"] for binding in cast(list[dict[str, str]], completed["bindings"])],
+                         [base, base + "-2"])
+        self.assertEqual(publish([changed]), [])
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertEqual(list(map(change_review.row_id, publish([first, second]))), [base, base + "-2"])
+        self.assertEqual(list(folder.glob("*.json")), [])
 
     def test_withdrawn_publication_retry(self) -> None:
         work = self.moved_work()
@@ -4651,7 +4665,10 @@ class ActionTest(unittest.TestCase):
         before = the_list.change_item_records()
         self.assertEqual(publish(), "C4136")
         self.assertEqual(the_list.change_item_records(), before)
-        self.assertFalse(journal.exists())
+        completed = cast(dict[str, object], json.loads(journal.read_text()))
+        self.assertIs(completed.get("complete"), True)
+        self.assertEqual(completed["bindings"], [{"row": "C4136", "entry": 0, "request": "",
+                                                  "merged": merged, "image": ""}])
         native = publish()
         self.assertEqual(change_review.remove_changes(merge, PRODUCTION), [native])
         self.assertEqual(publish(), native + "-2")
