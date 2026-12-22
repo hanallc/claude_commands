@@ -1029,6 +1029,7 @@ The deployed ledger still uses version 2.
 ### Current files for a gate run
 
 Gate deployment verifies the pinned Linux tool paths in the Nix binary cache.
+It prints Nix diagnostics on stderr only when the Nix command fails.
 It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
 New gates use form C to transfer the current files in a source pack.
 Deployments without these paths use the public repository at `clone_url`.
@@ -1267,7 +1268,8 @@ The runbook gives the preparation steps.
 `deploy.py up` always checks and updates the home stack.
 For each additional region, it hashes the rendered template, stack name, and parameters passed to CloudFormation.
 The deployment state folder stores each successful regional digest with the live stack ID and last update time in `regional-stack-digests.json`.
-Deployment skips a stack when all three fields match and the live status is `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
+Deployment reports `gate stack is up to date` when all three fields match and the live status is `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
+It leaves that stack unchanged.
 Deployment reads the outputs from that status reply and records the elapsed time for the region.
 Deployment warns once if it cannot read the digest file or finds an invalid record.
 It then deploys every region.
@@ -1955,13 +1957,18 @@ The source snapshot size comes from `FullSnapshotSizeInBytes`.
 The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
-It keeps the CPU image that a region uses unless the removal list names that image.
+It checks the network and image in each additional region.
+It reports each image copy when it sends the copy request.
+It checks that the CPU image in use is available and keeps it unless the removal list names it.
+Without a removal list, `up` omits the `kept:` lines and does not request image names for those lines.
+An empty file requests the report but permits no removals.
 If the registration is missing or the packages differ, `up` checks both the launch record and the saved image records.
 It also checks pending copy requests that have a saved copy token.
 It refuses before it changes AWS resources if the removal list omits a saved CPU image.
 Run the image step or include the old image name in the removal list.
 The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
-Then the command removes the old permissions and removes the named superseded CPU images and their snapshots.
+Then the command limits image permissions to the current images.
+It removes only the old CPU images on the list and their snapshots.
 The fixed inventory includes the cost of every recorded snapshot until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
@@ -1970,6 +1977,12 @@ Both image steps print the image status of each configured region and the total 
 If EC2 cannot read a region's image, `gate-image` reports the region as unknown.
 It prints the total and returns the first error.
 `up` exits with status 1 when any configured region lacks a CPU image for the live packages.
+After the image summary and any page notice, `up --workload gates` prints `Deploy passed.` or the first failure and exit code.
+The command `up --approve-resources` also runs the gate deployment.
+The first failure determines the verdict. Later errors appear on stderr.
+If AWS cannot delete an empty change set, the command prints a warning. The empty change set has no effect.
+An interrupt returns 130. An option refusal after parsing returns 2. Other deployment failures return 1.
+The plan command prints its own result.
 The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
 If the package list changes, CPU gates fetch the configured tools until the new image is deployed.
 The CPU image supplies local tool paths at boot.
@@ -2285,6 +2298,8 @@ When the probe ends, it saves the verdicts in a private record beside `gate-depl
 The record includes the deployment ID, the UTC end time, and any failed checks.
 Run `deploy.py probe-status` to read the saved verdicts and record age without contacting AWS.
 The command shows verdicts only for a readable record that matches the current deployment.
+Both commands explain that test requests start or end no boxes.
+The permission test also ends no boxes.
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
 After the GPU setup probe passes, set `enabled.hana-gpu=on` in `config/build_targets.conf`.

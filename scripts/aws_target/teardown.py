@@ -49,15 +49,14 @@ remove-images would keep the old image launchable until gate-deployment.json nam
 remove-images would delete only images named in --image-removal-list and their snapshots.
 Run deploy.py remove-images --approve-destroy --image-removal-list FILE to stop the snapshot charges.'''
 
-NO_IMAGE_REMOVAL: frozenset[str] = frozenset()
-
 
 @final
 class ImageRemovalList:
     """Approve exact image names and report each retained name once per region."""
 
-    def __init__(self, names: frozenset[str] = NO_IMAGE_REMOVAL) -> None:
-        self.names = names
+    def __init__(self, names: frozenset[str] | None = None) -> None:
+        self.supplied = names is not None
+        self.names = names if names is not None else NO_IMAGE_REMOVALS
         self.kept: set[tuple[str, str]] = set()
 
     def allows(self, name: str, region: str) -> bool:
@@ -665,6 +664,8 @@ def remove_regional_images(api: AwsCli, directory: Path,
                            scope: AllSavedImages | SupersededCpuImages | HomeCpuImages,
                            approval: ImageRemovalList | None = None) -> bool:
     """Remove the images and snapshots in the selected scope."""
+    if isinstance(scope, SupersededCpuImages) and (approval is None or not approval.supplied):
+        return False
     image_path = directory / 'regional-images.json'
     images = remote.read_record(image_path) if image_path.exists() else {}
     approval = approval if approval is not None else ImageRemovalList()
