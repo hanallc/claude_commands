@@ -2185,7 +2185,7 @@ class Deployment:
             'template': outputs['GateLaunchTemplate'], 'version': outputs['GateLaunchVersion'],
             'security_group': outputs['GateSecurityGroup']}
         manifest: dict[str, object] = {
-            'deployment_id': deployment_id, 'revision': revision, 'source_tool_paths': list(tools),
+            'deployment_id': deployment_id, 'revision': revision,
             'instance_types': cpu_types,
             'gpu_instance_types': gpu_types,
             'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
@@ -2245,7 +2245,10 @@ class Deployment:
         scaler_arn = f"arn:{partition}:iam::{account}:user/{outputs['ScalerUserName']}"
         probe_passed = self._probe_gate_gpu(settings, values, manifest, gpu_caps, admin_api=api,
                                            scaler_arn=scaler_arn, partition=partition, account_id=account)
-        return not self.gate_failure and probe_passed
+        if self.gate_failure or not probe_passed:
+            return False
+        cloud_gate.save(manifest_path, {**manifest, 'source_tool_paths': list(tools)})
+        return True
 
     def _retain_cpu_gate_images(self, api: AwsCli, previous: tuple[dict[str, object], ...],
                                 regions: tuple[str, ...], registered: dict[str, object],

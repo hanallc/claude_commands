@@ -2556,6 +2556,43 @@ Deploy passed.
         self.assertIn('the Spot price read did not run: OSError: fixture lock refusal', output.getvalue())
         self.assertIn('the Spot price read failed', output.getvalue())
 
+    def test_gate_up_selects_the_source_pack_only_after_setup_passes(self) -> None:
+        subject, _commands = self.gate_fixture(cpu_images=True)
+        path = self.state / 'gate-deployment.json'
+        cloud_gate.save(path, {'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']})
+
+        def setup(*_args: object, **_options: object) -> bool:
+            saved = remote.read_record(path)
+            self.assertEqual(ledger.rows(saved, 'regions')[0]['cpu_image'], 'ami-fixture-cpu')
+            self.assertNotIn('source_tool_paths', saved)
+            return True
+
+        with mock.patch.object(subject, '_probe_gate_gpu', side_effect=setup), redirect_stdout(StringIO()):
+            self.assertTrue(subject.gate_up(approve_resources=True))
+        self.assertEqual(remote.read_record(path)['source_tool_paths'], ['/nix/store/' + 'a' * 32 + '-fixture'])
+
+    def test_gate_up_keeps_the_new_manifest_without_paths_when_setup_fails(self) -> None:
+        subject, _commands = self.gate_fixture(cpu_images=True, probe_faults={'list-objects-v2': '403'})
+        path = self.state / 'gate-deployment.json'
+        cloud_gate.save(path, {'revision': 'old', 'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']})
+        with redirect_stdout(StringIO()):
+            self.assertFalse(subject.gate_up(approve_resources=True))
+        saved = remote.read_record(path)
+        self.assertEqual(saved['revision'], 'fixture-revision')
+        self.assertEqual(ledger.rows(saved, 'regions')[0]['cpu_image'], 'ami-fixture-cpu')
+        self.assertNotIn('source_tool_paths', saved)
+
+    def test_gate_up_keeps_the_previous_manifest_when_tool_preparation_refuses(self) -> None:
+        subject, commands = self.gate_fixture()
+        path = self.state / 'gate-deployment.json'
+        write_text_atomic(path, json.dumps({'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']}, indent=2))
+        before = path.read_bytes()
+        with (mock.patch.object(gate_source, 'prepare_tools', side_effect=gate_source.GateToolsUnavailable('fixture')),
+              self.assertRaises(gate_source.GateToolsUnavailable), redirect_stdout(StringIO())):
+            _ = subject.gate_up(approve_resources=True)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(commands, [])
+
     def test_gate_up_records_regional_stack_after_home_stack(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
@@ -2587,8 +2624,7 @@ Deploy passed.
         saved = remote.read_record(self.state / 'gate-deployment.json')
         cast(mock.Mock, gate_source.prepare_tools).assert_called_once_with(
             'fixture-revision', list(cloud_gate.settings().words('packages')))
-        self.assertNotIn('/nix/store/' + 'b' * 32 + '-previous', gate_source.tool_paths(saved['source_tool_paths']))
-        self.assertEqual(saved['source_tool_paths'], ['/nix/store/' + 'a' * 32 + '-fixture'])
+        self.assertNotIn('source_tool_paths', saved)
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
         self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge'])
@@ -2855,6 +2891,7 @@ Deploy passed.
         def stack(_api: aws_target.AwsCli, _settings: aws_config.DeploymentSettings, _home: dict[str, str],
                   _parameters: dict[str, str], given: deploy.RegionalNetwork,
                   _digests: deploy.RegionalStackDigests) -> dict[str, object]:
+            self.assertNotIn('source_tool_paths', remote.read_record(self.state / 'gate-deployment.json'))
             if given.region == 'eu-north-1':
                 raise aws_target.AwsUnavailable('fixture regional failure')
             return {'region': given.region}
@@ -2866,6 +2903,7 @@ Deploy passed.
         self.assertEqual(set(ledger.mapping(saved['network'])), {'us-west-2', 'eu-north-1'})
         self.assertEqual(set(ledger.mapping(saved['stack'])), {'us-west-2'})
         manifest = remote.read_record(self.state / 'gate-deployment.json')
+        self.assertNotIn('source_tool_paths', manifest)
         self.assertEqual([row['region'] for row in ledger.rows(manifest, 'regions')], ['us-east-2', 'us-west-2'])
 
     def test_prices_lists_all_region_type_zone_combinations_without_ids(self) -> None:
