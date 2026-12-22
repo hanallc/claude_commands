@@ -181,6 +181,9 @@ Status and the Accounts page show the last read time and the reason in the readi
 For an expired or missing Claude token, they show the next renewal time.
 Renewal is due immediately after a reset that follows the last attempt, or if no attempt exists.
 Otherwise, the next attempt uses `login_renewal_interval_minutes` from the last attempt.
+A confirmed expiry takes priority and shows `login expired`.
+Otherwise, a reset after the last attempt changes `login failed` to `login renewal due`.
+A failure or refusal after the reset shows `login failed` again.
 The **left** message extends across three empty cells. The dot label repeats the message.
 Account pickers show a dash for the missing percentage.
 An observation removes a reported date when the same account has a different known end date.

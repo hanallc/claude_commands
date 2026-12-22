@@ -9195,20 +9195,28 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 row, = (row for row in document["accounts"] if row["label"] == "claude2")
                 self.assertIs(row["read_ok"], current)
                 self.assertEqual(row["weekly_left_percent"], 0)
+        reset = read + timedelta(hours=47, minutes=50)
+        last_read = read + timedelta(hours=25)
         usage_store.save([self.reading("idle@example.invalid", None,
-                                       agent_accounts.Quota("Weekly", 100, read + timedelta(hours=47, minutes=50)))],
-                         read + timedelta(hours=25))
+                                       agent_accounts.Quota("Weekly", 100, reset))], last_read)
         usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], read + timedelta(hours=26))
-        attempt = accounts.LoginRenewalAttempt(read + timedelta(hours=47, minutes=45), accounts.LoginProbeRefused("refused"))
-        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
-        _, output, _ = self.run_cli("status", "--stored", "--json")
-        document = cast(accounts.StatusDocument, json.loads(output))
-        self.assertFalse(next(item["read_ok"] for item in document["accounts"] if item["label"] == "claude2"))
-        _, output, _ = self.run_cli("status", "--stored")
-        cells = next(line.split("|") for line in output.splitlines() if "| claude2 " in line)
-        self.assertTrue(cells[4].strip().endswith(": login failed, next try now"))
-        self.assertTrue(cells[8].strip().endswith("*"))
+        _ = write_config_fixture(conf.path("accounts"), "login_renewal_interval_minutes=60\n")
+        zone = ZoneInfo("America/Los_Angeles")
+        after = reset + timedelta(minutes=5)
+        retry = (after + timedelta(hours=1)).astimezone(zone)
+        for at, reason in ((reset - timedelta(minutes=5), "login renewal due, next try now"),
+                           (after, f"login failed, next try {retry:%H:%M}")):
+            with self.subTest(at=at):
+                attempt = accounts.LoginRenewalAttempt(at, accounts.LoginProbeRefused("refused"))
+                _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+                _, output, _ = self.run_cli("status", "--stored", "--json")
+                document = cast(accounts.StatusDocument, json.loads(output))
+                self.assertFalse(next(item["read_ok"] for item in document["accounts"] if item["label"] == "claude2"))
+                _, output, _ = self.run_cli("status", "--stored")
+                cells = next(line.split("|") for line in output.splitlines() if "| claude2 " in line)
+                self.assertEqual(cells[4].strip(), f"not read since {last_read.astimezone(zone):%H:%M}: {reason}")
+                self.assertTrue(cells[8].strip().endswith("*"))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)

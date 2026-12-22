@@ -1801,10 +1801,14 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
         return {}
 
 
+def _reset_after_attempt(previous: LoginRenewalAttempt, reset: datetime | NoResetKnown, now: datetime) -> bool:
+    return isinstance(reset, datetime) and previous.at < reset <= now
+
+
 def next_login_renewal(previous: LoginRenewalAttempt | None, reset: datetime | NoResetKnown,
                        now: datetime, interval: timedelta) -> datetime:
     """A weekly reset permits a new attempt before the interval ends."""
-    if previous is None or isinstance(reset, datetime) and previous.at < reset <= now:
+    if previous is None or _reset_after_attempt(previous, reset, now):
         return now
     return max(now, previous.at + interval)
 
@@ -7952,7 +7956,8 @@ def weekly_unread_text(row: StatusRow, weekly: WeeklyNotReadSince, zone: tzinfo,
         expiry = claude_login_expiry(row.label, row.login, row.login_ends_at, outcome, attempt, now)
         if expiry is not ClaudeLoginExpiry.UNPROVEN:
             reason = "login expired"
-        elif attempt is not None and isinstance(attempt.result, (LoginRenewalFailed, LoginProbeRefused)):
+        elif (attempt is not None and not _reset_after_attempt(attempt, row.stored_weekly_reset, now)
+              and isinstance(attempt.result, (LoginRenewalFailed, LoginProbeRefused))):
             reason = "login failed"
         else:
             reason = "login renewal due"
