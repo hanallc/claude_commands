@@ -721,7 +721,7 @@ For a comparison card, the receipt applies to the expected system path and the o
 A changed expected system path gives the card a new ID.
 Clear leaves the rebuild needs in their native store.
 A failed clear restores the row and shows a notice with its title.
-With no row, the group does not show.
+Studio hides the empty group unless it shows a source failure, a notice or a delivery confirmation.
 
 The Studio menu entry shows one Needs me count. The phone header shows the same count as a **Needs me** link.
 The Studio uses the total in `count` from `/console/for-you.json`.
@@ -732,7 +732,10 @@ A count from an incomplete read is stale until a complete read. A failed read sh
 The shell refreshes at `page_refresh_seconds` while visible, on focus, and when a page frame sends `for-you-completed`.
 A completion message during a shell read schedules a second read.
 The Studio rows refresh at the same time, on focus and when the tab becomes visible.
-A failed read keeps the rows and shows **Retry**. An unknown count shows only the Go rows.
+Studio shows **Retry** when a read fails.
+It keeps the rows from each unavailable store and updates the rows from the other stores.
+A new tab has no rows to keep. The next successful read replaces the rows from that store.
+The group and the Needs me filter count the visible rows. The server checks each action when the user presses its button.
 Refresh keeps the selection and Copy confirmation on each unchanged row.
 The JSON response uses `Cache-Control: no-store`.
 Each count reads the rebuild comparison from disk.
@@ -774,7 +777,7 @@ When only the rebuild comparison is stale or incomplete, the badge shows the cou
 The cache distinguishes successful, failed, and skipped probes. A skipped probe keeps the last comparison facts.
 The background refresh writes one system log entry when a probe or evaluation fails.
 A cache path failure leaves the comparison unknown and logs one entry until the path can be read again.
-If the staff read fails, Needs me still shows the action rows.
+If the staff read fails, Needs me keeps its Go rows and updates the available actions and rebuilds.
 The server sends no new count if the action or request store has no usable count.
 If a request fails or gives no count, the navigation entry uses the latest complete count.
 The entry marks a retained count as stale.
@@ -894,10 +897,12 @@ The open row's log scrolls in its own area, like the List log, with the same `li
 A refresh, a detail load, or a save result keeps the log's first visible entry at the same place.
 The question cards show at the top of the open item, above the fields (List 1087).
 
-A Review link with `type=for-you` opens Review with Type All.
+A Review link with `type=for-you` and no action or rebuild key opens Review with Type All.
 Review keeps the requested state or selects Open if the link gives no state.
-It removes the unused type and any action or rebuild key from the address.
-A direct action or rebuild card link opens Needs me in the Studio.
+Review removes the unused type from the address.
+An action or rebuild key in `item`, `jump`, `row`, `key`, `filter-key` or `body` opens Needs me in Studio.
+This rule applies to the query and the fragment, with or without a type.
+A direct link opens the console. A link in the Review frame uses the outer console.
 The Review snapshot reads the action files to report a Bug for each unreadable file.
 The Review index excludes action records. It keeps saved questions about refused actions.
 If the frame shows an error, the console reloads Review at the requested place.

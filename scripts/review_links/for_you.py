@@ -154,7 +154,9 @@ class ForYouSnapshot:
     unavailable: tuple[UnavailableSource, ...]
     count: ForYouOpenCount | CountFromRows = CountFromRows()
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
-    uses_retained_store_count: bool = False
+    unread_stores: tuple[ForYouCountPart, ...] = ()
+    staff_complete: bool = True
+    refusals_complete: bool = True
 
     @property
     def open_rows(self) -> tuple[ForYouRow, ...]:
@@ -181,7 +183,7 @@ class ForYouSnapshot:
         if isinstance(count, StaleOpenCount) and count.kept_parts == comparison_only:
             return KnownOpenCount(count.value)
         if isinstance(count, PartialOpenCount) and (count.affected_parts == comparison_only
-                                                    or allow_partial and not self.uses_retained_store_count):
+                                                    or allow_partial and not self.unread_stores):
             return KnownOpenCount(count.value)
         return UnavailableOpenCount()
 
@@ -564,7 +566,7 @@ def _read_rebuild_requests(needs: rebuild_row.RebuildNeedsRead, names: Mapping[s
     if isinstance(needs, tuple):
         summaries = needs
     elif isinstance(needs, rebuild_row.PartialRebuildNeeds):
-        unavailable.append(UnavailableSource("rebuild needs", needs.reason, partial=True))
+        unavailable.extend(UnavailableSource("rebuild needs", reason, partial=True) for reason in needs.reasons)
         summaries = needs.summaries
     else:
         reason = (needs.reason if isinstance(needs, rebuild_row.RebuildNeedsUnavailable)
@@ -673,6 +675,7 @@ def read(config: Path | None = None, *,
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
     unavailable: list[UnavailableSource] = []
     names: dict[str, str] = {}
+    staff_complete = True
     members_by_reference: dict[str, staff.StaffRow] = {}
     try:
         if members is None:
@@ -685,6 +688,7 @@ def read(config: Path | None = None, *,
                 members_by_reference[member.current_session] = member
     except (OSError, ValueError, RecursionError) as error:
         members = staff.StaffSnapshot(())
+        staff_complete = False
         unavailable.append(UnavailableSource("staff", str(error)))
 
     work_by_reference: dict[str, str] = {}
@@ -767,9 +771,11 @@ def read(config: Path | None = None, *,
         except (OSError, ValueError) as error:
             unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
             continue
-        if receipt is not None:
-            if receipt.is_file():
+        try:
+            if receipt is not None and receipt.is_file():
                 cleared.add(machine)
+        except OSError as error:
+            unavailable.append(UnavailableSource("rebuild clear receipt", str(error), partial=True))
     cleared &= machines
     machines -= cleared
     compared = compared - cleared
@@ -798,7 +804,9 @@ def read(config: Path | None = None, *,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
             requesters=senders, card_kind=REBUILD_CARD,
             occurrence=occurrence.card_id))
-    uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
+    unread_stores = tuple(part for part, result in ((ForYouCountPart.ACTIONS, actions_count),
+                                                    (ForYouCountPart.REBUILD_REQUESTS, requests_count))
+                          if isinstance(result, (MissingCountPart, KeptCountPart)))
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):
         count = replace(count, value=count.value - len(cleared) + len(refusal_rows))
@@ -807,7 +815,8 @@ def read(config: Path | None = None, *,
                 count.kept_parts if isinstance(count, StaleOpenCount) else ())
             count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))
     return ForYouSnapshot(tuple(rows), tuple(unavailable), count, members=members,
-                          uses_retained_store_count=uses_retained_store_count)
+                          unread_stores=unread_stores, staff_complete=staff_complete,
+                          refusals_complete=not refusal_failures)
 
 
 def read_for_console(*, include_card_details: bool = False,

@@ -2319,6 +2319,73 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 })();
 """)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_refresh_keeps_only_rows_from_the_unreadable_store(self) -> None:
+        *_, body = self.go_fixture()
+        members = staff.snapshot()
+        with patch.object(staff, "snapshot", side_effect=[staff.StaffUnreadable("Single staff failure."), members]):
+            failed = self.request(for_you_page.PAGE_PATH)
+        self.assertEqual(failed.status, 200)
+        self.assertIn(b'data-keep-rows="list-go"', failed.body)
+        self.assertIn(b"staff: Single staff failure.", failed.body)
+        revision = "b" * 40
+        need.add_need("mac", revision, "Apply settings.", "release")
+        store = ActionStore()
+        action = store.add(title="Restore access", command="github-warmup", machine="mac", cwd="/fixture",
+                           requested_by="release", reason="Access expired.", waits="Release", concerns="console",
+                           dedupe_key="access")
+        evaluate = self.open_for_you_browser()
+
+        def refresh(source: str, *titles: str, initial: bool = False) -> None:
+            evaluate(r"""
+(async()=>{
+ const [source,titles,initial]=EXPECTED;
+ if(!initial) actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ const notice=()=>stops().querySelector('[data-for-you-sources]').textContent;
+ const shown=()=>[...stops().querySelectorAll('article:not([hidden]) h2')].map(node=>node.textContent).sort();
+ await until(()=>(source ? notice().includes(source) : !notice()) &&
+  JSON.stringify(shown())===JSON.stringify(titles.sort()),14000).catch(()=>{
+   throw Error(JSON.stringify({source,titles,shown:shown(),notice:notice()}));
+  });
+ check(stops().querySelector('[data-stops-count]').textContent===String(titles.length),'The group counts the visible rows.');
+ check(page().querySelector('#filter-show-needs-me').dataset.filterCount===String(titles.length),
+  'The filter counts the visible rows.');
+})();
+""".replace("EXPECTED", json.dumps([source, titles, initial])))
+
+        go = "Merge needsme to main."
+        refresh("", go, "Rebuild mac", action.title, initial=True)
+        with patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Fixture staff failure.")):
+            _ = store.mark_done(action.key, evidence="Access works.")
+            refresh("staff", go, "Rebuild mac")
+        _ = list_page.save_go_no(self.root, body)
+        for unreadable, reason in ((True, "The List could not be read."), (False, "The List index is still refreshing.")):
+            scan = the_list.ListProjectionScan((), unindexed=not unreadable, unreadable=unreadable)
+            with patch.object(the_list, "list_projections", return_value=scan):
+                refresh("List: " + reason, go, "Rebuild mac")
+        with patch.object(need, "read_needs", side_effect=OSError("Fixture requests failure.")):
+            refresh("rebuild needs", "Rebuild mac")
+        pending = store.add(title="Check permissions", command="yes", machine="mac", cwd="/fixture",
+                            requested_by="release", reason="Check access.", waits="Release", concerns="console",
+                            dedupe_key="permissions")
+        refresh("", "Rebuild mac", pending.title)
+        (need.needs_folder() / f"mac-{revision}.json").unlink()
+        need.add_need("natedev", revision, "Apply settings.", "release")
+        is_file = Path.is_file
+
+        def read_file(path: Path) -> bool:
+            if path.parent == store.folder / "cleared-rebuilds":
+                raise PermissionError("Cannot read the receipt.")
+            return is_file(path)
+
+        with (patch.object(ActionStore, "list", side_effect=OSError("Fixture action failure.")),
+              patch.object(Path, "is_file", read_file)):
+            _ = store.mark_done(pending.key, evidence="Permissions work.")
+            refresh("rebuild clear receipt: Cannot read the receipt.", "Rebuild natedev", pending.title)
+        refresh("", "Rebuild natedev")
+        (need.needs_folder() / f"natedev-{revision}.json").unlink()
+        refresh("")
+
     def test_for_you_page_shows_readable_cards_when_one_record_is_bad(self) -> None:
         store = ActionStore()
         action = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
@@ -2342,6 +2409,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertIn(b'<p data-for-you-partial>At least one record could not be read.', reply.body)
                     self.assertIn(b"Unavailable sources", reply.body)
                     self.assertIn(source, reply.body)
+            for name in ("first.json", "second.json"):
+                _ = (need.needs_folder() / name).write_text("{", encoding="utf-8")
+            notice = self.request(for_you_page.PAGE_PATH).body
+            for name in ("first.json", "second.json"):
+                self.assertEqual(notice.count(f"\nrebuild needs: Rebuild request {name}:".encode()), 1)
+                (need.needs_folder() / name).unlink()
             _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
                 failed_store = self.request(for_you_page.PAGE_PATH)
@@ -2445,6 +2518,32 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
  access.querySelector('[data-copy-code]').click();
  check(copied==='github-warmup' && badgeCount()==='2','Copy keeps the open action.');
+ const details=rebuild.querySelector('.stop-controls a');
+ check(details?.textContent==='Rebuild details' && details.getAttribute('href')==='/console/?page=rebuilds' &&
+       details.target==='_top' && !access.querySelector('a[href="/console/?page=rebuilds"]'),
+       'Only the rebuild links to Rebuild details.');
+ rebuild.querySelector('[data-for-you-clear]').focus();
+})();
+""")
+            browser = shared_chrome(self)
+            for event in ("rawKeyDown", "keyUp"):
+                _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Tab", "code": "Tab",
+                                                               "windowsVirtualKeyCode": 9}, browser.session)
+            evaluate(r"""
+(async()=>{
+ const original=page(), rebuild=stops().querySelector('[data-action="rebuild/natedev"]');
+ const details=rebuild.querySelector('.stop-controls a');
+ check(original.activeElement===details,'Tab moves from Clear to Rebuild details.');
+ details.click();
+ const frame=document.querySelector('iframe[data-console-page=rebuilds]');
+ await until(()=>frame?.contentDocument?.location.pathname==='/console/rebuilds.html' &&
+                 frame.contentDocument.readyState==='complete');
+ check(new URL(location.href).searchParams.get('page')==='rebuilds' && !frame.hidden &&
+       actionFrame.hidden && !frame.contentDocument.querySelector('#console-shell'),
+       'The console selects Rebuilds without a nested console.');
+ entry.click();
+ check(!actionFrame.hidden && page()===original && rebuild.isConnected && !rebuild.hidden,
+       'The Studio keeps the original rebuild row.');
 })();
 """)
             (need.needs_folder() / f"natedev-{revision}.json").unlink()
@@ -2618,6 +2717,8 @@ const until=async(test,message)=>{
                       waits="The release check", concerns="admin-console", dedupe_key="github-access")
         damaged = store.folder / "bad.json"
         _ = damaged.write_text("{", encoding="utf-8")
+        second = store.folder / ("<bad>&" + "x" * 200 + ".json")
+        _ = second.write_text("[]", encoding="utf-8")
         _ = write_config_fixture(conf.path("statusline"))
         expected = rebuild_row.ExpectedSystems("a" * 40, (), "/nix/store/linux", "/nix/store/mac")
         paths = {machine: expected.path_for(machine) for machine in rebuild_row.MACHINES}
@@ -2636,10 +2737,24 @@ const until=async(test,message)=>{
  check(entry.hasAttribute('data-stale'),'The open Studio keeps the partial count stale.');
  check(stops().querySelector('[data-for-you-sources]').textContent.includes('action bad.json'),
        'The warning names the damaged action record.');
+ const warning=stops().querySelector('[data-for-you-sources]');
+ const lines=warning.textContent.split('\n');
+ check(lines.length===3 && lines[0]==='Unavailable sources' &&
+       lines.some(line=>line.startsWith('action bad.json: Expecting property name')) &&
+       lines.includes('action <bad>&'+'x'.repeat(200)+'.json: An action record must be an object.'),
+       'Each damaged file has one line with its name and reason.');
+ check(!warning.children.length,'The browser treats the filename as text.');
+ for(const width of [1200,390]){
+  actionFrame.style.width=width+'px';
+  check(warning.scrollWidth<=warning.clientWidth && warning.scrollHeight<=warning.clientHeight,
+        'The full warning fits at width '+width);
+ }
+ actionFrame.style.removeProperty('width');
  check(stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
 })();
 """)
             damaged.unlink()
+            second.unlink()
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
@@ -2647,6 +2762,7 @@ const until=async(test,message)=>{
  dispatchEvent(new Event('focus'));
  await until(()=>!entry.hasAttribute('data-stale'));
  check(badgeCount()==='1','A complete read clears the stale marker.');
+ check(stops().querySelector('[data-for-you-sources]').hidden,'Recovery hides the source notice.');
  check(!stops().querySelector('[data-for-you-sources]').textContent &&
        !stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
        'A complete read removes the source warning and Retry.');

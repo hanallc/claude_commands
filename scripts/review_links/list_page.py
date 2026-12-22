@@ -2209,17 +2209,19 @@ def go_request_row(entry: ListRecord, ask: list_records.Ask, requesters: Request
                      "open", "automatic", requester_reference=ask.target, requesters=requesters, question_href=href)
 
 
-def go_rows(root: Path) -> tuple[for_you_page.GoRow, ...]:
+def go_rows(root: Path, members: staff.StaffSnapshot | None = None) -> tuple[for_you_page.GoRow, ...]:
     """Read the open Go requests from the published List rows, each with the signed fields of its Go and No forms."""
-    try:
+    if members is None:
         members = staff.snapshot()
-    except staff.StaffUnreadable:
-        # No Go request has a verified target. The action reader reports the staff error.
-        return ()
+    scan = the_list.list_projections()
+    if scan.unreadable:
+        raise list_records.IncompleteListScan("The List could not be read.")
+    if scan.unindexed:
+        raise list_records.IncompleteListScan("The List index is still refreshing.")
     requesters = Requesters(members)
     secret = form_secret(root)
     rows: list[for_you_page.GoRow] = []
-    for projection in the_list.list_projections().rows:
+    for projection in scan.rows:
         entry = ListRecord(projection.summary.keeper, projection.studio.display)
         for ask in the_list.go_requests(entry.item, members):
             token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))

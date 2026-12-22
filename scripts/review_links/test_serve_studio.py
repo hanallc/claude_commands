@@ -1427,24 +1427,27 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
     def test_review_opens_old_action_filters_without_a_missing_card(self) -> None:
         snapshot = review_page.build_snapshot(self.review_fixture().root)
         with patch.object(self.server.review_cache, "get", return_value=snapshot):
-            for field in ("", "item", "jump", "row", "key", "filter-key"):
-                with self.subTest(field=field):
-                    fields = {"type": "for-you"}
-                    if field:
-                        fields.update({field: "rebuild/mac", "show": "all"})
-                    reply = self.request(review_page.PAGE_PATH + "?" + urlencode(fields))
+            for show in ("", "open", "all"):
+                with self.subTest(show=show):
+                    reply = self.request(review_page.PAGE_PATH + "?type=for-you" + ("&show=" + show if show else ""))
                     self.assertEqual(reply.status, 200)
                     self.assertIn(b'data-review data-version=', reply.body)
                     self.assertIn(b'id="filter-type-all" data-filter-value="all" aria-pressed="true"', reply.body)
-                    self.assertIn(b'data-show="all"' if field else b'data-show="open"', reply.body)
+                    self.assertIn(f'data-show="{show or "open"}"'.encode(), reply.body)
                     self.assertIn(b'<p data-review-notice role="status" hidden></p>', reply.body)
+            for field in ("item", "jump", "row", "key", "filter-key", "body"):
+                for prefix in ("type=for-you&show=open&", ""):
+                    with self.subTest(field=field, prefix=prefix):
+                        key = f"action/{uuid4()}" if field == "item" else "rebuild/mac"
+                        reply = self.request(review_page.PAGE_PATH + "?" + prefix + urlencode({field: key}))
+                        self.assertEqual((reply.status, reply.headers["location"]), (303, "/console/" + FOR_YOU_QUERY))
             for key in ("action/C1", "rebuild/C1"):
                 link = self.request(review_page.PAGE_PATH + "?" + urlencode({"item": key}))
                 self.assertEqual((link.status, link.headers["location"]), (303, review_page.card_url(key)))
 
     def test_browser_old_action_filters_open_review(self) -> None:
         case = self.review_fixture()
-        _ = case.question()
+        question = case.question()
         origin = f"http://127.0.0.1:{self.port}"
         review = origin + review_page.PAGE_PATH
         saved = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + "?type=for-you"})
@@ -1457,15 +1460,41 @@ return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribut
  !frame || !frame.hidden];
 """
         with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
-            with browser.page(review + "#type=for-you&jump=rebuild%2Fmac", 1440, 900, dark=True):
+            with browser.page(review + "#type=for-you&show=all", 1440, 900, dark=True):
+                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "all", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});
+location.hash='type=for-you&show=open';""", "args": []})
                 self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
-                for script, show in (("location.hash='type=for-you&filter-key=rebuild%2Fmac&show=all'", "all"),
-                                     ("window.consoleNavigate('?type=for-you&item=action%2F" + str(uuid4()) + "')", "open")):
-                    _ = browser.command("WebDriver:ExecuteAsyncScript", {
-                        "script": "const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});" + script,
-                        "args": []})
-                    self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", show, "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[1];addEventListener('hashchange',()=>done(true),{once:true});
+location.hash='type=for-you&show=all&filter-key='+encodeURIComponent(arguments[0]);""", "args": [question]})
+                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "all", "", True, True])
+                _ = browser.script("window.consoleNavigate(arguments[0]);", ["?type=for-you&item=action%2F" + str(uuid4())])
+                browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
+                self.assertEqual(browser.script("return new URL(location.href).searchParams.get('page');", []), "studio")
+            for place in ("#item=action%2F" + str(uuid4()) + "&item-kind=key",
+                          "#item=U1&row=rebuild/mac", "#row=U1&row=rebuild/mac", "?key=U1#key=rebuild/mac",
+                          "#type=for-you&jump=rebuild%2Fmac", "?type=for-you&filter-key=rebuild%2Fmac"):
+                framed = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + place})
+                for url in (review + place, framed):
+                    with self.subTest(url=url), browser.page(url, 1440, 900):
+                        if url.startswith(review):
+                            browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
+                        self.assertEqual(browser.script("""
+const frame=document.querySelector('iframe[data-console-page=studio]:not([hidden])');
+return [new URL(location.href).searchParams.get('page'),
+ frame?.contentDocument.querySelector('#filter-show-needs-me')?.getAttribute('aria-pressed'),
+ [...document.querySelectorAll('iframe')].some(child=>child.contentDocument.querySelector('#console-shell'))];
+""", []), ["studio", "true", False])
             with browser.page(saved, 1440, 900, dark=True):
+                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
+                _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                    "script": """const done=arguments[0],frame=document.querySelector('iframe[data-console-page=review]');
+delete frame.openNeedsMe;
+delete frame.dataset.reviewPath;
+frame.contentWindow.addEventListener('hashchange',()=>done(true),{once:true});
+frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
                 self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
 
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:

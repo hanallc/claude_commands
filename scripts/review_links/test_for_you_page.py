@@ -99,7 +99,7 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("<h2>Confirm the layout</h2>", markup)
         self.assertIn("Console &amp; Studio", markup)
         self.assertIn('<p data-for-you-sources hidden>', markup)
-        self.assertNotIn('Unavailable sources · staff colors.', markup)
+        self.assertNotIn('staff colors:', markup)
 
     def test_refusal_cards_link_to_their_source(self) -> None:
         row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
@@ -765,9 +765,12 @@ function finish(){clearTimeout(timer);observer.disconnect();done(removed());}
 observer.observe(cards,{childList:true,subtree:true});
 document.dispatchEvent(new Event('visibilitychange'));
 """
-                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": after_retry}))
-                self.assertIs(result["value"], True)
+                with patch.object(ActionStore, "list", side_effect=OSError("Action folder unavailable.")):
+                    result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                    {"args": [], "script": after_retry}))
+                    self.assertIs(result["value"], True)
+                    self.assertIn("Action folder unavailable.", str(browser.script(
+                        "return document.querySelector('[data-for-you-sources]').textContent;", [])))
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
 

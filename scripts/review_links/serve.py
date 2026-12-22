@@ -2045,8 +2045,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             try:
                 with server.staff_read_scope():
-                    content = for_you_page.render(clear_token=server.new_item_token, delivery_status=server.delivery_status,
-                                                  go_rows=list_page.go_rows(root))
+                    snapshot = for_you.read_for_console(include_card_details=True, delivery_status=server.delivery_status)
+                    go_complete = snapshot.staff_complete
+                    try:
+                        go_rows = list_page.go_rows(root, snapshot.members) if go_complete else ()
+                    except list_records.IncompleteListScan as error:
+                        go_rows = ()
+                        go_complete = False
+                        failure = for_you.UnavailableSource("List", str(error))
+                        snapshot = replace(snapshot, unavailable=(*snapshot.unavailable, failure))
+                    content = for_you_page.render(clear_token=server.new_item_token, snapshot=snapshot,
+                                                  go_rows=go_rows, go_complete=go_complete)
             except (OSError, ValueError) as error:
                 print(f"review-links For you: {error}", file=sys.stderr)
                 self.html_response(503, for_you_page.unavailable())
@@ -2142,13 +2151,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == review_page.PAGE_PATH:
             fields = parse_qs(route.query)
-            if fields.get('type', [''])[0] == 'for-you':
-                for name in ('item', 'jump', 'row', 'key', 'filter-key'):
-                    if name in fields:
-                        fields[name] = [value for value in fields[name] if not for_you.is_action_card(value)]
-                        if not fields[name]:
-                            del fields[name]
-            if any(for_you.is_action_card(fields[name][0]) for name in ('item', 'body', 'jump', 'row') if name in fields):
+            if any(for_you.is_action_card(key) for name in console.ACTION_FIELDS for key in fields.get(name, ())):
                 self.redirect('/console/' + FOR_YOU_QUERY)
                 return None
             if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
