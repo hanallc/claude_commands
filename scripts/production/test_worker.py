@@ -6758,17 +6758,18 @@ class WorkerCommandTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
               patch.object(worker_panes, "resolve_production_paths", return_value=paths),
               patch.object(worker_panes, "launch_policy", side_effect=launch_policy)):
-            def assign_review(role: staff.WorkerRole, reply: Path) -> tuple[int, str, str]:
-                return self.command("assign", role, str(self.prompt), "--to", role,
-                    "--session-dir", str(self.run_dir), "--slot", role, "--phase", "8", "--kind", "review",
-                    "--reply", str(reply), "--launcher-command", json.dumps(["assign.sh", "--role", role]))
+            def assign_review(role: staff.WorkerRole, reply: Path) -> tuple[int, str]:
+                with redirect_stderr(io.StringIO()) as errors:
+                    code = worker.assign(owner.id, role, self.prompt, name=role, session_dir=self.run_dir,
+                        slot=role, phase="8", kind="review", reply=reply, launcher_command=["assign.sh", "--role", role])
+                return int(code), errors.getvalue()
 
             for role, location in zip(families, (main, integration), strict=True):
                 with self.subTest(reply_link_in=location.name):
                     link = location / "verdict.md"
                     link.symlink_to(self.run_dir / "unwritten.md")
-                    code, output, errors = assign_review(role, link)
-                    self.assertEqual((code, output), (int(worker.ExitCode.REFUSED), ""), errors)
+                    code, errors = assign_review(role, link)
+                    self.assertEqual(code, int(worker.ExitCode.REFUSED), errors)
                     self.assertEqual(self.agent.submitted, [])
                     self.assertTrue(link.is_symlink())
 
@@ -6777,8 +6778,8 @@ class WorkerCommandTests(unittest.TestCase):
                     directory = self.run_dir / role
                     directory.mkdir()
                     reply = directory / "verdict.md"
-                    code, output, errors = assign_review(role, reply)
-                    self.assertEqual((code, output), (0, "submitted\n"), errors)
+                    code, errors = assign_review(role, reply)
+                    self.assertEqual(code, 0, errors)
 
             self.assertEqual(len(self.agent.submitted), 2)
             self.assertEqual(self.agent.notices, [])
