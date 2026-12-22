@@ -1536,9 +1536,9 @@ def start_claim_watcher(paths: StatePaths) -> None:
 
 def mac_activity_script() -> str:
     """Count the user's mirror work and build executables without sending signals."""
-    from scripts.mac_test import offload
+    from scripts.mac_test import offload, offload_folder_record
 
-    return offload.mirror_selector_script(offload.ALL_MIRRORS) + r'''
+    return offload.mirror_selector_script(offload_folder_record.ALL_MIRRORS) + r'''
 mirror_pids=$(select_leftovers) || exit 1
 process_records=$(ps -axww -o pid=,uid=,comm=) || exit 1
 activity_user=$(id -u) || exit 1
@@ -1963,7 +1963,7 @@ def end_kept_fence_holders(paths: StatePaths, config: MacTestConfig, path: Path,
     first_seen = holds.first_seen.setdefault(owner, now)
     if now - first_seen < timedelta(minutes=config.kept_run_cleanup_minutes):
         return
-    from scripts.mac_test import eligibility, offload
+    from scripts.mac_test import eligibility, offload, offload_folder_record
 
     identity = claim_state.claim_identity(record)
     scope_key = claim_state.claim_fence_scope_key(path, record)
@@ -1977,9 +1977,9 @@ def end_kept_fence_holders(paths: StatePaths, config: MacTestConfig, path: Path,
                  for line in observed.output.splitlines() if line.startswith(prefix)]
     result = observed.result
     remaining = ""
-    if isinstance(result, offload.LeftoversRemain):
+    if isinstance(result, offload_folder_record.LeftoversRemain):
         remaining = f" remaining={result.count}" if isinstance(result.count, int) else " remaining=unresolved"
-    elif isinstance(result, offload.LeftoverCheckFailed):
+    elif isinstance(result, offload_folder_record.LeftoverCheckFailed):
         remaining = " detail=" + json.dumps(mirror_diagnostic_text(result.reason, 120), ensure_ascii=False)
     what = json.dumps(mirror_diagnostic_text(record["what"], 64), ensure_ascii=False)
     print(f"Mac claim watcher ended the start fence holders of an ended owner: "
@@ -2792,7 +2792,7 @@ def mirror_diagnostic_text(value: str, limit: int) -> str:
 def watched_mirror_refusal(record: RunRecord, identity: claim_state.ClaimIdentity,
                            observation: offload.LeftoverObservation) -> str:
     """Report the result and protocol fields of a refused check."""
-    from scripts.mac_test import offload
+    from scripts.mac_test import offload, offload_folder_record
 
     lines = observation.output.splitlines()
     fields = {"leftovers": "missing", "rc": "missing"}
@@ -2806,9 +2806,9 @@ def watched_mirror_refusal(record: RunRecord, identity: claim_state.ClaimIdentit
     result = observation.result
     reason = (f"claim_id={claim_id} pid={record['pid']} what={what} result={type(result).__name__} "
               f"leftovers={fields['leftovers']} rc={fields['rc']}")
-    if isinstance(result, offload.LeftoverCheckFailed):
+    if isinstance(result, offload_folder_record.LeftoverCheckFailed):
         reason += " detail=" + json.dumps(mirror_diagnostic_text(result.reason, 120), ensure_ascii=False)
-    elif isinstance(result, offload.LeftoversRemain):
+    elif isinstance(result, offload_folder_record.LeftoversRemain):
         count = str(result.count) if isinstance(result.count, int) else "unresolved"
         reason += f" count={mirror_diagnostic_text(count, 16)}"
     if any(line.startswith(("dispatch_start_settled=", "dispatch_start_missing=", "dispatch_start_pending=",
@@ -2893,7 +2893,7 @@ def release_exact_claims(
             fence_pending = pending.exists()
             if "remote_host" in record and (fence_pending or stop_mac_groups or watched_claim is not None):
                 # Only remote work loads offload, so a local release starts light.
-                from scripts.mac_test import eligibility, offload
+                from scripts.mac_test import eligibility, offload, offload_folder_record
 
                 scope_key = claim_state.claim_fence_scope_key(path, record)
                 if isinstance(remote_work, EndStoppedWork):
@@ -2976,22 +2976,22 @@ if actual != sys.argv[1]:
                         if actual is not None and actual != machine_id:
                             return ClaimReleaseRefused("the Mac identity changed", idle_only=True)
                     receipt = ["leftovers=0", "rc=0"]
-                    fence_missing = (isinstance(observed.result, offload.LeftoversEnded)
+                    fence_missing = (isinstance(observed.result, offload_folder_record.LeftoversEnded)
                                      and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
                     if fence_missing:
                         if not watched_idle and isinstance(restart, claim_state.MacRestartNotConfirmed):
                             return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
-                    elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [
+                    elif not isinstance(observed.result, offload_folder_record.LeftoversEnded) or lines != [
                             identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output))
-                elif stop_mac_groups and isinstance(observed.result, offload.LeftoverCheckFailed):
+                elif stop_mac_groups and isinstance(observed.result, offload_folder_record.LeftoverCheckFailed):
                     return ClaimReleaseRefused(observed.result.reason)
-                elif fence_pending and (not stop_mac_groups or isinstance(observed.result, offload.LeftoversEnded)):
+                elif fence_pending and (not stop_mac_groups or isinstance(observed.result, offload_folder_record.LeftoversEnded)):
                     reason = offload.start_fence_reason(identity, observed.output)
                     if reason is not None:
                         return ClaimReleaseRefused(reason)
-                if not isinstance(observed.result, offload.LeftoversEnded):
+                if not isinstance(observed.result, offload_folder_record.LeftoversEnded):
                     return ClaimReleaseRefused("the remote work of the claim has not ended")
             with provider_lock():
                 if isinstance(release_deadline, claim_state.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
