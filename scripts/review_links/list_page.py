@@ -1466,7 +1466,6 @@ def work_item_menu(entry: ListRecord, members: staff.StaffSnapshot) -> str:
     if turn:
         if not targets:
             return ""
-        answered = list_records.ItemType.TASK in targets
     else:
         answered = the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY and (
             any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
@@ -1474,12 +1473,12 @@ def work_item_menu(entry: ListRecord, members: staff.StaffSnapshot) -> str:
         if not answered:
             return ""
     choices = ""
-    if answered:
-        for kind, line in WORK_ITEM_LINES.items():
-            if turn and kind.value not in targets:
-                continue
-            action = f'value="turn-into" data-target="{kind.value}"' if turn else f'value="{work_item_action(kind)}"'
-            choices += f'<button role="menuitem" name="action" {action}><b>{kind.value}</b><span>{html.escape(line)}</span></button>'
+    for kind, line in WORK_ITEM_LINES.items():
+        if turn and kind.value not in targets:
+            continue
+        action = f'value="turn-into" data-target="{kind.value}"' if turn else f'value="{work_item_action(kind)}"'
+        choices += f'<button role="menuitem" name="action" {action}><b>{kind.value}</b><span>{html.escape(line)}</span></button>'
+    if not turn or list_records.ItemType.TASK in targets:
         routing = the_list.task_choices(members)
         data = json.dumps({"recipients": routing["recipients"], "assignees": routing["assignees"],
                            "owner": item.owner, "ownerName": owner_name(members, item.owner),
@@ -1489,7 +1488,7 @@ def work_item_menu(entry: ListRecord, members: staff.StaffSnapshot) -> str:
                     + '<b>Task</b><span>Assign work to someone.</span></button>'
                     + f'<div data-task-assignment data-new-item-draft data-routing="{html.escape(data)}" hidden>'
                     + f'<button type="submit" name="action" {task}>Make it a Task</button></div>')
-    if turn:
+    if turn and list_records.ItemType.PLAN in targets:
         choices += ('<button role="menuitem" name="action" value="turn-into" data-target="Plan">'
                     + '<b>Plan</b><span>Write the plan document first, then approve it.</span></button>')
     label = "Turn into" if turn else "Make it a work item"
@@ -1590,13 +1589,9 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
     close = ''
-    if study:
-        close = ''.join(f'<button name="action" value="turn-into" data-target="{kind.value}">Turn into {kind.value}</button>'
-                        for kind in the_list.turn_targets(entry.item) if kind is not list_records.ItemType.PLAN)
-        close += CLOSE_ITEM_BUTTON
-    elif bug:
+    if bug:
         close = verdict_buttons(entry, members, works_shown=True, suggested=suggestion is SuggestedAction.WORKS)
-    elif entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
+    elif study or entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
         close = CLOSE_ITEM_BUTTON
     repair = ''
     if has_report and not bug:

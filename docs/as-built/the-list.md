@@ -422,8 +422,8 @@ Each study delivery needs a report URL or file path in its own proof.
 The page links a web address and shows a file path as plain text.
 Use `deliver` for studies, Tasks and Scheduled items. An update cannot set Delivered.
 A Delivered study shows **Report** with the link.
-The row offers **Turn into Enhancement**, **Turn into Bug** and **Close item**.
-The menu keeps **Plan**. A new Enhancement or Bug starts in New with the design set to needed.
+The row offers **Close item** and a **Turn into ▾** menu at the right end.
+A new Enhancement or Bug starts in New with the design set to needed.
 It keeps the report, proofs, text and log.
 
 A Task needs an owner. The List refuses New for a Task.
@@ -499,7 +499,8 @@ The List removes the reservation after it saves the answer on L42.
 **Turn into** keeps the item number, tags and open questions.
 Start a Scheduled Question before you change its type.
 An answered Question can become a Bug, Enhancement, Investigation, Proposal, Task or Plan.
-An open Investigation, Proposal or Enhancement can become a Plan.
+The **Turn into ▾** menu for a Delivered Investigation or Proposal offers Bug, Enhancement and Plan.
+An open Investigation, Proposal or Enhancement offers only Plan.
 A Task starts in Working with the selected assignee. Other targets start in New.
 A Plan belongs to the producer and needs a plan document first.
 A Bug or Enhancement needs a mockup first.

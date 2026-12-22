@@ -97,9 +97,10 @@ class ListPageTests(ListPageFixture):
                         self.assertIn('value="not works"', detail)
                         self.assertIn('<span>Proof</span>', detail)
                     else:
-                        self.assertEqual(buttons, ["Turn into Enhancement", "Turn into Bug", "Close item"])
+                        self.assertEqual(buttons, ["Close item"])
                         self.assertEqual(re.findall(r'role="menuitem" name="action" value="turn-into" data-target="(.*?)"', detail),
-                                         ["Plan"])
+                                         ["Bug", "Enhancement", "Plan"])
+                        self.assertNotIn("data-task-choice", detail)
                         self.assertNotIn('value="works"', detail)
                         self.assertNotIn('value="not works"', detail)
                         self.assertNotIn('<span>Proof</span>', detail)
@@ -109,13 +110,14 @@ class ListPageTests(ListPageFixture):
                         else:
                             self.assertIn(f'<span>Report</span><span><a class="item-url" href="{url}"', detail)
 
-    def test_browser_study_buttons_keep_the_draft_after_a_failed_save(self) -> None:
+    def test_browser_study_menu_keeps_the_draft_after_a_failed_save(self) -> None:
         item = self.add("Study the page", list_records.ItemState.DELIVERED, item_type=list_records.ItemType.INVESTIGATION)
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         self.browser_action_sequence("""
  form.elements.words.value='Keep this draft';
- for(const target of ['Enhancement','Bug']){
-  form.querySelector('.list-actions [data-target="'+target+'"]').click();
+ for(const target of ['Bug','Enhancement','Plan']){
+  form.querySelector('[data-work-item-toggle]').click();
+  form.querySelector('[data-work-item-menu] [data-target="'+target+'"]').click();
   const request=requests.at(-1);
   check(request.get('action')==='turn-into' && request.get('target')===target && request.get('request'),target);
   finishPost({reason:'Cannot save '+target});
