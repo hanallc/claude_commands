@@ -538,30 +538,81 @@ def changed_paths(step: str, before: dict[str, backup.Entries], after: dict[str,
                 print(step, roots.get(name, Path(name)) / path, flush=True)
 
 
-_WAITING_ITEMS = {"L1950", "L1951", "L1980", "L1990", "L2067", "L2085"}
+ANSWERED_CHANGE = "hana/C414"
 
 
-def _waiting_changes(plan: family_move.Plan) -> dict[str, str]:
-    """An answer before the move can remove a question from the waiting set."""
-    waiting: dict[str, str] = {}
+def _open_questions(plan: family_move.Plan) -> dict[str, tuple[family_move.PlannedRecord, delivery_state.OpenQuestion]]:
+    """Read each question without an answer from the old delivery files."""
+    found: dict[str, tuple[family_move.PlannedRecord, delivery_state.OpenQuestion]] = {}
     root = change_routing.review_root()
     for row in plan.moved():
-        if row["item"] not in _WAITING_ITEMS:
-            continue
         path = change_routing.delivery_path(root, Path(row["path"]), row["key"].partition("/")[2])
         question = change_routing.delivery_slots(path).question
         if isinstance(question, delivery_state.OpenQuestion):
-            waiting[row["item"]] = row["key"] + "/question:" + question.question_id
-    return waiting
+            found[row["key"] + "/question:" + question.question_id] = row, question
+    return found
 
 
-def _show_marks(plan: family_move.Plan, step: str) -> None:
-    for identity in sorted(_WAITING_ITEMS):
+def _waiting_changes(plan: family_move.Plan) -> dict[str, str]:
+    """A change with a verdict is done, so its question does not wait."""
+    verdicts = change_move.source_verdicts()
+    return {row["item"]: prompt for prompt, (row, _) in _open_questions(plan).items() if not verdicts[row["key"]]}
+
+
+def show_marks(plan: family_move.Plan) -> dict[str, tuple[str, str]]:
+    """Read the Show group and the mark of each item with a change."""
+    marks: dict[str, tuple[str, str]] = {}
+    for identity in sorted({row["item"] for row in plan.moved()} - {"new"}):
         item = list_records.load(plan.keeper, identity)
         # action_state uses item_reply with the same attention flags as the List page.
         state = list_page.action_state(plan.keeper, item)
         pill = list_page.ListChip(state["reply_pill"]) if state["reply_pill"] else None
-        print(f"{identity} {step}  chip {state['reply_chip']!r}  state {list_page.shown_state(item, pill)}", flush=True)
+        marks[identity] = state["reply_chip"], list_page.shown_state(item, pill)
+    return marks
+
+
+def answer_card(key: str) -> str:
+    """Read the questions and answers that nate sees at the check of the change."""
+    root = review_link.review_root()
+    cache = review_page.ReviewSnapshotCache(root, start_worker=False)
+    card = cache.get().linked_card(root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
+                                   surface=review_page.CardSurface.STUDIO_LINKED).decode()
+    section = re.search(r"<section [^>]*data-change-exchange>(.*?)</section>", card, re.DOTALL)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", section[1])).split()) if section else ""
+
+
+def check_marks(plan: family_move.Plan, proof: Proof, before: dict[str, tuple[str, str]], card: str) -> None:
+    """Compare what nate sees before and after the move."""
+    waiting, after = _waiting_changes(plan), show_marks(plan)
+    changed = {identity for identity in before if before[identity] != after[identity]}
+    for identity in sorted(changed):
+        print(f"{identity} Show group and mark {before[identity]} to {after[identity]}", flush=True)
+    # The approved exception makes these Tasks Delivered. A waiting question shows its answer mark.
+    proof.check(f"{len(before)} items keep their Show group and mark, except {sorted(waiting)} and the planned deliveries",
+                before.keys() <= after.keys() and changed <= waiting.keys() | set(plan.delivered)
+                and all(before[identity][0] == after[identity][0] for identity in changed - waiting.keys()), 0)
+    shown = answer_card(ANSWERED_CHANGE)
+    if shown != card:
+        print(f"{ANSWERED_CHANGE} card before: {card}\n{ANSWERED_CHANGE} card after: {shown}", flush=True)
+    proof.check(f"nate sees the same answer at the check of {ANSWERED_CHANGE}", "Answer from" in shown and shown == card, 0)
+
+
+def _check_done_questions(plan: family_move.Plan, proof: Proof, items: dict[str, list_records.ListItem],
+                          original: family_move.Inventory) -> None:
+    """A verdict ends a question without an answer. The item keeps the words."""
+    verdicts = change_move.source_verdicts()
+    for prompt, (row, question) in _open_questions(plan).items():
+        if not (verdict := verdicts[row["key"]]):
+            continue
+        item = items[row["item"]]
+        pairs = [pair for pair in item.filed_exchanges if list_exchange.exchange_message_id(pair) == prompt]
+        messages = [message for message in item.conversation.messages if message.id == prompt] if item.conversation else []
+        kind = "feedback" if isinstance(question, review_items.OpenFeedback) else "question"
+        proof.check(f"the {kind} of {row['key']} with the verdict {verdict[:20]!r} keeps its words and does not wait",
+                    len(pairs) == 1 and pairs[0].question == question.text
+                    and pairs[0].answer is list_exchange.QuestionWithoutAnswer.CLOSED
+                    and ("conversation" in original.get(row["item"], {}) or
+                         [(message.words, message.recipient) for message in messages] == [(question.text, None)]), 0)
 
 
 def _close_change(plan: family_move.Plan, proof: Proof, server: serve.ReviewLinksServer) -> None:
@@ -1427,7 +1478,7 @@ def _expected_deliveries(plan: family_move.Plan, original: family_move.Inventory
 
 @list_records.held_list_items()
 def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str], seen: frozenset[str],
-                   feedback: set[tuple[str, str]]) -> None:
+                   feedback: set[tuple[str, str]], marks: dict[str, tuple[str, str]], card: str) -> None:
     expected = {4129: 5685, 4130: 5698, 4131: 643, 4132: 5799, 4133: 3153, 4134: 643,
                 4135: 5821, 4136: 5698, 1872: 106}
     for number, destination in expected.items():
@@ -1437,7 +1488,7 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
                     and target.keeper == plan.keeper and target.item.number == destination, 0)
 
     items = {identity: list_records.load(plan.keeper, identity) for identity in {row["item"] for row in plan.moved()}}
-    _show_marks(plan, "after release")
+    check_marks(plan, proof, marks, card)
     waiting = _waiting_changes(plan)
     for identity, prompt in waiting.items():
         item = items[identity]
@@ -1454,6 +1505,7 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
     stored = {row["key"] for row in plan.records if row["item"] == family_move.STORED}
     saved: dict[str, str] = {}
     original = cast(family_move.Inventory, json.loads(family_move.inventory_path(plan.family).read_bytes()))
+    _check_done_questions(plan, proof, items, original)
     verdicts = original_verdicts(plan, original, verdicts)
     withdrawn = {key for key, verdict in verdicts.items() if verdict == change_review.WITHDRAWN}
     saved_feedback: set[tuple[str, str]] = set()
@@ -1508,8 +1560,8 @@ def main() -> int:
     claim = stop_answer(initial)
     verdict = stop_verdict(initial) if family is Family.CHANGES else None
     plan = family_move.make_plan(family)
-    if family is Family.CHANGES:
-        _show_marks(plan, "before the move")
+    marks = show_marks(plan) if family is Family.CHANGES else {}
+    card = answer_card(ANSWERED_CHANGE) if family is Family.CHANGES else ""
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
     feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
     pictures = change_move.picture_files() if family is Family.CHANGES else {}
@@ -1687,7 +1739,7 @@ def main() -> int:
     if family is Family.CHANGES:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: change_move.picture_files() == pictures)
-        _check_changes(plan, proof, verdicts, seen, feedback)
+        _check_changes(plan, proof, verdicts, seen, feedback, marks, card)
     if view is not None:
         # A record that did not name its item shows before the move. Its item hides it after the move, as each other item does.
         after_move = NateView.read(family)

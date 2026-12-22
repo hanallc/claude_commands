@@ -443,8 +443,12 @@ def read(key: str, path: Path, item: ListItem, members: staff.StaffSnapshot) -> 
     report = lr.ListReport(lr.ReportKind.CHANGE, key, row["Change"], row.get("Add request") or lr.NoReportScope.NATIVE_RECORD)
     events = review_events.decode(row.get("Review log", ""))
     log = tuple(event(key, entry) for entry in events)
-    return ChangeHistory((Publication(report, details(path, row, slots), log,
-                                      exchanges(key, path, row, slots, events, item, members)),))
+    pairs = exchanges(key, path, row, slots, events, item, members)
+    if row.get("Verdict"):
+        # A change with a verdict is done, so none of its questions waits. A live save can still add one later.
+        pairs = tuple(replace(pair, answer=ex.QuestionWithoutAnswer.CLOSED)
+                      if pair.answer is ex.QuestionWithoutAnswer.OPEN else pair for pair in pairs)
+    return ChangeHistory((Publication(report, details(path, row, slots), log, pairs),))
 
 
 def join(first: ChangeHistory, second: ChangeHistory) -> ChangeHistory:
@@ -559,8 +563,12 @@ def _age(key: str, details: new_records.ChangeDetails) -> tuple[str, int]:
 
 def apply(item: ListItem, history: ChangeHistory, moment: datetime) -> ListItem:
     new_task = item.state is lr.ItemState.NEW and lr.item_type(item) is lr.ItemType.TASK
+    first = item.conversation is None
     for change in history.changes:
         item = _attach(item, change)
+    if first and item.conversation and item.conversation.turn is ex.ConversationTurn.NATE:
+        # The old questions are history. The List shows no answer mark for them, as before the move.
+        item = replace(item, conversation=replace(item.conversation, turn=ex.ConversationTurn.CLOSED))
     if new_task and (pending := [change for change in history.changes if _pending(item, change.report.evidence_key)]):
         latest = max(pending, key=lambda change: _age(change.report.evidence_key, change.details))
         state = lr.ItemState.DELIVERED
@@ -640,7 +648,7 @@ def _check_original(item: ListItem, original: ListItem) -> None:
                     or thread.first != old.first or thread.origin != old.origin):
                 raise ListError(f"{item.id}: original conversation changed.")
         expected = thread.next_turn(end=item.state is lr.ItemState.CLOSED)
-        if old and old.turn is ex.ConversationTurn.CLOSED and expected is ex.ConversationTurn.NATE:
+        if expected is ex.ConversationTurn.NATE and (not old or old.turn is ex.ConversationTurn.CLOSED):
             expected = ex.ConversationTurn.CLOSED
         if thread.turn != expected or thread.cancelled != frozenset(cancelled):
             raise ListError(f"{item.id}: wrong conversation turn or cancelled questions.")
@@ -801,8 +809,9 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
                     if found and (answer.time, pair.answerer) != (
                             found[0].time, ex.resolved_answerer(found[0].who, members)):
                         raise ListError(f"{key}: wrong time or author of the answer for {tag}.")
-                elif identity not in old and identity not in logged and answer is not ex.QuestionWithoutAnswer.OPEN:
-                    raise ListError(f"{key}: the question closed.")
+                elif identity not in old and identity not in logged and answer is not (
+                        ex.QuestionWithoutAnswer.CLOSED if row.get("Verdict") else ex.QuestionWithoutAnswer.OPEN):
+                    raise ListError(f"{key}: wrong state of the question.")
         if isinstance(answer, ex.ExchangeAnswer):
             if not (identity in old and isinstance(old[identity].answer, ex.ExchangeAnswer)
                     or identity in logged and isinstance(logged[identity].answer, ex.ExchangeAnswer)

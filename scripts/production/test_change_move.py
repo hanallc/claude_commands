@@ -11,7 +11,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.message import session_send
-from scripts.production import change_move as move, change_routing, list_exchange as exchange
+from scripts.production import change_move as move, change_review, change_routing, list_exchange as exchange
 from scripts.production import list_records as r, list_settings, new_records, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
 from scripts.review_links import change_page, console, list_page, review_events
@@ -354,7 +354,7 @@ class ChangeMoveTests(ListPageFixture):
                 item = self.add("Check the question", ItemState.WORKING if case == "closed" else state)
                 if case == "closed":
                     item = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
-                _ = self.path.write_text(table(row("C1", item, verdict="works", events=(ASK,))))
+                _ = self.path.write_text(table(row("C1", item, events=(ASK,))))
                 question = {"question_id": SLOT, "text": QUESTION}
                 if case == "answered":
                     question["answer"] = ANSWER
@@ -371,11 +371,10 @@ class ChangeMoveTests(ListPageFixture):
                 thread = saved.conversation
                 assert thread is not None
                 prompt = thread.messages[0]
-                self.assertIs(saved.state, state)
+                self.assertIs(saved.state, ItemState.DELIVERED if case == "waiting" else state)
                 self.assertEqual(prompt.recipient, None if case == "answered" else item.producer)
                 self.assertNotIn(prompt.id, thread.cancelled)
-                self.assertEqual(thread.turn, closed if case == "closed" else
-                                 exchange.ConversationTurn.NATE if case == "answered" else item.producer)
+                self.assertEqual(thread.turn, closed if case in ("closed", "answered") else item.producer)
                 move.verify(KEY, self.path, saved, item, staff.snapshot())
                 if case == "waiting":
                     for wrong in (replace(thread, turn=closed), replace(thread, turn=exchange.ConversationTurn.NATE,
@@ -398,6 +397,34 @@ class ChangeMoveTests(ListPageFixture):
             list_page.recover_pending(self.root / "reviews", send_notice=self.fail)
             send.assert_not_called()
             staff_send.assert_not_called()
+
+    def test_question_of_a_change_with_a_verdict_does_not_wait(self) -> None:
+        def marks(item: r.ListItem) -> tuple[str, str]:
+            state = list_page.action_state(MORTY.id, item)
+            return state["reply_chip"], state["reply_pill"]
+
+        for case, verdict, kind in (("verdict", "works", ""), ("feedback", "not works: " + QUESTION, "feedback"),
+                                    ("withdrawn", change_review.WITHDRAWN, "")):
+            with self.subTest(case=case):
+                item = self.add("Check a finished change", ItemState.NEW)
+                ask = replace(ASK, words=(kind or "question") + ": " + QUESTION)
+                _ = self.path.write_text(table(row("C1", item, verdict=verdict, events=(ask,))))
+                question = {"question_id": SLOT, "text": QUESTION}
+                _ = self.delivery(question={**question, "kind": kind} if kind else question)
+                saved = self.save(item, self.history(item))
+                pair, = saved.filed_exchanges
+                self.assertEqual((pair.question, pair.answer), (QUESTION, exchange.QuestionWithoutAnswer.CLOSED))
+                thread = saved.conversation
+                assert thread is not None
+                prompt, = thread.messages
+                self.assertEqual((prompt.words, prompt.recipient, thread.turn),
+                                 (QUESTION, None, exchange.ConversationTurn.CLOSED))
+                self.assertEqual(marks(saved), marks(item))
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+                opened = replace(saved, filed_exchanges=(replace(pair, answer=exchange.QuestionWithoutAnswer.OPEN),))
+                with self.assertRaises(r.ListError):
+                    move.verify(KEY, self.path, opened, item, staff.snapshot())
 
     def test_slot_answer_takes_its_author_and_time_from_the_log(self) -> None:
         feedback = review_events.ReviewLog(ASKED, "nate", "feedback: " + QUESTION)
