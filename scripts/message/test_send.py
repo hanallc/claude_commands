@@ -6016,10 +6016,10 @@ with open(sys.argv[1], "a") as log:
                 self.assertEqual(row.reach, roster.Messageable(f"codex:{thread}"))
                 self.assertTrue(any("changed" in warning for warning in observed.warnings))
                 reset_client()
-                with FakeDaemon(owner.socket, accept), redirect_stderr(io.StringIO()) as stderr:
+                with FakeDaemon(owner.socket, accept):
                     result = codex_daemon.queue(owner, thread, "Report.", message_id="fixture")
-                self.assertIsInstance(result, codex_daemon.Queued)
-                self.assertIn("changed", stderr.getvalue())
+                assert isinstance(result, codex_daemon.Queued) and result.warning is not None
+                self.assertIn("changed", result.warning.reason)
 
     def test_client_exits_during_daemon_initialization(self) -> None:
         thread = fixture_runtime_id("exit-at-initialize")
@@ -6051,6 +6051,121 @@ with open(sys.argv[1], "a") as log:
         self.assertEqual(result.outcome, "kept", result.detail)
         self.assertEqual(submissions, [])
         self.assertEqual(len(send.read_queue(send.queue_for(staff.StaffId(address)))), 1)
+
+    def warning_target(self, *, attached: bool = False) -> str:
+        thread = fixture_runtime_id("uncertain")
+        environment = fake_unit_host.environment(self.root)
+        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread],
+                               {"CODEX_HOME": str(self.daemon_owner().home)} if attached else {})
+        _ = self.enterContext(mock.patch.dict(os.environ, environment))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
+        _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([self.daemon_row(thread)], [])))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()))
+        return thread
+
+    def test_direct_client_warning(self) -> None:
+        address = "codex:" + self.warning_target()
+        result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report."]))
+        self.assertEqual(result.outcome, "sent")
+        self.assertIn("Arrival is not sure", result.detail)
+        self.assertIn(address, result.detail)
+        self.assertIn("unknown Codex account", result.detail)
+
+    def check_kept_warning(self, names: tuple[str, ...], *, attached: bool = False, notice: bool = False) -> None:
+        thread = self.warning_target(attached=attached)
+        address = "staff:" + thread
+        for name in names:
+            self.staff_member(fixture_runtime_id(name), name)
+            message = send.Message(address, name, "Update", "Report from " + name, None)
+            send.enqueue(message, "offline", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
+        for _ in range(2):
+            self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+        self.assertFalse(send.read_queue(send.queue_path(address)))
+        for name in names:
+            path = send.queue_path("staff:" + fixture_runtime_id(name))
+            rows = send.read_queue(path)
+            if attached:
+                self.assertFalse(rows)
+                continue
+            self.assertEqual(len(rows), 1)
+            self.assertIn("Arrival is not sure", rows[0]["text"])
+            self.assertIn("unknown Codex account", rows[0]["text"])
+            self.assertIn(thread, rows[0]["text"])
+            if notice:
+                sender = fixture_runtime_id(name)
+                observed = roster.Roster([self.daemon_row(sender, name)], [])
+                with mock.patch.object(roster, "roster", return_value=observed), redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(send.deliver_kept(staff.StaffId(sender)), 0)
+                self.assertIn("Arrival is not sure", log.getvalue())
+                self.assertFalse(send.read_queue(path))
+                self.assertFalse(send.read_queue(send.queue_path(address)))
+
+    def test_kept_client_warning(self) -> None:
+        self.check_kept_warning(("builder",))
+
+    def test_batch_client_warning(self) -> None:
+        self.check_kept_warning(("builder", "tester"))
+
+    def test_notice_client_warning(self) -> None:
+        self.check_kept_warning(("builder",), notice=True)
+
+    def test_proven_client_warning(self) -> None:
+        self.check_kept_warning(("builder",), attached=True)
+
+    def test_detached_result_warns_only_the_director(self) -> None:
+        thread = self.warning_target()
+        director = fixture_runtime_id("director")
+        self.staff_member(director, "director")
+        self.staff_rows[thread] = replace(self.staff_rows[thread], parent=staff.ReportsTo(staff.StaffId(director)))
+        send.queue_run_result(staff.StaffId(thread), "fixture-run", "Run finished.")
+        with mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue:
+            for _ in range(2):
+                self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+            queue.assert_called_once()
+        rows = send.read_queue(send.queue_path("staff:" + director))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("Arrival is not sure", rows[0]["text"])
+
+    def test_failed_notice_preserves_delivery(self) -> None:
+        thread = self.warning_target()
+        self.staff_member(fixture_runtime_id("builder"), "builder")
+        address = "staff:" + thread
+        send.enqueue(send.Message(address, "builder", "Update", "Report", None), "offline", send.now(),
+                     recipient=send.StableRecipient(address), kept_after_busy=True)
+        with (mock.patch.object(send, "queue_reader_notice", side_effect=OSError("disk full")),
+              redirect_stderr(io.StringIO()) as log):
+            self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+        self.assertIn("disk full", log.getvalue())
+        self.assertFalse(send.read_queue(send.queue_path(address)))
+
+    def test_only_client_changes_block_absence(self) -> None:
+        thread = fixture_runtime_id("busy-host")
+        address = f"codex:{thread}"
+        environment = fake_unit_host.environment(self.root)
+        observed = roster.Roster([self.daemon_row(thread)], [])
+        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"HOME": "/other"})
+        fake_unit_host.process(environment, 1235, 1, ["sh"], {})
+        read_environment = pane_reader.process_environment
+        arrivals = iter([["sh"], ["codex", "resume", thread]])
+
+        def change_process(pid: int) -> dict[str, str]:
+            if pid == 1234:
+                shutil.rmtree(Path(environment["HERDR_PROC"]) / "1235", ignore_errors=True)
+                fake_unit_host.process(environment, 1236, 1, next(arrivals), {"CODEX_HOME": str(self.daemon_owner().home)})
+            return read_environment(pid)
+
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(pane_reader, "process_environment", side_effect=change_process),
+              mock.patch.object(codex_daemon, "client_attached", client_attached),
+              mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Thread report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            queue.assert_not_called()
+            _, errors = pane_reader.codex_process_scan().client_claims
+            self.assertIn("changed", " ".join(errors))
 
     def test_client_exits_after_the_roster_read(self) -> None:
         _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))

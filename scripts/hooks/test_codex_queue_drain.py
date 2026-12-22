@@ -18,7 +18,7 @@ from typing import cast, override
 from unittest import main, mock
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.message import send
+from scripts.message import review_hold, send
 from scripts.production import fake_unit_host, staff
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.herdr import pane_reader
@@ -42,6 +42,7 @@ class CodexQueueDrainTests(StaffTestCase):
             "CONF_DIR": str(HOOK.parents[2] / "config"),
         })))
         _ = self.enterContext(mock.patch.object(send, "STATE", self.root / "state/message"))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         self.attach()
         member = staff.StaffRow(staff.StaffId(THREAD), "producer", "Agent", staff.StaffRoot(),
                                current_session=staff.StaffId(THREAD))
@@ -124,6 +125,19 @@ class CodexQueueDrainTests(StaffTestCase):
 
                 self.assert_hook_fallback(event, "deadline", before_read=slow_read)
                 self.assertEqual(probes, [])
+
+    def test_hook_client_warning(self) -> None:
+        _ = self.write_document({"schema": 2, "rows": [
+            staff.StaffRow(staff.StaffId(identity), "producer", name, staff.StaffRoot(),
+                           current_session=staff.StaffId(identity)).to_json()
+            for identity, name in ((THREAD, "Agent"), (SENDER, "builder"))]})
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", THREAD], {})
+        self.assert_hook_fallback("SessionStart", "unknown Codex account")
+        rows = send.read_queue(send.queue_path("staff:" + SENDER))
+        self.assertEqual(len(rows), 1)
+        self.assertIn(THREAD, rows[0]["text"])
+        self.assertIn("Arrival is not sure", rows[0]["text"])
+        self.assertIn("unknown Codex account", rows[0]["text"])
 
     def test_missing_client_account_warns_and_delivers(self) -> None:
         for arguments in (["codex", "resume", THREAD], ["codex", "--no-daemon", "resume", THREAD]):

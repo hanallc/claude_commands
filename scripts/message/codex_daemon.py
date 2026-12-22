@@ -14,11 +14,10 @@ import os
 import socket
 import struct
 import subprocess
-import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import cast, final
@@ -64,9 +63,20 @@ class DaemonRead:
     sessions: list[DaemonSession] | DaemonUnreadable
 
 
+class ClientPresence(Enum):
+    ATTACHED = "attached"
+    ABSENT = "absent"
+
+
+@dataclass(frozen=True)
+class UnknownClient:
+    reason: str
+
+
 @dataclass(frozen=True)
 class Queued:
     """Codex accepted the message for the requested thread."""
+    warning: UnknownClient | None = None
 
 
 @dataclass(frozen=True)
@@ -82,11 +92,13 @@ class QueueDisconnected(QueueFailed):
 class QueueTimedOut:
     seconds: float
     submitted: bool = False
+    warning: UnknownClient | None = None
 
 
 @dataclass(frozen=True)
 class QueueUnconfirmed:
     reason: str
+    warning: UnknownClient | None = None
 
 
 QueueResult = Queued | QueueFailed | QueueTimedOut | QueueUnconfirmed
@@ -490,13 +502,12 @@ def client_proof_deadline() -> float:
 
 
 def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False,
-                    deadline: float = math.inf) -> bool:
+                    deadline: float = math.inf) -> ClientPresence | UnknownClient:
     """Check the account again before a daemon write or a hook drain."""
     from scripts.herdr import pane_reader
     from scripts.herdr.herdr_types import HerdrFailure
 
-    def warn(reason: str) -> None:
-        print(reason, file=sys.stderr)
+    reasons: list[str] = []
 
     try:
         with operation_deadline.within(min(deadline, client_proof_deadline())):
@@ -507,12 +518,14 @@ def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False,
             if not errors:
                 operation_deadline.check()
     except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
-        warn(f"Cannot check Codex clients: {error}")
-        return True
+        return UnknownClient(f"Cannot check Codex clients: {error}")
     if standalone:
-        return True
-    clients = pane_reader.account_clients(daemon.home, by_home.get(daemon.home, {}), errors, warn)
-    return clients.attachment(thread) is not pane_reader.CodexAttachment.ABSENT
+        return ClientPresence.ATTACHED
+    clients = pane_reader.account_clients(daemon.home, by_home.get(daemon.home, {}), errors, reasons.append)
+    state = clients.attachment(thread)
+    if state is pane_reader.CodexAttachment.UNKNOWN:
+        return UnknownClient(" ".join(reasons))
+    return ClientPresence.ATTACHED if state is pane_reader.CodexAttachment.ATTACHED else ClientPresence.ABSENT
 
 
 def queue(
@@ -527,15 +540,24 @@ def queue(
     """Queue only through the live daemon that supplied the recipient's row."""
     seconds = queue_timeout_seconds() if isinstance(timeout, ConfiguredQueueTimeout) else timeout
 
+    warning: UnknownClient | None = None
+
     def check_client() -> None:
-        if not client_attached(daemon, thread_id):
+        nonlocal warning
+        state = client_attached(daemon, thread_id)
+        if isinstance(state, UnknownClient):
+            warning = state
+        if state is ClientPresence.ABSENT:
             raise ConnectionError(f"codex:{thread_id} waits for a Codex client")
         if before_request is not None:
             before_request()
 
     if message_id or before_request is not None:
-        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
-                             before_request=check_client)
+        result = _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
+                               before_request=check_client)
+        if isinstance(result, (Queued, QueueUnconfirmed, QueueTimedOut)):
+            return replace(result, warning=warning)
+        return result
     return _queue_socket(daemon.socket, thread_id, text, seconds)
 
 

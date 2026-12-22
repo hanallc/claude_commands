@@ -788,10 +788,15 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
 - A resume claim identifies only its own thread. A shared working folder does not identify a thread.
   Only a complete scan can prove that no client holds the thread.
   The scan compares process generations and arguments before and after it reads the client accounts.
-  It checks excluded processes too. The hook checks the generation of a standalone ancestor against the same scan.
-  A changed process, an incomplete read or an unknown account prevents proof of absence.
+  It checks each client in either scan, including clients for other accounts.
+  An unrelated process can start or exit without a change to the result.
+  The hook checks the generation of a standalone ancestor against the same scan.
+  A changed client, an unreadable process or an unknown account prevents proof of absence.
   A fresh client or `codex resume --last` can omit the thread ID.
   The roster, sender and hooks warn about uncertain attachment and allow delivery.
+  After acceptance, the `SENT` line names the recipient and gives the reason why arrival is not sure.
+  For a later delivery, each sender gets one notice per message through the existing queue.
+  The director gets the notice for a detached result. A notice cannot cause another arrival notice.
 - Send checks the client again after daemon initialization, before the queue write.
   The Codex hook checks after it reads the queue. A live `--no-daemon` client can receive messages through its hook.
   Both hooks limit client checks to the first two seconds of the ten-second hook limit.

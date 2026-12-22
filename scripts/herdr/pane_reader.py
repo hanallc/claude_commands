@@ -1210,6 +1210,10 @@ def darwin_process_cwds(pids: Sequence[int]) -> dict[int, str | UnreadableCwd]:
     return working_directories
 
 
+def _client_arguments(arguments: list[str]) -> bool:
+    return _daemon_client(arguments) or "--no-daemon" in arguments and is_codex_process(arguments)
+
+
 @dataclass
 class CodexProcessScan:
     root: Path
@@ -1221,16 +1225,18 @@ class CodexProcessScan:
     daemons: dict[Path, list[codex_daemon.DaemonSession] | codex_daemon.DaemonUnreadable] = field(default_factory=dict)
 
     @cached_property
+    def client_arguments(self) -> dict[int, list[str]]:
+        return {pid: args for pid, args in self.candidates if _client_arguments(args)}
+
+    @cached_property
     def verified_homes(self) -> tuple[dict[int, Path], list[str]]:
         """Check both included and excluded processes after the account reads."""
         homes: dict[int, Path] = {}
         problems = [str(problem) for problem in self.unknown] + self.start_problems
         if problems:
             return {}, problems
-        for pid, arguments in self.candidates:
+        for pid, arguments in self.client_arguments.items():
             operation_deadline.check()
-            if not (_daemon_client(arguments) or "--no-daemon" in arguments and is_codex_process(arguments)):
-                continue
             try:
                 environment = (darwin_process_environment(pid, expected=arguments) if platform() == "darwin"
                                else process_environment(pid))
@@ -1247,7 +1253,7 @@ class CodexProcessScan:
         confirmed = codex_process_scan(confirm=True)
         if confirmed.unknown or confirmed.start_problems:
             return {}, [str(problem) for problem in confirmed.unknown] + confirmed.start_problems
-        if self.starts != confirmed.starts or dict(self.candidates) != dict(confirmed.candidates):
+        if self.starts != confirmed.starts or self.client_arguments != confirmed.client_arguments:
             return {}, ["process generation or arguments changed during the Codex scan"]
         operation_deadline.check()
         return homes, []
@@ -1281,8 +1287,10 @@ def codex_process_scan(*, confirm: bool = False) -> CodexProcessScan:
                 if isinstance(process.arguments, UnreadableProcessArguments):
                     unknown.append((process.pid, "Codex argv unknown"))
                 else:
-                    starts[process.pid] = process.started
-                    candidates.append((process.pid, list(process.arguments.argv)))
+                    arguments = list(process.arguments.argv)
+                    if _client_arguments(arguments):
+                        starts[process.pid] = process.started
+                    candidates.append((process.pid, arguments))
         else:
             process_paths = list(process_root.iterdir())
             for path in process_paths:
@@ -1299,12 +1307,21 @@ def codex_process_scan(*, confirm: bool = False) -> CodexProcessScan:
                     else:
                         identity = process_start.proc_table_start(pid, process_root)
                         arguments = process_arguments(path)
+                    candidates.append((pid, arguments))
+                    if not _client_arguments(arguments):
+                        continue
                     if isinstance(identity, (process_start.Started, process_start.Zombie)):
                         starts[pid] = identity.start
                     else:
                         reason = identity.reason if isinstance(identity, process_start.Unreadable) else "process exited"
                         start_problems.append(f"process {pid}: {reason}")
-                    candidates.append((pid, arguments))
+                except (FileNotFoundError, ProcessLookupError):
+                    # A missing cmdline in a present process still blocks proof.
+                    try:
+                        _ = path.stat()
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    unknown.append((pid, "process argv unknown"))
                 except OSError:
                     unknown.append((pid, "process argv unknown"))
     except (HerdrFailure, OSError, ValueError, subprocess.TimeoutExpired) as error:
