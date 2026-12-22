@@ -159,6 +159,7 @@ from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from stat import S_ISREG
+from threading import Lock
 from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypeGuard, TypedDict, cast, get_args, overload
 
 from scripts.accounts import claude_login
@@ -12218,6 +12219,44 @@ class RecipientPresence(Enum):
     ABSENT = "absent on both machines"
 
 
+@dataclass(frozen=True)
+class AbsenceEvidence:
+    local: roster.Roster
+    peer: roster.Roster
+
+
+def read_absence_evidence(membership: staff.StaffSnapshot) -> AbsenceEvidence:
+    from scripts.message import roster
+
+    return AbsenceEvidence(roster.roster(os.environ, roster.ThisMachine(), membership=membership),
+                           roster.peer_roster(os.environ, roster.peer_authority(membership)))
+
+
+class AbsenceCycle:
+    """Only the absence checks in one release cycle share this read."""
+
+    def __init__(self, reader: ThreadPoolExecutor) -> None:
+        self._reader: ThreadPoolExecutor = reader
+        self._lock: Lock = Lock()
+        self._read: Future[AbsenceEvidence] | None = None
+
+    def evidence(self, membership: staff.StaffSnapshot) -> AbsenceEvidence:
+        # The reader has its own budget. A mailbox can stop waiting without cancelling the read.
+        def read() -> AbsenceEvidence:
+            with recipient_release_budget():
+                return read_absence_evidence(membership)
+
+        with self._lock:
+            if self._read is None:
+                self._read = self._reader.submit(read)
+            job = self._read
+        left = operation_deadline.remaining()
+        return job.result(timeout=None if left == math.inf else left)
+
+
+_absence_cycle: ContextVar[AbsenceCycle | None] = ContextVar("absence_cycle", default=None)
+
+
 def recipient_presence(owner: str, session: str, membership: staff.StaffSnapshot) -> RecipientPresence:
     from scripts.message import roster
 
@@ -12225,10 +12264,10 @@ def recipient_presence(owner: str, session: str, membership: staff.StaffSnapshot
         return RecipientPresence.UNRESOLVED
     if session and not isinstance(sessions.session_liveness(session), sessions.SessionNotLive):
         return RecipientPresence.UNRESOLVED
-    local = roster.roster(os.environ, roster.ThisMachine(), membership=membership)
-    peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
-    for observed in (local, peer):
-        if observed is peer and observed.problems:
+    cycle = _absence_cycle.get()
+    evidence = cycle.evidence(membership) if cycle else read_absence_evidence(membership)
+    for observed in (evidence.local, evidence.peer):
+        if observed is evidence.peer and observed.problems:
             return RecipientPresence.PEER_UNAVAILABLE
         if observed.problems or observed.row_anomalies:
             return RecipientPresence.UNRESOLVED
@@ -13363,6 +13402,20 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
     stamp = UnavailableSender() if batch_sender else source_stamp
     fixed = isinstance(options.selection, FixedStaffLookup)
     native = isinstance(owner, UnqualifiedStaffLookup) and not fixed and target.startswith("session:")
+    # Only a miss can skip routing. A possible match needs a fresh transport lookup.
+    cycle = _absence_cycle.get()
+    if (options.kept_entry is not None and cycle is not None
+            and isinstance(options.scope, LocalThenPeer) and isinstance(owner, UnqualifiedStaffLookup)
+            and not fixed and target.startswith((SESSION_PREFIX, CODEX_PREFIX))
+            and not is_delivery_notice(options.kept_entry["key"] or "")):
+        session = target.partition(":")[2]
+        current = membership.session_member(session) if native else (
+            membership.by_current_session(session) or membership.by_id(staff.StaffId(session)))
+        if (session and current is None and membership.completeness is staff.StaffCompleteness.COMPLETE
+                and isinstance(sessions.session_liveness(session, registry), sessions.SessionNotLive)):
+            evidence = cycle.evidence(membership)
+            if not any(_native_address_matches(target, rows.entries) for rows in (evidence.local, evidence.peer)):
+                return KeptLookupMiss("retry", "no confirmed session route")
     observed, roster_worker = _message_roster(options, target, membership, registry, records, stamp,
                                               native=native, fixed=fixed, needs_recipient_roster=needs_recipient_roster,
                                               needs_sender_roster=needs_sender_roster)
@@ -14618,6 +14671,18 @@ ReleaseGroups = dict[str, list[Callable[[], None]]]
 def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
                        collect: Callable[[], ReleaseGroups] | None = None, expires: float = math.inf) -> None:
     """Give each recipient one ordered list and preserve the caller's operation deadline."""
+    if not groups:
+        return
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        token = _absence_cycle.set(AbsenceCycle(reader))
+        try:
+            _run_release_groups(groups, wake, collect, expires)
+        finally:
+            _absence_cycle.reset(token)
+
+
+def _run_release_groups(groups: ReleaseGroups, wake: int | None,
+                        collect: Callable[[], ReleaseGroups] | None, expires: float) -> None:
     until = worker_lifecycle.effective_deadline()
 
     def release(tasks: list[Callable[[], None]]) -> None:
@@ -14625,8 +14690,6 @@ def run_release_groups(groups: ReleaseGroups, *, wake: int | None = None,
             for task in tasks:
                 task()
 
-    if not groups:
-        return
     if wake is None or collect is None:
         if len(groups) == 1:
             release(next(iter(groups.values())))

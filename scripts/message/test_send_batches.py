@@ -24,6 +24,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, redire
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import Protocol, final, TextIO, cast
@@ -4161,6 +4162,51 @@ class SendTests(SendFixture):
         self.assertCountEqual(budgets, [("slow", limit), ("next", limit), ("next after slow timeout", limit)])
         rows = [(row["to"], row["wait_seconds"]) for row in self.log() if row["summary"] == "Release inbox wait"]
         self.assertCountEqual(rows, [("slow", 3), ("next", 1)])
+
+        for count in (7, 30):
+            with self.subTest(mailboxes=count):
+                self.check_absence_budgets(count)
+
+    def check_absence_budgets(self, count: int) -> None:
+        membership = staff.authority_snapshot()
+        reading = Event()
+        expired = Event()
+        elapsed = 0.0
+
+        def local_read(*_args: object, **_kwargs: object) -> roster.Roster:
+            nonlocal elapsed
+            if reading.is_set():
+                return roster.Roster([], [])
+            reading.set()
+            _ = expired.wait()
+            elapsed += 13
+            operation_deadline.check()
+            return roster.Roster([], [])
+
+        def short_budget() -> None:
+            _ = reading.wait()
+            try:
+                with operation_deadline.within(elapsed), self.assertRaises(TimeoutError):
+                    _ = send.recipient_presence("session:short", "short", membership)
+            finally:
+                expired.set()
+
+        def check(identity: str) -> None:
+            with send.recipient_release_budget():
+                status = send.recipient_presence(f"session:{identity}", identity, membership)
+                self.assertIs(status, send.RecipientPresence.ABSENT)
+                operation_deadline.check()
+
+        with (mock.patch.object(time, "monotonic", new=lambda: elapsed),
+              mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              mock.patch.object(roster, "roster", side_effect=local_read) as local,
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])) as peer):
+            groups: send.ReleaseGroups = {"short": [short_budget]}
+            for index in range(count):
+                identity = f"ended-{index}"
+                groups[identity] = [partial(check, identity)]
+            send.run_release_groups(groups)
+            self.assertEqual((local.call_count, peer.call_count, elapsed), (1, 1, 13))
 
     def test_locked_timer_renewal_preserves_the_request_and_releases_the_next_recipient(self) -> None:
         folder = review_hold.release_inbox()
