@@ -2521,6 +2521,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             findings = tuple(copy.named_held(ids))
+            self.assertEqual(copy.named_held((*reversed(ids), *ids)), findings)
+            self.assertEqual(copy.named_held((ids[0][:-1],)), (next(row for row in findings if row.finding_id == ids[0]),))
+            for name, message in (("", "matches"), ("missing", "no finding missing")):
+                with self.assertRaisesRegex(style_ledger.LedgerError, message):
+                    _ = copy.named_held((name,))
             for _ in range(2):
                 before = self.ledger_contents(copy)
                 answers = copy.proposal_applied_check(findings, commit)
@@ -3223,6 +3228,9 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                                    (self.initial_tip, self.initial_tip))
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            copy.bulk_share_checkpoint(())
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket missing"):
+                copy.bulk_share_checkpoint(("2", "missing", "2"))
             copy.bulk_share_checkpoint(("2", "1"))
             copy.bulk_share_checkpoint(("1", "2"))
 
@@ -3862,6 +3870,14 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         def exercise(copy: style_ledger.Ledger) -> None:
             replies.append([])
+            for actor, reason, names, message in (
+                    (" ", "blocked", ids, "non-empty --by"),
+                    ("Nate", " ", (), "non-empty --by"),
+                    ("Nate", "blocked", (), "at least one finding")):
+                with self.assertRaisesRegex(style_ledger.LedgerError, message):
+                    _ = copy.ticket_refuse("2", names, actor, reason)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "without a finding"):
+                _ = copy.bulk_release("2", {ids[1]: "blocked"}, keep_decisions=True)
             self._check_writer_rollback(copy, "UPDATE ON tickets",
                                         lambda: copy.ticket_refuse("2", ids[:1], "Nate", "blocked"))
             with self.assertRaisesRegex(style_ledger.LedgerError, "workspace proof requires"):
