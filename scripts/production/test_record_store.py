@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
 from scripts.lib import conf, showrunner_state, testing_marker
+from scripts.lib.garbage_test_support import loop_objects
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import issues, record_store, staff, the_list
 from scripts.production.issues import Issue
@@ -180,6 +181,14 @@ class NumberedRecordsTests(unittest.TestCase):
             self.assertEqual(git.call_count, 2)  # One tip read and one log read.
         self.assertIn(doc.parent / ".git/refs/heads/main", cached_sources)
         self.assertCountEqual(uncached_sources, cached_sources)
+
+    def test_history_inputs_leave_no_reference_loop(self) -> None:
+        doc = self.git_history_fixture()
+        _ = self.commit_folder(doc, doc.parent / "proposals")
+        settings = Path(os.environ["CONF_DIR"]) / "production.conf"
+        _ = write_config_fixture(settings, "record_store.history_cache_entries=0\n")
+        self.assertTrue(tuple(record_store.historical_issue_folders(doc)))
+        self.assertEqual(loop_objects(lambda: record_store.historical_issue_folders(doc)), 0)
 
     def test_history_follows_branches_and_detached_worktree_heads(self) -> None:
         doc = self.git_history_fixture()
