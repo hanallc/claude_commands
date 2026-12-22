@@ -1,10 +1,11 @@
 """The List keeps the complete record when an older action changes it."""
 
+import io
 import json
 import unittest
 from collections import Counter
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from typing import cast, override
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.production import list_records as records
 from scripts.production import list_settings as settings
 from scripts.production import change_routing, delivery_state, list_exchange, queue_order, record_store, repeat_rule
-from scripts.production import staff, test_the_list, the_list
+from scripts.production import staff, test_the_list, the_list, workflow
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.production.test_the_list import BOB, MORTY, START
 from scripts.review_links import answer_sources, decision_items, list_page, review_events, review_items, review_page, staff_names
@@ -156,8 +157,15 @@ done_when_length: "0"
                 self.store.write(item.id, *self.originals[item.id])
             original = self.originals[item.id]
             before = self.store.path(item.id).read_bytes()
+            start = len(records.load(KEEPER, item.id).log)
             yield
             self.assertNotEqual(self.store.path(item.id).read_bytes(), before)
+            if name in ("owner", "move owner", the_list.WorkItemKind.TASK):
+                original.fields["design"] = json.dumps({"value": "needed"})
+                changes = records.load(KEEPER, item.id).log[start:]
+                self.assertEqual([entry.what.fields.get("design") for entry in changes
+                                  if isinstance(entry.what, records.FieldChange) and "owner" in entry.what.fields],
+                                 [records.DesignNeeded()])
             self.assert_preserved(item.id, original)
 
     def test_fields(self) -> None:
@@ -565,7 +573,7 @@ done_when_length: "0"
         self.assertIs(records.shown_step(replace(current, state=records.ItemState.NEW)), records.NoStep.ABSENT)
 
     def test_menus(self) -> None:
-        self.assertEqual([chip.value for chip in list_page.type_chips(Counter(), untyped=False)],
+        self.assertEqual([chip.value for chip in list_page.type_chips(Counter(), untyped=False, definition=workflow.FIXED)],
                          ["all", "bug", "enhancement", "feature", "investigation", "proposal", "question", "task"])
         waiting = "Waiting on question"
         for word in ("Plan", "Scheduled"):
@@ -575,8 +583,8 @@ done_when_length: "0"
             fields.update(item_type=word, marks=json.dumps([waiting]))
             self.store.write(item.id, fields, body)
             loaded = records.load(KEEPER, item.id)
-            self.assertIn(word, list_page.type_icon(loaded.item_type))
-            self.assertIn(waiting, list_page.item_state_badges(loaded))
+            self.assertIn(word, list_page.type_icon(loaded.item_type, definition=workflow.FIXED))
+            self.assertIn(waiting, list_page.item_state_badges(loaded, definition=workflow.FIXED))
             _ = the_list.update(KEEPER, item.id, {"next_step": "Check it."}, source="morty")
             saved = self.store.read(item.id)
             self.assertEqual(saved.fields["item_type"], word)
@@ -590,6 +598,13 @@ done_when_length: "0"
             with self.subTest(option=option, value=value), self.assertRaises(SystemExit) as refused:
                 _ = self.fixture.command("update", "--id", "L1", option, value, "--source", "morty")
             self.assertEqual(refused.exception.code, 2)
+        settings.write_model(records.folder(OTHER.id), settings.Model.NEW)
+        for keeper, offered in ((KEEPER, False), (OTHER.id, True)):
+            with redirect_stdout(output := io.StringIO()), self.assertRaises(SystemExit) as help_exit:
+                _ = the_list.main(["update", "--keeper", keeper, "--help"])
+            self.assertEqual(help_exit.exception.code, 0)
+            self.assertEqual(",Scheduled}" in output.getvalue(), offered)
+
 
     def test_events(self) -> None:
         item = self.fixture.add()

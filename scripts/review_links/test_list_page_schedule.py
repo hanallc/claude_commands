@@ -24,8 +24,8 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
-    list_destination, list_records, change_routing, delivery_state, investigation, list_exchange, record_store,
-    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
+    list_destination, list_records, list_settings, change_routing, delivery_state, investigation, list_exchange, record_store,
+    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration, workflow,
 )
 from scripts.review_links import (
     console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
@@ -280,7 +280,7 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()))
+                                               staff_names.StaffNames(staff.snapshot()), definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:
                     self.assertIn('>Paused</span>', band)
@@ -731,7 +731,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         members = staff.snapshot()
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members,
                                        parking_label="", schedule=list_records.NoSchedule.UNSET, today=NOW,
-                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset(),
+                                       definition=workflow.FIXED)
         # List 1088: the words box and every button are one box; Ask question and Tell end its bottom bar.
         words = form.split('<div class="list-composer">', 1)[1]
         actions = words.split('<div class="list-actions">', 1)[1].split('<div class="list-tell">', 1)[0]
@@ -771,7 +772,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             list_page.feedback_form(
                 list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members, parking_label="",
                 schedule=list_records.NoSchedule.UNSET, today=NOW, routing=the_list.ListQuestionRouting(members),
-                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP)
+                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP, definition=workflow.FIXED)
             for item, *_ in cases
         ]
         expected = [(item.title, actions, suggested, tell, repair) for item, actions, suggested, tell, repair in cases]
@@ -5661,6 +5662,65 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  }
 """)
 
+        approval = list_records.load(MORTY.id, item.id)
+        ask = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                                    action=list_exchange.ConversationAction.ASK, request="size",
+                                    words="Will it fit?", recipient=DWIGHT.id)
+        assert ask is not None
+        reply = the_list.save_message(MORTY.id, item.id, sender=DWIGHT.id,
+                                      action=list_exchange.ConversationAction.REPLY, request="fit",
+                                      words="Yes.", reply_to=ask.message.id)
+        assert reply is not None
+        returned = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="nate")
+        self.assertTrue(list_records.unread_answer_ids(returned))
+        store = list_records.item_store(MORTY.id)
+        model = list_settings.Model
+        list_settings.write_model(store.folder(), model.NEW)
+        work = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, work.id, OWNER, "Which color?", waits=True, request="color")
+        work = list_records.load(MORTY.id, work.id)
+        native = replace(item, conversation=None)
+        conversation = the_list.message_conversation(item, MORTY.id)
+        assert conversation is not None
+        cases: tuple[tuple[str, list_settings.Model, list_records.ListItem, bool], ...] = (
+            ("work", model.NEW, work, True),
+            ("old work", model.OLD, work, False),
+            ("native", model.NEW, native, True),
+            ("parked native", model.NEW, replace(native, parked_until=returned.parked_until), False),
+            ("closed native", model.NEW, replace(native, state=list_records.ItemState.CLOSED, closed=NOW,
+                                                 closing_words="The team no longer needs a layout decision."), False),
+            ("parked approval", model.NEW, replace(approval, parked_until=returned.parked_until), True),
+            ("conversation", model.NEW, replace(item, conversation=conversation), True),
+            ("parked unread reply", model.NEW, returned, True),
+        )
+        for case, setting, record, expected in cases:
+            with self.subTest(case=case):
+                list_settings.write_model(store.folder(), setting)
+                with store.locked():
+                    the_list.save_item(store, record)
+                entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, record.id))
+                markup = list_page.render(root, include_counts=False, query="show=question").decode()
+                row = re.search(rf'<tbody data-list-item[^>]+data-number="{record.number}"[^>]*>', without_scripts(markup))
+                visible = row is not None and " hidden" not in row[0]
+                self.assertEqual(visible, expected)
+                attributes: dict[str, str] = {
+                    match[1]: match[2] for match in re.finditer(r'data-([\w-]+)="([^"]*)"', row[0] if row else "")
+                }
+                chip = list_page.ListChip(attributes.get("reply-chip", "closed") or attributes["state"].lower())
+                self.assertEqual(list_page.has_question_to_me(
+                    entry, parked=attributes.get("parked") == "true", chip=chip,
+                    open_ask=attributes.get("open-ask") == "true"), visible)
+                self.browser_actions(markup, "", """
+<script>
+document.querySelector('#filter-show-all').click();
+document.querySelector('#filter-show-question').click();
+const target=document.querySelector('[data-list-item][data-number="NUMBER"]');
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(Boolean(target && !target.hidden)===EXPECTED ? [] : ['Questions to me']);
+document.body.append(result);
+</script>""".replace("NUMBER", str(record.number)).replace("EXPECTED", json.dumps(visible)), reduced_motion=True)
+
     def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
         # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.
         _ = self.studio_team_question()
@@ -5706,7 +5766,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
                     reply = list_page.item_reply(item, parked=False, unread_reply=False, open_question=False,
                                                  open_ask=False, agent_question=True)
                     self.assertIs(reply.chip, list_page.ListChip.QUESTION)
-                    pills = list_page.item_state_badges(item, reply.state_pill)
+                    pills = list_page.item_state_badges(item, reply.state_pill, definition=workflow.FIXED)
                     label = "Question"
                     if state is not list_records.ItemState.DELIVERED and (mark is marks.BLOCKED or mark is marks.PAUSED):
                         label = mark.value
