@@ -82,7 +82,7 @@ For worker starts, `hold_registry.in_force(now)` converts this result to an empt
 
 **Gotchas:** a hook test of a director or showrunner prompt must pin a private `XDG_STATE_HOME`, or the live registry decides its output.
 
-### Phase 3 — Watch code edits by directors and showrunners
+### Phase 3 — Watch code edits by directors and showrunners  · status: done
 
 The Claude dispatcher runs `post-tool-use-self-edit-watch.py` after `Edit`, `MultiEdit`, and `Write`.
 Codex runs it after `apply_patch`. Each distinct code file counts once per patch.
