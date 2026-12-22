@@ -638,10 +638,8 @@ def build_plan(scope: Scope = PRODUCTION_SCOPE) -> RankingPlan:
             for dependency_name in issue.dependency_names:
                 dependency = issues_by_name.get(dependency_name)
                 if isinstance(dependency, Path):
-                    from scripts.review_links import moved_saves
-
-                    target = moved_saves.destination(f"proposal/{dependency.resolve()}")
-                    if target is moved_saves.StoredRecord.WITHOUT_ITEM:
+                    target = proposal_issue.find_destination(f"proposal/{dependency.resolve()}")
+                    if target is None:
                         del issues_by_name[dependency_name]
                         dependency = None
                     else:

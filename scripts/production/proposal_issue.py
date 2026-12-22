@@ -642,11 +642,16 @@ def _target(path: Path) -> list_records.ScannedListRow:
     return proposal_destination(f"proposal/{path.resolve()}")
 
 
-def proposal_destination(key: str) -> list_records.ScannedListRow:
+def find_destination(key: str) -> list_records.ScannedListRow | None:
     """Resolve a stored path or submission key with the Review page rules."""
     destination = cast(Callable[[str], object], import_module("scripts.review_links.moved_saves").destination)
     target = destination(key)
-    if not isinstance(target, list_records.ScannedListRow):
+    return target if isinstance(target, list_records.ScannedListRow) else None
+
+
+def proposal_destination(key: str) -> list_records.ScannedListRow:
+    target = find_destination(key)
+    if target is None:
         raise Refusal(f"{key.removeprefix('proposal/')} has no List item")
     return target
 

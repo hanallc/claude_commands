@@ -25,7 +25,8 @@ from typing import cast
 from scripts.list_copy import manifest
 from scripts.list_copy.box import INSTALLED, SEALED
 from scripts.list_copy.inside import LIST_TOOL, PY, PageServer, box_browser, proof_roles
-from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, Page, need, wait_for
+from scripts.list_copy.proof import PAGE_ROOT, Checks, Item, Operations, Page, need
+from scripts.list_copy.wait import wait_for
 from scripts.list_stop import admission, list_stop
 from scripts.production import list_records, the_list
 from scripts.review_links import send_hold
