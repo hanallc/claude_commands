@@ -219,13 +219,17 @@ Send copies each key record on first access to detect changes, including changes
 Send includes all changes in each full write of `keys.json`.
 Send writes the full file when the base is smaller than `LARGE_KEY_FILE`.
 Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
-Send appends one line under the shared lock.
+Send checks each changed key in the base under the shared lock.
+If the base record has a recipient in `last`, `once_accepted` or `once_confirmed`, Send joins both files immediately.
+Send also joins both files after it decodes the entire base. A required join reports errors to the caller.
+Otherwise, Send appends one line under the shared lock.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
 If the base changes during a read, the reader tries again up to three reads in total.
 Readers ignore an incomplete final line. The next writer removes that part.
 A strict reader reports damage to a complete line.
-When the changes reach the limit, Send combines both files.
+When the changes reach the limit, Send joins both files.
+If that join fails after the append, Send reports a warning. The next write tries the join again.
 Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
 The same rules apply in `notice-recovery`.
 

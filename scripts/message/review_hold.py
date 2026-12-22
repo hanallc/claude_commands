@@ -229,6 +229,13 @@ def _read_changes(path: Path) -> dict[str, object]:
     return changes
 
 
+def _has_delivery_mark(record: object) -> bool:
+    if not isinstance(record, dict):
+        return False
+    fields = cast(dict[str, object], record)
+    return bool(fields.get("last") or fields.get("once_accepted") or fields.get("once_confirmed"))
+
+
 class MessageKeyRecords(MutableMapping[str, object]):
     """Read a changed key first. Decode a base record only when a caller needs it."""
 
@@ -237,19 +244,21 @@ class MessageKeyRecords(MutableMapping[str, object]):
         self.changes: dict[str, object] = changes
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
+        self.marked: set[str] = set()
 
     def _locate(self, key: str) -> None:
         if key in self.before:
             return
-        if key in self.changes:
-            value = self.changes[key]
-        else:
+        value: object = None
+        if self.text:
             prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
             start = self.text.find(prefix)
-            value = None
             if start >= 0:
                 end = self.text.index(b"\n", start + 1)
                 value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
+                if _has_delivery_mark(value):
+                    self.marked.add(key)
+        value = self.changes.get(key, value)
         self.before[key] = value
         if value is not None:
             self.loaded[key] = deepcopy(value)
@@ -290,20 +299,37 @@ class MessageKeyRecords(MutableMapping[str, object]):
             return
         base = directory / "keys.json"
         path = directory / "keys.changes"
-        # A stop after the rename can leave both files. They must agree on the last edit.
-        size = _append_changes(path, updates)
-        if size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
-            text = base.read_bytes()
-            changes = _read_changes(path)
-            if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
-                data = _joined_keys(text, changes)
-                write_bytes_atomic(base, data)
-            else:
-                records = cast(dict[str, object], json.loads(text))
-                _apply_changes(records, changes)
-                write_text_atomic(base, json.dumps(records, separators=(",", ":")) + "\n")
-            _remove_changes(path)
+        # A reader of the base alone must see each change to a marked record.
+        required = not self.text or not self.marked.isdisjoint(updates)
+        if required:
+            pending = _read_changes(path)
+            # After a stop between replacement and removal, replay must keep the latest edits.
+            edits = {key: value for key, value in updates.items() if key in pending}
+            if edits:
+                _ = _append_changes(path, edits)
+            self._join(base, path, {**pending, **updates})
+        else:
+            size = _append_changes(path, updates)
+            if size >= LARGE_KEY_FILE or len(self.text) < LARGE_KEY_FILE:
+                try:
+                    self._join(base, path, _read_changes(path))
+                except OSError as error:
+                    print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
         self.before.update(deepcopy(updates))
+
+    def _join(self, base: Path, path: Path, changes: dict[str, object]) -> None:
+        if self.text:
+            data = _joined_keys(self.text, changes)
+        else:
+            records = {**self.changes, **changes}
+            rows = [_key_line(key, value) for key, value in records.items() if value is not None]
+            data = KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+        write_bytes_atomic(base, data)
+        self.text = data
+        self.changes.clear()
+        self.marked = {key for key, value in self.loaded.items() if _has_delivery_mark(value)}
+        if path.exists():
+            _remove_changes(path)
 
 
 def _joined_keys(text: bytes, changes: dict[str, object]) -> bytes:

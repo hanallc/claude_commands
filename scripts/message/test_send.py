@@ -3725,12 +3725,11 @@ class SendTests(SendFixture):
         self.session("id-1", "recipient")
         base = send.STATE / "keys.json"
         changes = send.STATE / "keys.changes"
-        # Join each edit so both readers see the same full file.
-        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 1))
-        for old_sends in (True, False):
-            with self.subTest(old_sends=old_sends):
-                key = f"install-{old_sends}"
-                records = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
+        for old_sends, field in ((True, "once_accepted"), (False, "notice_failures"), (False, "delay_notice_attempted")):
+            with self.subTest(old_sends=old_sends, field=field):
+                key = f"install-{field}"
+                records = {key: {"last": {}, "once_accepted": True},
+                           "padding": {"last": {"p": "x" * review_hold.LARGE_KEY_FILE}}}
                 review_hold.write_message_keys(send.STATE, records)
                 review_hold.prepare_message_keys(send.STATE)
                 if old_sends:
@@ -3738,7 +3737,10 @@ class SendTests(SendFixture):
                         del states[key]["once_accepted"]
                 else:
                     with send.key_states(require_readable=True) as states:
-                        states[key]["notice_failures"] = 1
+                        if field == "notice_failures":
+                            states[key]["notice_failures"] = 1
+                        else:
+                            states[key]["delay_notice_attempted"] = True
                 self.assertFalse(changes.exists())
                 old = cast(send.KeyStates, json.loads(base.read_bytes()))
                 if not old_sends:
