@@ -134,6 +134,15 @@ Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
 The saved recipient can answer from the List command.
 
+A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and to a question on an open change.
+
+- The owner gets the first order after `question_answer.owner_minutes`.
+- The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
+- For a change, the owner is the unit in the Producer cell. If that unit is retired or exited, its showrunner gets the order.
+- A closed item, a parked item, a change with a verdict and an answered question get no order. Feedback on a change gets no order.
+- `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order. A change uses the number of its List item.
+- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. The job does not read questions in a conversation.
+
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.
 The Delivered chip shows those instructions with **Works** and **Not fixed**.

@@ -6975,9 +6975,10 @@ def _question_receipts(keeper_folder: Path) -> Path:
     return keeper_folder / ".question-reminders"
 
 
-def _question_receipt(receipts: Path, item: ListItem, question: question_record.Question,
+def _question_receipt(receipts: Path, subject: str, question: question_record.Question,
                       reminder: QuestionReminder) -> Path:
-    return receipts / f"{item.id}-{question.question_id}-{reminder.value}"
+    """The subject is the List item number, also for a question on a change that names an item."""
+    return receipts / f"{subject}-{question.question_id}-{reminder.value}"
 
 
 def _stored_moment(text: str) -> datetime | None:
@@ -6995,7 +6996,7 @@ def question_wait_minutes() -> tuple[int, int]:
     return settings.whole("question_answer.owner_minutes"), settings.whole("question_answer.producer_minutes")
 
 
-def _question_reminder_due(item: ListItem, question: question_record.Question, receipts: Path,
+def _question_reminder_due(subject: str, question: question_record.Question, receipts: Path,
                            moment: datetime) -> QuestionReminder | None:
     """Return the next order that is due, or None.
 
@@ -7003,7 +7004,7 @@ def _question_reminder_due(item: ListItem, question: question_record.Question, r
     so the owner always gets its full wait.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
-    owner_receipt = _question_receipt(receipts, item, question, QuestionReminder.OWNER)
+    owner_receipt = _question_receipt(receipts, subject, question, QuestionReminder.OWNER)
     try:
         owner_sent = _stored_moment(owner_receipt.read_text())
     except FileNotFoundError:
@@ -7011,7 +7012,7 @@ def _question_reminder_due(item: ListItem, question: question_record.Question, r
         if asked is None or moment < asked + timedelta(minutes=owner_minutes):
             return None
         return QuestionReminder.OWNER
-    if _question_receipt(receipts, item, question, QuestionReminder.PRODUCER).exists():
+    if _question_receipt(receipts, subject, question, QuestionReminder.PRODUCER).exists():
         return None
     if owner_sent is None:
         # An unreadable receipt starts the wait at its file time.
@@ -7027,28 +7028,49 @@ def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
         return False
     receipts = _question_receipts(folder(keeper))
     return any(question.answer is None
-               and _question_receipt(receipts, item, question, QuestionReminder.PRODUCER).exists()
+               and _question_receipt(receipts, item.id, question, QuestionReminder.PRODUCER).exists()
                for question in item.questions)
 
 
-def _question_reminder_target(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
-                              keeper: staff.StaffId) -> staff.StaffId:
-    if reminder is QuestionReminder.PRODUCER:
-        return item.producer or keeper
+def _question_owner(item: ListItem, question: question_record.Question, keeper: staff.StaffId) -> staff.StaffId:
     recipient = question.recipient_id(keeper)
     if recipient == keeper and not isinstance(item.owner, UnassignedOwner):
         return item.owner
     return recipient
 
 
-def _question_reminder_text(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
-                            asked: datetime, owner_name: str, keeper: staff.StaffId) -> str:
-    waited = "has no answer" if reminder is QuestionReminder.OWNER else f"still has no answer from {owner_name}"
-    return (f"URGENT: nate asked a question on List item {item.number} at "
+@dataclass(frozen=True)
+class QuestionOrder:
+    """One urgent order for a question of nate. The subject names its receipt."""
+    subject: str
+    place: str
+    question: question_record.Question
+    reminder: QuestionReminder
+    owner: staff.StaffId
+    producer: staff.StaffId
+    answer_command: str
+
+
+def _question_order_text(order: QuestionOrder, asked: datetime, owner_name: str) -> str:
+    waited = "has no answer" if order.reminder is QuestionReminder.OWNER else f"still has no answer from {owner_name}"
+    return (f"URGENT: nate asked a question on {order.place} at "
             f"{shown_time(asked, labeled=True)}, and it {waited}. Answer it now. Run this command:\n"
-            f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L{item.number} "
-            f"--keeper {keeper} --question {question.question_id} --text '<your answer>'\n"
-            f"nate's question: {question.words}")
+            f"{order.answer_command}\n"
+            f"nate's question: {order.question.words}")
+
+
+def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.StaffSnapshot, moment: datetime) -> None:
+    """Send the order, then save its receipt."""
+    owner = members.by_id(order.owner)
+    target = owner if order.reminder is QuestionReminder.OWNER else members.by_id(order.producer)
+    if target is None:
+        return
+    receipt = _question_receipt(receipts, order.subject, order.question, order.reminder)
+    text = _question_order_text(order, _stored_moment(order.question.asked_at) or moment,
+                                owner.name if owner is not None else "its owner")
+    _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
 
 
 def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
@@ -7066,36 +7088,108 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
             if item.parked_until is not NoTimestamp.UNSET:
                 continue
             due.extend((item, question, reminder) for question in item.questions if question.answer is None
-                       for reminder in (_question_reminder_due(item, question, receipts, moment),)
+                       for reminder in (_question_reminder_due(item.id, question, receipts, moment),)
                        if reminder is not None)
         except (ListError, ValueError, OSError) as error:
             print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
     return due
 
 
+def _change_question_owner(row: Mapping[str, str], members: staff.StaffSnapshot) -> staff.StaffId | None:
+    """Return the unit of the change. A retired or exited unit gives its place to its showrunner."""
+    unit = staff.StaffId(row.get("Producer", ""))
+    chain = (*investigation.owner_chain(unit, members), staff.StaffId(row.get("Production", "")))
+    return next((member.id for identity in chain if (member := members.by_id(identity)) is not None
+                 and not isinstance(member.exited, staff.Exited) and member in staff.active(members, member.kind)), None)
+
+
+def change_question_order(store: record_store.NumberedRecords, key: str, item: ListItem,
+                          question: question_record.Question, owner: staff.StaffId, moment: datetime) -> QuestionOrder | None:
+    """Return the order that is due for one open question on a change, or None.
+
+    The receipt has the number of the List item of the change, so a move of the change sends no second order.
+    """
+    if item.parked_until is not NoTimestamp.UNSET:
+        return None
+    reminder = _question_reminder_due(item.id, question, _question_receipts(store.folder()), moment)
+    if reminder is None:
+        return None
+    reply_command = cast(Callable[[str, str], str], import_module("scripts.review_links.change_page").reply_command)
+    return QuestionOrder(item.id, f"change {key} (List item {item.number})", question, reminder, owner,
+                         item.producer or store.owner, reply_command(key, question.question_id))
+
+
+def _delivery_question_order(store: record_store.NumberedRecords, key: str, row: Mapping[str, str], delivery: Path,
+                             members: staff.StaffSnapshot, moment: datetime) -> QuestionOrder | None:
+    """Read the open question from the delivery file of a change."""
+    from scripts.production import delivery_state
+    from scripts.review_links import review_items
+    fields = cast(object, json.loads(delivery.read_text(encoding="utf-8")))
+    asked = review_items.decode_change_delivery(fields).question
+    if not isinstance(asked, delivery_state.OpenQuestion) or isinstance(asked, review_items.OpenFeedback):
+        return None
+    handed_at = review_items.delivery_time(fields, "handed_at")
+    question = question_record.Question(asked.question_id, handed_at.isoformat() if handed_at is not None else "", asked.text)
+    owner = _change_question_owner(row, members)
+    if owner is None:
+        return None
+    item = list_records.load(store.owner, row.get("Item", ""))
+    return change_question_order(store, key, item, question, owner, moment)
+
+
+def due_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
+                               moment: datetime) -> list[QuestionOrder]:
+    """Return the due orders for the questions on open changes.
+
+    A change with a verdict gets no order. After the move of the changes, the List items hold the questions.
+    """
+    from scripts.production import change_review, change_routing, list_settings
+    folder = change_routing.lists_directory_if_configured()
+    if folder is None or list_settings.read_routes(store.folder())[list_settings.Family.CHANGES] is list_settings.Route.MOVED:
+        return []
+    root = change_routing.review_root()
+    deliveries = {path.name: path for path in root.glob(change_routing.DELIVERY_PREFIX + "*")}
+    due: list[QuestionOrder] = []
+    for path in sorted(folder.glob(change_review.PREFIX + "*.md")):
+        operation_deadline.check()
+        try:
+            snapshot = change_review.review_snapshot(path, include_reviewed=False)
+        except (change_review.ChangeReviewError, ValueError, OSError) as error:
+            print(f"the_list: {path.name}: question reminder: {error}", file=sys.stderr)
+            continue
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            delivery = deliveries.get(change_routing.delivery_name(path.resolve(), row["#"]))
+            if row.get("Verdict") or delivery is None:
+                continue
+            key = f"{path.stem.removeprefix(change_review.PREFIX)}/{row['#']}"
+            try:
+                order = _delivery_question_order(store, key, row, delivery, members, moment)
+            except (ListError, ValueError, OSError) as error:
+                print(f"the_list: {key}: question reminder: {error}", file=sys.stderr)
+                continue
+            if order is not None:
+                due.append(order)
+    return due
+
+
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
-    """Send the urgent orders for a question of nate with no answer (List 2495).
+    """Send the urgent orders for a question of nate with no answer, on a List item or on a change (List 2495).
 
     The owner gets an order after the first wait. The producer gets one after the second wait,
     measured from the owner order. A receipt file keeps each order to one send.
     """
     receipts = _question_receipts(store.folder())
     moment = now()
-    for item, question, reminder in due_question_reminders(store, moment):
+    answer = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer"
+    orders = [QuestionOrder(item.id, f"List item {item.number}", question, reminder,
+                            _question_owner(item, question, store.owner), item.producer or store.owner,
+                            f"{answer} {item.id} --keeper {store.owner} --question {question.question_id} --text '<your answer>'")
+              for item, question, reminder in due_question_reminders(store, moment)]
+    for order in (*orders, *due_change_question_orders(store, members, moment)):
         try:
-            target = members.by_id(_question_reminder_target(item, question, reminder, store.owner))
-            if target is None:
-                continue
-            owner = members.by_id(_question_reminder_target(item, question, QuestionReminder.OWNER, store.owner))
-            asked = _stored_moment(question.asked_at) or moment
-            receipt = _question_receipt(receipts, item, question, reminder)
-            text = _question_reminder_text(item, question, reminder, asked,
-                                           owner.name if owner is not None else "its owner", store.owner)
-            _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
-            receipts.mkdir(mode=0o700, exist_ok=True)
-            write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
+            _send_question_order(order, receipts, members, moment)
         except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
-            print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+            print(f"the_list: {order.subject}: question reminder: {error}", file=sys.stderr)
 
 
 def start_scheduled_job(interval: timedelta) -> None:
