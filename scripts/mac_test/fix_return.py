@@ -294,6 +294,10 @@ def destination_digest(path: Path) -> str:
         return "absent"
 
 
+def matches_original(path: Path, relative: str, digests: dict[str, str]) -> bool:
+    return relative in digests and destination_digest(path) == digests[relative]
+
+
 def git_folder_path(repo_root: Path, name: str) -> Path:
     """Resolve a file in the worktree's own git folder."""
     listed = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--git-path", name],
@@ -365,6 +369,7 @@ def finish_record(repo_root: Path, path: Path) -> str:
     changed: list[str] = []
     removed: list[str] = []
     kept: list[str] = []
+    kept_siblings: list[Path] = []
     digests = record.get("digests", {})
     written_count = len(renames)
     removed_count = len(record["removals"])
@@ -373,8 +378,8 @@ def finish_record(repo_root: Path, path: Path) -> str:
             if not temporary.exists():
                 continue
             relative = str(destination.relative_to(repo_root))
-            if relative not in digests or digests[relative] != destination_digest(destination):
-                temporary.unlink()
+            if not matches_original(destination, relative, digests):
+                kept_siblings.append(temporary)
                 kept.append(relative)
                 written_count -= 1
                 continue
@@ -382,10 +387,9 @@ def finish_record(repo_root: Path, path: Path) -> str:
             changed.append(relative)
         for relative in record["removals"]:
             target = worktree_path(repo_root, relative)
-            current = destination_digest(target)
-            if current == "absent":
+            if not target.exists():
                 continue
-            if digests.get(relative) != current:
+            if not matches_original(target, relative, digests):
                 kept.append(relative)
                 removed_count -= 1
                 continue
@@ -394,6 +398,8 @@ def finish_record(repo_root: Path, path: Path) -> str:
             except FileNotFoundError:
                 continue
             removed.append(relative)
+        for sibling in kept_siblings:
+            sibling.unlink()
         path.unlink()
     except OSError as error:
         if not changed and not removed:
@@ -489,6 +495,11 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
 
     board_reader defaults to read_board, looked up at each call.
     """
+    try:
+        digests = {name: destination_digest(worktree_path(repo_root, name))
+                   for name in (*changes.changed, *changes.removed)}
+    except OSError as error:
+        return FixFailed(str(error))
     if not worktree_unchanged():
         return FixRefused("the worktree changed after the copy")
     board = (board_reader or read_board)(repo_root)
@@ -509,17 +520,21 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
             if not source.is_file() or source.is_symlink():
                 return FixFailed(f"the staged copy of {source.relative_to(staging)} is missing")
         with record_lock(repo_root) as path:
-            digests = {name: destination_digest(worktree_path(repo_root, name))
-                       for name in (*changes.changed, *changes.removed)}
+            if path.exists():
+                return FixRefused("an earlier write is not complete")
             record = FixRecord(state="staging", renames=renames, removals=list(changes.removed), digests=digests)
             write_record(path, record)
             try:
                 for source, temporary, destination in targets:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     stage_file(source, temporary, destination)
+                unchanged = all(matches_original(worktree_path(repo_root, name), name, digests) for name in digests)
             except OSError:
                 _ = finish_record(repo_root, path)
                 raise
+            if not unchanged:
+                _ = finish_record(repo_root, path)
+                return FixRefused("the worktree changed during the write")
             record["state"] = "commit"
             write_record(path, record)
             _ = finish_record(repo_root, path)

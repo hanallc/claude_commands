@@ -388,6 +388,68 @@ class RollForwardTests(unittest.TestCase):
                 self.assertFalse(self.record().exists())
                 self.assertIn("finished a stopped Mac fix: " + summary, output)
 
+    def test_edit_after_tree_check_or_during_staging_refuses_the_whole_write(self) -> None:
+        original = self.files()
+        changes = fix_return.MirrorChanges(("a.rs", "src/b.rs"), ("gone.rs",))
+        stage = fix_return.stage_file
+        for edited in ("a.rs", "gone.rs"):
+            with self.subTest(edited=edited):
+                for name, content in original.items():
+                    _ = (self.worktree / name).write_text(content)
+                checks = 0
+
+                def unchanged() -> bool:
+                    nonlocal checks
+                    checks += 1
+                    if edited == "a.rs":
+                        _ = (self.worktree / edited).write_text("user edit\n")
+                    return True
+
+                def stage_then_edit(source: Path, temporary: Path, destination: Path) -> None:
+                    stage(source, temporary, destination)
+                    if edited == "gone.rs":
+                        _ = (self.worktree / edited).write_text("user edit\n")
+
+                with patch.object(fix_return, "stage_file", stage_then_edit):
+                    result = fix_return.apply_fix(self.worktree, self.staging, changes, unchanged)
+                self.assertEqual(result, fix_return.FixRefused("the worktree changed during the write"))
+                self.assertEqual(checks, 1)
+                self.assertEqual(self.files(), {**original, edited: "user edit\n"})
+                self.assertFalse(self.record().exists())
+
+    def test_recovery_counts_a_kept_file_after_a_later_removal_fails(self) -> None:
+        self.stop_return("renames")
+        _ = (self.worktree / "src/b.rs").write_text("user edit\n")
+        unlink = Path.unlink
+
+        def fail_removal(path: Path, missing_ok: bool = False) -> None:
+            if path == self.worktree / "gone.rs":
+                raise OSError("removal failed")
+            unlink(path, missing_ok=missing_ok)
+
+        with patch.object(Path, "unlink", fail_removal), self.assertRaisesRegex(OSError, "removal failed"):
+            _ = fix_return.finish(self.worktree)
+        self.assertIn("2 file(s) written, 1 removed; kept 1 newer file: src/b.rs", self.next_verify_start())
+        self.assertEqual(self.files(), {"a.rs": "fixed a.rs\n", "src/b.rs": "user edit\n", "c.rs": "fixed c.rs\n"})
+
+    def test_second_write_preserves_the_pending_record_and_siblings(self) -> None:
+        self.stop_return("renames")
+        before = self.files()
+        pending = self.record().read_bytes()
+        result = fix_return.apply_fix(self.worktree, self.staging, fix_return.MirrorChanges(("c.rs",), ()), lambda: True)
+        self.assertEqual(result, fix_return.FixRefused("an earlier write is not complete"))
+        self.assertEqual(self.record().read_bytes(), pending)
+        self.assertEqual(self.files(), before)
+        self.assertIn("3 file(s) written, 1 removed", self.next_verify_start())
+
+    def test_legacy_removal_keeps_an_unreadable_file(self) -> None:
+        fix_return.write_record(self.record(), fix_return.FixRecord(state="commit", renames=[], removals=["gone.rs"]))
+        with patch.object(fix_return, "destination_digest", side_effect=PermissionError("unreadable")):
+            summary = fix_return.finish(self.worktree)
+        self.assertIn("0 removed; kept 1 newer file: gone.rs", summary)
+        self.assertEqual(self.files()["gone.rs"], "removed by the fix\n")
+        self.assertFalse(self.record().exists())
+
     def test_stopped_write_reports_only_completed_changes_and_recovers(self) -> None:
         original = self.files()
         fixed = {"a.rs": "fixed a.rs\n", "src/b.rs": "fixed src/b.rs\n", "c.rs": "fixed c.rs\n"}
