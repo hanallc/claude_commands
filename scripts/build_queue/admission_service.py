@@ -5227,7 +5227,7 @@ class AdmissionServer:
                 continue
             waiting.landing = ORDINARY_TEST
             record_ordinary_job(waiting.row, waiting.request, self.proc.path)
-            self._save_place(waiting.request, waiting.row)
+            self._save_place(waiting.request, waiting.row, landing=ORDINARY_TEST)
 
     def _unowned_memory(self, evidence: SystemEvidence, rows: list[records.Reservation]
                         ) -> tuple[records.UnownedSliceMemory, ...]:
@@ -6456,13 +6456,17 @@ class AdmissionServer:
 
 
     def _save_place(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
-                    row: records.Waiter, *, landing: LandingTest | OrdinaryTest = ORDINARY_TEST) -> None:
+                    row: records.Waiter, *, landing: LandingTest | OrdinaryTest | None = None) -> None:
+        """Save the place of a waiting step. Without a landing reading, the place keeps its landing mark (List 203)."""
         if isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace):
             return
         key = _place_key(request.owner, row["since"])
         previous = self.places.get(key)
         run = request.run if isinstance(request, (wire.AdmitRequest, wire.PlacementRequest)) else wire.NO_RUN
-        place = replace(waiter_place(row, request.episode, run=run), landing_merge=isinstance(landing, LandingTest))
+        landing_merge = isinstance(landing, LandingTest)
+        if landing is None and previous is not None and previous.episode == request.episode:
+            landing_merge = previous.landing_merge
+        place = replace(waiter_place(row, request.episode, run=run), landing_merge=landing_merge)
         if previous is not None:
             if previous.episode == request.episode:
                 place = replace(place, queue_identity=previous.queue_identity, lost_launch_at=previous.lost_launch_at)

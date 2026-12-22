@@ -3620,6 +3620,9 @@ class PlacementTests(unittest.TestCase):
             request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
             server = fixture.server
             self.assertIsInstance(server.handle_request(request)[-1], wire.PlacementWait)
+            # A repeat reads no landing test, so it keeps the mark that the last pass gave the place.
+            key, saved_place = next(iter(server.places.items()))
+            server.places[key] = replace(saved_place, landing_merge=True)
             server.persist()
             before = fixture.state_text()
             fixture.clock.advance(0.5)
