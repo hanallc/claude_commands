@@ -12873,23 +12873,16 @@ class Ledger:
         """
         ids = tuple(finding_ids)
         writer = self._ticket_writer
-        if reading is not None and writer is not None:
-            _ = _decision(writer, "follow-reading", at, ids, reading.tip,
-                          [item.finding.finding_id for item in reading.outcomes])
-        elif reading is not None and (reading.tip != at
+        if reading is not None and (reading.tip != at
                                     or tuple(item.finding.finding_id for item in reading.outcomes) != ids):
             raise LedgerError("the follow reading does not match the requested findings and tip")
-
-        def same_tip() -> bool:
-            live = self.synced_commit()
-            return bool(_decision(writer, "follow-equal", at, live)) if writer is not None else at == live
 
         def moved_tip() -> LedgerError:
             return LedgerError(f"the synced tip moved from {at} since the declarations were read; rerun")
 
         def attempt() -> DeclarationReading:
             nonlocal reading
-            if not same_tip():
+            if self.synced_commit() != at:
                 raise moved_tip()
             tip = None if self._use_finding_reader() else self._tip(at)
             ticket_read = self._ticket_snapshot_available()
@@ -12938,14 +12931,13 @@ class Ledger:
                                 or isinstance(item, FindingSite) and isinstance(item.evidence, UnchangedSite))
                 renamed = ()
             with self._write_transaction(immediate=True):
-                if not same_tip():
+                if self.synced_commit() != at:
                     raise moved_tip()
                 changed_ids = tuple(item.finding.finding_id for item in changed)
                 anchors: Mapping[str, str]
                 # Refill writes do not change the revision. A supplied reading has no revision.
-                if writer is not None and _decision(writer, "follow-lock", revision):
-                    answers = [(answer, approved(path)) for path, answer in decisions.items()]
-                    if not _decision(writer, "follow-approvals", answers):
+                if revision is not None and self.revision() == revision:
+                    if any(approved(path) != answer for path, answer in decisions.items()):
                         raise ChangedBeforeLock("the proposal decisions changed during follow; rerun")
                     current = DeclarationReading(at, changed)
                     anchors = {}
@@ -12957,9 +12949,7 @@ class Ledger:
                     current = self._declaration_reading(changed_ids, tip, approved)
                     anchors = {}
                 validate(current)
-                matches = (bool(_decision(writer, "follow-equal", encode_proof(current.outcomes), encode_proof(changed)))
-                           if writer is not None and current.outcomes is not changed else current.outcomes == changed)
-                if not matches:
+                if current.outcomes != changed:
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
                 if changes:
                     affected = tuple(map(text, json_list(changes.pop("reservations"))))
@@ -12969,8 +12959,11 @@ class Ledger:
                                              for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
                                              if isinstance(finding.build_ticket, BuildTicket)}))
                 if writer is not None:
-                    active = json_list(_decision(writer, "follow-reservations", affected))
-                    reservations = {id: self.open_ticket_reservation(self._ticket(id)) for id in map(text, active)}
+                    active = cast(list[tuple[str, str]], _decision(writer, "follow-reservations", affected))
+                    reservations: dict[str, TicketReservation] = {}
+                    for id, state in active:
+                        reply = json_object(_decision(writer, "reservation-open", id, state, "", []))
+                        reservations[id] = self._decode_reservation(json_object(reply["plan"]))
                 else:
                     reservations = {id: self.open_ticket_reservation(ticket) for id in affected
                                     if (ticket := self._ticket(id))["state"] in ("assigned", "checkpointed")}

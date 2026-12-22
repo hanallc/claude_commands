@@ -244,15 +244,6 @@ def _selection_check(action: str, *inputs: object) -> dict[str, object]:
 
 
 def check_current(observed: Observation, live: Observation) -> None:
-    if style_config.ticket_source() == style_config.ReaderSource.RUST:
-        def fields(state: Observation) -> dict[str, object]:
-            revision = state.ledger_revision
-            return {"main tip": state.main_tip, "synced tip": state.synced_tip, "unit tip": state.unit_tip,
-                    "rule pins": dict(state.rule_pins),
-                    "ledger revision": revision.value if isinstance(revision, PresentLedgerRevision) else None}
-
-        _ = _selection_check("current", fields(observed), fields(live))
-        return
     """Refuse the write when any observed field moved after the reply was computed."""
     for name, before, after in (("main tip", observed.main_tip, live.main_tip),
                                 ("synced tip", observed.synced_tip, live.synced_tip),
@@ -435,11 +426,8 @@ def add_ticket(ledger: style_ledger.Ledger, row: Mapping[str, object]) -> None:
                       proposals=tuple(Path(path) for path in _texts(row.get("proposals", []))))
     expected = {rule: json_text(blob) for rule, blob in json_object(row["rule_blobs"]).items()}
     pinned = {text.rule_id: text.blob for text in ledger.pinned_rule_texts(identity)}
-    message = f"ticket {identity} pinned {pinned}, but cargo style read {expected}"
-    if style_config.ticket_source() == style_config.ReaderSource.RUST:
-        _ = _selection_check("pins", expected, pinned, message)
-    elif pinned != expected:
-        raise StaleSelection("stale selection: " + message)
+    if pinned != expected:
+        raise StaleSelection(f"stale selection: ticket {identity} pinned {pinned}, but cargo style read {expected}")
 
 
 def reply_declaration(value: object) -> declarations.Declaration:
@@ -515,16 +503,16 @@ def _follow_matches(claim: Mapping[str, object], outcome: style_ledger.Declarati
 
 def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str, ...], tip: str,
                               claims: Sequence[Mapping[str, object]]) -> None:
+    if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
+            or len(set(identities)) != len(identities)):
+        raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
+    if ledger.synced_commit() != tip:
+        raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     rust = style_config.ticket_source() == style_config.ReaderSource.RUST
     if rust:
-        selected = _selection_check("candidates", identities, tip, ledger.synced_commit(), claims)
+        selected = _selection_check("candidates", claims)
         mutations = {identities[index]: claims[index] for index in map(json_integer, json_list(selected["mutations"]))}
     else:
-        if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
-                or len(set(identities)) != len(identities)):
-            raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
-        if ledger.synced_commit() != tip:
-            raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
         mutations = {json_text(claim["finding_id"]): claim for claim in claims if _follow_mutates_finding(claim)}
     if not mutations:
         return
@@ -572,20 +560,11 @@ def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, objec
     if "outcomes" in effect:
         _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"))
         return
-    rust = style_config.ticket_source() == style_config.ReaderSource.RUST
-    current = ledger.synced_commit()
-    if rust:
-        _ = _selection_check("legacy", tip, current, [])
-    elif current != tip:
+    if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     findings = {finding.finding_id: finding for finding in ledger.named_held(identities)}
-    folders = (finding.state.proposal.parent for finding in findings.values()
-               if isinstance(finding.state, style_ledger.Filed))
-    if rust:
-        selected = _selection_check("legacy", tip, current, list(map(str, folders)))["folder"]
-        folder = None if selected is None else Path(json_text(selected))
-    else:
-        folder = next(folders, None)
+    folder = next((finding.state.proposal.parent for finding in findings.values()
+                   if isinstance(finding.state, style_ledger.Filed)), None)
     if folder is not None:
         writer = style_proposals.decision_writer(ledger, folder, "")
         with redirect_stdout(io.StringIO()):
@@ -593,11 +572,9 @@ def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, objec
         identities = tuple(outcome.finding.finding_id for outcome in plan.reading.outcomes)
     reading = ledger.follow_declarations(identities, tip, style_proposals.approved_decision)
     followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
-    message = f"follow read {followed} at {reading.tip}, but cargo style read {identities} at {tip}"
-    if rust:
-        _ = _selection_check("result", tip, reading.tip, identities, followed, message)
-    elif reading.tip != tip or followed != identities:
-        raise StaleSelection("stale selection: " + message)
+    if reading.tip != tip or followed != identities:
+        raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
+                             + f"but cargo style read {identities} at {tip}")
 
 
 def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[str, object]) -> None:
@@ -628,10 +605,7 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
     match json_text(effect["kind"]):
         case "advance_ticket_counter":
             value = json_integer(effect["value"])
-            taken = ledger.next_ticket_id()
-            if style_config.ticket_source() == style_config.ReaderSource.RUST:
-                _ = _selection_check("counter", value, taken)
-            elif taken != str(value):
+            if (taken := ledger.next_ticket_id()) != str(value):
                 raise StaleSelection(f"stale selection: the next ticket id is {taken}, but cargo style read {value}")
         case "ticket_drop":
             ticket = json_text(effect["ticket"])
