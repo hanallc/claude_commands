@@ -8755,21 +8755,11 @@ class Ledger:
             else:
                 raise LedgerError("hand-off merge requires a branch point saved by reconcile")
         branch_tip = pushed_branch_point_tip(self.repo, branch_point)
-        contained = self._is_ancestor(checkpoint, branch_tip)
-        if self._ticket_writer is not None:
-            verify = self._handoff_plan({"evidence": {
-                "checkpoint": checkpoint, "branch": branch_point, "supplied": merge_commit, "contained": contained,
-            }}) == "verify"
-        else:
-            if not contained:
-                raise LedgerError(f"{checkpoint}: hand-off is not merged into {branch_point}")
-            verify = bool(merge_commit)
-        if verify:
+        if not self._is_ancestor(checkpoint, branch_tip):
+            raise LedgerError(f"{checkpoint}: hand-off is not merged into {branch_point}")
+        if merge_commit:
             actual_merge = _git(self.repo, "rev-parse", "--verify", f"{merge_commit}^{{commit}}")
-            if self._ticket_writer is not None:
-                for older, newer in ((checkpoint, actual_merge), (actual_merge, branch_tip)):
-                    _ = self._handoff_plan({"verify": (checkpoint, branch_point, merge_commit, self._is_ancestor(older, newer))})
-            elif not self._is_ancestor(checkpoint, actual_merge) or not self._is_ancestor(actual_merge, branch_tip):
+            if not self._is_ancestor(checkpoint, actual_merge) or not self._is_ancestor(actual_merge, branch_tip):
                 raise LedgerError(f"{checkpoint}: {merge_commit} is not merge evidence on {branch_point}")
         else:
             actual_merge = self._first_merge(checkpoint, branch_point, branch_tip)
@@ -13453,8 +13443,9 @@ class Ledger:
                     fact = {"inside": self._merge_history(checkpoint, tip, merges)}
                 evidence.append((checkpoint, row["state"], fact))
         except GitReadFailed:
-            # Reconcile commits each earlier handoff even when a later Git read fails.
-            apply()
+            # Keep the earlier handoffs when a later Git read fails.
+            if evidence:
+                apply()
             raise
         if evidence:
             apply()
@@ -13478,7 +13469,8 @@ class Ledger:
                 else:
                     evidence.append({"ancestor": (identity, peers, self._is_ancestor(target, tip))})
             except GitReadFailed:
-                self._apply_reconciliation(evidence, changes)
+                if evidence:
+                    self._apply_reconciliation(evidence, changes)
                 with self.git_operation(f"ticket {identity} reconcile"):
                     raise
         self._apply_reconciliation(evidence, changes)
@@ -13516,9 +13508,7 @@ class Ledger:
         with self.git_operation(f"reconcile {style_branch}"):
             branch_tip = pushed_branch_point_tip(self.repo, branch_point)
             present = _git_bytes(self.repo, "show-ref", "--verify", "--quiet", style_branch, answers=GitExitAnswers(frozenset({0, 1})))
-            fallback = (self._handoff_plan({"style_tip": (present.returncode, branch_tip)})
-                        if self._ticket_writer is not None else branch_tip if present.returncode == 1 else None)
-            style_tip = text(fallback) if fallback is not None else _git(self.repo, "rev-parse", "--verify", f"{style_branch}^{{commit}}")
+            style_tip = branch_tip if present.returncode == 1 else _git(self.repo, "rev-parse", "--verify", f"{style_branch}^{{commit}}")
         changes: list[str] = []
         if self._ticket_writer is not None:
             needs_sync = _decision(self._ticket_writer, "handoff", {"sync": style_branch}) is True

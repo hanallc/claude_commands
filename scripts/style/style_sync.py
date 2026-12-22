@@ -221,16 +221,10 @@ def lint_records(output: str, checkout: Path) -> tuple[ToolLintRecord, ...]:
     return tuple(ToolLintRecord(tool, passed[tool], MappingProxyType(diagnostics[tool])) for tool in TOOLS)
 
 
-def _sync_plan(ledger: style_ledger.Ledger, **request: object) -> object:
-    plan = cast(Callable[[object], object], getattr(ledger, "_handoff_plan"))
-    return plan(request)
-
-
 def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
     """Compare the tip with the unit branch or the style branch."""
     tip = git(repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
     sync = direct_route(repo, unit)
-    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
     comparison_branch = sync.branch.name if isinstance(sync, DirectUnitSync) else style_branch
     if isinstance(sync, DirectUnitSync):
         style_branch = sync.route.receiving_branch
@@ -238,14 +232,7 @@ def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
         with style_ledger.publication_lock(worktree), style_ledger.open_ledger(repo) as ledger:
             _ = style_plan.recover_publication(worktree, ledger)
             opened = ledger.ticket_open(str(sync.unit))
-            if rust:
-                action = _sync_plan(ledger, own=[ticket["state"] for ticket in opened])
-                if action == "inspect":
-                    action = _sync_plan(ledger, changed=bool(changed_files(worktree)))
-                wait = action == "wait"
-            else:
-                wait = any(ticket["state"] == "assigned" for ticket in opened) or bool(changed_files(worktree))
-            if wait:
+            if any(ticket["state"] == "assigned" for ticket in opened) or changed_files(worktree):
                 ledger.wait_for_sync(str(sync.unit))
                 return 4
             _ = git(worktree, "merge", "--ff", "--no-edit", tip)
@@ -254,21 +241,16 @@ def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
             pending = style_ledger.publication_path(worktree, "pending-sync")
             if pending.exists():
                 target = pending.read_text().strip()
-                status = subprocess.run(["git", "-C", str(worktree), "merge-base", "--is-ancestor", target, "HEAD"],
-                                        capture_output=True, check=False).returncode
-                clear = _sync_plan(ledger, clear_pending=status) if rust else status == 0
-                if clear:
+                if subprocess.run(["git", "-C", str(worktree), "merge-base", "--is-ancestor", target, "HEAD"],
+                                  capture_output=True, check=False).returncode == 0:
                     pending.unlink()
             ledger.clear_sync_wait(str(sync.unit))
     style_branch = "refs/heads/" + style_branch.removeprefix("refs/heads/")
     comparison_branch = "refs/heads/" + comparison_branch.removeprefix("refs/heads/")
     tree = git(repo, "rev-parse", "--verify", f"{tip}^{{tree}}")
-    other = git(repo, "rev-parse", "--verify", f"{comparison_branch}^{{tree}}")
-    if not rust and tree != other:
+    if tree != git(repo, "rev-parse", "--verify", f"{comparison_branch}^{{tree}}"):
         return 1
     with style_ledger.open_ledger(repo) as ledger:
-        if rust and not _sync_plan(ledger, same_tree=(tree, other)):
-            return 1
         ledger.set_tip(tip, style_branch)
         ledger.tip_done(tip, "own hand-off")
     print("seen (own hand-off: synced with no lint run)")
@@ -1042,20 +1024,6 @@ def _waiting_directors(name: str) -> tuple[WaitingUnitDirector, ...]:
         raise Refusal("roster: " + " ".join(str(error).splitlines())) from error
 
 
-def _wake_plan(ledger: style_ledger.Ledger, waits: tuple[style_ledger.SyncWait, ...],
-               productions: tuple[ConfiguredStyleProduction, ...]) -> list[tuple[str, str, str]]:
-    roster = [{"name": production.name, "units": [assignment.unit for assignment in production.config.assignments],
-               "directors": [(director.unit, director.address) for director in _waiting_directors(production.name)]}
-              for production in productions]
-    units: list[dict[str, str]] = []
-    for wait in waits:
-        try:
-            units.append({"unit": ledger.unit_name(wait.unit), "failure": ""})
-        except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
-            units.append({"unit": "", "failure": str(error)})
-    return cast(list[tuple[str, str, str]], _sync_plan(ledger, wake=(units, roster)))
-
-
 def wake_waiters(repo: Path, ticket_id: str) -> None:
     """Retry waiting directors after a merge, retaining undelivered wakes."""
     with style_ledger.open_ledger(repo) as ledger:
@@ -1071,28 +1039,18 @@ def wake_waiters(repo: Path, ticket_id: str) -> None:
         if not productions:
             return
         try:
-            plan: list[tuple[str, str, str]] | None = None
-            directors: tuple[WaitingUnitDirector, ...] = ()
-            if style_config.ticket_source() is style_config.ReaderSource.RUST:
-                plan = _wake_plan(ledger, waits, productions)
-            else:
-                directors = tuple(director for production in productions for director in _waiting_directors(production.name)
-                                  if director.unit in {assignment.unit for assignment in production.config.assignments})
+            directors = tuple(director for production in productions for director in _waiting_directors(production.name)
+                              if director.unit in {assignment.unit for assignment in production.config.assignments})
         except Refusal as error:
             for wait in waits:
                 print(f"style_ledger: wake {wait.unit}: {error}")
             return
-        for index, wait in enumerate(waits):
+        for wait in waits:
             try:
-                if plan is not None:
-                    action, name, address = plan[index]
-                    if action == "refuse":
-                        raise Refusal(name)
-                else:
-                    unit = ledger.unit_name(wait.unit)
-                    address = director_address(directors, unit)
-                    name = next(production.name for production in productions
-                                if unit in {assignment.unit for assignment in production.config.assignments})
+                unit = ledger.unit_name(wait.unit)
+                address = director_address(directors, unit)
+                name = next(production.name for production in productions
+                            if unit in {assignment.unit for assignment in production.config.assignments})
                 result = subprocess.run(session_send.send_argv("--to", address, "--from", name,
                     "--text", f"ticket {ticket_id} merged; refill.",
                     "--timeout", str(SEND_SECONDS), python_interpreter=PYTHON,
@@ -1106,35 +1064,11 @@ def wake_waiters(repo: Path, ticket_id: str) -> None:
             ledger.acknowledge_sync_wait(wait)
 
 
-def _delivery_plan(ledger: style_ledger.Ledger, parent: str, selected: str = "") -> list[tuple[str, str]]:
-    rows = [(row["checkpoint"], row["state"], row["sent_to"]) for row in ledger.pending_handoffs()
-            if not selected or row["checkpoint"] == selected]
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        return cast(list[tuple[str, str]], _sync_plan(ledger, delivery=(parent, rows)))
-    plan: list[tuple[str, str]] = []
-    for checkpoint, state, sent_to in rows:
-        action = "notice"
-        if not parent:
-            action = "root"
-        elif state == "pending":
-            action = "send"
-        elif sent_to != parent:
-            action = "reroute"
-        plan.append((checkpoint, action))
-    return plan
-
-
-def _record_delivery(ledger: style_ledger.Ledger, checkpoint: str, parent: str, action: str) -> None:
-    if action == "send":
-        ledger.handoff_send(checkpoint, parent)
-    elif action == "reroute":
-        ledger.handoff_reroute(checkpoint, parent)
-
-
 def replay_handoffs(ledger: style_ledger.Ledger, name: str, parent: str) -> int:
     failed = False
-    for checkpoint, action in _delivery_plan(ledger, parent):
-        if action == "root":
+    for row in ledger.pending_handoffs():
+        checkpoint = row["checkpoint"]
+        if not parent:
             print(f"root: merge {checkpoint[:7]} with --root-self")
             continue
         try:
@@ -1145,7 +1079,10 @@ def replay_handoffs(ledger: style_ledger.Ledger, name: str, parent: str) -> int:
             continue
         if delivery == "queued":
             print(f"hand-off {checkpoint[:7]}: queued for {parent}")
-        _record_delivery(ledger, checkpoint, parent, action)
+        if row["state"] == "pending":
+            ledger.handoff_send(checkpoint, parent)
+        elif row["sent_to"] != parent:
+            ledger.handoff_reroute(checkpoint, parent)
     return int(failed)
 
 
@@ -1159,10 +1096,7 @@ def resume(repo: Path, name: str, branch_point: str, style_branch: str) -> int:
     with style_ledger.open_ledger(repo) as ledger:
         for change in ledger.reconcile(branch_point, style_branch):
             print(change, flush=True)
-        direct = production is not None and isinstance(production.config.route, style_config.ParentUnitRoute)
-        replay = (_sync_plan(ledger, replay=direct)
-                  if style_config.ticket_source() is style_config.ReaderSource.RUST else not direct)
-        if not replay:
+        if production is not None and isinstance(production.config.route, style_config.ParentUnitRoute):
             return 0
         return replay_handoffs(ledger, name, runner_value("parent", name))
 
@@ -1172,9 +1106,7 @@ def send_handoff(repo: Path, name: str, checkpoint: str) -> int:
         checkpoint = git(repo, "rev-parse", "--verify", f"{checkpoint}^{{commit}}")
         ledger.handoff_add(checkpoint)
         parent = runner_value("parent", name)
-        root = (_sync_plan(ledger, delivery=(parent, [(checkpoint, "pending", "")])) == [[checkpoint, "root"]]
-                if style_config.ticket_source() is style_config.ReaderSource.RUST else not parent)
-        if root:
+        if not parent:
             print(f"root: merge {checkpoint[:7]} with --root-self")
             return 0
         try:
@@ -1184,8 +1116,12 @@ def send_handoff(repo: Path, name: str, checkpoint: str) -> int:
             return 1
         if delivery == "queued":
             print(f"hand-off {checkpoint[:7]}: queued for {parent}")
-        for identity, action in _delivery_plan(ledger, parent, checkpoint):
-            _record_delivery(ledger, identity, parent, action)
+        row = next((row for row in ledger.pending_handoffs() if row["checkpoint"] == checkpoint), None)
+        if row is not None:
+            if row["state"] == "pending":
+                ledger.handoff_send(checkpoint, parent)
+            elif row["sent_to"] != parent:
+                ledger.handoff_reroute(checkpoint, parent)
         return 0
 
 
