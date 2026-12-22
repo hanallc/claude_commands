@@ -7833,7 +7833,7 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
                 if _HIDDEN_REMOVAL.fullmatch(name) is not None:
                     _ = _recover_staged_folder(path, authorized, wait=wait)
                 else:
-                    _ = remove_build_folder(path, parent=authorized.for_target(path), wait=wait)
+                    _ = remove_build_folder(path, parent=authorized.for_target(path), wait=wait, repair_access=True)
     except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
         pass
 

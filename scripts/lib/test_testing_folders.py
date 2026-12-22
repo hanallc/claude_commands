@@ -224,6 +224,11 @@ class Bytecode(unittest.TestCase):
                 stopped, folder, child, pid = self.start()
                 self.assertTrue(live_child.is_dir())
                 self.assertEqual(pid, stopped.pid)
+                # A test of the List stop leaves a backup that is read only.
+                backup = child / "backup"
+                backup.mkdir()
+                (backup / ".list-allocation.lock").touch(0o400)
+                backup.chmod(0o500)
                 stopped.send_signal(number)
                 _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(stopped.returncode, -number)
