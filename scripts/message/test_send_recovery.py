@@ -1357,7 +1357,7 @@ class SendTests(SendFixture):
         self.assertEqual([files.sealed_path.read_bytes(), files.followup_path.read_bytes()], snapshots)
         self.staff_rows["recipient"] = row
         self.outcome = send.Result("sent", "accepted the group")
-        callback, = (timer for timer in timers.active_callbacks(include_scan=True) if timer.callback == ["_scan-director-groups"])
+        callback, = (timer for timer in timers.active_callbacks(include_scan=True) if timer.callback == ["_retry-director-groups"])
         for _retry in range(2):
             self.assertEqual(shutdown.main(callback.callback), 0)
         self.assertEqual([message.key for message in self.relayed], [resume.key, files.followup_key, receipt])

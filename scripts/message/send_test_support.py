@@ -447,13 +447,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
                 return ""
             case "show":
                 if unit.suffix == ".timer":
-                    if not unit.is_file():
-                        return "ActiveState=inactive"
-                    return "ActiveState=active" + "".join(
-                        f"\nTimersMonotonic={{ {name}={arg.removeprefix(flag)} ; next_elapse=0 }}"
-                        for arg in unit.read_text().split()
-                        for flag, name in (("--on-unit-active=", "OnUnitActiveUSec"), ("--on-unit-inactive=", "OnUnitInactiveUSec"))
-                        if arg.startswith(flag))
+                    return "ActiveState=active" if unit.is_file() else "ActiveState=inactive"
                 state = "active" if unit.with_suffix(".running").exists() else "inactive"
                 argv = unit.read_text() if unit.is_file() else ""
                 return f"ActiveState={state}\nExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}\n"

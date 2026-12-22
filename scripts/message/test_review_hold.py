@@ -47,7 +47,7 @@ class FakeProducerTimers:
         script = (
             f"#!{sys.executable}\n"
             + """\
-import json, shlex, sys
+import json, sys
 from pathlib import Path
 
 root = Path.home()
@@ -60,7 +60,7 @@ if command == "systemd-run":
         print("Fixture cannot start the timer.", file=sys.stderr)
         sys.exit(1)
     unit = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--unit="))
-    if unit.startswith("director-group-scan-") and (root / (unit + ".timer")).exists():
+    if unit.startswith("director-group-retry-") and (root / (unit + ".timer")).exists():
         sys.exit(1)
     (root / (unit + ".timer")).write_text(" ".join(args))
     start = next(index for index, arg in enumerate(args) if not arg.startswith("--"))
@@ -69,18 +69,7 @@ else:
     timer = root / args[-1]
     if timer.name.startswith("director-group-recovery-") and (root / "unknown-state").exists() and "stop" not in args:
         sys.exit(1)
-    if "daemon-reload" in args:
-        if (root / "refuse-producer-timer").exists():
-            sys.exit(1)
-        for path in (root / "systemd/user").glob("director-group-scan-*.timer.d/*.conf"):
-            unit = path.parent.name.removesuffix(".timer.d")
-            interval = path.read_text().split("OnUnitActiveSec=")[1].splitlines()[0]
-            (root / (unit + ".timer")).write_text(f"--on-unit-active={interval} --on-unit-inactive={interval}")
-            service = root / "systemd/user" / (unit + ".service.d/scan.conf")
-            if service.exists():
-                argv = shlex.split(service.read_text().split("ExecStart=")[-1])
-                (root / (unit + ".service")).write_text(" ".join(argv))
-    elif "stop" in args:
+    if "stop" in args:
         timer.unlink(missing_ok=True)
     elif "is-active" in args:
         print("active" if timer.is_file() else "inactive")
@@ -88,10 +77,6 @@ else:
     elif "show" in args:
         if timer.suffix == ".timer":
             print("ActiveState=" + ("active" if timer.exists() else "inactive"))
-            for arg in timer.read_text().split() if timer.exists() else ():
-                for flag, name in (("--on-unit-active=", "OnUnitActiveUSec"), ("--on-unit-inactive=", "OnUnitInactiveUSec")):
-                    if arg.startswith(flag):
-                        print("TimersMonotonic={ " + name + "=" + arg.removeprefix(flag) + " ; next_elapse=0 }")
             sys.exit(0)
         running = timer.with_suffix(".running").exists()
         print("ActiveState=" + ("active" if running else "inactive"))
@@ -113,7 +98,7 @@ else:
             args = cast(list[str], json.loads(line))
             actions = {"release-producer-batch", "_recover-director-groups"}
             if include_scan:
-                actions.add("_scan-director-groups")
+                actions.update(("_scan-director-groups", "_retry-director-groups"))
             action = next((arg for arg in args if arg in actions), "")
             if args[0] != "systemd-run":
                 continue
@@ -125,10 +110,10 @@ else:
                 if shell is None:
                     continue
                 argument = args[shell + 1]
-                if argument == "--scan":
+                if argument in ("--scan", "--retry"):
                     if not include_scan:
                         continue
-                    callback = ["_scan-director-groups"]
+                    callback = ["_retry-director-groups" if argument == "--retry" else "_scan-director-groups"]
                 else:
                     callback = ["_recover-director-groups", argument]
             unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
@@ -488,10 +473,10 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         review_hold.arm_director_group_retry()
         review_hold.arm_director_group_retry()
         callback, = FakeProducerTimers(self.root).callbacks(include_scan=True)
-        self.assertEqual(callback.unit, "director-group-scan-linux")
+        self.assertEqual(callback.unit, "director-group-retry-linux")
         shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
         command = callback.arguments[callback.arguments.index(str(shell)):]
-        self.assertEqual(command, [str(shell), "--scan"])
+        self.assertEqual(command, [str(shell), "--retry"])
         self.assertIn(f"--property=RuntimeMaxSec={2 * review_hold.batch_retry_seconds()}s", callback.arguments)
         self.assertIn("--on-active=30.000000s", callback.arguments)
         self.assertIn(f"--on-unit-active={review_hold.batch_retry_seconds()}s", callback.arguments)
@@ -527,8 +512,8 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         self.assertEqual(shutdown.main(legacy.split()[2:]), 0)
         self.assertFalse(timer.exists())
         callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks(include_scan=True)
-                     if timer.callback == ["_scan-director-groups"])
-        self.assertEqual(callback.unit, "director-group-scan-linux")
+                     if timer.callback == ["_retry-director-groups"])
+        self.assertEqual(callback.unit, "director-group-retry-linux")
         self.assertTrue(callback.arguments[-2].endswith("/director_group_recovery.sh"))
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
@@ -572,9 +557,11 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         self.assertEqual(shutdown.main(["_recover-director-groups", identity]), 0)
         self.assertFalse(timer.exists())
         scan, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
-        self.assertEqual(scan.callback, ["_scan-director-groups"])
+        self.assertEqual(scan.callback, ["_retry-director-groups"])
 
     def test_busy_director_recovery_migrates_the_legacy_scan_timer(self) -> None:
+        from scripts.agents import shutdown
+
         self.director_config(4096)
         identity = staff.StaffId("director-fixed")
         retry = review_hold.director_retry_unit(identity)
@@ -584,13 +571,19 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
             _ = (self.root / f"{unit}.service").write_text(f"/old/python shutdown.py {action}")
         (self.root / f"{retry}.running").touch()
 
-        review_hold.arm_director_group_retry()
+        self.assertEqual(shutdown.main(["_scan-director-groups"]), 0)
+        self.assertFalse((self.root / f"{scan}.timer").exists())
         retry_command = (self.root / f"{retry}.service").read_text()
         self.assertTrue(retry_command.startswith("/old/python "))
         self.assertTrue((self.root / f"{retry}.timer").exists())
         shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-        self.assertEqual((self.root / f"{scan}.service").read_text(), f"{shell} --scan")
-        active = (self.root / f"{scan}.timer").read_text().split()
+        self.assertEqual(shutdown.main(["_recover-director-groups", identity]), 0)
+        self.assertFalse((self.root / f"{retry}.timer").exists())
+        callback, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
+        self.assertEqual(callback.unit, "director-group-retry-linux")
+        self.assertEqual(callback.callback, ["_retry-director-groups"])
+        self.assertEqual((self.root / f"{callback.unit}.service").read_text(), f"{shell} --retry")
+        active = (self.root / f"{callback.unit}.timer").read_text().split()
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", active)
         self.assertIn(f"--on-unit-active={review_hold.batch_retry_seconds()}s", active)
 

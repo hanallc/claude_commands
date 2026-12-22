@@ -65,7 +65,7 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         return [str(launcher), "director"]
 
     def test_idle_scan_starts_recovery_only_for_work_or_uncertainty(self) -> None:
-        command = [self.recovery_command()[0], "--scan"]
+        command = [self.recovery_command()[0], "--retry"]
         path = review_hold.BatchRecipientKey.director("idle").state_path
         path.parent.mkdir(parents=True)
         review_hold._write_state(path, review_hold.RecipientBatchState())
@@ -76,14 +76,14 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
             with self.subTest(value=value):
                 _ = path.write_text(value)
                 _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_scan-director-groups"])
+                self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
                 calls.unlink()
         path.unlink()
         journal = shutdown.retirement_journal_folder() / "retired.json"
         journal.parent.mkdir(parents=True, exist_ok=True)
         journal.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_scan-director-groups"])
+        self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
 
     def test_empty_legacy_timer_still_hands_off_to_the_scan(self) -> None:
         result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
@@ -109,9 +109,11 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         mailbox.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
         _ = subprocess.run([command[0], "--scan"], check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run([command[0], "--retry"], check=True, timeout=TEST_HANG_GUARD_SECS)
         program = str(self.root / "agents/shutdown.py")
         self.assertEqual((self.root / "calls").read_text().splitlines(),
-                         [program, "_recover-director-groups", "director"] * 3 + [program, "_scan-director-groups"])
+                         [program, "_recover-director-groups", "director"] * 3
+                         + [program, "_scan-director-groups", program, "_retry-director-groups"])
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
     def test_empty_recovery_tick_shell_memory_stays_below_the_limit(self) -> None:

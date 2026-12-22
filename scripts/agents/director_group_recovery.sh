@@ -3,8 +3,9 @@
 set -u
 agents=${0%/*}
 case ${1-} in
-    '') echo 'Usage: director_group_recovery.sh --scan | STAFF-ID' >&2; exit 2 ;;
-    --scan) ;;
+    '') echo 'Usage: director_group_recovery.sh --retry | --scan | STAFF-ID' >&2; exit 2 ;;
+    --retry) ;;
+    --scan) exec "$agents/../lib/py" "$agents/shutdown.py" _scan-director-groups ;;
     *) exec "$agents/../lib/py" "$agents/shutdown.py" _recover-director-groups "$1" ;;
 esac
 
@@ -26,7 +27,7 @@ for name in entries(folder):
     if name.startswith("director:") and name.endswith(".json"):
         with open(folder + "/" + name, encoding="utf-8") as source:
             batch = json.load(source)
-        if (not isinstance(batch, dict) or batch.get("messages") != [] or batch.get("paused") != []
+        if (not isinstance(batch, dict) or "typed_at" not in batch or batch.get("messages") != [] or batch.get("paused") != []
                 or batch.get("releasing") is not None or batch.get("timer") is not None
                 or not isinstance(batch.get("generation", {}), dict) or batch.keys() - {
                     "typed_at", "messages", "releasing", "ready", "timer", "paused", "wait", "generation", "director_owner"}):
@@ -35,4 +36,4 @@ PY
 then
     exit 0
 fi
-exec "$agents/../lib/py" "$agents/shutdown.py" _scan-director-groups
+exec "$agents/../lib/py" "$agents/shutdown.py" _retry-director-groups

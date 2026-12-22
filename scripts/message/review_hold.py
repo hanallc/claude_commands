@@ -1989,7 +1989,10 @@ def _start_release(command: list[str]) -> None:
         report_release_error("release worker", f"producer batch release: {error}")
 
 
-def director_retry_unit(identity: str) -> str:
+def director_retry_unit(identity: str = "") -> str:
+    """Return the legacy unit that called the handoff."""
+    if not identity:
+        return f"director-group-scan-{sys.platform}"
     digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
     return f"director-group-recovery-{sys.platform}-{digest}"
 
@@ -1998,65 +2001,50 @@ def retirement_journal_folder() -> Path:
     return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees"
 
 
+def recovery_files(folder: Path, pattern: str) -> list[Path]:
+    try:
+        return [path for path in folder.iterdir() if path.match(pattern)]
+    except FileNotFoundError:
+        return []
+
+
 def arm_director_group_scan() -> None:
     scan = scan_director_batches()
-    if scan.groups or scan.unreadable or scan.directory_error or any(retirement_journal_folder().glob("*.json")):
-        arm_director_group_retry()
+    try:
+        if not (scan.groups or scan.unreadable or scan.directory_error or recovery_files(retirement_journal_folder(), "*.json")):
+            return
+    except OSError as error:
+        print(f"director group scan: {error}", file=sys.stderr)
+    arm_director_group_retry()
 
 
 def arm_director_group_retry() -> None:
-    """Keep the same timer active during registration and migration."""
-    unit = f"director-group-scan-{sys.platform}"
-    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-    command, environment = _timer_invocation([str(shell), "--scan"])
-    interval = batch_retry_seconds()
-    timer = ["systemctl", "--user", "show", "--property=ActiveState,TimersMonotonic", f"{unit}.timer"]
-    state = _timer_output(timer, report_failure=False) or ""
-    if "ActiveState=active" not in state:
-        if _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", "--on-active=30.000000s",
-                       f"--on-unit-active={interval}s", f"--on-unit-inactive={interval}s",
-                       "--timer-property=AccuracySec=1ms", *environment, *command], report_failure=False):
-            return
-        state = _timer_output(timer, report_failure=False) or ""
-        if "ActiveState=active" not in state:
-            raise OSError("cannot start the group retry timer for the director scan")
-    service = _timer_output(["systemctl", "--user", "show", "--property=ExecStart", f"{unit}.service"],
-                            report_failure=False)
-    if not service:
-        raise OSError("cannot check the director scan command")
-    current = f" ; argv[]={' '.join(command)} ; " in service
-    if current and all(f"OnUnit{trigger}USec={interval}s " in state for trigger in ("Active", "Inactive")):
+    unit = f"director-group-retry-{sys.platform}"
+    if _timer_active(unit):
         return
-    # Write the overrides on the timer host. A failed reload leaves the current timer running.
-    schedule = f"[Timer]\nOnActiveSec=\nOnActiveSec=30s\nOnUnitActiveSec={interval}s\nOnUnitInactiveSec={interval}s"
-    override = "" if current else "[Service]\nExecStart=\nExecStart=" + " ".join(
-        json.dumps(arg.replace("%", "%%").replace("$", "$$")) for arg in command)
-    update = """install_override() {
-    dir="${XDG_RUNTIME_DIR:?}/systemd/user/$1.d"
-    mkdir -p "$dir"
-    file=$(mktemp "$dir/scan.XXXXXXXX")
-    printf '%s\n' "$2" > "$file"
-    mv "$file" "$dir/scan.conf"
-}
-install_override "$1.timer" "$2"
-if [ -n "$3" ]; then install_override "$1.service" "$3"; fi
-systemctl --user daemon-reload"""
-    if not _run_timer(["sh", "-ec", update, "scan", unit, schedule, override]):
-        raise OSError("cannot update the director group scan timer")
+    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+    command, environment = _timer_invocation([str(shell), "--retry"])
+    interval = batch_retry_seconds()
+    if not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", "--on-active=30.000000s",
+                       f"--on-unit-active={interval}s", f"--on-unit-inactive={interval}s",
+                       f"--property=RuntimeMaxSec={2 * interval}s", "--timer-property=AccuracySec=1ms",
+                       *environment, *command], report_failure=False) and not _timer_active(unit):
+        raise OSError("cannot start the group retry timer for the director scan")
 
 
-def migrate_director_group_retry(identity: str) -> int:
+def migrate_director_group_retry(unit: str, identity: str = "") -> int:
     try:
         arm_director_group_retry()
-        timer = f"{director_retry_unit(identity)}.timer"
-        state = _timer_output(["systemctl", "--user", "show", "--property=ActiveState", timer], report_failure=False)
-        if not state or state.strip() not in ("ActiveState=active", "ActiveState=inactive", "ActiveState=failed"):
+        timer = f"{unit}.timer"
+        state = (_timer_output(["systemctl", "--user", "show", "--property=ActiveState", timer],
+                               report_failure=False) or "").strip()
+        if state not in ("ActiveState=active", "ActiveState=inactive", "ActiveState=failed"):
             raise OSError("cannot check the old group retry timer")
-        if state.strip() != "ActiveState=inactive" and not _run_timer(["systemctl", "--user", "stop", timer]):
+        if state != "ActiveState=inactive" and not _run_timer(["systemctl", "--user", "stop", timer]):
             raise OSError("cannot stop the old group retry timer")
         return 0
     except OSError as error:
-        print(f"director group for {identity}: {error}", file=sys.stderr)
+        print(f"director group for {identity or unit}: {error}", file=sys.stderr)
         return 1
 
 

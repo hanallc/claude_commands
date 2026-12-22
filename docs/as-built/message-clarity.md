@@ -435,20 +435,20 @@ Session start checks for saved groups, unreadable files and retirement journals.
 If any need attention, it arms the shared scan timer.
 For a director with a saved group, it also starts immediate delivery with `shutdown.py _release-director-groups STAFF-ID`.
 A new retry request arms the scan even before the group file exists.
-An old staff timer calls `shutdown.py _recover-director-groups STAFF-ID` directly or through `director_group_recovery.sh`.
-That command arms the scan before it stops the staff timer.
-If the scan cannot start, the staff timer keeps the next attempt.
+Both legacy commands arm the retry timer before they stop their own timer.
+An unsuccessful handoff leaves the legacy timer active for another attempt.
 
-The timer `director-group-scan-<platform>` runs `director_group_recovery.sh --scan`.
+The timer `director-group-retry-<platform>` runs `director_group_recovery.sh --retry`.
 The timer stays active when no group waits.
-The launcher checks the batch files, retirement journals and staff mailboxes before it loads the delivery code.
-The scan retries the owners in parallel.
+The launcher checks batch files, retirement journals and staff mailboxes before it loads the delivery code.
+A missing folder counts as empty. The scan reports a folder that it cannot read.
+The scan retries the owners in parallel and reports each error immediately.
 The first scan starts after 30 seconds.
-Later scans use `director_batch_retry_seconds` (30 seconds by default).
+The timer uses `director_batch_retry_seconds` at registration for later scans (30 seconds by default).
 Systemd cannot start another scan while the previous scan runs.
 A slow owner can delay the next scan.
-The scan limits normal work to one interval.
-After two intervals, it reports unfinished owners and exits.
+After one interval, the scan reports each unfinished owner and continues to wait.
+Systemd starts service termination after two intervals. This limit includes the launcher.
 The next scan uses the saved groups, reservations and receipts.
 Separate batch timers still schedule the first release and retry a pending release.
 Each owner checks saved conversations in sent order.
@@ -457,7 +457,6 @@ An earlier pending group delays a later group for the same owner.
 The scan uses the retirement journal and staff receipt to recover groups for retired directors.
 A busy lock, a pending receipt or an unreadable file keeps the timer active.
 The first busy attempt prints one line to stderr. The delivery prints the wait time.
-The scan reports each failed owner and continues with the others.
 The scan reports a missing retirement receipt on each attempt.
 A timer start failure reports an error and preserves the saved groups.
 A normal send checks for a due group before it saves the new message.

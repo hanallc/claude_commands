@@ -1052,14 +1052,14 @@ class SendTests(SendFixture):
                     invoked.assert_not_called()
                 self.assertEqual(review_hold.reserved_batch(key), batch)
                 automatic, = timers.active_callbacks(include_scan=True)
-                self.assertEqual(automatic.callback, ["_scan-director-groups"])
+                self.assertEqual(automatic.callback, ["_retry-director-groups"])
                 timers.stop(automatic)
                 legacy = self.root / f"{review_hold.director_retry_unit(row.id)}.timer"
                 legacy.touch()
                 self.assertEqual(shutdown.main(["_recover-director-groups", row.id]), 0)
                 self.assertFalse(legacy.exists())
                 callback, = timers.active_callbacks(include_scan=True)
-                self.assertEqual(callback.callback, ["_scan-director-groups"])
+                self.assertEqual(callback.callback, ["_retry-director-groups"])
                 for _retry in range(2):
                     with redirect_stderr(io.StringIO()) as errors:
                         self.assertEqual(shutdown.main(callback.callback), 0, errors.getvalue())
