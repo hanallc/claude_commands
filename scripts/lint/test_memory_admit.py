@@ -6233,8 +6233,12 @@ class StrictTargetLineTests(unittest.TestCase):
             admission_records.NoPressureHold(), admission_records.ReadyToStart(), NOW_EPOCH, slots=slots,
             stopped_clients=stopped)
         policy = admission_policy_fixture()
+        limits = policy.repository_runs
+        # A free run limit, so the GPU slot is the only wait of a gpu-project row.
         policy = replace(policy, timing=replace(policy.timing, recovery_start_seconds=0),
-            gpu_tests=admission_records.GpuTestSlots(1, frozenset({"gpu-project"})))
+            gpu_tests=admission_records.GpuTestSlots(1, frozenset({"gpu-project"})),
+            repository_runs=replace(limits, by_machine_and_repository={
+                **limits.by_machine_and_repository, "natedev.gpu-project": 99}))
         return gate.admission_pass(inputs, inputs.now, policy).rows
 
     def assert_behind(self, row: gate.PassRow, pid: int) -> None:
