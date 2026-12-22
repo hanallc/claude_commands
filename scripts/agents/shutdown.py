@@ -48,15 +48,48 @@ if __name__ == "__main__" and sys.argv[1:2] == ["status"]:
     raise SystemExit(status_entry.main(sys.argv[1:], usage=_usage))
 
 
-def _legacy_director_timer(arguments: list[str]) -> bool:
-    return arguments == ["_scan-director-groups"] or len(arguments) == 2 and arguments[0] == "_recover-director-groups"
+def _director_command(arguments: list[str]) -> bool:
+    return arguments == ["_scan-director-groups"] or (
+        len(arguments) == 2 and arguments[0] in ("_recover-director-groups", "_release-director-groups"))
 
 
-if __name__ == "__main__" and _legacy_director_timer(sys.argv[1:]):
+def _release_live_director(row: staff.StaffRow) -> int:
+    from scripts.message import send
+
+    result = send.recover_director_groups(row)
+    send.report_group_wait(f"director group for {row.id}", result)
+    if isinstance(result, send.DirectorBatchLockBusy):
+        return 1
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+        raise OSError(result.detail)
+    return 0
+
+
+def _run_director_command(arguments: list[str]) -> int:
     from scripts.message import review_hold
 
-    legacy_owner = sys.argv[2] if len(sys.argv) == 3 else ""
-    raise SystemExit(review_hold.migrate_director_group_retry(review_hold.director_retry_unit(legacy_owner), legacy_owner))
+    owner = arguments[1] if len(arguments) == 2 else ""
+    if arguments[0] != "_release-director-groups":
+        return review_hold.migrate_director_group_retry(review_hold.director_retry_unit(owner), owner)
+
+    from scripts.production import staff
+
+    try:
+        identity = staff.StaffId(owner)
+        record = staff.authority_snapshot()
+        row = record.by_id(identity)
+        if row is not None:
+            return _release_live_director(row)
+        from scripts.agents import shutdown
+
+        return shutdown.recover_director_groups(identity, record)
+    except Exception as error:
+        print(f"director group for {owner}: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__" and _director_command(sys.argv[1:]):
+    raise SystemExit(_run_director_command(sys.argv[1:]))
 
 import argparse
 import json
@@ -1340,16 +1373,8 @@ def main(argv: list[str] | None = None) -> int:
             return MIRROR_CHECK_PENDING if checked is RetirementResult.PENDING else checked.code
     if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
         return retry_retirement_journal_here(arguments[1])
-    if _legacy_director_timer(arguments):
-        legacy_id = arguments[1] if len(arguments) == 2 else ""
-        return review_hold.migrate_director_group_retry(review_hold.director_retry_unit(legacy_id), legacy_id)
-    if len(arguments) == 2 and arguments[0] == "_release-director-groups":
-        identity = staff.StaffId(arguments[1])
-        try:
-            return recover_director_groups(identity, staff.authority_snapshot())
-        except RETIREMENT_IO_ERRORS as error:
-            print(f"director group for {identity}: {error}", file=sys.stderr)
-            return 1
+    if _director_command(arguments):
+        return _run_director_command(arguments)
     if arguments == ["_retry-director-groups"]:
         return scan_director_group_recovery()
     if len(arguments) in (2, 3) and arguments[0] == "_pilot-intent-active":
@@ -3688,6 +3713,8 @@ def release_saved_retirement_groups(identity: staff.StaffId, record: staff.Staff
         row = retirement_receipt(identity, record)
         if isinstance(row, NoRetirementReceipt) or row.id != identity:
             raise ValueError("the director's retirement journal is unavailable")
+        if not send.retired_director_groups_pending(identity, str(row.current_session)):
+            return
         if base_kind(row.kind) == "showrunner":
             saved = read_showrunner_retirement(row)
             host = showrunner_retirement_machine(row)
@@ -3783,24 +3810,20 @@ def recover_director_groups(identity: staff.StaffId, record: staff.StaffSnapshot
     try:
         row = record.by_id(identity)
         if row is not None:
-            result = send.recover_director_groups(row)
-            send.report_group_wait(f"director group for {identity}", result)
-            if isinstance(result, send.DirectorBatchLockBusy):
-                return 1
-            if result.outcome not in ("sent", "queued", "kept", "skipped"):
-                raise OSError(result.detail)
+            return _release_live_director(row)
         else:
-            journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
-            current = ""
-            if not isinstance(journal, NoRetirementJournal):
-                retired = staff.StaffRow.from_json(journal.get("completed_row"))
-                if retired.id != identity:
-                    raise ValueError("the director's retirement journal names another owner")
-                current = str(retired.current_session)
-            if send.retired_director_groups_pending(identity, current):
-                if identity not in record.retirement_cleanup:
-                    raise OSError("the staff record does not confirm retirement for the saved groups")
+            if identity in record.retirement_cleanup:
                 release_saved_retirement_groups(identity, record)
+            else:
+                journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
+                current = ""
+                if not isinstance(journal, NoRetirementJournal):
+                    retired = staff.StaffRow.from_json(journal.get("completed_row"))
+                    if retired.id != identity:
+                        raise ValueError("the director's retirement journal names another owner")
+                    current = str(retired.current_session)
+                if send.retired_director_groups_pending(identity, current):
+                    raise OSError("the staff record does not confirm retirement for the saved groups")
     except RETIREMENT_IO_ERRORS as error:
         print(f"director group for {identity}: {error}", file=sys.stderr, flush=True)
         return 1
