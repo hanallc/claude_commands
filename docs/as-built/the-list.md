@@ -145,18 +145,26 @@ A producer records Not fixed said outside the Studio with `the_list.py not-fixed
 
 With the changes route at `moved`, a Change report holds the publication text.
 The item stores the link in `reviews` and the change details in `record_details` under the same key.
-The details include the check, picture ID, urgency, producer and verdict.
+The details include the check, picture ID, urgency, original producer and verdict.
+The optional `routing_producer` field supplies the Producer cell after a transfer of responsibility.
+The `earlier_verdicts` field keeps each previous pair of verdict words and date once.
+The `earlier_validations` field keeps all the facts for each previous validation attempt by ID.
+The `result` field of a validation keeps the words of a failed check.
 Each new change stores the full merge hash, request ID and original entry number.
 The writer uses these values to resume a publication after an interruption.
 Reports from one request share a submission scope.
 The report kind and key identify each report.
 The item log keeps review events by key.
-A failed check can leave the change open with the fault in its log.
+Review reads verdicts from the details and the item log.
+A receipt and its verdict identify one attempt, even when Review also recorded that attempt.
+An unchecked or failed change keeps the item open when nate finishes another report.
 The item keeps questions and replies in filed exchanges and the conversation.
 A transfer moves the report, details, link, events, exchanges and read marks together.
 A join or rename keeps the original key and list name for retries.
 A withdrawal keeps the history and destination.
-A take-back removes a native entry that never reached main.
+If a merge never reaches main, Review withdraws its eligible changes and keeps their links, reports, details and history.
+Review keeps a change with a verdict or a pending verdict message.
+The old changes command writes nothing on this route.
 
 With the changes route at `source`, Review files a Change when the user sends feedback or returns the change to a team.
 **Ask showrunner to check** files a Validation with the showrunner as owner.
@@ -439,9 +447,10 @@ The first report sets the item type, description and Delivered check. Studio sho
 The List rejects later reports without a first report.
 The List searches all reports by key, scope or kind. An exact key takes priority over a shared scope.
 Review uses the current key and submission scope for handoff. Saved links also keep the original key.
-A failed change verdict adds its report after the existing reports unless another item holds it.
-A linked failure with words adds a report only if the item already has a report.
-A linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.
+On the moved route, a failed change keeps its publication report and records the fault in the log.
+On the source route, a failed change adds its report after the existing reports unless another item holds it.
+On the source route, a linked failure with words adds a report only if the item already has a report.
+On that route, a linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.
 An update replaces the report with the same kind and key in its original position.
 The log keeps the verdicts in order. Review and Studio omit report words from their summary records.
 

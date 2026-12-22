@@ -4603,6 +4603,96 @@ class ActionTest(unittest.TestCase):
                           for key in saved.reviews], [(2, commit.sha), (1, commit.sha)])
         self.assertEqual([report.submission_scope for report in list_records.item_reports(saved)], [commit.sha] * 2)
 
+        merge = "c" * 40
+        first = replace(first, item=replace(first.item, change="Show the panel"))
+        second = replace(second, item=replace(second.item, change="Hide the panel"))
+
+        def publish(selection: list[change_review.PublicationChange]) -> list[str]:
+            return change_review.append_rows(self.path, selection, change_review.today(), merge, PRODUCTION,
+                record=record, bind_items=True, merge_changes=[first, second])
+
+        with (mock.patch.object(the_list, "save_item", side_effect=OSError("before save")),
+              self.assertRaisesRegex(OSError, "before save")):
+            _ = publish([first, second])
+        later, = publish([second])
+        earlier, = publish([replace(first, item=replace(first.item, change="Open the panel"))])
+        base = change_review.row_id(earlier)
+        self.assertEqual(change_review.row_id(later), base + "-2")
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual([item_changes.cells(saved, key)["Change"] for key in (base, base + "-2")],
+                         ["Open the panel", "Hide the panel"])
+        self.assertEqual(list((change_routing.review_root() / ".change-publication").glob("*.json")), [])
+
+    def test_withdrawn_publication_retry(self) -> None:
+        work = self.moved_work()
+        path = self.path.with_name("change-review - linus.md")
+        merge = "ab17f51a"
+        stamp = "2026-12-21 13:58"
+        merged = f"{stamp} · {merge}"
+        line = Visible("Show the panel", delivery_store.ENTRY_CHECK, "Panel", from_record=True,
+                       work_item=change_review.WorkListItem(work.id))
+        key = item_changes.row_key(path, "C4136")
+        _ = item_changes.save(path, work.id, line.change, {"request": "", "listing": path.name, "merge": merge,
+            "live": stamp, "check": line.how(), "image": "", "production": DEMO_ID, "producer": DEMO_ID,
+            "urgency": "", "from_record": True, "withdrawn": True,
+            "verdict": {"words": change_review.WITHDRAWN, "date": "2026-12-21"}}, False, key=key)
+        journal = change_routing.review_root() / ".change-publication" / "previous.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        _ = journal.write_text(json.dumps({"bindings": [{"row": "C4136", "entry": 0, "request": "",
+            "merged": merged, "image": ""}], "reported_warnings": []}))
+
+        def publish() -> str:
+            change = change_review.PublicationChange(line, change_review.UnresolvedSource(), staff.StaffId(DEMO_ID),
+                                                     "a" * 40, "", entry=1)
+            row, = change_review.append_rows(path, [change], change_review.today(), merge, PRODUCTION,
+                                              record=staff.snapshot(), bind_items=True, merge_changes=[change])
+            return change_review.row_id(row)
+
+        before = the_list.change_item_records()
+        self.assertEqual(publish(), "C4136")
+        self.assertEqual(the_list.change_item_records(), before)
+        self.assertFalse(journal.exists())
+        native = publish()
+        self.assertEqual(change_review.remove_changes(merge, PRODUCTION), [native])
+        self.assertEqual(publish(), native + "-2")
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(item_changes.cells(saved, native)["Verdict"], change_review.WITHDRAWN)
+        self.assertEqual(saved.reviews, (key, native, native + "-2"))
+
+    def test_dated_fault_history(self) -> None:
+        work = self.moved_work()
+        words = "not works: The light stays off."
+        verdict: new_records.ChangeVerdict = {"words": words, "date": "2026-12-01"}
+        stamp = datetime.now(UTC).replace(microsecond=0)
+        for action in ("reopen", "withdraw", "timed"):
+            key = item_changes.save(self.path, work.id, action, {"request": action, "listing": self.path.name,
+                "merge": "", "live": "2026-11-30", "check": "Check.", "image": "", "production": DEMO_ID,
+                "producer": DEMO_ID, "urgency": "", "from_record": False, "verdict": verdict}, False)["#"]
+            if action == "timed":
+                change_review.record_review_log(self.path, key, words, PRODUCTION, "nate", event_time=stamp)
+            row = item_changes.cells(list_records.load(KEEPER_ID, work.id), key)
+            if action == "withdraw":
+                self.assertTrue(change_review.withdraw_row(self.path, key, "Old", stamp, PRODUCTION))
+            else:
+                for _ in range(2):
+                    change_review.reopen_linked_fault(self.path, row, PRODUCTION)
+            saved = list_records.load(KEEPER_ID, work.id)
+            self.assertEqual(saved.record_details[key].get("earlier_verdicts"), [verdict])
+            cells = item_changes.cells(saved, key)
+            events = review_events.decode(cells["Review log"])
+            if action == "withdraw":
+                prior, withdrawal = events
+                self.assertEqual((prior.time, prior.who), (stamp, withdrawal.who))
+            else:
+                prior, = events
+                self.assertEqual(change_review.current_verdict(cells).words, words)
+                self.assertEqual(change_review.linked_verdict_words(cells), words)
+            if action == "timed":
+                self.assertEqual((prior.time, prior.who, prior.words), (stamp, "nate", words))
+            else:
+                self.assertGreaterEqual(prior.time, stamp)
+                self.assertEqual(prior.words, f"Previous verdict (2026-12-01) — {words}")
+
     def test_item_validation_retry(self) -> None:
         work = self.moved_work()
         attempt = "current"
@@ -4624,11 +4714,55 @@ class ActionTest(unittest.TestCase):
         with self.assertRaisesRegex(change_review.ChangeReviewError, "does not match"):
             _ = change_review.batch(batch)
         self.assertEqual(list_records.load(KEEPER_ID, work.id), before)
-        _ = change_review.save_verdict(self.path, key, "not works: No light.", PRODUCTION, validation_id=attempt)
+        words = "not works: No light."
+        review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+
+        def check() -> change_review.VerdictSaved | change_review.VerdictRefused:
+            return change_review.save_verdict(self.path, key, words, PRODUCTION, validation_id=attempt)
+
+        with (mock.patch.object(the_list, "save_change_text", side_effect=OSError("before save")),
+              self.assertRaisesRegex(OSError, "before save")):
+            _ = check()
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), before)
+        with (mock.patch.object(review_later, "cleared", side_effect=OSError("after save")),
+              self.assertRaisesRegex(OSError, "after save")):
+            _ = check()
+        self.assertIn(key, review_later.times())
         saved = list_records.load(KEEPER_ID, work.id)
-        self.assertEqual(saved.record_details[key].get("validation"), {**validation, "completed_validation": attempt})
+        self.assertEqual(saved.record_details[key].get("validation"),
+                         {**validation, "completed_validation": attempt, "result": words})
         self.assertIsNone(item_changes.pending_validation(cast(new_records.ChangeDetails, saved.record_details[key])))
         self.assertIn("No light.", item_changes.cells(saved, key)["Review log"])
+
+        result = check()
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        self.assertEqual(check(), result)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertNotIn(key, review_later.times())
+        self.assertIsNone(delivery_state.read_fields(delivery)["validation"])
+        conflict = change_review.save_verdict(self.path, key, "works", PRODUCTION, validation_id=attempt)
+        self.assertIsInstance(conflict, change_review.VerdictRefused)
+        self.assertIn(words, cast(change_review.VerdictRefused, conflict).reason)
+
+        def next_check(item: list_records.ListItem, key: str) -> list_records.ListItem:
+            details = cast(new_records.ChangeDetails, item.record_details[key]).copy()
+            assert "validation" in details
+            details["earlier_validations"] = [details["validation"]]
+            details["validation"] = {**validation, "attempt": "next"}
+            return replace(item, record_details={**item.record_details, key: details})
+
+        item_changes.edit_change(self.path, key, next_check)
+        review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        before = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(check(), result)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), before)
+        self.assertIn(key, review_later.times())
+        _ = batch.write_text(json.dumps([entry | {"validation": "next", "verdict": words}]))
+        self.assertEqual(change_review.batch(batch), result.lines)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(change_review.batch(batch), result.lines)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertNotIn(key, review_later.times())
 
     def test_resume_batch_reports(self) -> None:
         from contextvars import Context

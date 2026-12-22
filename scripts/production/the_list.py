@@ -10079,14 +10079,13 @@ def _record_decision(edit: ListEdit) -> ListEdit:
 
 def _other_open_change(item: ListItem, kind: ReportKind, evidence_key: str) -> bool:
     from scripts.production import change_review, item_changes
-    for report in list_records.item_reports(item):
-        if report.kind is not ReportKind.CHANGE:
-            continue
-        key = report.evidence_key
+    for key, cells in item_changes.item_rows(item):
         if kind in (ReportKind.CHANGE, ReportKind.VALIDATION) and key == evidence_key:
             continue
-        cells = item_changes.cells(item, key)
-        if cells and not cells.get("Verdict") and change_review.current_verdict(cells).kind is change_review.ChangeVerdictKind.NONE:
+        if cells.get("Verdict") == change_review.WITHDRAWN:
+            continue
+        if change_review.current_verdict(cells).kind in (change_review.ChangeVerdictKind.NONE,
+                                                        change_review.ChangeVerdictKind.NOT_WORKS):
             return True
     return False
 

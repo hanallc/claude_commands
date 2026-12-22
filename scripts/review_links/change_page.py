@@ -1390,13 +1390,20 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
         details = cast(new_records.ChangeDetails, item.record_details[key]).copy()
         saved = change_move.details(path, {}, data)
         validation: new_records.ChangeValidation = saved.get("validation", {})
+        current = validation.get("attempt")
         previous = details.get("validation")
-        if previous and (attempt := previous.get("attempt")) and not validation.get("attempt"):
-            completed = previous.copy()
-            completed.update(validation)
-            completed["completed_validation"] = attempt
-            details["validation"] = completed
-        elif validation:
+        if previous and (attempt := previous.get("attempt")):
+            if current and current != attempt:
+                history = {entry.get("attempt"): entry for entry in details.get("earlier_validations", [])}
+                history[attempt] = previous
+                prior = history.pop(current, {})
+                details["earlier_validations"] = list(history.values())
+                validation = {**prior, **validation}
+            else:
+                validation = {**previous, **validation}
+                if not current:
+                    validation["completed_validation"] = attempt
+        if validation:
             details["validation"] = validation
         if tags := saved.get("feedback_ids"):
             details["feedback_ids"] = list(dict.fromkeys([*details.get("feedback_ids", []), *tags]))
@@ -1404,8 +1411,8 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
         cells = item_changes.cells(item, key)
         log = review_events.decode(cells.get("Review log", ""))
         prompts: dict[str, str] = {}
-        if validation.get("state") == "pending" and (request := validation.get("attempt")):
-            prompts[request] = validation_request_words(validation.get("feedback", ""))
+        if current and validation.get("state") == "pending":
+            prompts[current] = validation_request_words(validation.get("feedback", ""))
         question = fields.get("question")
         active = "question:" + question["question_id"] if question else ""
         item = replace(item, filed_exchanges=tuple(

@@ -173,6 +173,13 @@ class ChangeMoveTests(ListPageFixture):
         move.verify_item(saved, item, {KEY}, False)
         assert isinstance(saved.report, ListReport)
         other = "sdlc/C9"
+        for name, value in (("earlier_verdicts", [{"words": "Failed", "date": "2026-11-12"}]),
+                            ("earlier_validations", [{"attempt": "prior"}]), ("routing_producer", OWNER.id)):
+            with self.subTest(field=name):
+                changed = replace(saved, record_details={KEY: {**details, name: value}})
+                with self.assertRaisesRegex(r.ListError, "unexpected detail fields"):
+                    move.verify(KEY, self.path, changed, item, members)
+                move.verify(KEY, self.path, changed, replace(item, record_details={KEY: {name: value}}), members)
         for fault, changed in (
             ("link", replace(saved, reviews=(*saved.reviews, other))),
             ("report", replace(saved, later_reports=(replace(saved.report, evidence_key=other),))),
@@ -437,6 +444,30 @@ class ChangeMoveTests(ListPageFixture):
                     self.assertTrue(saved.record_details[KEY].get("withdrawn"))
                 keys = {KEY, "sdlc/C2"} if delivers else {KEY}
                 move.verify_item(saved, item, keys, delivers)
+                for key in keys:
+                    move.verify(key, self.path, saved, item, staff.snapshot(), grouped=True)
+
+        fault = review_events.ReviewLog(ASKED, "nate", "Check found a problem: No light.")
+        for case in ("event only", "item only", "older pending change"):
+            with self.subTest(case=case):
+                item = self.add("Check the light", ItemState.NEW, item_type=ItemType.TASK)
+                if case == "item only":
+                    entry = r.ItemChange(ASKED, r.ChangeVerdict(KEY, "No light."), "nate")
+                    item = replace(item, log=(*item.log, entry))
+                mixed = case == "older pending change"
+                rows = [row("C1", item, events=() if case == "item only" or mixed else (fault,))]
+                if mixed:
+                    rows.append(row("C2", item, events=(fault,), check="Read the meter."))
+                _ = self.path.write_text(table(*rows))
+                history = self.history(item)
+                if mixed:
+                    history = move.join(history, self.history(item, "sdlc/C2"))
+                self.assertEqual(move.delivers(item, history), mixed)
+                saved = move.apply(item, history, MOMENT)
+                self.assertEqual(saved.state, ItemState.DELIVERED if mixed else ItemState.NEW)
+                self.assertEqual(saved.next_step, "Press the switch." if mixed else item.next_step)
+                keys = {KEY, "sdlc/C2"} if mixed else {KEY}
+                move.verify_item(saved, item, keys, mixed)
                 for key in keys:
                     move.verify(key, self.path, saved, item, staff.snapshot(), grouped=True)
 

@@ -2,10 +2,11 @@
 from dataclasses import replace
 from pathlib import Path
 
-from scripts.production import change_move, list_records, list_settings, staff, the_list
+from scripts.production import change_move, change_review, item_changes, list_records, list_settings, staff, the_list
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_records import ListItem, ListReport, ReportKind
 from scripts.production.test_change_move import KEY, MOMENT, row, table
+from scripts.review_links import review_events
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 from scripts.review_links.validation_log import ValidationLogStart
 
@@ -70,6 +71,20 @@ class ChangeReportTests(ListPageFixture):
         before = list_records.load(MORTY.id, item.id)
         close("The switch is back.")
         self.assertEqual(list_records.load(MORTY.id, item.id), before)
+        failed = {**item.record_details[KEY], "verdict": {"words": "not works", "date": "2026-12-20"}}
+        event = change_move.event(KEY, review_events.ReviewLog(MOMENT, "nate", "not works", change_review.LIST_VERDICT_MARK + "fault"))
+        fault = list_records.ItemChange(MOMENT, list_records.ChangeVerdict(KEY, "Still red."), list_records.CHANGE_VERDICT_SOURCE)
+        for case, changed in (("details", replace(before, record_details={KEY: failed})),
+                              ("event", replace(before, log=(*before.log, event))),
+                              ("item", replace(before, log=(*before.log, fault)))):
+            with self.subTest(case=case):
+                the_list.save_item(list_records.item_store(MORTY.id), changed)
+                held = list_records.load(MORTY.id, item.id)
+                close("The switch is back.")
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(saved, held)
+                self.assertEqual(change_review.current_verdict(item_changes.cells(saved, KEY)).kind,
+                                 change_review.ChangeVerdictKind.NOT_WORKS)
         details = {**item.record_details[KEY], "verdict": {"words": "works", "date": "2026-12-20"}}
         the_list.save_item(list_records.item_store(MORTY.id), replace(before, record_details={KEY: details}))
         close("The switch is back.")

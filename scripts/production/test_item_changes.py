@@ -6,16 +6,16 @@ import os
 from contextvars import Context
 from dataclasses import replace
 from pathlib import Path
-from typing import override
+from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib import urgency
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
-from scripts.production import list_records as records, list_settings, old_changes, record_store, the_list
+from scripts.production import list_records as records, list_settings, new_records, old_changes, record_store, the_list
 from scripts.production.item_refs import Visible
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
-from scripts.review_links import image_store, review_events
+from scripts.review_links import change_page, image_store, review_events
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 
 
@@ -84,8 +84,8 @@ class ItemWrites(ListPageFixture):
     def test_withdraw(self) -> None:
         native = self.native()
         self.assertEqual(review.remove_changes("bcdef123" + "0" * 32, self.root), [native])
-        self.assertNotIn(native, self.saved().record_details)
-        self.assertNotIn(native, self.saved().reviews)
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], review.WITHDRAWN)
+        self.assertIn(native, self.saved().reviews)
         self.assertTrue(review.withdraw_row(self.path, "C1", "Wrong switch.", MOMENT, self.root))
         review.correct_withdraw_who(self.path, "C1", MOMENT.isoformat(), OWNER.name, self.root)
         review.reopen_row(self.path, "C1", "Try again.", MOMENT, self.root)
@@ -228,6 +228,8 @@ class ItemWrites(ListPageFixture):
         self.assertEqual(item_changes.cells(self.saved(), KEY)["Producer"], MORTY.id)
         self.assertEqual(review.move_producer(MORTY.id, OWNER.id, write=True), plan)
         self.assertEqual(item_changes.cells(self.saved(), KEY)["Producer"], OWNER.id)
+        self.assertEqual(self.saved().record_details[KEY].get("producer"), MORTY.id)
+        self.assertEqual(self.saved().record_details[KEY].get("routing_producer"), OWNER.id)
         self.assertEqual(old_changes.write_rows(self.path, [], self.root, MOMENT.date()), [])
         self.assertEqual(old_changes.link_rows("sdlc", [{"#": "C2", "Item": self.identity}]), 0)
         self.assertNotIn("sdlc/C2", self.saved().reviews)
@@ -241,14 +243,42 @@ class ItemWrites(ListPageFixture):
 
     def test_take_back_batch(self) -> None:
         native = self.native()
+        review.record_review_log(self.path, native, REPLY.words, self.root, REPLY.who,
+                                 feedback_request_id=REPLY.feedback_request_id, event_time=REPLY.time)
+        before = self.saved()
         merges = ["bcdef123" + "0" * 32, "abcdef12" + "0" * 32]
         with (patch.object(delivery_store, "records_for_merge", return_value=[True]),
               patch.object(the_list, "change_item_records", wraps=the_list.change_item_records) as scans):
             lines = review.take_back_changes(merges, self.root)
         self.assertEqual(scans.call_count, 1)
         self.assertEqual(len(lines), 2)
-        self.assertNotIn(native, self.saved().record_details)
-        self.assertEqual(item_changes.cells(self.saved(), KEY)["Verdict"], review.WITHDRAWN)
+        saved = self.saved()
+        self.assertIn(native, saved.reviews)
+        self.assertEqual(records.item_reports(saved), records.item_reports(before))
+        self.assertEqual(saved.record_details[native].get("merge"), merges[0])
+        result = item_changes.cells(saved, native)
+        self.assertEqual(result["Verdict"], review.WITHDRAWN)
+        self.assertEqual(review_events.decode(result["Review log"])[0], REPLY)
+        self.assertEqual(item_changes.cells(saved, KEY)["Verdict"], review.WITHDRAWN)
+
+    def test_take_back_with_verdict(self) -> None:
+        native = self.native()
+        merge = "bcdef123" + "0" * 32
+        path = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        pending = {"verdict": {"state": "pending", "attempt": SLOT, "recipients": [OWNER.id]}}
+        _ = path.write_text(json.dumps(pending))
+        before = self.saved()
+        with patch.object(delivery_store, "records_for_merge", return_value=[True]):
+            lines = review.take_back_changes([merge], self.root)
+        self.assertIn("pending verdict message", lines[0])
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(json.loads(path.read_bytes()), pending)
+        path.unlink()
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            _ = review.save_verdict(self.path, native, "works", self.root)
+        before = self.saved()
+        self.assertEqual(review.remove_changes(merge, self.root), [])
+        self.assertEqual(self.saved(), before)
 
     def test_validation(self) -> None:
         native = self.native()
@@ -269,6 +299,55 @@ class ItemWrites(ListPageFixture):
         self.assertEqual(saved.record_details[native].get("validation"), {**validation, "completed_validation": SLOT})
         self.assertEqual([event.words for event in review_events.decode(item_changes.cells(saved, native)["Review log"])],
                          ["works"])
+
+    def test_validation_history(self) -> None:
+        native = self.native()
+        first: change_page.StoredDeliverySlots = {
+            "validation": {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]},
+            "waiting_why": "Check the light.", "handed_at": MOMENT.isoformat()}
+        change_page.save_change_slots(self.path, native, first)
+        item_changes.edit_change(self.path, native, lambda item, key: item_changes.finish_validation(item, key, SLOT, "Red."))
+        for _ in range(2):
+            change_page.save_change_slots(self.path, native, {"validation": {
+                "attempt": "next", "state": "sent", "feedback": "Check again.", "recipients": [MORTY.id]}})
+        change_page.save_change_slots(self.path, native, {})
+        saved = self.saved()
+        details = cast(new_records.ChangeDetails, saved.record_details[native])
+        expected = {**first.get("validation", {}), "waiting_why": first.get("waiting_why"),
+                    "handed_at": MOMENT.isoformat(), "completed_validation": SLOT, "result": "Red."}
+        self.assertEqual(details.get("earlier_validations"), [expected])
+        self.assertEqual(item_changes.validation_attempt(details, SLOT), expected)
+        self.assertEqual(item_changes.validation_attempt(details, "next"), {
+            "attempt": "next", "state": "sent", "feedback": "Check again.", "recipients": [MORTY.id],
+            "completed_validation": "next"})
+        self.assertEqual(item_changes.finish_validation(saved, native, SLOT, "Late."), saved)
+
+    def test_verdict_history(self) -> None:
+        saved = self.saved()
+        for words in ("works", "not works", "works", ""):
+            cells = item_changes.cells(saved, KEY)
+            cells.update(Verdict=words, Date="2026-12-21")
+            saved = item_changes.changed_cells(saved, KEY, cells)
+        self.assertNotIn("verdict", saved.record_details[KEY])
+        self.assertEqual(saved.record_details[KEY].get("earlier_verdicts"),
+                         [{"words": words, "date": "2026-12-21"} for words in ("works", "not works")])
+
+    def test_item_verdict(self) -> None:
+        attempt = "list-" + SLOT
+        the_list.apply_linked_change_fault(MORTY.id, self.identity, KEY, attempt, "Still red.")
+        before = self.saved()
+        cells = item_changes.cells(before, KEY)
+        self.assertEqual(review.linked_verdict_for_attempt(cells, attempt), "Still red.")
+        fault, = review_events.decode(cells["Review log"])
+        self.assertEqual(fault.who, "nate")
+        review.record_review_log(self.path, "C1", ASK.words, self.root, feedback_request_id="prompt", before=fault)
+        after = self.saved()
+        self.assertEqual(records.change_verdicts(after, KEY), records.change_verdicts(before, KEY))
+        self.assertEqual(review_events.decode(item_changes.cells(after, KEY)["Review log"])[-1], fault)
+        duplicate = change_move.event(KEY, replace(fault, words="not works: Still red."))
+        merged = replace(after, log=(*after.log, duplicate))
+        self.assertEqual([event.words for event in review_events.decode(item_changes.cells(merged, KEY)["Review log"])],
+                         [ASK.words, "not works: Still red."])
 
     def test_fault(self) -> None:
         native = self.native()

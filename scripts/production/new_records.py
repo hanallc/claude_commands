@@ -63,6 +63,7 @@ class ChangeValidation(TypedDict, total=False):
     waiting_why: str
     handed_at: str
     completed_validation: str
+    result: str
 
 
 class ChangeDetails(TypedDict):
@@ -81,6 +82,9 @@ class ChangeDetails(TypedDict):
     mac_build: NotRequired[str]
     kind: NotRequired[str]
     verdict: NotRequired[ChangeVerdict]
+    earlier_verdicts: NotRequired[list[ChangeVerdict]]
+    earlier_validations: NotRequired[list[ChangeValidation]]
+    routing_producer: NotRequired[str]
     saved_blank_fields: NotRequired[str]
     live_at: NotRequired[str]
     validation: NotRequired[ChangeValidation]

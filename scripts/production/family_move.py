@@ -67,6 +67,9 @@ class Plan:
     writes: tuple[str, ...] = ()
     delivered: tuple[str, ...] = ()
     logs: dict[str, LogAddition] = field(default_factory=dict)
+    history: dict[str, str] = field(default_factory=dict)
+    slots: dict[str, str] = field(default_factory=dict)
+    pictures: dict[str, str] = field(default_factory=dict)
 
     def moved(self) -> tuple[PlannedRecord, ...]:
         return tuple(record for record in self.records if record["item"] != STORED)
@@ -78,6 +81,9 @@ class _PlanFile(TypedDict):
     writes: list[str]
     delivered: NotRequired[list[str]]
     logs: NotRequired[dict[str, LogAddition]]
+    history: NotRequired[dict[str, str]]
+    slots: NotRequired[dict[str, str]]
+    pictures: NotRequired[dict[str, str]]
     family: str
 
 
@@ -132,6 +138,7 @@ class ItemWrite:
     summary: str
     paths: tuple[Path, ...] = ()
     delivers: bool = False
+    history: str = ""
     log: LogAddition = field(default_factory=lambda: LogAddition(count=0, digest=sha256().hexdigest()))
 
 
@@ -191,7 +198,7 @@ class FamilyMove:
                         entries = entries[:-1]
                     digest = sha256(the_list.moved_log_lines(entries).encode()).hexdigest()
                     write = replace(write, delivers=delivers, log=LogAddition(count=len(entries), digest=digest),
-                                    paths=_question_locks(item))
+                                    history=change_move.history_digest(item, result), paths=_question_locks(item))
                 writes[identity] = write
             return writes
 
@@ -208,7 +215,8 @@ def _read_map(family: Family, path: Path) -> Plan:
     if saved["family"] != family:
         raise MoveFault(f"{path} is a map for {saved['family']}. Expected {family}.")
     plan = Plan(family, staff.StaffId(saved["keeper"]), tuple(saved["records"]), tuple(saved["writes"]),
-                tuple(saved.get("delivered", ())), saved.get("logs", {}))
+                tuple(saved.get("delivered", ())), saved.get("logs", {}), saved.get("history", {}),
+                saved.get("slots", {}), saved.get("pictures", {}))
     _unique(plan.records)
     return plan
 
@@ -226,7 +234,8 @@ def write_map(plan: Plan, path: Path) -> None:
     saved: _PlanFile = {"family": plan.family, "keeper": plan.keeper, "records": list(plan.records),
                         "writes": list(plan.writes)}
     if plan.family is Family.CHANGES:
-        saved.update(delivered=list(plan.delivered), logs=plan.logs)
+        saved.update(delivered=list(plan.delivered), logs=plan.logs, history=plan.history,
+                     slots=plan.slots, pictures=plan.pictures)
     _private_file(path, saved)
 
 
@@ -240,6 +249,12 @@ def _unique(records: tuple[PlannedRecord, ...]) -> None:
         raise MoveFault("Repeated source keys: " + ", ".join(duplicates))
 
 
+def _digest_changes(name: str, approved: dict[str, str], current: dict[str, str]) -> Iterable[str]:
+    for key in sorted(approved.keys() | current.keys()):
+        if approved.get(key) != current.get(key):
+            yield f"{key}: {name} changed: {approved.get(key)} -> {current.get(key)}"
+
+
 def _differences(approved: Plan, current: Plan) -> Iterable[str]:
     if approved.keeper != current.keeper:
         yield f"keeper: {approved.keeper} -> {current.keeper}"
@@ -248,6 +263,9 @@ def _differences(approved: Plan, current: Plan) -> Iterable[str]:
     for identity in sorted(approved.logs.keys() | current.logs.keys()):
         if approved.logs.get(identity) != current.logs.get(identity):
             yield f"{identity}: planned log additions changed"
+    yield from _digest_changes("planned history", approved.history, current.history)
+    yield from _digest_changes("delivery slots", approved.slots, current.slots)
+    yield from _digest_changes("picture files", approved.pictures, current.pictures)
     old = {row["key"]: row for row in approved.records}
     new = {row["key"]: row for row in current.records}
     for key in sorted(old.keys() - new.keys()):
@@ -305,7 +323,10 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     plan = replace(plan, writes=tuple(sorted(writes)))
     if family is Family.CHANGES:
         plan = replace(plan, delivered=tuple(key for key in plan.writes if writes[key].delivers),
-                       logs={key: writes[key].log for key in plan.writes})
+                       logs={key: writes[key].log for key in plan.writes},
+                       history={key: writes[key].history for key in plan.writes},
+                       slots={row["key"]: change_move.slot_digest(row["key"], Path(row["path"])) for row in records},
+                       pictures=change_move.picture_digests())
     return plan, writes
 
 
@@ -742,6 +763,10 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
             history_faults.append(str(error))
     stop = admission.read()
     stopped = stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED
+    if stopped and family is Family.CHANGES:
+        slots = {key: change_move.slot_digest(key, path) for key, path, _ in sources}
+        source_faults.extend(_digest_changes("delivery slots", plan.slots, slots))
+        source_faults.extend(_digest_changes("picture files", plan.pictures, change_move.picture_digests()))
     active = list_settings.active_keeper()
     if active is None or active.id != plan.keeper:
         route_faults.append("The active keeper differs from the map.")

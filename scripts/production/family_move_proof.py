@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
-from hashlib import file_digest
+from datetime import datetime
 from http.client import HTTPConnection
 from threading import Event, Thread
 from typing import cast
@@ -37,11 +37,14 @@ from scripts.list_copy.box import BOX_ADDRESS, OUTBOX, SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
+from scripts.nightly_review import candidates
 from scripts.production import change_move, change_review, change_routing, new_records, obsolete_records
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
+from scripts.production import item_changes
+from scripts.production.item_refs import NoWorkListItem, Visible, WorkListItem
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, list_page, moved_saves, page_frame
-from scripts.review_links import review_link, review_page, send_hold, serve
+from scripts.review_links import decision_items, review_events, review_link, review_page, send_hold, serve
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
@@ -538,7 +541,9 @@ def changed_paths(step: str, before: dict[str, backup.Entries], after: dict[str,
 def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> None:
     """Use the page handlers and the Undo store. Stop delivery only at the staff boundary."""
     root = review_link.review_root()
-    linked = next(row for row in plan.moved()[1:] if row["group"] == "history")
+    changes = plan.family is Family.CHANGES
+    linked = (next(row for row in plan.moved() if row["key"] == "linus/C4129") if changes else
+              next(row for row in plan.moved()[1:] if row["group"] == "history"))
     key = linked["key"]
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
     token = change_browser.row_token(browser, key)
@@ -566,9 +571,20 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> No
 
     with (patch.object(change_page, "send_to_staff", new=accept),
           patch.object(list_page, "recover_pending", startup), page_server() as server):
-        for kind in ("release", "direct", "recover"):
+        button = "feedback" if changes else "answer"
+        cancelled = send_hold.new_hold_id()
+        removed = "Undo the change proof layout."
+        if changes:
+            headers = {review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16),
+                       send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: cancelled}
+            fields = {"row": key, "token": token, "outcome": button, "feedback": removed}
+            _ = request(server, review_page.PAGE_PATH, fields, headers, 202)
+            held = admission.is_stopped() and server.send_holds.has_hold(cancelled)
+            undo = request(server, f"{send_hold.HOLD_PATH}/{cancelled}/undo", {"action": "undo"}, {})
+            proof.check("Undo cancels the held change before release", held and undo.get("outcome") == "undone", 0)
+        for kind in (("release",) if changes else ("release", "direct", "recover")):
             words = f"Keep the {kind} proof layout."
-            fields = {"row": key, "token": token, "outcome": "answer", "feedback": words}
+            fields = {"row": key, "token": token, "outcome": button, "feedback": words}
             headers = {review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)}
             if kind == "direct":
                 result = request(server, review_page.PAGE_PATH, fields, headers)
@@ -599,6 +615,13 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> No
                 if not isinstance(outcome, send_hold.HeldResponse):
                     raise RuntimeError(f"The held {kind} form has no response.")
                 result = request(server, f"{send_hold.HOLD_PATH}/{hold}", {}, {})
+                if changes:
+                    proof.check("release cannot save or send the cancelled change",
+                                not server.send_holds.send_now(cancelled) and not notices(removed)
+                                and not any(removed in message for message in deliveries), 0)
+                    proof.check("replay keeps the change on its original item",
+                                page_frame.list_item_fragment(plan.keeper, int(linked["item"][1:]))
+                                in str(result.get("studio_url")) and [n.request for n in notices(words)] == [hold], 0)
             saved = notices(words)
             proof.check(f"the {kind} form saves and sends its words once",
                         bool(result.get("studio_url")) and len(saved) == 1 and saved[0].state == "sent"
@@ -760,16 +783,6 @@ def _outbox() -> bytes:
     return OUTBOX.read_bytes() if OUTBOX.exists() else b""
 
 
-def picture_checksums() -> dict[Path, str]:
-    checksums: dict[Path, str] = {}
-    for folder in change_move.pictures().values():
-        for path in folder.rglob("*"):
-            if path.is_file():
-                with path.open("rb") as stream:
-                    checksums[path] = file_digest(stream, "sha256").hexdigest()
-    return checksums
-
-
 def original_verdicts(plan: family_move.Plan, inventory: family_move.Inventory,
                       cells: dict[str, str]) -> dict[str, str]:
     verdicts = dict(cells)
@@ -824,16 +837,260 @@ def _change_forms(plan: family_move.Plan, proof: Proof) -> None:
         _ = submit(key, destinations[key], f"Check the original form for {key}.")
     if not proof.passed:
         return
-    key = "hana/A1"
-    previous = destinations[key]
+    _stored_change(plan, proof, status)
+    _repeat_change(plan, proof, status, "hana/A1", destinations["hana/A1"])
+    # Choose a real reply with both messages in the conversation.
+    for row in plan.moved():
+        key = row["key"]
+        previous = row["item"]
+        source = list_records.load(plan.keeper, previous)
+        if not source.conversation or previous == "L1651" or previous == "L5698":
+            continue
+        pairs = tuple(pair for pair in source.filed_exchanges if pair.source_key == key)
+        prompts = {list_exchange.exchange_message_id(pair) for pair in pairs
+                   if isinstance(pair.answer, list_exchange.ExchangeAnswer)}
+        messages = tuple(m for m in source.conversation.messages if m.id.startswith(key + "/")
+                         or m.reply_to.startswith(key + "/"))
+        if any(m.reply_to in prompts for m in messages):
+            break
+    else:
+        proof.check("a change has a reply to transfer", False, 0)
+        return
     target = the_list.add(plan.keeper, "Check a transferred change", owner=plan.keeper, source="proof", changes={})
-    _ = the_list.unlink(plan.keeper, previous, (key,), source="proof")
-    _ = the_list.link(plan.keeper, target.id, (key,), source="proof")
+    item_changes.transfer(Path(row["path"]), key.partition("/")[2], target.id, expected=previous)
+    former = list_records.load(plan.keeper, previous)
+    current = list_records.load(plan.keeper, target.id)
+
+    def reports(item: list_records.ListItem) -> tuple[list_records.ListReport, ...]:
+        return tuple(r for r in list_records.item_reports(item) if r.evidence_key == key
+                     and r.kind in (list_records.ReportKind.CHANGE, list_records.ReportKind.VALIDATION))
+
+    moved_ids = {message.id for message in messages}
+    proof.check(f"only {target.id} holds the reports, Details and replies of {key}",
+                key in current.reviews and key not in former.reviews and not reports(former)
+                and reports(current) == reports(source) and key not in former.record_details
+                and current.record_details.get(key) == source.record_details[key]
+                and not any(pair.source_key == key for pair in former.filed_exchanges)
+                and current.filed_exchanges == pairs and current.conversation is not None
+                and current.conversation.messages == messages and (former.conversation is None
+                or not any(m.id in moved_ids for m in former.conversation.messages)), 0)
     words = "Check the form after the transfer."
     request = submit(key, target.id, words)
     old = the_list.feedback_requests(list_records.load(plan.keeper, previous))
     proof.check("the previous holder receives no words after the transfer",
                 bool(request) and request not in old and all(words not in entry.words for entry in old.values()), 0)
+
+
+def _stored_change(plan: family_move.Plan, proof: Proof, status: change_page.DeliveryStatus) -> None:
+    key = next(row["key"] for row in plan.records if row["item"] == family_move.STORED)
+    before = {item.id for item in the_list.records(plan.keeper, include_closed=True)}
+    identity = send_hold.new_hold_id()
+    words = "Check the archived change."
+    members = staff.snapshot()
+    recipient = members.by_id(moved_saves.record_owner(status.root, key, members))
+    owner = recipient.id if recipient else plan.keeper
+    with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+        url = moved_saves.save_message(status, key, identity, "Feedback", words)
+        repeated = moved_saves.save_message(status, key, identity, "Feedback", words)
+    added = [item for item in the_list.records(plan.keeper, include_closed=True) if item.id not in before]
+    proof.check(f"the stored form for {key} files one Question and sends it once",
+                moved_saves.destination(key) is moved_saves.StoredRecord.WITHOUT_ITEM and len(added) == 1
+                and list_records.item_type(added[0]) is list_records.ItemType.QUESTION
+                and added[0].owner == owner and sent.call_count == 1 and sent.call_args.args[0] == owner
+                and page_frame.list_item_fragment(plan.keeper, added[0].number) in url and repeated == url
+                and added[0].conversation is not None and [m.words for m in added[0].conversation.messages]
+                == [f"nate: Feedback\n{review_page.card_url(key)}\n{words}"], 0)
+
+
+def _repeat_change(plan: family_move.Plan, proof: Proof, status: change_page.DeliveryStatus,
+                   key: str, identity: str) -> None:
+    words = "Keep the same proof colors."
+    first, second = send_hold.new_hold_id(), send_hold.new_hold_id()
+
+    def save(request_id: str) -> list_records.ListItem:
+        _ = moved_saves.save_message(status, key, request_id, "Feedback", words)
+        return list_records.load(plan.keeper, identity)
+
+    with patch.object(change_page, "send_to_staff", side_effect=[
+            change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed(), change_page.DeliveryConfirmed()]) as sent:
+        pending = save(first)
+        recovered = save(first)
+        proof.check("a retry completes one pending change delivery",
+                    the_list.feedback_requests(pending)[first].state != "sent"
+                    and the_list.feedback_requests(recovered)[first].state == "sent" and sent.call_count == 2
+                    and sent.call_args_list[0] == sent.call_args_list[1], 0)
+        both = save(second)
+        again = save(first)
+        events = [entry.what for entry in again.log if isinstance(entry.what, list_records.PageFeedback)
+                  and words in entry.what.words]
+        proof.check("equal change words keep two request IDs and a repeat changes nothing",
+                    [notice.request for notice in events] == [first, second] and both == again
+                    and all(notice.state == "sent" for notice in events) and sent.call_count == 3, 0)
+
+
+def _bindings(path: Path) -> list[dict[str, object]]:
+    saved = cast(dict[str, list[dict[str, object]]] | list[dict[str, object]], json.loads(path.read_bytes()))
+    return saved if isinstance(saved, list) else saved["bindings"]
+
+
+def _withdrawn_retry(plan: family_move.Plan, proof: Proof, *, restored: bool) -> None:
+    """Retry the original journal. Keep the source retry separate from the final move."""
+    key, identity, merge = "linus/C4136", "L5698", "ab17f51a"
+    path = next(Path(row["path"]) for row in plan.records if row["key"] == key)
+    root = change_routing.review_root()
+    stamp = datetime.fromisoformat("2026-12-21 13:58")
+    journals = [file for file in (root / ".change-publication").glob("*.json")
+                if any(b["row"] == "C4136" and b["entry"] == 0 and b["request"] == ""
+                       and b["merged"] == "2026-12-21 13:58 · ab17f51a" for b in _bindings(file))]
+    step = "restore" if restored else "release"
+    if len(journals) != 1:
+        proof.check(f"{step} keeps one original journal for {key}", False, 0)
+        return
+    journal, = journals
+    record = staff.snapshot()
+    production = change_review.production_doc("linus", record=record)
+    cells = next(row for row in change_review.source_snapshot(path).reviewed if row["#"] == "C4136")
+    line = Visible(cells["Change"], "Nothing to check", "No change on any page or output",
+                   from_record=True, work_item=WorkListItem(identity))
+    store = list_records.item_store(plan.keeper)
+    before = set(store.folder().glob("L*.md"))
+    original = list_records.load(plan.keeper, identity)
+    trial = SEALED / "work/source-retry"
+    if restored:
+        # The source route selects the journal by the paths and the original input of this retry.
+        intent = change_review.publication_intent(path, production, merge, [line], "", automatic_image="",
+                                                  requested_item=NoWorkListItem.UNNAMED).path
+        handoffs = the_list.handoff_index_path()
+        files = {journal, intent, path, store.path(identity), store.folder().with_name(".list-projection") / "L5698.json.z",
+                 handoffs, handoffs.with_suffix(".stamps"), handoffs.with_suffix(".lock"),
+                 root / ".change-image-references.lock"}
+        backup.back_up((), trial, sorted(files))
+        if journal != intent:
+            if intent.exists():
+                raise RuntimeError(f"The retry journal already exists at {intent}.")
+            _ = journal.rename(intent)
+        journal = intent
+    try:
+        # Keep the temporary table out of Git and the index of row positions.
+        with patch.object(change_review, "_commit"), patch.object(change_review, "_refresh_reviewed_ranges"):
+            rows = change_review.append_rows(path, [line], stamp.date(), merge, production,
+                                             record=record, bind_items=True, added_at=stamp)
+        saved = list_records.load(plan.keeper, identity)
+        snapshot = change_review.source_snapshot(path)
+        matches = [row for row in (*snapshot.pending, *snapshot.reviewed)
+                   if row.get("Merged") == cells["Merged"] and row["Change"] == line.change]
+        if restored:
+            held = saved.reviews.count(key) == 1 and len(matches) == 1 and matches[0].get("Item") == identity
+        else:
+            held = saved == original and item_changes.cells(saved, key).get("Verdict") == change_review.WITHDRAWN
+        proof.check(f"retry after {step} keeps one withdrawn {key} on {identity} and removes the journal",
+                    not journal.exists() and before == set(store.folder().glob("L*.md")) and held
+                    and [change_review.row_id(row) for row in rows] == ["C4136"]
+                    and len(matches) == 1 and matches[0].get("Verdict") == change_review.WITHDRAWN, 0)
+    finally:
+        if restored:
+            backup.restore((), trial)
+            backup.remove(trial)
+
+
+def _interrupted_publication(plan: family_move.Plan, proof: Proof) -> None:
+    target = the_list.add(plan.keeper, "Check two published entries", owner=plan.keeper, source="proof", changes={})
+    before = list_records.load(plan.keeper, target.id)
+    path = next(Path(row["path"]) for row in plan.records if row["key"] == "linus/C4136")
+    record = staff.snapshot()
+    production = change_review.production_doc("linus", record=record)
+    request_id = secrets.token_hex(16)
+    lines = [Visible(words, "Open the panel", "Both controls.", work_item=WorkListItem(target.id), from_record=True)
+             for words in ("Show the first control.", "Show the second control.")]
+    journal = change_review.publication_intent(path, production, "", lines, request_id, automatic_image="",
+                                               requested_item=NoWorkListItem.UNNAMED).path
+
+    def publish() -> list[str]:
+        return change_review.append_rows(path, lines, change_review.today(), "", production, record=record,
+                                         bind_items=True, request_id=request_id)
+
+    class BeforeItemSave(Exception):
+        pass
+
+    try:
+        with patch.object(the_list, "save_item", side_effect=BeforeItemSave):
+            _ = publish()
+    except BeforeItemSave:
+        bindings = _bindings(journal)
+        reserved = str(bindings[0]["row"])
+        proof.check("the publication reserves the first key before the item save",
+                    len(bindings) == 2 and item_changes.native(reserved) and not bindings[1]["row"]
+                    and list_records.load(plan.keeper, target.id) == before, 0)
+    else:
+        proof.check("the publication stops before the item save", False, 0)
+        return
+    keys = [change_review.row_id(row) for row in publish()]
+    saved = list_records.load(plan.keeper, target.id)
+    proof.check("publication retry keeps two distinct keys and their own words",
+                len(set(keys)) == len(keys) == 2 and keys[0] == reserved and not journal.exists()
+                and set(saved.record_details) == set(keys)
+                and [(r.evidence_key, r.words) for r in list_records.item_reports(saved)]
+                == [(key, line.change) for key, line in zip(keys, lines, strict=True)], 0)
+
+
+@list_records.held_list_items()
+def _close_efficiencies(plan: family_move.Plan, proof: Proof) -> None:
+    """Finish each ledger line through the same writer that closes its List item."""
+    keeper = plan.keeper
+    prior = list_records.load(keeper, "L1651")
+    key = "linus/C2468"
+    listing = next(Path(row["path"]).name for row in plan.moved() if row["key"] == key)
+    report, = [r for r in list_records.item_reports(prior) if r.kind is list_records.ReportKind.EFFICIENCY]
+    name, _, number = report.evidence_key.removeprefix("efficiency/").rpartition("/")
+
+    def finish(ledger: Path, index: int) -> bool:
+        changed, line = decision_items.close_ledger_line(
+            ledger, index, lambda: candidates.record_ledger_outcome(f"E{index + 1}", "done", "", ledger))
+        return changed and " — done " in line and ledger.read_text().splitlines()[index] == line
+
+    verdict = change_review.current_verdict(item_changes.cells(prior, key))
+    proof.check("the Efficiency outcome closes L1651 after the backfill closed linus/C2468",
+                prior.state is list_records.ItemState.DELIVERED
+                and verdict.kind is change_review.ChangeVerdictKind.BACKFILL_CLOSED
+                and finish(Path(name), int(number))
+                and list_records.load(keeper, prior.id).state is list_records.ItemState.CLOSED, 0)
+
+    cases = ("unchecked change", "event-only fault", "item-only fault", "saved failed verdict")
+    ledger = SEALED / "work/efficiency-proof.md"
+    _ = ledger.write_text("".join(f"- 2026-12-21 proof: Check the {case} — proposed\n" for case in cases))
+    store = list_records.item_store(keeper)
+    for index, case in enumerate(cases):
+        item = the_list.add(keeper, f"Check the {case}", owner=keeper, source="proof", changes={})
+        entry = list_records.ListReport(list_records.ReportKind.EFFICIENCY, f"efficiency/{ledger}/{index}", case)
+        item = list_records.with_report(item, entry)
+        request_id = secrets.token_hex(16)
+        native = f"change/{keeper}/{item.id}/{request_id[:8]}"
+        details: new_records.ChangeDetails = {
+            "merge": "", "live": "2026-12-21", "check": "Check the page.", "image": "", "production": keeper,
+            "producer": keeper, "from_record": True, "listing": listing,
+            "request": request_id, "entry": 1, "urgency": ""}
+        if case == "saved failed verdict":
+            details["verdict"] = {"date": "2026-12-21", "words": VERDICT}
+        if case == "event-only fault":
+            event = review_events.ReviewLog(the_list.now(), "nate", VERDICT, change_review.LIST_VERDICT_MARK + request_id)
+            item = replace(item, log=(*item.log, change_move.event(native, event)))
+        if case == "item-only fault":
+            fault = list_records.ItemChange(the_list.now(), list_records.ChangeVerdict(native, FAULT),
+                                             list_records.CHANGE_VERDICT_SOURCE)
+            item = replace(item, log=(*item.log, fault))
+        change = list_records.ListReport(list_records.ReportKind.CHANGE, native, "Open the page.", request_id)
+        item = replace(list_records.with_report(item, change), reviews=(entry.evidence_key, native),
+                       record_details={native: details})
+        with store.locked():
+            the_list.save_item(store, item)
+        saved = list_records.load(keeper, item.id)
+        if case == "item-only fault":
+            verdict = change_review.current_verdict(item_changes.cells(saved, native))
+            proof.check("a ChangeVerdict without a table event reads as failed",
+                        verdict.kind is change_review.ChangeVerdictKind.NOT_WORKS and verdict.words == FAULT, 0)
+        proof.check(f"the Efficiency line saves and the {case} keeps {item.id} open",
+                    finish(ledger, index) and saved.state is not list_records.ItemState.CLOSED
+                    and list_records.load(keeper, item.id) == saved, 0)
 
 
 def _feedback_slots(plan: family_move.Plan) -> set[tuple[str, str]]:
@@ -848,6 +1105,49 @@ def _feedback_slots(plan: family_move.Plan) -> set[tuple[str, str]]:
             if question.get("kind") == "feedback":
                 feedback.add((key, question["question_id"]))
     return feedback
+
+
+def _expected_deliveries(plan: family_move.Plan, original: family_move.Inventory) -> set[str]:
+    """Read the two original logs before comparing the move with its plan."""
+    def decided(who: str, words: str, request: str) -> bool:
+        return (request.startswith(change_review.LIST_VERDICT_MARK) or who == change_review.BACKFILL_CLOSER
+                or words.startswith((change_review.VALIDATION_FAULT_PREFIX, change_review.WITHDRAWAL_PREFIX)))
+
+    holders = {row["key"]: row["item"] for row in plan.moved()}
+    store = list_records.item_store(plan.keeper)
+    tasks: dict[str, list_records.ListItem] = {}
+    for identity in set(holders.values()):
+        fields = original[identity].copy()
+        if fields["state"] != list_records.ItemState.NEW:
+            continue
+        body = fields.pop("$body")
+        item = list_records.read_item(store, identity, fields, body)
+        if list_records.item_type(item) is list_records.ItemType.TASK:
+            tasks[identity] = item
+    expected: set[str] = set()
+    for path in {Path(row["path"]) for row in plan.moved()}:
+        owner = path.stem.removeprefix(change_review.PREFIX)
+        for cells in change_review.source_snapshot(path).pending:
+            key = owner + "/" + cells["#"]
+            item = tasks.get(holders.get(key, ""))
+            if item is None or cells.get("Verdict"):
+                continue
+            details = item.record_details.get(key, {})
+            if details.get("withdrawn") or details.get("verdict"):
+                continue
+            if any(decided(event.who, event.words, event.feedback_request_id)
+                   for event in review_events.decode(cells.get("Review log", ""))):
+                continue
+            for entry in item.log:
+                if isinstance(entry.what, list_records.ChangeVerdict) and entry.what.evidence_key == key:
+                    break
+                extra = dict(entry.extra_keys)
+                if extra.get("change") == key and decided(entry.source, str(extra.get("words", entry.what)),
+                                                         str(extra.get("request", ""))):
+                    break
+            else:
+                expected.add(item.id)
+    return expected
 
 
 @list_records.held_list_items()
@@ -882,9 +1182,7 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
     proof.check("the same changes need a check",
                 {key for key, words in verdicts.items() if not words} == {key for key, words in saved.items() if not words}, 0)
     proof.check("the move adds no verdict", saved == {k: v for k, v in verdicts.items() if k not in stored}, 0)
-    pending = {row["item"] for row in plan.moved() if not verdicts[row["key"]]}
-    expected_deliveries = {key for key in pending if original[key]["state"] == list_records.ItemState.NEW
-                           and list_records.item_type(items[key]) is list_records.ItemType.TASK}
+    expected_deliveries = _expected_deliveries(plan, original)
     proof.check(f"all {len(expected_deliveries)} Tasks in the exception reach Delivered",
                 expected_deliveries == set(plan.delivered)
                 and all(items[key].state is list_records.ItemState.DELIVERED for key in expected_deliveries), 0)
@@ -919,7 +1217,7 @@ def main() -> int:
     plan = family_move.make_plan(family)
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
     feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
-    pictures = picture_checksums() if family is Family.CHANGES else {}
+    pictures = change_move.picture_files() if family is Family.CHANGES else {}
     seen: frozenset[str] = _seen() if family is Family.CHANGES else frozenset()
     outbox = _outbox() if family is Family.CHANGES else b""
     before = content(family)
@@ -1035,6 +1333,10 @@ def main() -> int:
                 lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content(family) == before)
     if family is Family.CHANGES:
         proof.timed("each old change opens its original destination after recovery", lambda: _restored_changes(plan))
+        _withdrawn_retry(plan, proof, restored=True)
+        proof.check("the source retry returns the copy to its restored state", content(family) == before, 0)
+        if not proof.passed:
+            return 1
     started = time.monotonic()
     proof.timed("the full move with its check", lambda: family_move.move(family, APPROVED))
     proof.check("the List stays stopped on the source route", admission.is_stopped() and not list_settings.is_moved(family), 0)
@@ -1063,7 +1365,7 @@ def main() -> int:
         return 1
     if family is Family.CHANGES:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
-        proof.timed("all named picture files keep their bytes", lambda: picture_checksums() == pictures)
+        proof.timed("all named picture files keep their bytes", lambda: change_move.picture_files() == pictures)
         _check_changes(plan, proof, verdicts, seen, feedback)
     moved_parent = list_records.load(plan.keeper, claim.parent)
     check_released(family, proof)
@@ -1079,10 +1381,24 @@ def main() -> int:
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))
     if family is Family.CHANGES:
+        if not proof.passed:
+            return 1
+        undo_stop(family, f"move of the {family}")
+        http_forms(plan, proof, claim)
+        if not proof.passed:
+            return 1
         recover_answer(plan.keeper, moved_parent, claim, proof)
+    if family in (Family.QUESTIONS, Family.CHANGES) and proof.passed:
+        # The copy includes showrunner files. The List producer uses a folder.
+        keeper = list_settings.active_keeper()
+        if keeper and isinstance(keeper.doc, staff.LiveDoc) and not keeper.doc.path.exists():
+            keeper.doc.path.mkdir(parents=True, exist_ok=True)
     if family is Family.CHANGES and proof.passed:
         assert verdict
         recover_verdict(plan.keeper, verdict, proof)
+        _withdrawn_retry(plan, proof, restored=False)
+        _interrupted_publication(plan, proof)
+        _close_efficiencies(plan, proof)
         _change_forms(plan, proof)
     if family is Family.QUESTIONS:
         for identity, state in states.items():
@@ -1093,10 +1409,6 @@ def main() -> int:
         proof.check("L2528 keeps its Answering chip and saved Answered state",
                     place[0] == after[0] == the_list.ListChip.ANSWERING
                     and list_records.load(plan.keeper, "L2528").state is list_records.ItemState.ANSWERED, 0)
-        # The copy includes showrunner files. The List producer uses a folder.
-        keeper = list_settings.active_keeper()
-        if keeper and isinstance(keeper.doc, staff.LiveDoc) and not keeper.doc.path.exists():
-            keeper.doc.path.mkdir(parents=True, exist_ok=True)
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
             question_writes(plan.keeper, proof, server)
         old_forms(proof)

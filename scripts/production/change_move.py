@@ -9,14 +9,14 @@ from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from enum import Enum
 from functools import lru_cache
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.production import change_review as tables, change_routing, list_exchange as ex, list_records as lr
-from scripts.production import new_records, staff, the_list
+from scripts.production import item_changes, new_records, staff, the_list
 from scripts.production.list_records import ListError, ListItem
 from scripts.review_links import answer_sources, change_page, console, image_store, item_links, list_page, review_events, review_items
 
@@ -93,6 +93,27 @@ def pictures() -> dict[str, Path]:
     return {name: root / name for key, path, _ in records() if (name := _row(key, path).cells.get("Image"))}
 
 
+def _picture_contents(folder: Path) -> dict[Path, str]:
+    checksums: dict[Path, str] = {}
+    for path in folder.rglob("*"):
+        if path.is_file():
+            with path.open("rb") as stream:
+                checksums[path] = file_digest(stream, "sha256").hexdigest()
+    return checksums
+
+
+def picture_files() -> dict[Path, str]:
+    return {path: digest for folder in pictures().values() for path, digest in _picture_contents(folder).items()}
+
+
+def picture_digests() -> dict[str, str]:
+    result: dict[str, str] = {}
+    for name, folder in pictures().items():
+        files = {str(path.relative_to(folder)): digest for path, digest in _picture_contents(folder).items()}
+        result[name] = sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() if image_store.RECORD in files else "missing"
+    return result
+
+
 def picture_summary() -> str:
     folders = pictures()
     missing = sorted(name for name, folder in folders.items() if not (folder / image_store.RECORD).is_file())
@@ -160,21 +181,31 @@ class HistoryPresent(Enum):
     MATCH = "complete"
 
 
+@dataclass(frozen=True)
+class DeliverySlots:
+    fields: dict[str, object]
+    digest: str
+
+
 @lru_cache(maxsize=8192)
-def _delivery(path: Path, revision: tuple[int, int, int]) -> dict[str, object]:
-    fields = cast(dict[str, object], json.loads(path.read_bytes()))
+def _delivery(path: Path, revision: tuple[int, int, int]) -> DeliverySlots:
+    data = path.read_bytes()
     if _stamp(path) != revision:
         raise ListError(f"{path} changed during the read.")
-    return fields
+    return DeliverySlots(cast(dict[str, object], json.loads(data)), sha256(data).hexdigest())
 
 
-def _slots(path: Path, number: str) -> dict[str, object]:
+def _slots(path: Path, number: str) -> DeliverySlots:
     file = change_routing.delivery_path(change_routing.review_root(), path, number)
     try:
         revision = _stamp(file)
     except FileNotFoundError:
-        return {}
+        return DeliverySlots({}, "absent")
     return _delivery(file, revision)
+
+
+def slot_digest(key: str, path: Path) -> str:
+    return _slots(path, _row(key, path).cells["#"]).digest
 
 
 def details(path: Path, row: dict[str, str], slots: dict[str, object]) -> new_records.ChangeDetails:
@@ -328,7 +359,7 @@ def event(key: str, event: review_events.ReviewLog) -> lr.ItemChange:
 
 def read(key: str, path: Path, item: ListItem, members: staff.StaffSnapshot) -> ChangeHistory:
     row = _row(key, path).cells
-    slots = _slots(path, row["#"])
+    slots = _slots(path, row["#"]).fields
     report = lr.ListReport(lr.ReportKind.CHANGE, key, row["Change"], row.get("Add request") or lr.NoReportScope.NATIVE_RECORD)
     events = review_events.decode(row.get("Review log", ""))
     log = tuple(event(key, entry) for entry in events)
@@ -340,11 +371,14 @@ def join(first: ChangeHistory, second: ChangeHistory) -> ChangeHistory:
     return ChangeHistory(first.changes + second.changes)
 
 
+def _pending(item: ListItem, key: str) -> bool:
+    return (not item.record_details[key].get("withdrawn")
+            and tables.current_verdict(item_changes.cells(item, key)).kind is tables.ChangeVerdictKind.NONE)
+
+
 def delivers(item: ListItem, history: ChangeHistory) -> bool:
     return (item.state is lr.ItemState.NEW and lr.item_type(item) is lr.ItemType.TASK
-            and any(not change.details.get("verdict")
-                    and not item.record_details.get(change.report.evidence_key, {}).get("verdict")
-                    for change in history.changes))
+            and any(_pending(_attach(item, change), change.report.evidence_key) for change in history.changes))
 
 
 def conversation(item: ListItem, pairs: tuple[ex.FiledExchange, ...]) -> ListItem:
@@ -424,17 +458,29 @@ def _age(key: str, details: new_records.ChangeDetails) -> tuple[str, int]:
 
 
 def apply(item: ListItem, history: ChangeHistory, moment: datetime) -> ListItem:
-    deliver = delivers(item, history)
+    new_task = item.state is lr.ItemState.NEW and lr.item_type(item) is lr.ItemType.TASK
     for change in history.changes:
         item = _attach(item, change)
-    if deliver:
-        pending = (change for change in history.changes if not item.record_details[change.report.evidence_key].get("verdict"))
+    if new_task and (pending := [change for change in history.changes if _pending(item, change.report.evidence_key)]):
         latest = max(pending, key=lambda change: _age(change.report.evidence_key, change.details))
         state = lr.ItemState.DELIVERED
         event = lr.ItemChange(moment, lr.FieldChange("Updated", {"state": state}), "change move")
         item = replace(item, state=state, eta=lr.EtaStatus.DELIVERED, log=(*item.log, event),
                        next_step=" ".join(latest.details["check"].split()))
     return item
+
+
+def history_digest(original: ListItem, result: ListItem) -> str:
+    prior = {(pair.source_key, pair.exchange_id): pair for pair in original.filed_exchanges}
+    pairs = tuple(pair for pair in result.filed_exchanges if prior.get((pair.source_key, pair.exchange_id)) != pair)
+    messages = ""
+    if result.conversation and result.conversation != original.conversation:
+        start = len(original.conversation.messages) if original.conversation else 0
+        messages = ex.encode_conversation(replace(result.conversation, messages=result.conversation.messages[start:]))
+    reports = [(r.kind, r.evidence_key, r.words, r.submission_scope)
+               for r in lr.item_reports(result)[len(lr.item_reports(original)):]]
+    added = {key: value for key, value in result.record_details.items() if original.record_details.get(key) != value}
+    return sha256(json.dumps([ex.encode(pairs), messages, reports, added], sort_keys=True).encode()).hexdigest()
 
 
 def save(keeper: staff.StaffId, identity: str, history: ChangeHistory, moment: datetime) -> None:
@@ -541,7 +587,7 @@ def _check_state(item: ListItem, original: ListItem) -> None:
             key = report.evidence_key
             if report.kind is lr.ReportKind.CHANGE and re.fullmatch(r"[^/]+/[CAD]\d+", key):
                 details = cast(new_records.ChangeDetails, item.record_details.get(key, {}))
-                if "merged" in details and not details.get("verdict") and not details.get("withdrawn"):
+                if "merged" in details and _pending(item, key):
                     pending.append((key, details))
     additions = [entry for entry in item.log[len(original.log):] if isinstance(entry.what, lr.FieldChange)]
     if not pending:
@@ -636,7 +682,7 @@ def verify(key: str, path: Path, item: ListItem, original: ListItem, members: st
     if not grouped:
         verify_item(item, original, {key}, item.state != original.state)
     row = _row(key, path).cells
-    slots = _slots(path, row["#"])
+    slots = _slots(path, row["#"]).fields
     reports = [r for r in lr.item_reports(item) if r.kind is lr.ReportKind.CHANGE and r.evidence_key == key]
     if (len(reports) != 1 or reports[0].words != row["Change"] or reports[0].submission_scope != row.get("Add request", "")
             or key not in item.reviews or key not in item.record_details):

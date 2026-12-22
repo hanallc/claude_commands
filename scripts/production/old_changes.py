@@ -332,7 +332,7 @@ def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
 def run(production: Path, names: ListNames, *, write: bool, examples: int, every_item: bool = False) -> list[str]:
     """Plan and write the rows (or rehearse them). Return the report lines."""
     if list_settings.is_moved(list_settings.Family.CHANGES):
-        return ["The List items already hold the finished work. There are no changes to add."]
+        return ["Changes are on the List now, so this command wrote nothing."]
     folder = change_review.lists_directory()
     paths = sorted(folder.glob(change_review.PREFIX + "*.md"))
     plan = planned(paths, names, every_item=every_item)

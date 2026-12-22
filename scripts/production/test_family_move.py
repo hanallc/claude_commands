@@ -14,11 +14,11 @@ from unittest.mock import patch
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.proof import Proof
-from scripts.production import change_move, family_move, family_move_proof, list_exchange, list_records, list_settings
+from scripts.production import change_move, change_routing, family_move, family_move_proof, list_exchange, list_records, list_settings
 from scripts.production import record_store, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
-from scripts.production.test_change_move import PICTURE, row, table
+from scripts.production.test_change_move import ANSWER, ASK, PICTURE, QUESTION, SLOT, row, table
 from scripts.review_links import image_store, list_page, review_events
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 
@@ -39,9 +39,25 @@ class FamilyMoveTests(ListPageFixture):
         source.parent.mkdir(exist_ok=True)
         event = review_events.ReviewLog(NOW, "nate", "The first check passed.")
         _ = source.write_text(table(row("C1", shared, events=(event,)), row("C2", shared, verdict="works"),
-                                    row("C3", task), {"#": "C4", "Change": "Old layout", "Verdict": "withdrawn",
+                                    {**row("C3", task, events=(ASK,)), "Image": PICTURE}, {"#": "C4", "Change": "Old layout", "Verdict": "withdrawn",
                                                       "Date": "2026-11-14"}))
         root = self.root / "reviews"
+        folder = root / image_store.CHANGE_FOLDER / PICTURE
+        folder.mkdir(parents=True)
+        manifest = folder / image_store.RECORD
+        image = folder / "switch.png"
+        slot = change_routing.delivery_path(root, source, "C3")
+        question = {"question_id": SLOT, "text": QUESTION, "answer": ANSWER}
+        slots = {"question": question, "validation": {"attempt": "one"}}
+        _ = slot.write_text(json.dumps(slots))
+        _ = manifest.write_text(json.dumps({"file": image.name}))
+        _ = image.write_bytes(b"blue")
+        changes = (
+            (slot, json.dumps({**slots, "question": {**question, "answer": "Use red."}}).encode(), "sdlc/C3: delivery slots"),
+            (slot, json.dumps({**slots, "validation": {"attempt": "two"}}).encode(), "sdlc/C3: delivery slots"),
+            (image, b"glue", f"{PICTURE}: picture files"),
+            (manifest, b"", f"{PICTURE}: picture files"),
+        )
         self.assertEqual(list_page.delivered_seen(root), frozenset())
         family = Family.CHANGES
         text = source.read_text()
@@ -67,7 +83,28 @@ class FamilyMoveTests(ListPageFixture):
                 for identity, content in originals.items():
                     self.assertEqual(store.path(identity).read_bytes(), content)
         family_move.write_map(plan, approved)
-        self.assertTrue(family_move.move(family, approved))
+        for moved in (False, True):
+            if moved:
+                self.assertTrue(family_move.move(family, approved))
+                self.assertEqual(family_move.make_plan(family).writes, ())
+            for path, data, reason in changes:
+                with self.subTest(moved=moved, path=path, data=data):
+                    original = path.read_bytes()
+                    try:
+                        if data:
+                            _ = path.write_bytes(data)
+                        else:
+                            path.unlink()
+                        if moved:
+                            checks = {line.name: line for line in family_move.check(family)}
+                            self.assertIn(reason, "\n".join(checks["source count"].faults))
+                        else:
+                            with self.assertRaisesRegex(family_move.MoveFault, reason) as fault:
+                                _ = family_move.move(family, approved)
+                            if path == slot:
+                                self.assertIn(f"{task.id}: planned history", str(fault.exception))
+                    finally:
+                        _ = path.write_bytes(original)
         self.assertEqual(list_page.delivered_seen(root), frozenset())
         delivered = list_records.load(MORTY.id, task.id)
         self.assertIs(delivered.state, list_records.ItemState.DELIVERED)
@@ -121,9 +158,9 @@ class FamilyMoveTests(ListPageFixture):
         image = folder / "switch.png"
         _ = image.write_bytes(b"blue")
         self.assertIn(f"2 picture IDs, 1 without a manifest: {missing}", change_move.picture_summary())
-        before = family_move_proof.picture_checksums()
+        before = change_move.picture_files()
         _ = image.write_bytes(b"red")
-        self.assertNotEqual(family_move_proof.picture_checksums(), before)
+        self.assertNotEqual(change_move.picture_files(), before)
         plan = family_move.make_plan(Family.CHANGES)
         inventory = family_move.inventory(plan)
         inventory[item.id]["record_details"] = json.dumps({keys[0]: {"verdict": {"words": "failed"}}})
