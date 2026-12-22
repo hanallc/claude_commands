@@ -3261,20 +3261,33 @@ A Change verdict send that stays unconfirmed after the last try is a failure tha
 The server sends pending List notices again at startup and each minute.
 A repost, a Retry and automatic recovery use the same key.
 While a copy waits, the sender reports the wait.
-A repeat within the key window confirms delivery when no copy waits.
+A repeat within the key window confirms delivery only if no copy waits and the sender reports no missing copy.
 A postmaster delivery receipt also confirms delivery if no copy waits and the sender reports no missing copy.
-The List timer limits each send to `delivery_timeout` plus `caller_margin_seconds`.
-If time expires, delivery stays unconfirmed. Startup recovery and page actions have no such limit.
+The List timer limits each List send to `delivery_timeout` plus `caller_margin_seconds`.
+Startup recovery and page actions have no such limit.
+The first stopped send shows “Not sent to” on the row and the open card.
+The server counts stops for each recipient of each List notice or start notice.
+At `delivery_copy_limit` stops (three), the server sends one alert. It retries the alert until someone accepts it.
+The server saves the count and alert acceptance across restarts.
+The notice stays pending. Each minute the timer tries again. A receipt clears the name and count.
+A normal wait adds no stop and triggers no alert.
 A failure adds the recipient to “Not sent to”.
-If a held copy did not arrive, the sender reports this with `SEND_NOT_ARRIVED` and sends a new copy.
+If a held copy did not arrive, the sender reports this with `SEND_NOT_ARRIVED`.
 If no copy reached a session, the next timer run tries again.
-After three copies reach a session without confirmation, the sender issues one failure notice.
-The List adds no second alert. The sender checks for a late receipt and sends no more copies.
-**Retry words** uses the same key. The command `send.py reopen KEY` clears the key for the next send.
+The sender counts each copy before the write. A group can send at most three copies, even if the timer stops the sender.
+The sender gives no early deadline alert. At the copy limit, the queue sends one alert for the group.
+If a parent accepts the copy at the limit, that copy is the alert. The owner's name stays on the failure line.
+If the sender reaches the limit without a queue row, it reports the stopped copies. The List sends the alert.
+The List adds no second alert for a queue failure.
+The timer and startup recovery check for late receipts from all groups.
+They start another group only if the recipient has a session that received no previous copy.
+**Retry words** and **Retry Go delivery** start another group for each missing recipient who reached the copy limit.
+Each group uses the same notice key and can send up to three copies.
+If a copy waits or a receipt confirms delivery, the button sends no new copy.
+The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.
-The name stays on the line until that person receives this notice or a newer notice for the same item.
-A newer receipt leaves the older words available for Retry words.
-The server alerts once for the same notice and recipient.
+The name stays until the recipient receives each missing notice that contains the user's words.
+A newer receipt for the same item clears the name only for notices without the user's words.
 The server skips old parking notices that a newer action replaces, unless the old notice carries nate's words.
 It skips start notices for closed items.
 A List stop lets the current item finish. The next run resumes with pending items.
@@ -3363,7 +3376,7 @@ The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
 If all missing recipients have left the staff, the failure stays visible. The timer skips the send and the alert.
 The sender records missing recipients in each saved request.
-The row and the open card show “Not sent to <names>.” until those people receive this notice or a newer one.
+The row and the open card show “Not sent to <names>.” for missing recipients.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
 The request becomes alerted only when at least one showrunner receives the alert.
@@ -3469,6 +3482,7 @@ Closed cards also offer **Retry words** for each undelivered message.
 The row or open card names the missing recipients of each failed send until delivery succeeds.
 A new list of retries removes entries that another browser confirmed.
 Send with the same words, Retry words, startup and the timer use the saved key only for missing recipients.
+If Tell has a pending request with the same words, **Send** uses **Retry words** when no send is in progress.
 A showrunner who did not miss the message gets the alert.
 If necessary, Studio tries the item producer, the List keeper and the next showrunner above the owner.
 If all missed the message, Studio alerts the first showrunner again.

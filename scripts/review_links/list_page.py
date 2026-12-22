@@ -1821,10 +1821,14 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
 def notice_failures(notices: Iterable[list_records.PageFeedback]) -> dict[staff.StaffId, str]:
     """Use the same missing recipients for the row and the saved words lookup."""
     missing: dict[staff.StaffId, str] = {}
+    missing_words: set[staff.StaffId] = set()
     for notice in notices:
-        # A newer receipt clears the name. The older words still need their own proof.
+        # Each saved request has its own receipt for the user's words.
         for person in notice.confirmed_recipients:
-            _ = missing.pop(person, None)
+            if person not in missing_words:
+                _ = missing.pop(person, None)
+        if notice.has_user_words:
+            missing_words.update(notice.failed_recipients)
         names = dict(notice.recipient_names)
         for person in notice.failed_recipients:
             missing[person] = names.get(person, missing.get(person, staff.NAME_UNAVAILABLE))
@@ -5382,7 +5386,7 @@ def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, m
             failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
         else:
             failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,
-                                                   confirm=confirm, track_pending=pending is None, pending_recipients=pending))
+                                                   confirm=confirm, pending_recipients=pending))
     return failures
 
 
@@ -5407,27 +5411,63 @@ def missing_recipients(recipients: tuple[staff.StaffId, ...], previous: tuple[st
     """Only arrival clears a failure, even when the sender holds a new copy."""
     missing = {failure.recipient for failure in failures
                if not isinstance(failure, change_page.UnconfirmedDelivery)
-               or failure.not_arrived or failure.recipient in previous}
+               or failure.stopped or failure.not_arrived or failure.recipient in previous}
     return tuple(person for person in recipients if person in missing)
 
 
 def unreported_failures(feedback: list_records.PageFeedback, previous: tuple[staff.StaffId, ...],
                         failures: list[change_page.DeliveryFailure]) -> list[change_page.DeliveryFailure]:
     """Alert once for each person, also when an alert for another person left."""
+    failures = [failure for failure in failures if failure.recipient not in feedback.stop_alerted]
     if feedback.state != "alerted" and not feedback.alerted_to:
         return failures
     return [failure for failure in failures if failure.recipient not in previous]
 
 
-def send_start_notice(owner: staff.StaffId, words: str, key: str) -> the_list.AssignmentDelivery | the_list.AssignmentFailure:
-    failures = change_page.send_once(the_list.list_sender_name(staff.snapshot()), (owner,), words, key=key, track_pending=True)
+def record_timer_stops(keeper: staff.StaffId, item: list_records.ListItem, feedback: list_records.PageFeedback,
+                       failures: list[change_page.DeliveryFailure], members: staff.StaffSnapshot,
+                       message: str) -> list_records.PageFeedback:
+    """Keep each recipient's stops until arrival. Only an accepted alert ends the alert retry."""
+    stops = dict(feedback.stopped_sends)
+    alerted = list(feedback.stop_alerted)
+    for person in feedback.confirmed_recipients:
+        _ = stops.pop(person, None)
+    for failure in failures:
+        person = failure.recipient
+        if not isinstance(failure, change_page.UnconfirmedDelivery) or not isinstance(person, str):
+            continue
+        if failure.stopped:
+            stops[person] = stops.get(person, 0) + 1
+        if person in alerted:
+            continue
+        tries = change_page.stop_alert_tries(stops.get(person, 0), failure.not_arrived)
+        if tries:
+            missed = [change_page.DeliveryFailure(person, failure.not_arrived or "The List timer stopped the send.")]
+            targets = delivery_alert_targets(keeper, item, members, missed)
+            if change_page.alert_delivery_failures(missed, tries, source=list_records.folder(keeper) / f"{item.id}.md",
+                    row=item.id, message=message, recipients=targets, attempt=feedback.request,
+                    title="List feedback needs attention", allow_failed_recipient=True):
+                alerted.append(person)
+    return replace(feedback, stopped_sends=tuple(stops.items()), stop_alerted=tuple(alerted))
+
+
+def send_start_notice(owner: staff.StaffId, words: str, key: str
+                      ) -> the_list.AssignmentDelivery | the_list.PendingAssignment | the_list.AssignmentFailure:
+    failures = change_page.send_once(the_list.list_sender_name(staff.snapshot()), (owner,), words, key=key, confirm=True)
     if not failures:
         return the_list.AssignmentDelivery.ACCEPTED
     if isinstance(failures[0], change_page.UnconfirmedDelivery):
-        if failures[0].not_arrived:
-            return the_list.AssignmentFailure(failures[0].not_arrived)
-        return the_list.AssignmentDelivery.PENDING
+        return the_list.PendingAssignment(failures[0].stopped, failures[0].not_arrived)
     return the_list.AssignmentFailure(failures[0].error)
+
+
+def pending_start_notice(keeper: staff.StaffId, item: list_records.ListItem, saved: list_records.PageFeedback,
+                         owner: staff.StaffId, result: the_list.PendingAssignment,
+                         members: staff.StaffSnapshot) -> list_records.PageFeedback:
+    if result.stopped or result.not_arrived:
+        saved = saved.with_failures((owner,), members)
+    failure = change_page.UnconfirmedDelivery(owner, "", stopped=result.stopped, not_arrived=result.not_arrived)
+    return record_timer_stops(keeper, item, saved, [failure], members, saved.words)
 
 
 def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) -> None:
@@ -5491,22 +5531,22 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             outcome = change_page.FailedDelivery(feedback.request, source, item.id,
                                                  missing_names(previous, members, feedback.recipient_names))
             return feedback
-        confirm = (feedback.action in (list_records.ReportVerdict.NOT_FIXED, "action-words", "scheduled-assignee", "unpause")
-                   or feedback.studio_save_notice)
+        failures: list[change_page.DeliveryFailure] = []
         if feedback.typed_words:
-            failures: list[change_page.DeliveryFailure] = []
-            confirmed = list(feedback.confirmed_recipients)
             for person in recipients:
                 note = the_list.choice_feedback_note(item, delivery.keeper, person, feedback.choice_ids)
                 text = message + "\n\n" + note if note else message
-                missed = send_to_recipients((person,), text, key, members, confirm=confirm)
-                if missed:
-                    failures.extend(missed)
-                else:
-                    confirmed.append(person)
-            failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
-            missing = missing_recipients(recipients, previous, failures)
-            feedback = replace(feedback.with_failures(missing, members), confirmed_recipients=tuple(confirmed))
+                failures.extend(send_to_recipients((person,), text, key, members))
+        else:
+            failures = change_page.send_once(change_page.SENDER, recipients, message, key=key, confirm=True)
+        unresolved = {failure.recipient for failure in failures}
+        confirmed_now = tuple(person for person in recipients if person not in unresolved)
+        missing = missing_recipients(recipients, previous, failures)
+        feedback = replace(feedback.with_failures(missing, members),
+                           confirmed_recipients=feedback.confirmed_recipients + confirmed_now)
+        feedback = record_timer_stops(delivery.keeper, item, feedback, failures, members, message)
+        failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
+        if feedback.typed_words:
             if failed:
                 report_error = (isinstance(delivery, RepairFeedbackDelivery)
                                 or feedback.action == "action-words" and not feedback.choice_ids)
@@ -5531,21 +5571,13 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                 return replace(feedback, state="pending")
             outcome = change_page.DeliveryConfirmed()
             return replace(feedback, state="sent", action_words_unconfirmed=False, alerted_to="")
-        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key, confirm=confirm, track_pending=True)
-        confirmed_failures = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
-        if failures:
-            unresolved = {failure.recipient for failure in failures}
-            confirmed_now = tuple(person for person in recipients if person not in unresolved)
-            missing = missing_recipients(recipients, previous, failures)
-            feedback = replace(feedback.with_failures(missing, members),
-                               confirmed_recipients=feedback.confirmed_recipients + confirmed_now)
-        if failures and not confirmed_failures:
+        if failures and not failed:
             if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
                 outcome = change_page.FailedDelivery(
                     feedback.request, source, item.id, "The owner did not receive the Studio notice.")
             unreported = any(failure.recipient not in feedback.failed_recipients for failure in failures)
             return replace(feedback, state="pending") if unreported else feedback
-        failures = confirmed_failures
+        failures = failed
         if isinstance(delivery, review_actions.StudioNoticeDelivery):
             row = f"{item.id}/Studio/{feedback.request}"
             page = change_page.ReviewPage(source, source.parent, (row,), "")
@@ -5569,8 +5601,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                     status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
         if not failures:
             outcome = change_page.DeliveryConfirmed()
-            return replace(feedback, state="sent", alerted_to="", failed_recipients=(),
-                           confirmed_recipients=feedback.recipient_ids(delivery.keeper), action_words_unconfirmed=False)
+            return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
         failures = unreported_failures(feedback, previous, failures)
         if not failures:

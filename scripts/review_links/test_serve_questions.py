@@ -25,6 +25,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from scripts.list_stop import admission as list_admission
 from scripts.message import send_result
+from scripts.message.send import delivery_copy_limit
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production.staff_test_support import fixture_member
@@ -176,7 +177,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         def fail_first(_owner: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
             started.set()
             if not release.wait(5):
-                raise change_page.UnconfirmedSend("The action response did not arrive first.")
+                raise AssertionError("The action response did not arrive first.")
             raise OSError("The recipient is offline.")
 
         with (patch.object(change_page, "send_to_staff", side_effect=fail_first) as first_send,
@@ -206,7 +207,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         responses: list[tuple[int, bytes]] = []
         retry = urlencode({**fields, "action": "retry-words"})
 
+        retry_options: list[tuple[str, ...]] = []
+
         def send_saved(_owner: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
+            retry_options.append(change_page.review_send_options("review:park", _owner))
             started.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
                 raise AssertionError("Concurrent retry did not return.")
@@ -229,6 +233,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(json.loads(payload)["words_delivery"], "delivered")
             self.assertEqual(self.post(list_page.PAGE_PATH, retry), (code, payload))
         self.assertEqual(send.call_args_list, first_send.call_args_list)
+        self.assertIn("--retry-words", retry_options[0])
         self.assertIs(list_records.load(morty.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
 
     def test_list_go_on_the_last_ask_of_a_waiting_item_clears_needs_me_and_sends_the_producer_one_message(self) -> None:
@@ -340,7 +345,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             message = cast(str, initial.call_args.args[2])
             self.assertIn("Nate's words:\nCheck the notes.", message)
             self.assertIn("--next-step", message)
-            with (patch.object(change_page, "send_to_staff") as retry,
+            def resend(person: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+                self.assertIn("--retry-words", change_page.review_send_options("review:go", person))
+                return change_page.DeliveryConfirmed()
+
+            with (patch.object(change_page, "send_to_staff", side_effect=resend) as retry,
                   patch.object(the_list, "give_go", side_effect=AssertionError("Go repeated"))):
                 code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=status")
                 self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "unconfirmed"))
@@ -363,27 +372,37 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         for item in (first, second):
             _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(uuid4().hex, "Check this."))
         sent = subprocess.CompletedProcess(["send.py"], 0, "SENT: ok", "")
-        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
-              patch.object(subprocess, "run", side_effect=[subprocess.TimeoutExpired("send.py", limit), sent,
-                                                          subprocess.TimeoutExpired("send.py", limit), sent]) as wire,
-              patch.object(change_page, "alert_delivery_failures") as alert):
-            self.server.resend_list_words()
-            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit, limit])
-            states: list[tuple[str, tuple[staff.StaffId, ...]]] = []
+        stopped = subprocess.TimeoutExpired("send.py", limit)
+        members = staff.StaffSnapshot((morty,))
+        wire = Mock(side_effect=[stopped, sent, stopped, stopped, stopped, sent])
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            for count in range(1, 5):
+                self.server.resend_list_words()
+                self.assertEqual(wire.call_count, count + 1)
+                self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * (count + 1))
+                self.assertTrue(all("--retry-words" not in call.args[0] for call in wire.call_args_list))
+                if count > 1:
+                    self.assertEqual(wire.call_args_list[count], wire.call_args_list[0])
+                notices = [next(iter(the_list.feedback_requests(list_records.load(morty.id, item.id)).values()))
+                           for item in (first, second)]
+                self.assertCountEqual([(n.state, n.failed_recipients) for n in notices],
+                                      [("pending", (morty.id,)), ("sent", ())])
+                waiting = next(n for n in notices if n.state == "pending")
+                self.assertEqual(dict(waiting.stopped_sends), {morty.id: count})
+                self.assertEqual(alert.call_count, int(count >= delivery_copy_limit()))
+                self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
+            recovered = self.restart_and_recover_all(Mock(return_value=change_page.DeliveryUnconfirmed(held=True)))
+            self.assertEqual(len(recovered), 1)
+            self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
+            list_page.recover_notices(self.root, startup=True)
+            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * 5 + [None])
+            self.assertEqual(wire.call_args_list[-1].args, wire.call_args_list[0].args)
+            alert.assert_called_once()
             for item in (first, second):
                 notice, = the_list.feedback_requests(list_records.load(morty.id, item.id)).values()
-                states.append((notice.state, notice.failed_recipients))
-            self.assertCountEqual(states, [("pending", ()), ("sent", ())])
-            self.server.resend_list_words()
-            self.assertEqual(wire.call_count, 3)
-            self.assertEqual(wire.call_args_list[2], wire.call_args_list[0])
-            for item, state in zip((first, second), states, strict=True):
-                notice, = the_list.feedback_requests(list_records.load(morty.id, item.id)).values()
-                self.assertEqual((notice.state, notice.failed_recipients), state)
-            list_page.recover_notices(self.root, startup=True)
-            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit, limit, limit, None])
-            self.assertEqual(wire.call_args_list[3].args, wire.call_args_list[0].args)
-            alert.assert_not_called()
+                self.assertEqual((notice.state, notice.failed_recipients, notice.stopped_sends), ("sent", (), ()))
 
     def test_list_copy_limit_survives_restart_until_the_postmaster_confirms_delivery(self) -> None:
         # The sender issues the failure notice when its three copies have no receipt.

@@ -332,6 +332,7 @@ class DeliveryUnconfirmed:
     held: bool = False
     kept: bool = False
     not_arrived: str = ""
+    stopped: bool = False
 
 
 type DeliveryOutcome = DeliveryConfirmed | FailedDelivery | DeliveryUnconfirmed
@@ -2739,6 +2740,8 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     options = ("--review-ask", review_ask) if review_ask else ()
     outcome, error = owned_words_outcome(owner, sender, message, key or action_key or "console:" + secrets.token_hex(16),
                                          *options, purpose=purpose)
+    if isinstance(outcome, unrouted_alert.TimerSendStopped):
+        return DeliveryUnconfirmed(needs_staff_receipt=True, stopped=True)
     if isinstance(outcome, UnprovedDelivery):
         return DeliveryUnconfirmed(needs_staff_receipt=True, held=True, kept=outcome.kept, not_arrived=outcome.not_arrived)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -2755,10 +2758,23 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     return DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
 
 
+_retry_words = ContextVar("retry_words", default=False)
+
+
+@contextmanager
+def retry_saved_words() -> Generator[None]:
+    token = _retry_words.set(True)
+    try:
+        yield
+    finally:
+        _retry_words.reset(token)
+
+
 def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
     """Use the saved attempt and staff ID for every copy of this send."""
     return ("--review-delivery", "--key", key, "--recipient-key", recipient_key,
-            "--repeat-minutes", "52560000", *(("--urgent",) if urgent else ()))
+            "--repeat-minutes", "52560000", *(("--retry-words",) if _retry_words.get() else ()),
+            *(("--urgent",) if urgent else ()))
 
 
 @dataclass(frozen=True)
@@ -2802,8 +2818,9 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
         if header.outcome == "skipped":
             from scripts.message.send import is_key_window_skip, is_once_accepted_skip
 
-            if (header.wait is None and not header.not_arrived and detail.startswith("postmaster confirmed delivery of entry ")
-                    or header.wait is None and is_key_window_skip(detail, key)
+            if not header.not_arrived and (
+                    header.wait is None and (detail.startswith("postmaster confirmed delivery of entry ")
+                                             or is_key_window_skip(detail, key))
                     or staff_delivery and is_once_accepted_skip(detail)):
                 return outcome, error
             return UnprovedDelivery("A prior send has no session delivery confirmation.", not_arrived=header.not_arrived), error
@@ -2847,6 +2864,8 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
                                                staff_delivery=staff_delivery, accept_handoff=on_handoff is not None)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    if isinstance(outcome, unrouted_alert.TimerSendStopped):
+        return DeliveryUnconfirmed(stopped=True)
     if on_handoff is None:
         if isinstance(outcome, UnprovedDelivery) and outcome.not_arrived:
             return DeliveryUnconfirmed(held=True, kept=outcome.kept, not_arrived=outcome.not_arrived)
@@ -3421,6 +3440,19 @@ class UnconfirmedDelivery(DeliveryFailure):
     needs_staff_receipt: bool = False
     held: bool = False
     not_arrived: str = ""
+    stopped: bool = False
+
+
+def stop_alert_tries(count: int, not_arrived: str) -> int:
+    """A queue drain sends its own alert. The List reports stops that have no queue row."""
+    if not count and not not_arrived:
+        return 0
+    from scripts.message.send import delivery_copy_limit
+
+    limit = delivery_copy_limit()
+    if not_arrived:
+        return limit if not_arrived == send_result.stopped_copies(limit) else 0
+    return count if count >= limit else 0
 
 
 def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str | OutboundReviewMessage, *,
@@ -3428,8 +3460,8 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
               pending_recipients: set[staff.StaffId] | None = None,
               kept_recipients: set[staff.StaffId] | None = None, accept_kept_staff: bool = False,
               errors: tuple[type[Exception], ...] = SEND_ERRORS,
-              confirm: bool = False, track_pending: bool = False) -> list[DeliveryFailure]:
-    """Track pending replies separately from exceptions when a List notice needs an alert on UnconfirmedSend."""
+              confirm: bool = False) -> list[DeliveryFailure]:
+    """Return unconfirmed deliveries when the caller needs a receipt."""
     outbound = OutboundReviewMessage(message) if isinstance(message, str) else message
     ended: list[DeliveryFailure] = []
     failures: list[DeliveryFailure] = []
@@ -3439,13 +3471,14 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
             if isinstance(result, DeliveryUnconfirmed):
                 if result.kept and kept_recipients is not None and (accept_kept_staff or not result.needs_staff_receipt):
                     kept_recipients.add(target)
-                elif (confirm or track_pending or result.needs_staff_receipt) and result.held:
+                elif (confirm or result.needs_staff_receipt) and result.held:
                     ended.append(UnconfirmedDelivery(target, "The sender keeps the message for later delivery.",
                                                      needs_staff_receipt=result.needs_staff_receipt, held=True,
                                                      not_arrived=result.not_arrived))
-                elif confirm or track_pending or result.needs_staff_receipt:
+                elif confirm or result.needs_staff_receipt:
                     failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
-                                                        needs_staff_receipt=result.needs_staff_receipt, not_arrived=result.not_arrived))
+                                                        needs_staff_receipt=result.needs_staff_receipt, stopped=result.stopped,
+                                                        not_arrived=result.not_arrived))
                 elif pending_recipients is not None:
                     pending_recipients.add(target)
             if isinstance(result, DeliveryConfirmed):
@@ -3456,11 +3489,8 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
             if not isinstance(error, errors):
                 raise
             ended_relay = relay_failed(str(error))
-            if confirm and isinstance(error, UnconfirmedSend) and not ended_relay:
-                failures.append(UnconfirmedDelivery(target, str(error)))
-            else:
-                (ended if ended_relay else failures).append(DeliveryFailure(target, str(error)))
-                delivery_stops.record_failure(key, target)
+            (ended if ended_relay else failures).append(DeliveryFailure(target, str(error)))
+            delivery_stops.record_failure(key, target)
     failures.extend(ended)
     return failures
 

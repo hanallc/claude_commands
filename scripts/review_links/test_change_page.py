@@ -2868,6 +2868,12 @@ class ChangePageTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 2)
                     self.assertIn("Change review delivery needs attention", str(run.call_args))
 
+    def test_a_window_skip_with_a_failed_copy_keeps_the_words_unconfirmed(self) -> None:
+        output = "SKIPPED: key 'review:test' last sent to person inside its window\nSEND_NOT_ARRIVED: copy limit"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+            outcome, _ = change_page.console_words_outcome("session:fixture", "fixture", "Words", "review:test", "person")
+        self.assertIsInstance(outcome, change_page.UnprovedDelivery)
+
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
         from scripts.review_links import delivery_stops
 

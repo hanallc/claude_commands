@@ -38,6 +38,10 @@ def send_message(recipient: str, sender: str, message: str, *, timeout: float | 
     raise RuntimeError(error)
 
 
+class TimerSendStopped(send_result.UnconfirmedSendOutcome):
+    """The List timer stopped the command before it returned a result."""
+
+
 _list_timer = ContextVar("list_timer", default=False)
 
 
@@ -66,7 +70,7 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str, ti
     except subprocess.TimeoutExpired:
         if timeout is not None or limit is None:
             raise
-        return send_result.UnconfirmedSendOutcome(), "The sender did not confirm delivery before the time limit."
+        return TimerSendStopped(), "The sender did not confirm delivery before the time limit."
     error = (result.stderr or result.stdout).strip() or "message delivery failed"
     if result.returncode == send_result.EXIT["refused"] and not result.stdout.strip():
         # send.py refuses a usage or roster fault on stderr alone, before transport.

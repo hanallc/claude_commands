@@ -1146,7 +1146,10 @@ def _log_content(content: LogContent) -> dict[str, object]:
                 fields["delivered_at"] = time_text(content.delivered_at)
         if content.recipient_names:
             fields["recipient_names"] = dict(content.recipient_names)
+        if content.stopped_sends:
+            fields["stopped_sends"] = dict(content.stopped_sends)
         for name, recipients in (("additional_recipient", content.additional_recipients),
+                                 ("stop_alerted", content.stop_alerted),
                                  ("confirmed_recipients", content.confirmed_recipients),
                                  ("failed_recipients", content.failed_recipients)):
             if recipients:
@@ -7095,7 +7098,12 @@ def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_record
 
 class AssignmentDelivery(Enum):
     ACCEPTED = "accepted"
-    PENDING = "pending"
+
+
+@dataclass(frozen=True)
+class PendingAssignment:
+    stopped: bool
+    not_arrived: str
 
 
 @dataclass(frozen=True)
@@ -7117,8 +7125,11 @@ def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedb
                     return saved
                 raise ListError("the owner has no staff row")
             result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
-            if result is AssignmentDelivery.PENDING:
-                return saved
+            if isinstance(result, PendingAssignment):
+                pending = cast(Callable[[staff.StaffId, ListItem, PageFeedback, staff.StaffId,
+                                         PendingAssignment, staff.StaffSnapshot], PageFeedback],
+                               import_module("scripts.review_links.list_page").pending_start_notice)
+                return pending(keeper, item, saved, recipient, result, members)
             if isinstance(result, AssignmentFailure):
                 raise ListError(result.reason)
         except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
@@ -11257,7 +11268,7 @@ def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRe
     if copy is not None and copy.action == "action-words":
         return copy
     notice = notices.get(request)
-    if notice is not None and (notice.carries_action_words or notice.typed_words):
+    if notice is not None and notice.has_user_words:
         return notice
     return NoPageRequest.ABSENT
 
@@ -11859,7 +11870,7 @@ def _notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
     """Keep the first request order even when a later log entry records a failed send."""
     if notice.action == "follower-start":
         return item.state is ItemState.CLOSED
-    if notice.action not in ("park", "unpark") or notice.typed_words or notice.carries_action_words:
+    if notice.action not in ("park", "unpark") or notice.has_user_words:
         return False
     # The command line can park or unpark with no page request.
     if (item.parked_until is NoTimestamp.UNSET) == (notice.action == "park"):
@@ -11894,7 +11905,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                 or (words_retry and feedback.action_words_unconfirmed)):
             return
         if _notice_replaced(item, feedback):
-            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="")
+            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="", stopped_sends=(), stop_alerted=())
         else:
             result = send(item, feedback)
         if result == feedback:
@@ -12609,10 +12620,10 @@ def _cli_item_id(text: str) -> str:
 
 
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
-                            accept_deferred: bool = False, once_key: str = "") -> AssignmentDelivery | AssignmentFailure:
+                            accept_deferred: bool = False, once_key: str = "") -> AssignmentDelivery | PendingAssignment | AssignmentFailure:
     """An urgent notice passes the recipient's review hold at once."""
     if once_key.startswith("list-follower:"):
-        send = cast(Callable[[staff.StaffId, str, str], AssignmentDelivery | AssignmentFailure],
+        send = cast(Callable[[staff.StaffId, str, str], AssignmentDelivery | PendingAssignment | AssignmentFailure],
                     import_module("scripts.review_links.list_page").send_start_notice)
         return send(recipient.id, text, once_key)
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()

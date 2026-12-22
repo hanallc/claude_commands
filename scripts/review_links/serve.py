@@ -5702,8 +5702,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                          "priority_outcome": outcome, "priority_request": fields["request"][0]})
                 return
             delivery = list_page.ListFeedbackDelivery(address.keeper, address.identity, notice.request)
-            outcome = (list_page.deliver_with_outcome(delivery, retry_words=True) if retry
-                       else list_page.words_delivery_status(delivery))
+            if retry:
+                with change_page.retry_saved_words():
+                    outcome = list_page.deliver_with_outcome(delivery, retry_words=True)
+            else:
+                outcome = list_page.words_delivery_status(delivery)
             result = words_delivery_result(outcome)
             if isinstance(priority, list_records.PriorityWordsRequest):
                 result["priority_outcome"] = "saved"
@@ -5735,8 +5738,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     server.await_item_delivery(fields.get("delivery", [""])[0])
                 with server.list_store_access():
                     go_id = list_page.saved_go_words(server.root, server.store_folder, body)
-                    outcome = (list_page.deliver_go(server.store_folder, go_id, retry_words=True) if mode == "retry"
-                               else list_page.go_words_status(server.store_folder, go_id))
+                    if mode == "retry":
+                        with change_page.retry_saved_words():
+                            outcome = list_page.deliver_go(server.store_folder, go_id, retry_words=True)
+                    else:
+                        outcome = list_page.go_words_status(server.store_folder, go_id)
                     result = words_delivery_result(outcome)
                     if not isinstance(outcome, change_page.DeliveryConfirmed):
                         entry = go_ledger.read(server.store_folder, go_id)
