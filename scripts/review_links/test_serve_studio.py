@@ -644,6 +644,79 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertTrue(holds.stop_if_idle())
         self.assertEqual(sent, [kill_action.PATH, settings_page.PAGE_PATH + "?save"])
 
+    def test_direct_go_uses_its_limit_when_new_item_settings_fail(self) -> None:
+        _, _, _, _, body = self.go_fixture()
+        with patch.object(new_item_dialog, "read_new_item_limits", side_effect=conf.Unusable("No limits")):
+            self.assertEqual(self.post_go(body)[0], 200)
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        self.assertEqual(self.hold_states(), ["released"])
+
+    def test_unreadable_shared_values_keep_the_order(self) -> None:
+        keeper = self.configure_list_keeper()
+        rows = [the_list.add(keeper.id, title, owner=keeper.id, source="nate", changes={})
+                for title in ("First", "Second", "Unrelated")]
+        response = send_hold.HeldResponse(200, "application/json", b"{}")
+
+        def replay(path: str, headers: Mapping[str, str], body: bytes) -> send_hold.HeldResponse:
+            del path, headers, body
+            return response
+
+        for action in ("queue-top", "top"):
+            with self.subTest(action=action):
+                holds = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER, replay)
+                self.addCleanup(holds.stop_if_idle)
+                bodies = [urlencode({"keeper": keeper.id, "id": row.id, "action": action if i < 2 else "tell"}).encode()
+                          for i, row in enumerate(rows)]
+                path = studio_page.PAGE_PATH
+                first, second = send_hold.new_hold_id(), send_hold.new_hold_id()
+                with (patch.object(list_records, "load", side_effect=OSError("Item unavailable")),
+                      holds.direct(path, {}, bodies[0], first) as running):
+                    assert isinstance(running, send_hold.DirectSave)
+                    running.result = response
+                    with holds.direct(path, {}, bodies[1], second) as later:
+                        self.assertIsInstance(later, dict)
+                    with holds.direct(path, {}, bodies[2], send_hold.new_hold_id()) as unrelated:
+                        assert isinstance(unrelated, send_hold.DirectSave)
+                        unrelated.result = response
+                self.assertEqual(holds.result(second, wait=5), response)
+
+    def test_invalid_removal_words_survive_until_release(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Remove a link", owner=keeper.id, source="nate", changes={})
+        self.server.verified_tailscale_address = self.server.bound_address
+        for action, mark in (("sequence-unlink", "1"), ("delete-picture", list_page.PICTURE_DELETE_HOLD)):
+            with self.subTest(action=action):
+                request = uuid4().hex
+                token = list_page.request_token(self.root, keeper.id, item.id, request)
+                data = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                                  "action": action, "words": "Invalid removal words", "until": ""}).encode()
+                status, _, held = self.held_http("POST", studio_page.PAGE_PATH, data, headers={
+                    send_hold.HOLD_HEADER: mark, "Content-Type": "application/x-www-form-urlencoded"})
+                self.assertEqual(status, 202, held)
+                hold = cast(str, held["hold"])
+                path = self.server.store_folder / send_hold.HOLD_FOLDER / f"{hold}.json"
+                pending = cast(send_hold.PendingFile, json.loads(path.read_text()))
+                self.assertEqual(base64.b64decode(pending["body"]), data)
+                self.assertTrue(self.server.send_holds.send_now(hold))
+                status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                self.assertEqual(status, 400, reply)
+
+    def test_direct_not_fixed_keeps_both_action_ids(self) -> None:
+        _, fields, first = self.held_repair()
+        self.assertTrue(self.server.send_holds.stop_if_idle())
+        headers = {send_hold.REQUEST_HEADER: first, "Content-Type": "application/x-www-form-urlencoded"}
+        body = urlencode({**fields, "words": "The second choice is missing."}).encode()
+        status, _, held = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
+        self.assertEqual(status, 202, held)
+        second = cast(str, held["hold"])
+        self.assertNotEqual(first, second)
+        path = self.server.store_folder / send_hold.HOLD_FOLDER / f"{second}.json"
+        saved = cast(send_hold.PendingFile, json.loads(path.read_text()))
+        changed = parse_qs(base64.b64decode(saved["body"]).decode())
+        self.assertNotEqual(changed["request"], [fields["request"]])
+        self.assertEqual(changed["words"], ["The second choice is missing."])
+        self.assertEqual(self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)[2]["hold"], second)
+
     def test_a_list_stop_keeps_the_go_for_the_next_check(self) -> None:
         _, unit, _, _, body = self.go_fixture()
         self.assertEqual(self.post_go(body)[0], 200)
@@ -729,6 +802,42 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")[::2], (200, {}))
             save.assert_called_once()
         self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys), frozenset())
+
+    def test_live_server_protects_drafts_during_the_first_index_repair(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        class HeldRepairServer(ReviewLinksTestServer):
+            @override
+            def publish_list_projections(self) -> None:
+                started.set()
+                if release.wait(TEST_HANG_GUARD_SECS):
+                    super().publish_list_projections()
+                    finished.set()
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              HeldRepairServer(("127.0.0.1", 0), self.root, initialize_review=False) as server,
+              patch.object(self, "port", server.server_port)):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                headers = {"Accept": "*/*"}
+                early = self.request(serve.LEGACY_DELIVERED_PATH, headers=headers)
+                self.assertEqual(early.status, 200)
+                self.assertFalse(server.delivered_draft_keys.ready)
+                self.assertNotIn(b"data-script-version", early.body)
+                release.set()
+                self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
+                ready = self.request(serve.LEGACY_DELIVERED_PATH, headers=headers)
+                self.assertIn(f'data-delivered-key="{keeper.id}/{item.id}"'.encode(), ready.body)
+                self.assertIn(b"data-script-version", ready.body)
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
 
     def test_legacy_delivered_refresh_keeps_published_keys_until_repair(self) -> None:
         keeper = self.configure_list_keeper()
@@ -981,11 +1090,12 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
   form.querySelector('[value="tell"]:enabled').click();
   const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
   await until(undo,'Tell did not show Undo.');
-  check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
+  const pill=()=>row(page).querySelector('[data-label="State"] .list-state').textContent;
+  check(row(page).getClientRects().length && pill()==='Answering','The Studio row shows Answering in its place during Undo.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
-  check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
+  check(row(page).getClientRects().length,'The Studio row stays in its place during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
@@ -2149,6 +2259,36 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(events, ['invalidate', 'respond', 'deliver'])
 
+    def test_change_verdict_reply_does_not_wait_for_the_review_publication(self) -> None:
+        # List 5921: the reply waited up to 46 s for the lock of a New item save.
+        case = self.review_fixture(changes=1)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        key = 'page-owner/C1'
+        replied, published = threading.Event(), threading.Event()
+
+        def publish(row: str) -> None:
+            self.assertEqual(row, key)
+            if replied.wait(TEST_HANG_GUARD_SECS):
+                published.set()
+
+        headers = {review_page.DELIVERY_RESULT_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded'}
+        with (patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
+              patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_page, 'send_to_staff', return_value=None) as send,
+              patch.object(cache, 'publish_delivery_result', side_effect=publish)):
+            try:
+                form = case.card_body(cache.get(), key, 'not works', 'The menu hides a choice.')
+                status, _, result = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+            finally:
+                replied.set()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(status, 200, result)
+        self.assertIs(result['detail_closed'], True)
+        self.assertIs(result['delivery_pending'], False)
+        send.assert_called()
+
     def test_review_words_http_reports_a_retry_and_its_confirmed_replay(self) -> None:
         case = self.review_fixture()
         row = case.question()
@@ -2929,6 +3069,67 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         self.assertEqual(report['outcome'], 'missing')
 
+    def test_stored_review_retries_only_unfinished_saves(self) -> None:
+        case = self.review_fixture(changes=3)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        attempts = self.server.review_attempts
+        host = f"127.0.0.1:{self.port}"
+        with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff")):
+            for state, key in (("pending", "page-owner/C1"), ("temporary", "page-owner/C2"),
+                               ("written", "page-owner/C3"), ("final", "page-owner/C1")):
+                with self.subTest(state=state):
+                    words = "Keep these words for " + state
+                    attempt = uuid4().hex
+                    form = (case.card_body(cache.get(), key, "works", words)
+                            if state != "final" else case.body(key, "works", words))
+                    _ = attempts.start_save(attempt)
+                    if state in ("temporary", "final"):
+                        attempts.finish(attempt, serve.RefusedReviewSave(503 if state == "temporary" else 409,
+                                                                         "The save failed.", attempt))
+                    elif state == "written":
+                        _ = cache.save(form, case.status, request=attempt)
+                    headers = {"Content-Type": "application/x-www-form-urlencoded", "Host": host,
+                               "Origin": f"http://{host}", review_page.SAVE_ATTEMPT_HEADER: attempt}
+                    hold = self.server.send_holds.hold(review_page.PAGE_PATH, headers, form.encode(), 0)["hold"]
+                    status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                    self.assertEqual(status, 409 if state == "final" else 200, reply)
+                    if state == "final":
+                        self.assertEqual(reply["failure_attempt"], attempt)
+                        continue
+                    self.assertTrue(reply["words_saved"])
+                    records = review_items.records_by_key(case.root, key, staff.snapshot())
+                    item = review_page.pick_list_review(records, staff.snapshot())
+                    assert item is not None
+                    self.assertEqual(sum(words in event.words for event in item.log), 1)
+
+    def test_review_attempt_headers_share_one_saved_request(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        for seconds, key in ((0, "page-owner/C1"), (30, "page-owner/C2")):
+            with self.subTest(seconds=seconds), capture_sender("send_to_staff"):
+                _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={seconds}\n")
+                hold = send_hold.new_hold_id()
+                form = case.card_body(cache.get(), key, "works", "Save the verdict once.")
+                attempts = [uuid4().hex, uuid4().hex]
+                for index, attempt in enumerate(attempts):
+                    headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold,
+                               "Content-Type": "application/x-www-form-urlencoded",
+                               review_page.SAVE_ATTEMPT_HEADER: attempt}
+                    status, _, reply = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
+                    if seconds:
+                        self.assertEqual((status, reply.get("hold")), (202, hold), reply)
+                    else:
+                        self.assertEqual(status, 200, (index, reply))
+                if seconds:
+                    self.assertTrue(self.server.send_holds.send_now(hold))
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                self.assertTrue(self.review_posts.wait_until_none_run())
+                outcomes = [self.server.review_attempts.outcome(attempt, case.status) for attempt in attempts]
+                self.assertIsInstance(outcomes[0], serve.SavedReviewAttempt)
+                self.assertEqual(outcomes[0], outcomes[1])
+        self.assertEqual(self.hold_states(), ["released", "released"])
+
     def test_review_restart_recovers_a_save_when_completion_cannot_persist(self) -> None:
         for held in (False, True):
             with self.subTest(held=held):
@@ -2948,6 +3149,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertEqual(self.review_save_report(form, attempt, reason), (202, {'outcome': 'pending'}))
         self.assertTrue(self.server.send_holds.send_now(hold_id))
         self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+        attempts = self.server.review_attempts
+        old = time.time() - 8 * 86400
+        for receipt in attempts.folder.glob("??/*.json"):
+            os.utime(receipt, (old, old))
+        self.server.expire_review_attempts(conf.read("review_links"))
+        status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
+        self.assertEqual((status, result.get("words_saved")), (200, True))
         with patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING):
             self.assertEqual(self.review_save_report(form, attempt, reason),
                              (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
@@ -3010,7 +3218,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
               patch.object(self.server.send_holds, 'hold') as hold):
             status, marker, reply = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertEqual((status, marker, reply), (503, 'refused', {
-            'reason': 'The server could not record the hold.', 'failure_attempt': attempt}))
+            'reason': 'The server could not record the hold.', 'failure_attempt': attempt, 'code': 'console_down'}))
         hold.assert_not_called()
         self.assertEqual(self.hold_states(), [])
         self.assertTrue(self.review_posts.wait_until_none_run())
@@ -3063,139 +3271,80 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         alert, = self.save_alerts
         self.assertIn('The server could not record the hold.', alert)
 
-    def test_review_hold_release_write_failure_records_a_refusal_before_replay(self) -> None:
+    def check_review_retry(self, failure: str) -> None:
         _, case, cache = self.review_save_fault_fixture()
-        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
-        key, attempt = 'page-owner/C1', secrets.token_hex(16)
-        words = 'Keep the unsent verdict.'
-        form = case.card_body(cache.get(), key, 'works', words)
-        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        key, attempt = "page-owner/C1", secrets.token_hex(16)
+        words = "Keep the verdict after " + failure
+        form = case.card_body(cache.get(), key, "works", words)
+        headers = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded",
                    review_page.SAVE_ATTEMPT_HEADER: attempt}
-        status, _, held = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+        status, _, held = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertEqual(status, 202)
-        hold_id = cast(str, held['hold'])
-        with (patch.object(self.server.send_holds, '_write', side_effect=OSError('Release write failed.')),
-              patch.object(cache, 'save', wraps=cache.save) as save):
-            self.assertTrue(self.server.send_holds.send_now(hold_id))
-            status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
-            save.assert_not_called()
-        self.assertEqual(status, 503)
-        self.assertEqual(self.hold_states(), [])
-        reason = 'The server could not release the hold.'
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
-        with patch.object(self.server, 'review_attempts', reopened):
-            status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
-            self.assertEqual(status, 200)
-            self.assertEqual(reply, {'reason': reason, 'failure_attempt': attempt})
-            self.assertEqual((report['outcome'], report['reason']), ('refused', reason))
-            self.assert_save_fault(report)
-            self.assertNotIn(words, self.save_alerts[0])
-            self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'), (status, report))
-        self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-
-    def test_review_records_a_refusal_when_the_replay_connection_cannot_open(self) -> None:
-        _, case, cache = self.review_save_fault_fixture()
-        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
-        key, attempt = 'page-owner/C1', secrets.token_hex(16)
-        words = 'Keep the verdict after the connection refusal.'
-        form = case.card_body(cache.get(), key, 'works', words)
-        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
-                   review_page.SAVE_ATTEMPT_HEADER: attempt}
-        status, _, held = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
-        self.assertEqual(status, 202)
-        hold_id = cast(str, held['hold'])
-        connect = HTTPConnection.connect
+        hold_id = cast(str, held["hold"])
+        folder = self.server.store_folder / send_hold.HOLD_FOLDER
+        holds = self.server.send_holds
+        connect, send = HTTPConnection.connect, HTTPConnection.send
 
         def refuse_replay(connection: HTTPConnection) -> None:
             if connection.timeout == send_hold.REPLAY_TIMEOUT_SECONDS:
-                raise ConnectionRefusedError('The replay connection was refused.')
+                raise ConnectionRefusedError("The replay connection was refused.")
             connect(connection)
 
-        with patch.object(HTTPConnection, 'connect', refuse_replay):
-            self.assertTrue(self.server.send_holds.send_now(hold_id))
-            status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
-        self.assertEqual(status, 503)
-        self.assertEqual(reply.get('failure_attempt'), attempt)
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
-        with patch.object(self.server, 'review_attempts', reopened):
-            status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
-        self.assertEqual((status, report['outcome']), (200, 'refused'))
-        self.assert_save_fault(report)
-        self.assertNotIn(words, self.save_alerts[0])
-        self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-
-    def test_read_only_hold_folder_records_the_refusal_and_blocks_recovery(self) -> None:
-        _, case, cache = self.review_save_fault_fixture()
-        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
-        key, attempt = 'page-owner/C1', secrets.token_hex(16)
-        words = 'Keep the verdict when the hold is read-only.'
-        form = case.card_body(cache.get(), key, 'works', words)
-        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
-                   review_page.SAVE_ATTEMPT_HEADER: attempt}
-        status, _, held = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
-        self.assertEqual(status, 202)
-        hold_id = cast(str, held['hold'])
-        folder = self.server.store_folder / send_hold.HOLD_FOLDER
-        folder.chmod(0o500)
-        try:
-            self.assertTrue(self.server.send_holds.send_now(hold_id))
-            result = self.server.send_holds.result(hold_id, wait=1)
-            status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
-            self.assertEqual((status, report['outcome']), (200, 'refused'))
-            self.assertEqual(self.hold_states(), ['pending'])
-            with patch.object(send_hold, 'RESULT_KEEP_SECONDS', -1):
-                self.server.send_holds.expire()
-            self.assertEqual(self.server.send_holds.result(hold_id, wait=0), result)
-        finally:
-            folder.chmod(0o700)
-        self.assert_save_fault(report)
-        self.assertNotIn(words, self.save_alerts[0])
-        self.assertIsInstance(result, send_hold.HeldResponse)
-        self.assertFalse(self.server.send_holds.send_now(hold_id))
-        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
-        restarted = send_hold.Holds(folder, send_hold.replay_to('127.0.0.1', self.port))
-        self.addCleanup(restarted.stop_if_idle)
-        reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
-        with (patch.object(self.server, 'send_holds', restarted),
-              patch.object(self.server, 'review_attempts', reopened)):
-            restarted.recover()
-            self.assertFalse(restarted.send_now(hold_id))
-            self.assertEqual(restarted.result(hold_id, wait=0), result)
-            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}'),
-                             (503, '', {'reason': report['reason'], 'failure_attempt': attempt}))
-            self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'), (status, report))
-            with patch.object(send_hold, 'RESULT_KEEP_SECONDS', -1):
-                restarted.expire()
-            self.assertEqual(self.hold_states(), [])
-            self.assertIs(restarted.result(hold_id, wait=0), send_hold.HoldState.MISSING)
-        self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-
-    def test_review_records_an_unknown_outcome_when_replay_transmission_fails(self) -> None:
-        _, case, cache = self.review_save_fault_fixture()
-        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
-        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the unconfirmed verdict.')
-        attempt = secrets.token_hex(16)
-        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
-                   review_page.SAVE_ATTEMPT_HEADER: attempt}
-        status, _, held = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
-        self.assertEqual(status, 202)
-        hold_id = cast(str, held['hold'])
-        send = HTTPConnection.send
-
-        def fail_replay_transmission(connection: HTTPConnection, data: bytes) -> None:
+        def fail_transmission(connection: HTTPConnection, data: bytes) -> None:
             if connection.timeout == send_hold.REPLAY_TIMEOUT_SECONDS:
-                raise BrokenPipeError('Replay transmission stopped.')
+                raise BrokenPipeError("Replay transmission stopped.")
             send(connection, data)
 
-        with patch.object(HTTPConnection, 'send', fail_replay_transmission):
-            self.assertTrue(self.server.send_holds.send_now(hold_id))
-            status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
-        self.assertEqual((status, reply), (503, {'reason': send_hold.MAY_HAVE_LEFT}))
+        with ExitStack() as fault:
+            if failure == "write":
+                _ = fault.enter_context(patch.object(holds, "_write", side_effect=OSError("Release write failed.")))
+            elif failure == "read only":
+                folder.chmod(0o500)
+                _ = fault.callback(folder.chmod, 0o700)
+            elif failure == "connect":
+                _ = fault.enter_context(patch.object(HTTPConnection, "connect", refuse_replay))
+            else:
+                _ = fault.enter_context(patch.object(HTTPConnection, "send", fail_transmission))
+            with patch.object(cache, "save", wraps=cache.save) as save:
+                self.assertTrue(holds.send_now(hold_id))
+                self.assertIs(holds.result(hold_id, wait=0.5), send_hold.HoldState.PENDING)
+                self.assertTrue(holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                save.assert_not_called()
+            self.assertEqual(self.hold_states(), ["pending" if failure in ("write", "read only") else "applying"])
+            self.assertEqual(self.review_save_report(form, attempt, "The held reply was lost."),
+                             (202, {"outcome": "pending"}))
+            self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
-        with patch.object(self.server, 'review_attempts', reopened):
-            self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
-                             (200, {'outcome': 'unknown'}))
+        restarted = serve.StudioSendHolds(folder, send_hold.replay_to("127.0.0.1", self.port),
+                                          record_replay=reopened.record_hold_replay)
+        self.addCleanup(restarted.stop_if_idle)
+        with (patch.object(self.server, "send_holds", restarted), patch.object(self.server, "review_attempts", reopened),
+              patch.object(change_page, "send_to_staff"), patch.object(cache, "save", wraps=cache.save) as save):
+            restarted.recover()
+            if failure in ("write", "read only"):
+                self.assertTrue(restarted.send_now(hold_id))
+            endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertTrue(self.review_posts.wait_until_none_run())
+            save.assert_called_once()
+            self.assertEqual(self.review_save_report(form, attempt, "The held reply was lost."),
+                             (200, {"outcome": "saved", "words_saved": True, "hold": hold_id}))
+            self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 404)
         self.assertEqual(self.save_alerts, [])
+
+    def test_review_retry_after_release_write_failure(self) -> None:
+        self.check_review_retry("write")
+
+    def test_review_retry_after_connection_refusal(self) -> None:
+        self.check_review_retry("connect")
+
+    def test_review_retry_after_read_only_hold_folder(self) -> None:
+        self.check_review_retry("read only")
+
+    def test_review_retry_after_transmission_failure(self) -> None:
+        self.check_review_retry("transmission")
 
     def test_interrupted_review_save_reads_only_the_question_in_the_attempt(self) -> None:
         case = self.review_fixture()
@@ -3298,18 +3447,18 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                          (202, {'outcome': 'pending'}))
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
-        guard = send_hold.released_file(send_hold.failed(send_hold.MAY_HAVE_LEFT))
-        atomic_file.write_text_atomic(folder / f'{hold_id}.json', json.dumps(guard))
+        legacy = send_hold.failed('The send may have left. Check before you send again.')
+        atomic_file.write_text_atomic(folder / f'{hold_id}.json', json.dumps(send_hold.released_file(legacy)))
         attempts_folder = self.server.review_attempts.folder
         recovered_attempts = serve.ReviewSaveAttempts(attempts_folder)
         replay = Mock()
-        restarted = send_hold.Holds(folder, replay, record_replay=recovered_attempts.record_hold_replay)
+        restarted = serve.StudioSendHolds(folder, replay, record_replay=recovered_attempts.record_hold_replay)
         self.addCleanup(restarted.stop_if_idle)
         restarted.recover()
         self.assertFalse(restarted.send_now(hold_id))
-        self.assertEqual(restarted.result(hold_id, wait=0), send_hold.failed(send_hold.MAY_HAVE_LEFT))
+        self.assertEqual(restarted.result(hold_id, wait=0), legacy)
         replay.assert_not_called()
-        with patch.object(send_hold, 'RESULT_KEEP_SECONDS', -1):
+        with patch.object(send_hold, 'result_keep_seconds', return_value=-1):
             restarted.expire()
         self.assertIs(restarted.result(hold_id, wait=0), send_hold.HoldState.MISSING)
         with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(attempts_folder)),
@@ -3334,7 +3483,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             status, marker, reply = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
             write.assert_called_once()
         self.assertEqual((status, marker, reply), (503, 'refused', {
-            'reason': 'The server could not record the hold.', 'failure_attempt': attempt}))
+            'reason': 'The server could not record the hold.', 'failure_attempt': attempt, 'code': 'console_down'}))
         self.assertEqual(self.hold_states(), [])
         self.assertTrue(self.review_posts.wait_until_none_run())
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
@@ -3722,7 +3871,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         hold_id = send_hold.new_hold_id()
         headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
                    send_hold.REQUEST_HEADER: hold_id, review_page.SAVE_ATTEMPT_HEADER: first}
-        with patch.object(self.server.send_holds, 'answering', side_effect=send_hold.HoldsStopped):
+        with patch.object(self.server.send_holds, 'answering', side_effect=serve.ReviewHoldReceiptFailed):
             status, marker, refused = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertEqual((status, marker, refused['failure_attempt']), (503, 'refused', first))
         lost = 'The admission reply was lost.'
@@ -3732,7 +3881,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
                          (202, 'held', {'hold': hold_id, 'seconds': 30}))
         headers[review_page.SAVE_ATTEMPT_HEADER] = first
-        with patch.object(self.server.send_holds, 'answering', side_effect=send_hold.HoldsStopped):
+        with patch.object(self.server.send_holds, 'answering', side_effect=serve.ReviewHoldReceiptFailed):
             # A late repeat of the first try cannot cancel the accepted hold.
             status, _, _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
         self.assertEqual(status, 503)
@@ -3760,8 +3909,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             accepted.append(hold)
             return {'hold': hold, 'seconds': 30}
 
-        with self.assertRaises(send_hold.HoldsStopped):
-            _ = attempts.hold(first, hold_id, Mock(side_effect=send_hold.HoldsStopped))
+        with self.assertRaises(serve.ReviewHoldReceiptFailed):
+            _ = attempts.hold(first, hold_id, Mock(side_effect=send_hold.StoreError))
         retry = threading.Thread(target=attempts.hold, args=(second, hold_id, accept))
 
         def start_retry(_: str) -> bool:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from scripts.review_links import review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
+    list_destination, list_records, list_settings, list_exchange, change_review, change_routing, investigation, record_store,
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration, waiting_why,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -31,7 +31,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
@@ -2556,6 +2556,67 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once()
         self.assertEqual(len(investigation.records(other.id)), 1)
 
+    def test_changed_words_keep_distinct_action_receipts(self) -> None:
+        case, question, row = self.filed_studio_team_question()
+        other = fixture_member("producer", name="another-recipient")
+        request_item = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, other.id),
+                               page="review", request_id="r6-" + uuid4().hex,
+                               page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        body = self.new_item_body(request_item)
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+        _ = the_list.park(row.keeper, row.item.id, until, source=list_records.PAGE_SOURCE)
+        cache = self.server.review_cache
+        shown = cache.get().body(question, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        revision = shown.split(b'name="revision" value="', 1)[1].split(b'"', 1)[0].decode()
+        later = urlencode({"revision": revision, "later": until.isoformat(), "request": send_hold.new_hold_id()})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        item = the_list.add(row.keeper, "Two requests", owner=other.id, source="nate", changes={})
+        request, token = list_page.signed_item_request(list_page.ListRecord(row.keeper, item), list_page.form_secret(self.root))
+        fields = {"keeper": row.keeper, "id": item.id, "request": request, "token": token, "action": "tell", "until": ""}
+        draft = cast(dict[str, object], json.loads(body))
+        with capture_sender("send_message"), capture_sender("send_to_staff"):
+            for path, bodies in (
+                (review_page.NEW_ITEM_PATH, [body, json.dumps({**draft, "words": "Investigate the second layout."}).encode()]),
+                (studio_page.PAGE_PATH, [urlencode({**fields, "words": text}).encode() for text in ("First.", "Second.")]),
+                (review_page.PAGE_PATH, [(case.body(question, "later", text) + "&" + later).encode() for text in ("One.", "Two.")]),
+            ):
+                key = send_hold.new_hold_id()
+                headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key}
+                if path != review_page.NEW_ITEM_PATH:
+                    headers["Content-Type"] = "application/x-www-form-urlencoded"
+                if path == review_page.PAGE_PATH:
+                    headers[review_page.SAVE_ATTEMPT_HEADER] = uuid4().hex
+                keys: list[str] = []
+                for words in bodies * 2:
+                    status, _, answer = self.held_http("POST", path, words, headers=headers)
+                    self.assertEqual(status, 202, answer)
+                    keys.append(cast(str, answer["hold"]))
+                self.assertEqual(keys[0], key)
+                self.assertNotEqual(keys[0], keys[1])
+                self.assertEqual(keys[:2], keys[2:])
+                for hold in keys[:2]:
+                    endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                    if path == review_page.PAGE_PATH:
+                        saved = self.server.store_folder / send_hold.HOLD_FOLDER / f"{hold}.json"
+                        pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
+                        attempt = parse_qs(base64.b64decode(pending["body"]).decode())["failure_attempt"][0]
+                        self.assertEqual(self.server.review_attempts.outcome(attempt, self.server.delivery_status),
+                                         serve.ReviewSaveAttemptState.PENDING)
+                    self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                    status, _, reply = self.held_http("GET", endpoint)
+                    self.assertEqual(status, 200, reply)
+                    if path == review_page.PAGE_PATH:
+                        self.assertEqual(reply["words_saved"], True)
+                        self.assertTrue(self.review_posts.wait_until_none_run())
+                        repeated = self.held_http("POST", path, bodies[keys.index(hold)], headers=headers)
+                        self.assertEqual((repeated[0], repeated[2].get("hold")), (200, hold), repeated)
+                        self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+        parked = the_list.feedback_requests(list_records.load(row.keeper, row.item.id))
+        self.assertCountEqual([notice.form_words for notice in parked.values()], ["One.", "Two."])
+        self.assertEqual(len(investigation.records(other.id)), 2)
+        notices = the_list.feedback_requests(list_records.load(row.keeper, item.id))
+        self.assertCountEqual([notice.words for notice in notices.values()], ["First.", "Second."])
+
     def test_a_retried_hold_reports_the_remaining_undo_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
@@ -2732,8 +2793,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotEqual(change_browser.browser_manifest(folder)[0], before)
 
         status, hold, result = self.held_http("POST", studio_page.PAGE_PATH,
-            urlencode({**fields, "words": "Different words"}).encode(),
-            headers={**headers, send_hold.REQUEST_HEADER: hold_id})
+            urlencode(fields).encode(), headers={**headers, send_hold.REQUEST_HEADER: hold_id})
         self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
 
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
@@ -4820,6 +4880,34 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(cache.get().records), 1)
             deliver.assert_called_once()
 
+    def test_changed_draft_words_keep_the_bound_screenshot(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, cache, request = self.page_bug_fixture(screenshot=True)
+        draft = "r6-" + uuid4().hex
+        key = draft + uuid4().hex
+        image = base64.b64decode(PNG)
+        captures = self.server.page_captures
+        self.assertEqual(captures.reserve(key, serve.PageCapturePending(live_capture()), limit=FIXTURE_CAPTURE_LIMIT),
+                         serve.CaptureReservation.STARTED)
+        self.assertIsNone(captures.complete(key, new_item_dialog.PageScreenshot(
+            image, new_item_dialog.PageViewport(876, 640, True))))
+        headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+        with patch.object(change_page, "send_to_staff"):
+            for words in ("The menu overlaps.", "The header overlaps."):
+                fields = {**asdict(request), "token": self.server.new_item_token, "request_id": draft,
+                          "capture_key": key, "words": words}
+                status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, json.dumps(fields).encode(),
+                                                  headers=headers)
+                self.assertEqual(status, 200, reply)
+                attachment = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode(
+                    {"key": reply["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
+                self.assertEqual(attachment, HttpReply(200, "image/png", image))
+        self.assertEqual(len(cache.get().records), 2)
+        self.assertCountEqual([record.question for record in investigation.records(request.recipient_id)],
+                              [f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
+                               for words in ("The menu overlaps.", "The header overlaps.")])
+
     def test_send_binds_the_capture_before_the_browser_leaves(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
@@ -6471,14 +6559,28 @@ addEventListener('DOMContentLoaded', async () => {
         request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                    "page_recipient": "producer", "recipient_id": keeper.id, "request_id": "s1-" + uuid4().hex}
         headers = {send_hold.HOLD_HEADER: "1"}
+        stale = json.dumps({**request, "token": "expired", "words": "Check. Start 2099-01-01T12:00Z."}).encode()
+        status, _, error = self.held_http("POST", review_page.NEW_ITEM_PATH, stale, headers=headers)
+        self.assertEqual((status, error.get("code")), (403, "stale_token"))
+        self.assertEqual(self.hold_states(), [])
         for words in ("Check. Start 2000-01-01T12:00Z.", "Check. Start 2099-01-01T12:00Z. Repeat hourly."):
             body = json.dumps({**request, "words": words}).encode()
             direct = self.new_item_http(body, finished=True)
             self.assertEqual(direct.status, 400, direct.body)
             for path in (review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH):
                 status, _, fields = self.held_http("POST", path, body, headers=headers)
-                self.assertEqual((status, fields), (400, {"reason": json.loads(direct.body)["error"]}))
-        self.assertEqual(self.hold_states(), [])
+                self.assertEqual(status, 202, fields)
+                endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+                saved = self.server.store_folder / send_hold.HOLD_FOLDER / f"{fields['hold']}.json"
+                pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
+                self.assertEqual(base64.b64decode(pending["body"]), body)
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                status, _, result = self.held_http("GET", endpoint)
+                self.assertEqual((status, result), (400, json.loads(direct.body)))
+                for confirmation in range(2):
+                    self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200, confirmation)
+                self.assertEqual(self.held_http("GET", endpoint)[0], 404)
+        self.assertCountEqual(self.hold_states(), ["released", "released"] + ["confirmed"] * 4)
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
@@ -6490,6 +6592,39 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, replay = self.held_http("GET", hold)
             self.assertEqual((status, replay), (200, json.loads(saved.body)))
         self.assertEqual(len(the_list.records(keeper.id)), 1)
+
+    def test_task_and_scheduled_choices_by_model(self) -> None:
+        case = self.review_fixture()
+        producer = fixture_member("producer", name="dwight")
+        morty = fixture_member("producer", name="morty")
+        unit = case.fixture.unit
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        for model, task_state, scheduled_type in ((list_settings.Model.OLD, "New", "Task"),
+                                                  (list_settings.Model.NEW, "Working", "Scheduled")):
+            list_settings.write_model(list_records.folder(morty.id), model)
+            with (self.subTest(model=model), patch.object(self.server, "review_cache", cache),
+                  patch.object(self.server, "delivery_status", case.status), capture_sender("send_message"),
+                  patch.object(unrouted_alert, "message_outcome", return_value=(sent, ""))):
+                task = new_item_dialog.NewItemRequest(
+                    "r6-" + uuid4().hex, "task", producer.id, "Read the page.", new_item_dialog.NoEvidence(), page="list",
+                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(unit.id))
+                reply = self.new_item_http(self.new_item_body(task), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                row = list_records.load(morty.id, f"L{json.loads(reply.body)['list_number']}")
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), ("Task", task_state, unit.id))
+                request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
+                           "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
+                           "recipient_id": producer.id, "assignee_id": unit.id,
+                           "words": "Check the page. Start 2099-11-30T09:00Z."}
+                reply = self.new_item_http(json.dumps(request).encode(), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                saved = cast(dict[str, str], json.loads(reply.body))
+                row = list_records.load(morty.id, saved["id"])
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), (scheduled_type, "Scheduled", unit.id))
 
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()

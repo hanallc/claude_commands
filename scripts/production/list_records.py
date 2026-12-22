@@ -416,8 +416,10 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
-                    "start-delay", "edit-title", "edit-description", "unpause", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "start-delay", "edit-title", "edit-description", "unpause",
+                    "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -487,6 +489,7 @@ class PageFeedback:
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
     action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -500,6 +503,10 @@ class PageFeedback:
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
+
+    @property
+    def assignment_notice(self) -> bool:
+        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment")
 
     @property
     def studio_save_notice(self) -> bool:
@@ -525,6 +532,7 @@ class PageFeedback:
 class AskKind(StrEnum):
     GO = "go"
     APPROVAL = "approval"
+    CHOICE = "choice"
 
 
 ASK_ID = re.compile(r"A[1-9][0-9]*")
@@ -542,6 +550,7 @@ class GoState(StrEnum):
 
 
 class NoGoDetails(Enum):
+    CHOICE = "choice ask"
     APPROVAL = "approval ask"
     LEGACY = "Go ask without team details"
 
@@ -551,6 +560,30 @@ class GoRequestDetails:
     team: staff.StaffId
     stops: str
     command: str = ""
+
+
+@dataclass(frozen=True)
+class ChoiceDetails:
+    answers: tuple[str, ...]
+    then: str
+
+    def __post_init__(self) -> None:
+        if not 2 <= len(self.answers) <= 4 or len({" ".join(a.split()) for a in self.answers}) != len(self.answers):
+            raise ListError("a choice needs 2 to 4 different answers")
+        for answer in self.answers:
+            validate_one_line(answer, "--answer")
+        validate_one_line(self.then, "--then")
+
+
+type AskDetails = GoRequestDetails | NoGoDetails | ChoiceDetails
+
+
+@dataclass(frozen=True)
+class ChoiceAnswered:
+    closed: datetime
+    go_id: str
+    answer: str
+    state: ClassVar[GoState] = GoState.GIVEN
 
 
 @dataclass(frozen=True)
@@ -608,12 +641,12 @@ class AskWithdrawnState:
     state: ClassVar[GoState] = GoState.WITHDRAWN
 
 
-type AskStatus = AskOpen | AskGiven | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
+type AskStatus = AskOpen | AskGiven | ChoiceAnswered | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
 
 
 @dataclass(frozen=True)
 class Ask:
-    """Name one action that waits for nate's Go or Approved on the List page."""
+    """Record a question, a Go request or an approval request on the List page."""
 
     ask_id: str
     kind: AskKind
@@ -622,7 +655,7 @@ class Ask:
     target: staff.StaffId
     config: bool
     opened: datetime
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.LEGACY
     status: AskStatus = AskOpen()
 
     def __post_init__(self) -> None:
@@ -635,6 +668,8 @@ class Ask:
 
     @property
     def team(self) -> staff.StaffId | NoGoDetails:
+        if isinstance(self.details, ChoiceDetails):
+            return NoGoDetails.CHOICE
         return self.details.team if isinstance(self.details, GoRequestDetails) else self.details
 
     @property
@@ -651,7 +686,7 @@ class Ask:
 
     @property
     def go_id(self) -> str:
-        return self.status.go_id if isinstance(self.status, (AskGiven, GoRunning, GoResult)) else ""
+        return self.status.go_id if isinstance(self.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)) else ""
 
     @property
     def result(self) -> str:
@@ -971,6 +1006,91 @@ class NativeQuestionItem:
     source_key: str
 
 
+class FoundWorkAnswer(StrEnum):
+    ADD = "add"
+    DENY = "deny"
+    START = "start"
+    QUEUE = "queue"
+
+    @property
+    def label(self) -> str:
+        return {self.ADD: "Add it to this item", self.DENY: "Deny it",
+                self.START: "New item, work on now", self.QUEUE: "New item, add to queue"}[self]
+
+
+class WordsOnly(Enum):
+    ANSWER = "words"
+
+
+class NoNewItem(Enum):
+    ABSENT = "no new item"
+
+
+@dataclass(frozen=True)
+class WaitingWork:
+    pass
+
+
+@dataclass(frozen=True)
+class ContinuingWork:
+    pass
+
+
+@dataclass(frozen=True)
+class FoundWork:
+    title: str
+    words: str
+    done_when: str
+    item_type: ItemType
+    recommended: FoundWorkAnswer
+    reason: str
+
+
+@dataclass(frozen=True)
+class AgentQuestionOpen:
+    pass
+
+
+@dataclass(frozen=True)
+class AgentQuestionAnswer:
+    time: datetime
+    words: str
+    answer: FoundWorkAnswer | WordsOnly
+    number: int | NoNewItem = NoNewItem.ABSENT
+
+
+@dataclass(frozen=True)
+class AgentQuestionWithdrawal:
+    time: datetime
+    reason: str
+
+
+@dataclass(frozen=True)
+class AgentQuestion:
+    question_id: str
+    request: str
+    asker: staff.StaffId
+    words: str
+    opened: datetime
+    subject: WaitingWork | ContinuingWork | FoundWork
+    status: AgentQuestionOpen | AgentQuestionAnswer | AgentQuestionWithdrawal = AgentQuestionOpen()
+
+
+@dataclass(frozen=True)
+class AgentQuestionAsked:
+    question: AgentQuestion
+
+
+@dataclass(frozen=True)
+class AgentQuestionAnswered:
+    question: AgentQuestion
+
+
+@dataclass(frozen=True)
+class AgentQuestionWithdrawn:
+    question: AgentQuestion
+
+
 @dataclass(frozen=True)
 class ListItem:
     number: int
@@ -1030,6 +1150,7 @@ class ListItem:
     not_before: Timestamp = NoTimestamp.UNSET
     later_reports: tuple[ListReport, ...] = ()
     proofs: tuple[ListProof, ...] = ()
+    agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
@@ -1332,7 +1453,7 @@ PageReceipt = PageRequest | QuestionRequestReceipt | UnparkNoChangeReceipt
 PageActivity = PageFeedback | PageReceipt
 
 
-ListEvent = (FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
+ListEvent = (AgentQuestionAsked | AgentQuestionAnswered | AgentQuestionWithdrawn | FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
              | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
              | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
 
@@ -1845,9 +1966,20 @@ def _validate_ask(ask: Ask) -> None:
     _ = staff_id(ask.target, "ask target")
     for moment in (ask.opened, ask.closed):
         validate_time(moment)
-    if isinstance(ask.status, (AskGiven, GoRunning, GoResult)):
+    if isinstance(ask.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)):
         if not ask.go_id or any(char.isspace() for char in ask.go_id):
             raise ListError("a grant needs a go id without spaces")
+    if ask.kind is AskKind.CHOICE:
+        if not isinstance(ask.details, ChoiceDetails):
+            raise ListError("a choice needs answers and a Then line")
+        if isinstance(ask.status, ChoiceAnswered):
+            if ask.status.answer not in ask.details.answers:
+                raise ListError("the answer must match a choice")
+        elif not isinstance(ask.status, (AskOpen, AskWithdrawnState)):
+            raise ListError("invalid choice status")
+        return
+    if isinstance(ask.status, ChoiceAnswered):
+        raise ListError("only a choice can have an answer")
     if ask.kind is AskKind.APPROVAL:
         if ask.details is not NoGoDetails.APPROVAL or not isinstance(ask.status, (AskOpen, AskGiven, AskWithdrawnState)):
             raise ListError("an approval cannot have Go request fields")
@@ -1890,9 +2022,11 @@ def _read_ask(value: object) -> Ask:
     if not isinstance(fields["config"], bool) or text["kind"] not in AskKind:
         raise ListError("invalid List ask")
     kind = AskKind(text["kind"])
+    if explicit_state and kind is AskKind.CHOICE:
+        raise ListError("a choice cannot have a Go state")
     if explicit_state and kind is not AskKind.GO:
         raise ListError("an approval cannot have Go request fields")
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
     if explicit_state and {"team", "stops", "command"} & fields.keys():
         expected.update(("team", "stops"))
         if "command" in fields:
@@ -1902,6 +2036,15 @@ def _read_ask(value: object) -> Ask:
                                    field_text(fields.get("command", ""), "command"))
     state = (GoState(field_text(fields["state"], "state")) if explicit_state else
              GoState.WITHDRAWN if withdrawn else GoState.GIVEN if text["closed"] else GoState.OPEN)
+    if kind is AskKind.CHOICE:
+        expected.update(("answers", "then"))
+        answers = fields.get("answers")
+        if not isinstance(answers, list):
+            raise ListError("a choice needs a list of answers")
+        details = ChoiceDetails(tuple(field_text(a, "answer") for a in cast(list[object], answers)),
+                                field_text(fields.get("then"), "then"))
+        if state is GoState.GIVEN:
+            expected.add("answer")
     if state in (GoState.DONE, GoState.REFUSED):
         expected.update(("result", "result_at"))
     if (fields.keys() != expected or (withdrawn and state is not GoState.WITHDRAWN)
@@ -1921,6 +2064,8 @@ def _read_ask_status(state: GoState, text: dict[str, str], fields: dict[str, obj
     closed = required_time(text["closed"])
     match state:
         case GoState.GIVEN:
+            if "answer" in fields:
+                return ChoiceAnswered(closed, text["go_id"], field_text(fields["answer"], "answer"))
             return AskGiven(closed, text["go_id"])
         case GoState.RUNNING:
             return GoRunning(closed, text["go_id"])
@@ -1943,6 +2088,99 @@ def _read_asks(text: str) -> tuple[Ask, ...]:
     asks = tuple(_read_ask(entry) for entry in cast(list[object], value))
     _validate_asks(asks)
     return asks
+
+
+FOUND_WORK_TYPES = (ItemType.BUG, ItemType.ENHANCEMENT, ItemType.FEATURE, ItemType.INVESTIGATION, ItemType.TASK)
+
+
+def validate_agent_question(q: AgentQuestion) -> None:
+    if not re.fullmatch(r"W[1-9][0-9]*", q.question_id) or not q.words.strip():
+        raise ListError("A question needs an ID and words.")
+    _ = request_id(q.request)
+    _ = staff_id(q.asker, "asker")
+    _validate_required_time(q.opened)
+    subject = q.subject
+    if isinstance(subject, FoundWork):
+        validate_one_line(subject.title, "found work title")
+        if (subject.item_type not in FOUND_WORK_TYPES or not subject.reason.strip()
+                or not subject.done_when.strip() or subject.words != q.words):
+            raise ListError("Found work needs a valid type, words, a result and a reason.")
+    status = q.status
+    if isinstance(status, AgentQuestionOpen):
+        return
+    _validate_required_time(status.time)
+    if isinstance(status, AgentQuestionWithdrawal):
+        if not status.reason.strip():
+            raise ListError("Give a reason to withdraw the question.")
+        return
+    if isinstance(subject, FoundWork) != isinstance(status.answer, FoundWorkAnswer):
+        raise ListError("Choose a valid answer for this question.")
+    if status.answer is WordsOnly.ANSWER and not status.words.strip():
+        raise ListError("Enter an answer.")
+    creates = status.answer in (FoundWorkAnswer.START, FoundWorkAnswer.QUEUE)
+    if creates != isinstance(status.number, int) or isinstance(status.number, int) and status.number < 1:
+        raise ListError("Invalid new item number for the answer.")
+
+
+def agent_question_fields(q: AgentQuestion) -> dict[str, object]:
+    fields: dict[str, object] = {"id": q.question_id, "request": q.request, "asker": q.asker,
+                                 "words": q.words, "opened": time_text(q.opened)}
+    subject = q.subject
+    if isinstance(subject, FoundWork):
+        fields.update(subject="found", title=subject.title, done_when=subject.done_when,
+                      item_type=subject.item_type, recommended=subject.recommended, reason=subject.reason)
+    else:
+        fields["subject"] = "waits" if isinstance(subject, WaitingWork) else "continues"
+    status = q.status
+    if isinstance(status, AgentQuestionOpen):
+        fields["status"] = "open"
+    elif isinstance(status, AgentQuestionWithdrawal):
+        fields.update(status="withdrawn", time=time_text(status.time), withdrawal=status.reason)
+    else:
+        fields.update(status="answered", time=time_text(status.time), reply=status.words, answer=status.answer.value)
+        if isinstance(status.number, int):
+            fields["number"] = status.number
+    return fields
+
+
+def _read_agent_question(value: object) -> AgentQuestion:
+    fields = json_fields(value)
+
+    def text(key: str) -> str:
+        return field_text(fields[key], key)
+
+    words = text("words")
+    subject: WaitingWork | ContinuingWork | FoundWork
+    match text("subject"):
+        case "waits":
+            subject = WaitingWork()
+        case "continues":
+            subject = ContinuingWork()
+        case "found":
+            subject = FoundWork(text("title"), words, text("done_when"), ItemType(text("item_type")),
+                                FoundWorkAnswer(text("recommended")), text("reason"))
+        case _:
+            raise ListError("Invalid question subject.")
+    status: AgentQuestionOpen | AgentQuestionAnswer | AgentQuestionWithdrawal
+    match text("status"):
+        case "open":
+            status = AgentQuestionOpen()
+        case "withdrawn":
+            status = AgentQuestionWithdrawal(required_time(text("time")), text("withdrawal"))
+        case "answered":
+            answer = WordsOnly.ANSWER if text("answer") == "words" else FoundWorkAnswer(text("answer"))
+            number = fields.get("number", NoNewItem.ABSENT)
+            if type(number) is not int and number is not NoNewItem.ABSENT:
+                raise ListError("Invalid found work number.")
+            status = AgentQuestionAnswer(required_time(text("time")), text("reply"), answer, number)
+        case _:
+            raise ListError("Invalid question status.")
+    question = AgentQuestion(text("id"), text("request"), staff_id(text("asker"), "asker"), words,
+                             required_time(text("opened")), subject, status)
+    validate_agent_question(question)
+    if fields.keys() != agent_question_fields(question).keys():
+        raise ListError("Invalid fields for this question.")
+    return question
 
 
 def validate_item_text(item: ListItem) -> None:
@@ -2010,6 +2248,12 @@ def validate_item(item: ListItem) -> None:
     _validate_tags(item.tags)
     validate_review_keys(item.reviews)
     _validate_asks(item.asks)
+    seen_questions: set[str] = set()
+    for index, q in enumerate(item.agent_questions, 1):
+        validate_agent_question(q)
+        if q.question_id != f"W{index}" or q.request in seen_questions:
+            raise ListError("Invalid question number or duplicate request.")
+        seen_questions.add(q.request)
     if item.later_reports and item.report is NoListReport.ABSENT:
         raise ListError("later reports require a first report")
     for report in item_reports(item):
@@ -2584,12 +2828,14 @@ def _read_tag_note(note: str) -> TagsChanged | str:
 # A known action must pass its existing checks after we separate extra keys.
 # Keep an unrecognized action or shape intact when its time and source are valid.
 _ACTION_KEYS = {
+    "Agent asked": {"question"}, "Agent answered": {"question"}, "Agent withdrew": {"question"},
     "Added": {"fields"}, "Updated": {"fields", "owner_update"}, "Parked": {"fields", "request"},
     "Closed": {"fields"}, "Answered": {"question_id"}, "Does not work": {"evidence_key", "words"},
     "Returned answer": {"source_key", "exchange_id", "words"}, "Question closed with item": {"question"},
     "Marked read": {"first_unseen", "through"}, "Reopened": set[str](),
     "Unparked": {"delivered_change", "delivered_item"}, "Linked reviews": {"keys"}, "Unlinked reviews": {"keys"},
     "Removed Evidence copy": {"copy"}, "Ask opened": {"ask"}, "Ask withdrawn": {"ask", "reason"},
+    "Choice answered": {"ask"}, "Answer not delivered": {"ask", "recipient"},
     "Go given": {"ask"}, "Go state changed": {"ask"}, "Go not delivered": {"ask", "recipient"},
     "Step started": {"event_id", "working_count", "tool", "worker", "step", "started"},
     "Not before passed": {"not_before"}, "Queue done": {"row"}, "Plan approved": {"revision", "button"},
@@ -2685,6 +2931,16 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 content = ReviewLinksChanged(action, keys)
             case {"action": "Removed Evidence copy", "copy": copy} if len(fields) == 2 and copy in ("checkins.json", "the List row"):
                 content = EvidenceCopyRemoved(copy)
+            case {"action": "Agent asked" | "Agent answered" | "Agent withdrew", "question": value}:
+                agent = _read_agent_question(value)
+                if fields["action"] == "Agent asked" and isinstance(agent.status, AgentQuestionOpen):
+                    content = AgentQuestionAsked(agent)
+                elif fields["action"] == "Agent answered" and isinstance(agent.status, AgentQuestionAnswer):
+                    content = AgentQuestionAnswered(agent)
+                elif fields["action"] == "Agent withdrew" and isinstance(agent.status, AgentQuestionWithdrawal):
+                    content = AgentQuestionWithdrawn(agent)
+                else:
+                    raise ListError("Invalid question event.")
             case {"action": "Ask opened", "ask": value} if len(fields) == 2:
                 ask = _read_ask(value)
                 if not ask.is_open:
@@ -2696,9 +2952,9 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                     raise ListError("an ask withdrawal needs a withdrawn ask")
                 validate_one_line(reason, "withdrawal reason")
                 content = AskWithdrawn(ask, reason)
-            case {"action": "Go given", "ask": value} if len(fields) == 2:
+            case {"action": "Go given" | "Choice answered", "ask": value} if len(fields) == 2:
                 ask = _read_ask(value)
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Choice answered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("a Go needs a closed ask with a go id")
                 content = GoGiven(ask)
             case {"action": "Go state changed", "ask": value} if len(fields) == 2:
@@ -2706,10 +2962,10 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
                     raise ListError("invalid Go state change")
                 content = GoStateChanged(ask)
-            case {"action": "Go not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
+            case {"action": "Go not delivered" | "Answer not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Answer not delivered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("an undelivered Go needs a closed ask with a go id")
                 content = GoNotDelivered(ask, staff.StaffId(recipient))
             case {"feedback": feedback} if len(fields) == 1:
@@ -2930,7 +3186,7 @@ KNOWN_HEADERS = frozenset("""
     related_to reviews tags marks requested_by opened updated closed closing_words closed_by eta_move_request
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
     question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
-    asks item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
+    asks agent_questions item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
     latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
 """.split())
@@ -3071,6 +3327,8 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     not_before=required_time(fields["not_before"]) if "not_before" in fields else NoTimestamp.UNSET,
                     later_reports=read_later_reports(fields),
                     proofs=tuple(_proof(row) for row in _array(fields["proofs"], "proofs")) if "proofs" in fields else (),
+                    agent_questions=tuple(_read_agent_question(row) for row in _array(fields["agent_questions"], "agent_questions"))
+                    if "agent_questions" in fields else (),
                     unknown_fields=tuple((key, value) for key, value in fields.items() if key not in KNOWN_HEADERS
                                          and not ("question_registration" in fields and key in record_store.QUESTION_PUSH_HEADERS)),
                     unknown_sections=sections)
@@ -3451,9 +3709,10 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
-                          "start-delay", "edit-title", "edit-description", "unpause"):
+                          "start-delay", "edit-title", "edit-description", "unpause",
+                          "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom"):
             raise ListError("invalid List request receipt")
-        if action not in ("read", ReportVerdict.WORKS) and not words.strip():
+        if action not in ("read", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
         received = PageRequest(request, ReportVerdict.WORKS if action == "works" else action,
                                words, form_words, parked_until)
@@ -3471,7 +3730,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")

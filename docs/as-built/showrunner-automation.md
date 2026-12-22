@@ -36,7 +36,9 @@ A plan has no production-name header; its unit's staff parent selects the produc
 Callers share one staff snapshot within an operation.
 
 `agents retire NAME` finds the unit and its workers in one staff snapshot.
-Uncommitted work and commits outside the merge branch can prevent retirement.
+Uncommitted work can prevent retirement.
+Retirement and wrap also accept commits on `origin/main` when the production merge branch lacks them.
+Commits that neither branch contains can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
 Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
 It releases build holds, berth reservations, and Mac claims.
@@ -747,6 +749,7 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
   A wait mark permits a Working item without an owner. An explicit ETA still must be valid for Working.
   Add and update save `No ETA yet` when a wait mark permits Working without an ETA.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
+  For a question with fixed answers, name the answers with `ask --kind choice`.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
 - A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
 
@@ -815,19 +818,20 @@ An empty optional time removes that time.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
 The ids are `A1`, `A2` and on for each item.
-Only the item's producer or the List producer can open an ask. The target must have a staff row.
+The item producer and the List producer can open asks. The target must have a staff row.
+See the-list.md, Commands and callers, for choice labels and owner permissions.
 `--config` marks a settings.json, CLAUDE.md or config change. The page shows the same button for it.
 Each ask stores the kind, What, Why, the target, the config flag, the opened time, the closed time and the go id.
 The frontmatter stores the asks as JSON. Old records without the field load with no asks and are not written.
 An open ask makes the item unread, and the log gets an “Ask opened” line.
-Only the item's producer or the List producer can withdraw an ask.
+The item producer and the List producer can withdraw any open ask.
 Withdrawal closes the ask without a go id and saves a withdrawal flag.
 The log records “Ask withdrawn” with the ask, the caller's staff name and the reason.
 The List removes the button for the withdrawn ask. `go_check.py` refuses it.
 The List page Go closes the ask with its go id and logs a “Go given” line; see review-links.md, [Asks for nate's Go](review-links.md#asks-for-nates-go).
 When no ask that shows a box stays open, the item becomes read if it has no other unread change.
 An ask whose target has no staff row shows no box.
-A Go that leaves no ask with a box on a Needs me item also sets Working and asks the producer for the next step, as Mark read does.
+When a Go or Mark read clears Needs me, the notice gives the current state and requests the next step.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
 
@@ -1271,8 +1275,8 @@ Pane labels do not identify a consultation.
   A legacy queue without `pulls` represents one default `~/.claude` pull.
   `ZONE_SSH`, `ZONE_BROADCAST`, and `ZONE_STATE` select private test dependencies.
   A repeated request commits an uncommitted zone even when its stored value already matches.
-- **Status line assignment.** `statusline.sh` sends the native session ID and staff data to `scripts/statusline/assignment.py`.
-  `StaffSnapshot.by_current_session` selects the row.
+- **Status line assignment.** `scripts/statusline/assignment.py` puts the assignment of every staff session in the shared rows of the status line.
+  `statusline.jq` selects the entry of the native session ID. See `docs/as-built/statusline.md`.
   The row supplies the current name, kind, and parent name.
   A showrunner displays `<name> showrunner`; a worker displays `worker`.
   A producer displays `<name> producer`.
@@ -1286,6 +1290,7 @@ Pane labels do not identify a consultation.
   A `ref: refs/heads/<name>` value supplies the branch name.
   A detached `HEAD` displays `detached <first 7 characters>`.
   A missing repository, an unreadable file, or a folder resolution failure omits the branch field.
+  `statusline.sh` reads the branch itself at each draw, so a branch change shows at once.
   Other roles keep their first line unchanged.
   Missing or damaged staff data displays `unassigned`.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
@@ -1295,23 +1300,19 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  The provider holds only the standard library and `render_cache.py`, about 14.7 MB (List 2924).
+  The provider holds only the standard library (List 2924).
   It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
-  `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
-  The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
-  When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
-  Else `statusline.sh` runs as for the Claude footer: it reuses the saved rows, or `assignment.py` reads and saves them.
-  `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
+  `statusline.sh` reads the shared rows, as for the Claude footer.
+  The provider reuses its last footer for 5 seconds when the inputs and the minute are the same.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
-  A read with no saved rows can take over five seconds under load.
+  A read that waits for new shared rows can take over five seconds under load.
   One background thread runs the renders, so a slow render never holds a reply (L5670).
   A read waits `codex.reply_wait_ms` for a new footer, then gives the last good footer of its thread and folder.
   The first read of a thread and folder waits `codex.first_wait_ms`, then shows "Status line unavailable".
   A failed render keeps the last good footer. The next render starts after `codex.retry_delay` seconds.
   A footer older than one minute ends its first row with a gray age, such as "| 3 min old" (L5670).
   The next read after a render shows its footer.
-  `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
-  The account label watches `auth.json` in that home, the accounts configuration and the account notes.
+  `STATUSLINE_CODEX_HOME` names the Codex home. The shared rows carry the account label of each Codex home in `codex_accounts`.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
   The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
   The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.

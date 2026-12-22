@@ -224,11 +224,14 @@ def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_na
 
 
 def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
-             waits: str, stops: str, outcome_label: str, outcome: str) -> str:
+             waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False) -> str:
     """Place the question and controls beside the facts. The reason, controls, number, requester and waits contain HTML."""
+    heading = html.escape(title)
+    if title_button:
+        heading = f'<button type="button" data-wait-title>{heading}</button>'
     blocked = f'<dt>Stops</dt><dd>{html.escape(stops)}</dd>' if stops and stops != "Not recorded" else ''
     return ('<div class="stop-main"><div class="stop-heading">'
-            + f'<h2>{html.escape(title)}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
+            + f'<h2>{heading}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
             + reason + controls + '</div><dl class="stop-facts">'
             + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
             + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd></dl>')
@@ -478,6 +481,9 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-heading,.stop-controls{display:flex;align-items:center;flex-wrap:wrap}
 .stop-heading{gap:6px 12px;justify-content:space-between;align-items:flex-start}
 .stop-heading h2{flex:1 1 9em;margin:0;font-size:17px;line-height:24px}
+.stop-heading button{display:block;max-width:100%;height:auto;min-height:0;margin:0;padding:0;border:0;background:none;
+ color:inherit;font:inherit;text-align:left;overflow-wrap:anywhere;white-space:normal;cursor:pointer}
+.stop-row :is(button,a):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .stop-main p,.stop-main .for-you-question{margin:7px 0 0;color:var(--ink-2)}
 .stop-main .for-you-notice{color:var(--error)}
 .stop-pill{border-radius:6px;padding:2px 9px;font-size:12px;line-height:19px;font-weight:700;
@@ -491,7 +497,8 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-facts dt{color:var(--ink-3)}
 .stop-facts dd{margin:0}
 .stop-facts .staff-name{white-space:normal}
-.stop-number a{font-weight:600}
+.stop-row .stop-number a{font-size:inherit;font-weight:600}
+.stop-row .stop-controls a{font:inherit}
 .stop-chain{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
 .stop-controls{gap:8px 16px;margin-top:14px}
 .stop-controls form{margin:0}

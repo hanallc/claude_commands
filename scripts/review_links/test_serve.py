@@ -50,7 +50,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    console_tune, page_frame, review_link, studio_cache, accounts_page, change_page, console, image_store, images,
+    console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, refusal_answer_index, review_page, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
@@ -2038,7 +2038,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, body = self.post(kill_action.PATH, urlencode(form), origin=origin)
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"result": result})
-            stop.assert_called_once_with(reference, handle, form["words"], 0)
+            stop.assert_called_once_with(reference, handle, form["words"], 0, stored=False)
             response = self.request(kill_action.PATH)
             self.assertEqual(response.status, 200)
             self.assertEqual(json.loads(response.body), finished_options)
@@ -2095,7 +2095,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             operator.return_value = False
             status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
-            stop.assert_called_once_with(reference, handle, "Use the next slot.", 0)
+            stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
             replay = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REPLAY_HEADER: "1",
                       send_hold.REPLAY_PROOF_HEADER: f"{fields['hold']}.wrong"}
@@ -2911,6 +2911,38 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(accounts_page, "render_with_facts", return_value=first)):
             recovered = cache.get()
         self.assertNotIn(b'data-read-error', recovered)
+
+    def test_two_initial_accounts_requests_share_one_prepared_program(self) -> None:
+        entered = threading.Event()
+        joined = threading.Event()
+
+        class RequestCondition(threading.Condition):
+            @override
+            def __enter__(self) -> bool:
+                acquired = super().__enter__()
+                if entered.is_set():
+                    joined.set()
+                return acquired
+
+        program = accounts_ready.ReadyProgram(accounts_page.CHILD)
+
+        def render(_deadline: float) -> subprocess.CompletedProcess[bytes]:
+            entered.set()
+            if not joined.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The second request did not enter the cache.")
+            return subprocess.CompletedProcess((), 0, b"shared page", b"")
+
+        self.server.accounts_cache.render_page = lambda: accounts_page.render_with_facts(program)
+        self.server.reset_accounts_cache()
+        cache = self.server.accounts_cache
+        cache.condition = RequestCondition()
+        with (patch.object(program, "run", side_effect=render) as run, ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(cache.get)
+            self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            second = pool.submit(cache.get)
+            self.assertEqual(first.result(TEST_HANG_GUARD_SECS), b"shared page")
+            self.assertEqual(second.result(TEST_HANG_GUARD_SECS), b"shared page")
+            run.assert_called_once()
 
     def test_accounts_first_request_waits_for_its_render(self) -> None:
         cache = serve.AccountsPageCache()
