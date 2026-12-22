@@ -25,7 +25,7 @@ from unittest import mock
 from scripts.build_queue import admission_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
-from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA, fixture_hold_main, fixture_hold_words
+from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA, fixture_hold_main
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.build_queue import admission_protocol, admission_records, execution_identity, placement
 from scripts.agents import detached_wait_test_support as waiter_fixture
@@ -291,8 +291,8 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertEqual(set(holder.keep), {build_hold.ProcessIdentity(pid, "11000") for pid in (20, 30, 40, 60, 80)})
             self.assertIsInstance(holder.release, build_hold.KnownReleaseEta)
             record = cast(dict[str, object], json.loads((self.holders / member.id).read_text()))
-            self.assertEqual(set(record), {"holder", "since", "for", "release_eta", "keep", "words"})
-            self.assertEqual(holder.words, fixture_hold_words())
+            self.assertEqual(set(record), {"holder", "since", "for", "release_eta", "keep"})
+            self.assertIsInstance(holder.words, hold_words.WordsNotRecorded)
             for pid, expected in ((10, build_hold.Holder), (11, build_hold.Holder),
                                   *((pid, build_targets.NoBlockingHold) for pid in (20, 21, 30, 60, 61, 80, 81))):
                 lineage = build_targets.read_caller_lineage(self.proc, pid, "11000")
@@ -344,14 +344,13 @@ class HoldEnforcerTests(unittest.TestCase):
         def publish(directory: Path, identity: build_hold.HolderIdentity, purpose: str,
                     request: build_hold.ReleaseRequest, now: datetime,
                     keep: tuple[build_hold.ProcessIdentity, ...] | list[build_hold.ProcessIdentity], *,
-                    words: hold_words.HoldWords,
                     before_publish: Callable[[], None] | None = None) -> str:
             self.assertEqual(discoveries, [()])
             self.assertFalse(build_hold.has_holder_file(directory))
             _ = self.process(55, "bash", argv=("bash", "verify.sh", "check"))
             _ = self.process(57, "cargo", parent=55, argv=("cargo", "build"))
             return original_start(directory, identity, purpose, request, now, keep,
-                                  words=words, before_publish=before_publish)
+                                  before_publish=before_publish)
 
         def start_enforcer() -> None:
             self.assertEqual(discoveries, [(), (build_hold.ProcessIdentity(55, "11000"),)])
@@ -556,7 +555,7 @@ class HoldEnforcerTests(unittest.TestCase):
     def start_target_hold(self) -> build_hold.HolderIdentity:
         identity = build_hold.HolderIdentity("holder", "holder")
         _ = build_hold.start_hold(build_hold.holder_directory(), identity, "private test", build_hold.NoReleaseEta(),
-                                 datetime.now(timezone.utc), words=fixture_hold_words())
+                                 datetime.now(timezone.utc))
         return identity
 
     def test_named_clear_stops_only_the_step_on_the_held_target(self) -> None:

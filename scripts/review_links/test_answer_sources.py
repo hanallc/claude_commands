@@ -682,7 +682,8 @@ class AnswerSourceTests(unittest.TestCase):
         def check() -> dict[str, str]:
             return prove_list_conversation.check_row(KEEPER.id, item, source.conversation, MEMBERS)
 
-        self.assertEqual(check()["expected"], "answering")
+        # Nate asked back, so the question waits for its unit and not for nate.
+        self.assertEqual(check()["expected"], json.dumps(["answering"]))
         with patch.object(list_page, "question_answering_note", return_value=""), self.assertRaises(AssertionError):
             _ = check()
         with patch.object(list_page, "count_list_row", return_value=True), self.assertRaises(AssertionError):

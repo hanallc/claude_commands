@@ -1169,7 +1169,7 @@ def codex_resume_thread(pid: int) -> str:
     raise ValueError(launch.reason)
 
 
-_CODEX_VALUE_OPTIONS = {"-c", "--config", "--enable", "--disable", "-m", "--model",
+_CODEX_VALUE_OPTIONS = {"-c", "--config", "--enable", "--disable", "--env", "-m", "--model",
                         "-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
                         "--local-provider", "-i", "--image", "--add-dir", "--remote", "--remote-auth-token-env"}
 
@@ -1785,8 +1785,8 @@ class LivePanePlaces:
             self.shells_read = True
             client = HerdrReader(self.session)
             observed = pane_observations.get()
-            if (observed is not None and placement_pids.get() is not None
-                    and worker_lifecycle.effective_deadline(math.inf) == math.inf):
+            if observed is not None and (not isinstance(observed, MovePaneReads) or (
+                    placement_pids.get() is not None and worker_lifecycle.effective_deadline() == math.inf)):
                 client.read_shell_process_batch(observed)
             for pane in self.panes:
                 try:

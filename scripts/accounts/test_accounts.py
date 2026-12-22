@@ -3791,7 +3791,7 @@ class AccountsTests(unittest.TestCase):
                 "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
             }), patch.object(sys.stdin, "isatty", return_value=True), patch.object(os, "execvpe") as launch:
                 self.assertEqual(self.run_cli("exec", label, *arguments), (0, "", ""))
-                launch.assert_called_once_with(str(self.home / ".local/bin/codex"), [str(self.home / ".local/bin/codex"), *arguments],
+                launch.assert_called_once_with(str(self.home / ".local/bin/codex"), [str(self.home / ".local/bin/codex"), "--no-daemon", *arguments],
                                                {**os.environ, "CODEX_HOME": str(directory)})
 
     def test_exec_workers_follows_the_stored_selection_instead_of_the_callers_home(self) -> None:
@@ -9275,6 +9275,21 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                     self.assertIn(note.removeprefix("* "), cast(list[str], problems))
                     self.assertFalse(any(problem.startswith("* ") for problem in cast(list[str], problems)))
                     self.assertNotIn("refused", note)
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    row = next(row for row in reading.rows if row.label == "claude2")
+                    rendered = next(item for item in reading.notes if item == note)
+                    assert isinstance(rendered, status_note.StatusNote)
+                    self.assertEqual(row.attempted_at, at)
+                    self.assertEqual(rendered.usage_failure, status_note.UsageAlertRule.HOLD_ONLY
+                                     if outcome == agent_accounts.UsageReadOutcome.STALE_TOKEN else row.attempted_at)
+                    if outcome == agent_accounts.UsageReadOutcome.RATE_LIMITED_429:
+                        claim = usage_store.claim_read("idle@example.invalid", at + timedelta(minutes=10))
+                        self.assertIsInstance(claim, agent_accounts.UsageReadClaim)
+                        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                        pending = next(item for item in reading.notes if "the usage service is busy" in item)
+                        assert isinstance(pending, status_note.StatusNote)
+                        self.assertEqual(pending.usage_failure, status_note.UsageAlertRule.READ_IN_PROGRESS)
+                        self.assertEqual(account_faults.fault_key(pending), account_faults.fault_key(rendered))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)

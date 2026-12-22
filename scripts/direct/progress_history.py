@@ -1116,8 +1116,10 @@ def _selected_phase(state: dict[str, object], args: argparse.Namespace, *, close
 def _optional_epoch(args: argparse.Namespace, name: str, option: str, now: float) -> float:
     """A past moment an option names, for a phase or activity recorded after the fact; now when absent."""
     value = pass_recorder.optional_arg(args, name)
-    if not value:
-        return now
+    return _past_epoch(value, option, now) if value else now
+
+
+def _past_epoch(value: str, option: str, now: float) -> float:
     text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
@@ -2146,9 +2148,8 @@ def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.Work
         try:
             instance_id = _start_pass(args, selection)
             link_dispatch_state(worker_id, session_dir)
-            from scripts.message import send
-
-            send.reconcile_run_results(worker_id)
+            reconcile = cast(Callable[[staff.StaffId], None], import_module("scripts.message.send").reconcile_run_results)
+            reconcile(worker_id)
             return instance_id
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -8780,6 +8781,10 @@ def _finding_lenses(event: dict[str, object]) -> set[str]:
 SEPARATE_TRIAL_LENSES = ("ux",)
 
 
+def _review_turns_dir(session_dir: Path) -> Path:
+    return plan_history.history_root() / "review_turns" / recorder_state.run_id(session_dir)
+
+
 def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
                       reviewer: str, thread_id: str, lens: str, pass_number: int,
                       started_at: int, status: str, raised: int, details: Mapping[str, object]) -> None:
@@ -8793,7 +8798,7 @@ def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
         "pass": pass_number, "started_at": started_at, "finished_at": time.time(),
         "status": status, "raised": raised, **details,
     }
-    root = plan_history.history_root() / "review_turns" / recorder_state.run_id(session_dir)
+    root = _review_turns_dir(session_dir)
     root.mkdir(parents=True, exist_ok=True)
     for sequence in itertools.count():
         try:
@@ -8804,6 +8809,20 @@ def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
             json.dump(record, output, ensure_ascii=False)
             _ = output.write("\n")
         return
+
+
+def _review_points(session_dir: Path, instance_id: str, started: float) -> Iterable[int]:
+    """Yield the number of points from each completed review with numbered points."""
+    for path in _review_turns_dir(session_dir).glob("*.json"):
+        try:
+            turn = pass_recorder.object_dict(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+        except (OSError, ValueError):
+            continue
+        if not turn or turn.get("phase_instance_id") != instance_id or turn.get("status") != "reviewed":
+            continue
+        raised = turn.get("raised")
+        if type(raised) is int and raised > 0 and pass_recorder.number(turn.get("started_at")) >= started:
+            yield raised
 
 
 def _review_trial(args: argparse.Namespace) -> None:
@@ -8848,18 +8867,31 @@ def _review_trial(args: argparse.Namespace) -> None:
             f"No phase recorded in {pass_recorder.state_path(session_dir)}: review-trial reports "
             + "the phase start-phase opened, and this run has not opened one"
         )
-    ledger = findings.read_phase_ledger(session_dir, instance_id, phase_id, pass_recorder.now_epoch())
+    now = pass_recorder.now_epoch()
+    started = float("-inf")
+    if hasattr(args, "started"):
+        started = _past_epoch(pass_recorder.optional_arg(args, "started"), "--started", now)
+    ledger = findings.read_phase_ledger(session_dir, instance_id, phase_id, now)
     ux_finding_ids: set[str] = set()
     code_finding_ids: set[str] = set()
     for finding_id, value in (pass_recorder.object_dict(ledger.get("findings")) or {}).items():
         entry = pass_recorder.object_dict(value)
-        if entry is None:
+        if entry is None or pass_recorder.number(entry.get("opened_at"), started) < started:
             continue
         lenses = _finding_lenses(entry)
         if "ux" in lenses:
             ux_finding_ids.add(finding_id)
         if not lenses or lenses.difference(SEPARATE_TRIAL_LENSES):
             code_finding_ids.add(finding_id)
+    if not code_finding_ids and not ux_finding_ids:
+        points = list(_review_points(session_dir, instance_id, started))
+        if points:
+            reviews = "review" if len(points) == 1 else "reviews"
+            total = sum(points)
+            unit = "point" if total == 1 else "points"
+            print(f"Warning: {len(points)} completed {reviews} with {total} numbered {unit}. "
+                  + f"The ledger has no entry for this work. Record each finding with findings.py open --phase {phase_id} ...",
+                  file=sys.stderr)
     review_seconds = 0
     ux_check_seconds = 0
     fix_passes: list[dict[str, object]] = []
@@ -8870,6 +8902,9 @@ def _review_trial(args: argparse.Namespace) -> None:
         if pass_recorder.string(event.get("phase_instance_id")) != instance_id:
             continue
         event_type = pass_recorder.string(event.get("event_type"))
+        start_key = "pass_started_at" if event_type == "pass_finished" else "activity_started_at"
+        if pass_recorder.number(event.get(start_key)) < started:
+            continue
         if event_type == "pass_finished" and event is not finished_passes[pass_recorder.string(event.get("pass_instance_id"))]:
             continue
         if event_type == "pass_finished" and pass_recorder.string(event.get("pass_kind")) == "review":
@@ -9195,6 +9230,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _ = review_trial.add_argument("--session-dir", required=True)
     _ = review_trial.add_argument("--phase-id", "--phase", default="")
+    _ = review_trial.add_argument("--started", default=argparse.SUPPRESS, help="ISO 8601 start time of this work with a zone")
     review_trial.set_defaults(handler=_review_trial)
 
     aggregate = subparsers.add_parser("aggregate")

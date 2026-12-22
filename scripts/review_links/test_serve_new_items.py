@@ -2494,6 +2494,12 @@ addEventListener('DOMContentLoaded', async () => {
  sessionStorage.removeItem('console.list.pending-send.state.' + {json.dumps(draft["request"])});
  sessionStorage.setItem('console.list.pending-send', {json.dumps(draft["request"])});
 }})()""")
+                    else:
+                        _ = evaluate("""(async () => {
+ while (sessionStorage.getItem('console.new-item.submitted') !== null)
+  await new Promise(resolve => setTimeout(resolve, 20));
+})()""")
+                    lookups = [] if storage == "submitted" else [draft["request"]]
                     restored = evaluate(r"""
 (async () => {
  const requestId = __ID__;
@@ -2521,7 +2527,7 @@ addEventListener('DOMContentLoaded', async () => {
 })()
 """.replace("__ID__", json.dumps(draft["request"])))
                     self.assertEqual(restored, {"button": "Send", "words": "", "separate": False, "submitted": False,
-                                                "pointer": False, "lookups": [draft["request"]]})
+                                                "pointer": False, "lookups": lookups})
             self.finish_new_item_posts()
             self.assertEqual(the_list.records(keeper.id), saved_rows)
             self.assertEqual(send.call_count, send_count)

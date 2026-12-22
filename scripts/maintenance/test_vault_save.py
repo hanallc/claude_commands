@@ -358,6 +358,84 @@ class VaultSaveTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", ":bob/synthesis.md"), self.git("rev-parse", "HEAD:bob/synthesis.md"))
         self.assertEqual(self.git("status", "--short"), "")
 
+    def delete_before(self, step: str, *names: str) -> None:
+        """Delete the files just before the first Git call of this step that names paths."""
+        with_paths = vault_save.with_paths
+        pending = set(names)
+
+        def racing(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+            if args[0] == step:
+                for name in pending:
+                    (self.vault / name).unlink()
+                pending.clear()
+            with_paths(vault, paths, *args, env=env)
+
+        _ = self.enterContext(patch.object(vault_save, "with_paths", racing))
+
+    def test_a_new_file_deleted_before_the_commit_leaves_no_index_entry(self) -> None:
+        # List 5918: the commit had nothing to save, failed, and left the intent-to-add entry in the index.
+        self.mark_first_save_published()
+        self.write("other.md", "Another session marks this note.\n")
+        _ = self.git("add", "--intent-to-add", "other.md")
+        self.write("staged.md", "Another session stages this note.\n")
+        _ = self.git("add", "staged.md")
+        self.write("other.png", "This fixture is not text.\n")
+        _ = self.git("add", "--intent-to-add", "other.png")
+        (self.vault / "other.md").unlink()
+        (self.vault / "staged.md").unlink()
+        index = self.git("ls-files", "--stage")
+        head = self.git("rev-parse", "HEAD")
+        self.write("short.md", "Delete this note during the save.\n")
+        self.delete_before("commit", "short.md")
+        code, output, errors = self.command()
+        self.assertEqual((code, output, errors), (0, "The vault has no text changes.\n", ""))
+        self.assertEqual(self.git("ls-files", "--stage"), index)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_a_new_file_deleted_before_the_commit_does_not_stop_the_other_text(self) -> None:
+        self.mark_first_save_published()
+        names = ("gone.md", "kept.md", "later.md")
+        for size in (1, vault_save.PATH_BATCH):
+            with self.subTest(batch=size), patch.object(vault_save, "PATH_BATCH", size):
+                for name in names:
+                    self.write(name, f"Batches of {size}.\n")
+                self.write("remove.md", f"Changed text, batches of {size}.\n")
+                self.delete_before("commit", "gone.md")
+                code, output, errors = self.command()
+                self.assertEqual(code, 0, errors)
+                self.assertIn("Saved 3 paths", output)
+                for name in ("kept.md", "later.md"):
+                    self.assertEqual(self.git("show", f"HEAD:{name}"), f"Batches of {size}.")
+                self.assertEqual(self.git("show", "HEAD:remove.md"), f"Changed text, batches of {size}.")
+                self.assertEqual(self.git("ls-files", "gone.md"), "")
+                self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_new_file_deleted_before_the_add_does_not_stop_the_other_text(self) -> None:
+        self.mark_first_save_published()
+        self.write("gone.md", "Delete this note during the save.\n")
+        self.write("kept.md", "Save this note.\n")
+        self.delete_before("add", "gone.md")
+        code, output, errors = self.command()
+        self.assertEqual(code, 0, errors)
+        self.assertIn("Saved 1 paths", output)
+        self.assertEqual(self.git("show", "HEAD:kept.md"), "Save this note.")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_failed_commit_leaves_no_intent_entry_and_the_next_run_saves(self) -> None:
+        self.mark_first_save_published()
+        hook = self.vault / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        _ = hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o700)
+        self.write("note.md", "Save this note.\n")
+        code, _, errors = self.command()
+        self.assertEqual(code, 1)
+        self.assertIn("git commit failed", errors)
+        self.assertEqual(self.git("status", "--porcelain"), "?? note.md")
+        hook.unlink()
+        self.assertEqual(self.command()[0], 0)
+        self.assertEqual(self.git("show", "HEAD:note.md"), "Save this note.")
+
     def test_a_stop_on_two_runs_in_a_row_alerts_the_duty_holder_once(self) -> None:
         self.mark_first_save_published()
         self.write("reviewed.md", "Staged user content.\n")
