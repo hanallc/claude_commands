@@ -656,6 +656,7 @@ class CastTests(unittest.TestCase):
         with self.journal_fixture() as world:
             case = world.case
             remaining = 2
+            native = pane_reader.NativeAgentProcess(codex_daemon.DaemonThread(world.identity), "generation-1", world.environment)
 
             def same_process(_pid: int, _started: str) -> bool:
                 return world.active
@@ -680,7 +681,8 @@ class CastTests(unittest.TestCase):
                     return current
                 return stop_resume.ClaudeUp(world.identity, world.pane, "codex1")
 
-            with (patch.object(stop_resume, "stop_producer", stop),
+            with (patch.object(pane_reader, "native_process", return_value=native),
+                  patch.object(stop_resume, "stop_producer", stop),
                   patch.object(stop_resume, "_signal_process", side_effect=signal_exit),
                   patch.object(stop_resume, "_same_process", side_effect=same_process),
                   patch.object(herdr, "check_native_target", return_value=True),
@@ -690,9 +692,9 @@ class CastTests(unittest.TestCase):
                 status, text = self.invoke(world.identity, "producer", "dwight")
             if not drops:
                 self.assertEqual(status, 2, text)
-                self.assertIn("agents resume dwight", text)
+                self.assertIn("Codex still holds the conversation", text)
                 start.assert_not_called()
-                self.assertAlmostEqual(case.clock.elapsed, STOP_BUDGET_SECONDS)
+                self.assertAlmostEqual(case.clock.elapsed, STOP_BUDGET_SECONDS + 60)
                 return
             self.assertEqual(status, 0, text)
             start.assert_called_once()

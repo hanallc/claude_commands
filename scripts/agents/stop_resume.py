@@ -2516,7 +2516,7 @@ def _stop(session: str, kind: str = "", *,
           codex: herdr.CodexConversations | None = None, exact_native: bool = False,
           idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     """Signal only the process that proves the current conversation."""
-    from scripts.message import review_hold, send
+    from scripts.message import codex_daemon, review_hold, send
 
     identity = session
     last_signal = ""
@@ -2539,7 +2539,8 @@ def _stop(session: str, kind: str = "", *,
         nonlocal release_after_stop
         confirm_exit()
         if kind == "codex":
-            listed = "The Codex daemon still lists the thread after the process ended."
+            listed = worker_lifecycle.CODEX_HELD
+            waiting = False
             reason = listed
             try:
                 while True:
@@ -2549,8 +2550,13 @@ def _stop(session: str, kind: str = "", *,
                         return Stopped(identity, pid)
                     reason = current.reason if isinstance(current, herdr.UnknownConversation) else listed
                     remaining = deadline - monotonic()
-                    if remaining <= 0:
+                    if not daemon_client or remaining <= 0:
                         break
+                    if not waiting:
+                        delay = worker_lifecycle.CODEX_UNLOAD_SECONDS
+                        print(f"Codex keeps the conversation for about {delay} s after its session ends.",
+                              file=worker_lifecycle.stop_progress.get(), flush=True)
+                        waiting = True
                     _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
                     if monotonic() >= deadline:
                         break
@@ -2558,9 +2564,7 @@ def _stop(session: str, kind: str = "", *,
                 pass
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 reason = str(error)
-            row = staff.initial_snapshot().by_current_session(identity)
-            name = row.name if row is not None else identity
-            return StopUnproved(identity, f"{reason} Run agents resume {shlex.quote(name)}")
+            return StopUnproved(identity, reason)
         release_after_stop = True
         return Stopped(identity, pid)
 
@@ -2625,6 +2629,8 @@ def _stop(session: str, kind: str = "", *,
         if proved.current_identity != identity:
             return StopFailed(identity, "process runs another conversation; no signal sent")
         started = proved.started
+        daemon_client = isinstance(proved.identity, codex_daemon.DaemonThread)
+        budget = worker_lifecycle.stop_budget(stop_grace, kill_grace, daemon_client=daemon_client)
         if isinstance(idle_restart, herdr.IdleRestartSource) and (
                 identity != idle_restart.identity or (live.pid, started) != (idle_restart.pid, idle_restart.started)):
             return StopFailed(identity, "The source process changed before the stop")
@@ -2667,7 +2673,7 @@ def _stop(session: str, kind: str = "", *,
                         return IdleRestartBusy(identity, str(error))
                 _signal_process(live.pid, signal.SIGTERM)
                 first_signal = monotonic()
-                read_deadline = min(first_signal + stop_grace + kill_grace, worker_lifecycle.effective_deadline())
+                read_deadline = min(first_signal + budget, worker_lifecycle.effective_deadline())
             if isinstance(attempt, MoveStopAttempt) and stop_started is not None:
                 attempt.step_times[moves.MoveStep.FIRST_SIGNAL] = first_signal - stop_started
                 if attempt.triggered_at is not None:
@@ -2852,7 +2858,7 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if kind == "codex":
-        command = member_launch.codex_command(arguments, trust_folder=entry["cwd"], environment=environment,
+        command = member_launch.codex_command(arguments, operation="interactive", trust_folder=entry["cwd"], environment=environment,
             codex_home=environment.get("CODEX_HOME") or _launch_home(entry).path)
         environment, arguments = command.environment, command.arguments
         binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
@@ -2895,7 +2901,7 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
-    command = (member_launch.codex_command(arguments, program=program, trust_folder=entry["cwd"]).argv
+    command = (member_launch.codex_command(arguments, operation="interactive", program=program, trust_folder=entry["cwd"]).argv
                if kind == "codex" else [program, *arguments])
     os.chdir(entry["cwd"])
     record = staff.initial_snapshot()

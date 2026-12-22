@@ -29,14 +29,22 @@ The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
 A Codex stop requires the client process to exit and a fresh conversation read to return `StoppedConversation`.
-The read window ends `stop_grace_seconds` + `kill_grace_seconds` after the first signal or at the operation deadline, whichever comes first.
-The stop always checks the conversation once, even if the window has closed.
-The stop accepts a `StoppedConversation` result even if the read ends after the window closes.
-If the daemon still lists the thread at the deadline, the stop returns `StopUnproved` with this message.
+A process with `--no-daemon` gets one read without a wait.
+A daemon client gets a read window from the first signal.
+The window includes `stop_grace_seconds`, `kill_grace_seconds` and the 60 s Codex default for `thread_unload_delay_secs`.
+An earlier operation deadline limits the window.
+The stop checks the conversation at least once and repeats the check every 0.1 s.
+The first read that proves the thread absent ends the wait, even if that read finishes after the deadline.
+The stop prints this line once when it starts to wait for the daemon.
 
-> The Codex daemon still lists the thread after the process ended. Run agents resume NAME
+> Codex keeps the conversation for about 60 s after its session ends.
 
-Use the session ID for NAME if the session has no staff row.
+These rules apply to staff and hand sessions for stop, stop --all, restart, restart-one, reboot and cast.
+`restart-one` reserves the extra 60 s until it identifies the process.
+It keeps the extra time only for a daemon client.
+If Codex still lists the thread at the deadline, the stop returns `StopUnproved` with this message.
+
+> Codex still holds the conversation: another Codex session has it open, or a message started a turn. Close the other session if there is one, then run the command again.
 
 SESSION is a staff id, a session id, a unique name, or a staff path.
 A staff path is the full path, such as `hana/assembly/fix2`, or a path under a showrunner, such as `assembly/fix2`.

@@ -162,7 +162,9 @@ def prove_thread(home: Path, pid: int, clients: Mapping[int, str], sessions: lis
     if isinstance(sessions, DaemonUnreadable):
         raise refusal(sessions.reason)
     if pid not in clients or len(clients) != len(threads):
-        raise refusal("The client and thread counts do not match")
+        raise refusal("The client and thread counts do not match. A Codex session started with a -c option runs "
+                      + "without the daemon. End that session, start it again with a plain codex resume <thread>, "
+                      + "then run the command again")
     claims = {client: thread for client, thread in clients.items() if thread in threads}
     free = threads.keys() - set(claims.values())
     if len(free) != len(clients) - len(claims):

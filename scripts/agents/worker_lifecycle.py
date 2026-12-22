@@ -17,9 +17,10 @@ import time
 import select
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, final, cast
+from typing import Protocol, TextIO, final, cast
 
 from scripts.lib.atomic_file import write_text_atomic
 
@@ -37,6 +38,29 @@ def recorded_turn_settings(record: Mapping[str, object]) -> RecordedTurnSettings
     prefix = "turn_" if isinstance(model, str) and model else ""
     model, effort = record.get(prefix + "model"), record.get(prefix + "effort")
     return RecordedTurnSettings(model if isinstance(model, str) else "", effort if isinstance(effort, str) else "")
+
+
+# Codex uses thread_unload_delay_secs. Four measurements gave 60 s after exit or the last turn.
+CODEX_UNLOAD_SECONDS = 60
+CODEX_HELD = ("Codex still holds the conversation: another Codex session has it open, or a message started a turn. "
+              + "Close the other session if there is one, then run the command again.")
+
+
+stop_progress: ContextVar[TextIO | None] = ContextVar("stop_progress", default=None)
+
+
+@contextmanager
+def show_stop_progress(stream: TextIO) -> Generator[None]:
+    """Keep progress visible when a command captures its result."""
+    token = stop_progress.set(stream)
+    try:
+        yield
+    finally:
+        stop_progress.reset(token)
+
+
+def stop_budget(stop_grace: float, kill_grace: float, *, daemon_client: bool) -> float:
+    return stop_grace + kill_grace + (CODEX_UNLOAD_SECONDS if daemon_client else 0)
 
 
 NO_LOCK_DEADLINE = float("inf")

@@ -1304,8 +1304,12 @@ def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | Cod
     return _launch_argument(pid, _codex_arguments(pid))
 
 
-_CODEX_NONINTERACTIVE = {"exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server",
-                         "app", "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "help"}
+# This set follows codex --help for Codex 0.179.
+_CODEX_NONINTERACTIVE = {
+    "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server", "app", "completion",
+    "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help", "plugin", "remote-control",
+    "doctor", "queue", "archive", "delete", "migrate-rollouts", "migrate-nfs-db", "unarchive", "exec-server",
+}
 
 
 def _launch_argument(pid: int, arguments: list[str]) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:
@@ -1358,7 +1362,12 @@ def _client_home(environment: Mapping[str, str]) -> str:
 def _daemon_client(arguments: list[str]) -> bool:
     if not is_codex_process(arguments) or "--no-daemon" in arguments:
         return False
-    options = iter(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
+    return interactive_codex(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
+
+
+def interactive_codex(arguments: Sequence[str]) -> bool:
+    """Check the Codex subcommand after global options."""
+    options = iter(arguments)
     for argument in options:
         option, _ = codex_option(argument, options)
         if option == "--":

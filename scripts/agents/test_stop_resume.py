@@ -1214,6 +1214,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(row.worktree, staff.PresentWorktree(remote.local_machine(), world.folder))
                 self.assertEqual(row.doc, staff.LiveDoc(remote.local_machine(), world.folder))
                 self.assertEqual(world.case.client.opened[0][1:4], ("producers", "dwight", str(world.folder)))
+                self.assertEqual(world.arguments[0].count("--no-daemon"), int(kind == "codex"))
                 self.assertNotIn("--resume", world.arguments[0])
                 self.assertNotIn("resume", world.arguments[0])
                 self.assertEqual(world.arguments[0][world.arguments[0].index("--model") + 1],
@@ -1820,20 +1821,50 @@ class StopResumeTests(unittest.TestCase):
                 read.assert_called_once_with(identity, kind)
         self.kill.assert_not_called()
 
-    def test_codex_stop_confirms_the_thread_without_a_delay(self) -> None:
+    def daemon_client(self, identity: str) -> None:
+        process = pane_reader.NativeAgentProcess(codex_daemon.DaemonThread(identity), "generation-1", {})
+        _ = self.enterContext(patch.object(pane_reader, "native_process", return_value=process))
+
+    def test_no_daemon_stop_does_not_wait_for_a_listed_thread(self) -> None:
         identity = self.entry["session_id"]
         self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: ()}, ())):
+            result = stop_resume.stop(identity, "codex", exact_native=True,
+                                      codex=herdr.CodexConversations({identity: (123,)}, ()))
+        self.assertIsInstance(result, stop_resume.StopUnproved)
+        self.wait.assert_not_called()
+
+    def test_daemon_stop_finishes_on_the_first_read_without_its_thread(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        other = fixture_runtime_id("other-thread")
         with patch.object(herdr, "codex_conversations", side_effect=[
+                herdr.CodexConversations({identity: (), other: (456,)}, ()),
+                herdr.CodexConversations({other: (456,)}, ())]) as scan:
+            result = stop_resume.stop(identity, "codex", exact_native=True,
+                                      codex=herdr.CodexConversations({identity: (123,)}, ()))
+        self.assertEqual(result, stop_resume.Stopped(identity, 123))
+        self.assertEqual(scan.call_count, 2)
+        self.assertAlmostEqual(self.clock.elapsed, 0.1)
+
+    def test_codex_stop_confirms_the_thread_without_a_delay(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with redirect_stdout(io.StringIO()) as output, patch.object(herdr, "codex_conversations", side_effect=[
                 herdr.CodexConversations({identity: (123,)}, ()), herdr.CodexConversations({}, ())]) as scan:
             self.assertEqual(stop_resume.stop(identity, "codex", exact_native=True), stop_resume.Stopped(identity, 123))
         self.assertEqual(scan.call_count, 2)
+        self.assertEqual(output.getvalue(), "")
         self.wait.assert_not_called()
 
     def test_codex_stop_accepts_proof_at_the_budget_boundaries(self) -> None:
         identity = self.entry["session_id"]
+        self.daemon_client(identity)
         grace = STOP_GRACE_SECONDS
-        budget = STOP_BUDGET_SECONDS
-        for exit_time, drop_time, read_time in ((grace, grace + 1, 0), (0, 0, budget + 1), (budget + 1, 0, 0)):
+        budget = STOP_BUDGET_SECONDS + 60
+        for exit_time, drop_time, read_time in ((grace, grace + 60, 0), (0, 0, budget + 1), (budget + 1, 0, 0)):
             self.clock.elapsed = 0.0
 
             def process(*_args: object) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
@@ -1856,10 +1887,11 @@ class StopResumeTests(unittest.TestCase):
 
     def test_codex_stop_uses_the_earlier_deadline_when_the_thread_remains(self) -> None:
         identity = self.entry["session_id"]
+        self.daemon_client(identity)
         row = staff.StaffRow(staff.StaffId("stable-row"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
         grace = STOP_GRACE_SECONDS
-        budget = STOP_BUDGET_SECONDS
+        budget = STOP_BUDGET_SECONDS + 60
         for rows, name, limit in (((row,), "alpha", grace / 2), ((), identity, budget * 2)):
             self.clock.elapsed = 0.0
             self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
@@ -1869,8 +1901,8 @@ class StopResumeTests(unittest.TestCase):
                 result = stop_resume.stop(identity, "codex", exact_native=True, deadline=limit,
                                           codex=herdr.CodexConversations({identity: (123,)}, ()))
                 assert isinstance(result, stop_resume.StopUnproved), result
-                self.assertIn("daemon still lists the thread after the process ended", result.reason)
-                self.assertIn(f"agents resume {name}", result.reason)
+                self.assertEqual(result.reason, "Codex still holds the conversation: another Codex session has it open, "
+                    + "or a message started a turn. Close the other session if there is one, then run the command again.")
                 self.assertAlmostEqual(self.clock.elapsed, min(limit, budget))
         self.start.assert_not_called()
 
@@ -2887,6 +2919,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-test")
         self.assertIn('model_reasoning_effort="high"', arguments)
         self.assertEqual(arguments[0], str(self.root / "bin" / "codex"))
+        self.assertEqual(arguments.count("--no-daemon"), 1)
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CODEX_HOME"], str(workers))
         self.assertNotIn("Continue this conversation.", arguments)
@@ -3644,7 +3677,7 @@ class StopResumeTests(unittest.TestCase):
         with patch.object(agent_program, "resolve_program", return_value=program):
             command = stop_resume._pane_command(  # pyright: ignore[reportPrivateUsage]
                 herdr.TabSession("w1:p2", "test", "w1", "thread"), entry, "workers")
-        self.assertEqual(command[-7:], [program, "-C", folder, "-c", 'projects={' + json.dumps(folder)
+        self.assertEqual(command[-8:], [program, "--no-daemon", "-C", folder, "-c", 'projects={' + json.dumps(folder)
             + '={trust_level="trusted"}}', "resume", "thread"])
 
     def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration | None = None) -> None:
