@@ -2733,7 +2733,7 @@ window.fetch=async(_path,options={})=>{
   words.value='';
   words.dispatchEvent(new Event('input',{bubbles:true}));
   picker.querySelector('[value=park]').click();
-  const dialog=document.querySelector('.list-schedule-dialog[open]');
+  const dialog=document.querySelector('.schedule-dialog[open]');
   return {dialog,closePicker:()=>form.querySelector('[data-later-toggle]').click(),cancel:async()=>{
    const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
    dialog.querySelector('[data-cancel]').click();
@@ -2762,7 +2762,7 @@ window.fetch=async(_path,options={})=>{
  const select=form.querySelector('[data-repeat]');
  check(select.value==='weekly','The saved weekly rule selects the weekly preset.');
  select.value='custom';select.dispatchEvent(new Event('change'));
- const dialog=document.querySelector('.list-schedule-dialog[open]');
+ const dialog=document.querySelector('.schedule-dialog[open]');
  check(dialog?.getAttribute('aria-label')==='Custom recurrence','Custom opens the editor.');
  dialog.querySelector('[data-repeat-interval]').value='2';
  dialog.querySelector('[data-weekday="TH"]').click();
@@ -2772,7 +2772,7 @@ window.fetch=async(_path,options={})=>{
                                     {"width": 1024, "height": 1024, "deviceScaleFactor": 1, "mobile": False}, session)
                 evaluate(r"""
 (async () => {
- const dialog=document.querySelector('.list-schedule-dialog[open]');
+ const dialog=document.querySelector('.schedule-dialog[open]');
  const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
  await closed;
@@ -2783,7 +2783,7 @@ window.fetch=async(_path,options={})=>{
   check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
    'The schedule picker stays inside the viewport.');
   const instruction=picker.querySelector('[data-schedule-words]');
-  const calendar=picker.querySelector('[data-later-grid]');
+  const calendar=picker.querySelector('[data-schedule-date]');
   const save=picker.querySelector('[value=park]');
   check(calendar.getBoundingClientRect().bottom<instruction.getBoundingClientRect().top,
    'The picker stacks the fields at this width.');
@@ -2799,7 +2799,7 @@ window.fetch=async(_path,options={})=>{
                 scope_proof = os.environ.get("LIST_PARK_SCOPE_PROOF")
                 if scope_proof:
                     evaluate("window.parkScopeProof=showParkScope(1);")
-                    capture_proof(".list-schedule-dialog[open]", Path(scope_proof))
+                    capture_proof(".schedule-dialog[open]", Path(scope_proof))
                     evaluate("parkScopeProof.cancel();")
                 evaluate(r"""
 (() => {
@@ -2814,7 +2814,7 @@ window.fetch=async(_path,options={})=>{
                     {"name": "prefers-reduced-motion", "value": "reduce"}]}, session)
                 evaluate(r"""
 (async () => {
- let dialog=document.querySelector('.list-schedule-dialog[open]');
+ let dialog=document.querySelector('.schedule-dialog[open]');
  const box=dialog.getBoundingClientRect();
  check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
   'The Custom dialog stays inside a phone viewport.');
@@ -2830,14 +2830,14 @@ window.fetch=async(_path,options={})=>{
  checkPicker(picker);
  form.querySelector('[data-later-toggle]').click();
  form.querySelector('[value=remove]').click();
- dialog=document.querySelector('.list-schedule-dialog[open]');
+ dialog=document.querySelector('.schedule-dialog[open]');
  check([...dialog.querySelectorAll('label:not([hidden])')].map(label=>label.textContent.trim()).join(',')===
   'This run,This and following runs,All runs','A later run offers all three scopes.');
  const cancelled=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
  await cancelled;
  openItem(3).querySelector('[value=remove]').click();
- dialog=document.querySelector('.list-schedule-dialog[open]');
+ dialog=document.querySelector('.schedule-dialog[open]');
  check(dialog.querySelector('[data-scope-following]').hidden,'The first run omits the following scope.');
  const firstRunClosed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
@@ -2968,7 +2968,7 @@ window.scheduleChecks=(async function*(){
   });
   save.click();
   if(scope){
-   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   const dialog=document.querySelector('.schedule-dialog[open]');
    const selected=dialog.querySelector('[value='+scope+']');
    check(!selected.disabled,'The requested scope is available.');
    selected.click();
@@ -3027,7 +3027,7 @@ window.scheduleChecks=(async function*(){
     'The repeat options follow the picked date.');
    select.value=repeat;select.dispatchEvent(new Event('change'));
    if(repeat==='custom'){
-    const dialog=document.querySelector('.list-schedule-dialog[open]');
+    const dialog=document.querySelector('.schedule-dialog[open]');
     const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
     dialog.querySelector('[data-repeat-interval]').value='2';
     dialog.querySelector('[data-weekday="TH"]').click();
@@ -3119,7 +3119,7 @@ window.scheduleChecks=(async function*(){
    if(options.repeat){
     select.value=options.repeat;select.dispatchEvent(new Event('change'));
     if(options.repeat==='custom'){
-     const dialog=document.querySelector('.list-schedule-dialog[open]');
+     const dialog=document.querySelector('.schedule-dialog[open]');
      const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
      dialog.querySelector('[data-done]').click();
      await closed;

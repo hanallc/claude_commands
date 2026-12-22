@@ -255,12 +255,22 @@ Run the command again to finish an interrupted move.
 
 Select **Scheduled** to create a List item directly.
 Select the owner in **To**.
-Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
-The dialog shows an example for the start and repeat.
+Enter only the instruction in the words box.
+Select the start date and time below the instruction.
+The first start uses tomorrow morning at `later_morning` in your time zone.
+The label beside the time shows the UTC offset for the start.
+Select a time from the list or type a 24-hour time.
+The list uses `park_time_step_minutes`.
+Select **Repeat** for a series.
+The date controls the weekly, monthly, and annual choices.
+Use **Custom…** to select the interval, days, and end.
+**Send** needs a future start that matches the rule.
+The browser keeps the instruction, start, time zone, and rule together.
+During recovery, the dialog locks these fields and retries the same request.
 The dialog hides page details and attachment controls for Scheduled.
 **Send** closes the dialog immediately.
 The server checks the start and repeat before the Undo time starts.
-An invalid schedule reopens the dialog with the original words and the reason.
+If the server refuses the schedule, the dialog shows the original values and the reason.
 After the save, the toast shows the Scheduled receipt as plain text.
 The first line names the recipient, the producer when different, and the List item number.
 The receipt omits the source when it repeats the producer.
@@ -3047,6 +3057,10 @@ Leave **At that time, do this** empty to park the item.
 Enter an instruction and choose a future start to schedule the item.
 The picker names the owner who receives the instruction and the producer who receives a copy.
 **Edit schedule** opens the picker for a Scheduled item.
+The picker uses the same date, time, time zone, and repeat controls as **New item**.
+Select the date to open the calendar.
+Use the arrow keys to move between days.
+Press Enter to select a day or Escape to close the calendar.
 **Start now** moves the pending run to the current time.
 The start message adds the words from the main box after the saved instruction.
 Each press replaces the box words for that run.

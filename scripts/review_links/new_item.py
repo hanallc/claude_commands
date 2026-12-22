@@ -280,6 +280,10 @@ def read_schedule(text: str, *, now: datetime, zone: ZoneInfo) -> Scheduled:
     rule = _repeat(repeat_words.strip().removesuffix(".").rstrip(), start)
     if isinstance(rule, NoRepeat):
         return run
+    return _scheduled_series(run, rule)
+
+
+def _scheduled_series(run: list_records.ScheduledRun, rule: repeat_rule.RepeatRule) -> list_records.ScheduledSeries:
     limit = list_records.series_run_limit()
     if isinstance(rule.end, repeat_rule.RunCount) and rule.end.count > limit:
         raise ValueError(f"The repeat exceeds the series limit of {limit} runs.")
@@ -1005,6 +1009,23 @@ def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
     """Refuse invalid schedules unless a filing record can recover the original send."""
     try:
         words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        selection = request.schedule
+        if isinstance(selection, new_item_dialog.SelectedSchedule):
+            try:
+                zone = ZoneInfo(selection.zone)
+                start = datetime.fromisoformat(selection.start).replace(tzinfo=zone)
+                if repeat_rule.start_instant(start) <= the_list.now().astimezone(UTC):
+                    raise ValueError("Select a time in the future.")
+                run = list_records.ScheduledRun(start, words)
+                if not selection.repeat:
+                    return run
+                rule = repeat_rule.parse(selection.repeat)
+                rule.validate_start(start)
+                return _scheduled_series(run, rule)
+            except ZoneInfoNotFoundError as error:
+                raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, "Select a known time zone.") from error
+            except (ValueError, OverflowError) as error:
+                raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
         return _checked_schedule(words)
     except record_store.SubmissionError as error:
         if not has_filing_record(request.request_id.value, receipt_only=False):
@@ -1016,6 +1037,8 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                      live_words_limit: int) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
     fields: list[object] = [request.page, request.recipient_id, request.words]
+    if isinstance(request.schedule, new_item_dialog.SelectedSchedule):
+        fields.extend((request.schedule.start, request.schedule.zone, request.schedule.repeat))
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
