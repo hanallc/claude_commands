@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from datetime import UTC, datetime, timedelta
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 from threading import Event, Thread
@@ -28,6 +28,8 @@ class ConsoleWatchTests(unittest.TestCase):
         self.started: Event = Event()
         self.release: Event = Event()
         self.release.set()
+        self.silent: bool = False
+        self.answer_delay: float = 0
         self.status: int = 200
         self.body: bytes = b""
 
@@ -42,7 +44,13 @@ class ConsoleWatchTests(unittest.TestCase):
                     self.send_error(404)
                     return
                 test.started.set()
-                _ = test.release.wait(5)
+                if test.silent:
+                    _ = test.release.wait(5)
+                    return
+                if not test.release.wait(5):
+                    return
+                if test.answer_delay:
+                    _ = Event().wait(test.answer_delay)
                 self.send_response(test.status)
                 self.end_headers()
                 _ = self.wfile.write(test.body)
@@ -51,7 +59,7 @@ class ConsoleWatchTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 del format, args
 
-        server = self.enterContext(HTTPServer(("127.0.0.1", 0), Console))
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Console))
         thread = Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
         self.addCleanup(thread.join)
@@ -59,6 +67,7 @@ class ConsoleWatchTests(unittest.TestCase):
         self.addCleanup(self.release.set)
         _ = write_config_fixture(self.root / "console.conf", "for_you.host=fixture-console\n")
         _ = write_config_fixture(self.root / "review_links.conf", f"server_port={server.server_port}\n"
+                                 + "console_down.no_answer_seconds=1\n"
                                  + "console_down.alert_after_seconds=20\nconsole_down.alert_recipient=fixture-team\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             **fixture_zsh_environment(), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root),
@@ -135,6 +144,28 @@ sys.exit({"FAILED": 3, "QUEUED": 1}.get(result, 0))
         first, repeat = [cast(list[str], json.loads(line)) for line in lines[-2:]]
         self.assertEqual(first[first.index("--key") + 1], repeat[repeat.index("--key") + 1])
         self.assertIn("disk refuses writes", lines[-1])
+
+        # One test second represents 60 seconds. A 20-second answer clears the pending outage.
+        self.body = b""
+        read(260, 502)
+        self.answer_delay = 20 / 60
+        read(290, 200)
+        self.assertEqual(attempts.read_text().splitlines(), lines)
+        self.assertFalse((self.root / "runtime/alerts/console-down").exists())
+
+        self.answer_delay = 0
+        self.silent = True
+        self.release.clear()
+        try:
+            read(300, 200)
+            self.assertEqual(len(attempts.read_text().splitlines()), len(lines) + 1)
+            read(360, 200)
+        finally:
+            self.release.set()
+        alerts = attempts.read_text().splitlines()
+        self.assertEqual(len(alerts), len(lines) + 1)
+        self.assertIn("2026-12-22 08:07:03 +07", alerts[-1])
+        self.assertIn("does not answer", alerts[-1])
 
     def test_tick_returns_before_the_health_read_ends(self) -> None:
         self.executable("hostname", "echo fixture-console\n")

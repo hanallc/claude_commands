@@ -386,4 +386,5 @@ After the tick releases its lock, it checks `for_you.host` in `console.conf`.
 Only that machine starts `console-watch` through `launch_job`.
 The tick returns without waiting for the health check.
 The fixed unit name prevents two checks from running at the same time.
+A connected read can span several ticks. The watch allows `console_down.no_answer_seconds` (60 seconds) for the answer.
 A tick with `NOTIFIER_STATE_DIR` set to a test folder skips the watch.

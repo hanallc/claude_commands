@@ -168,7 +168,7 @@ class ReviewLinksConfTest(unittest.TestCase):
         for key in ("server_port", "accounts_page_seconds", "tailscale_timeout_seconds", "card_fade_in_ms",
                     "later_morning", "later_week_time", "page_delivery_window_seconds", "operator_login",
                     "kill.request_bytes", "undo_seconds.remove",
-                    "console_down.alert_after_seconds", "console_down.alert_recipient"):
+                    "console_down.no_answer_seconds", "console_down.alert_after_seconds", "console_down.alert_recipient"):
             self.assertIn(key, found)
         missing = {key: sorted(places) for key, places in found.items() if key not in rows}
         self.assertEqual(missing, {}, f"{REPOSITORY_FILE} has no row for these keys")

@@ -5530,9 +5530,11 @@ The console returns HTTP 409 with the current order when it detects a conflict.
 
 ## Console outage alert
 
-The notifier starts `console_watch.py` every 15 seconds on the console machine.
-The watch reads `/console/health` with a two-second timeout.
-HTTP 200 clears the outage without a message.
+Every 15 seconds, the notifier starts `console_watch.py` on the console machine if the previous watch has stopped.
+The watch allows two seconds to connect.
+It requests `/console/health` and waits up to `console_down.no_answer_seconds` (60 seconds) for an answer.
+If the read times out, the watch sends the alert immediately. The outage starts when the read starts.
+HTTP 200 clears the outage without a message, even after a slow answer.
 HTTP 404 also clears it because an older server has no health check.
 HTTP 503 with `code=console_down` means that the disk refuses writes.
 The watch treats other failures as no answer.
@@ -5540,7 +5542,8 @@ The watch treats other failures as no answer.
 The watch saves the first failure time and delivery state in `$XDG_RUNTIME_DIR/alerts/console-down`.
 The user runtime folder uses memory so a full disk does not block the watch.
 The default runtime folder is `/run/user/<uid>`.
-After `console_down.alert_after_seconds` (30 seconds), alert 81 sends one urgent message to `console_down.alert_recipient` (builds).
+For refused or broken connections and disk errors, the watch waits `console_down.alert_after_seconds` (30 seconds) from the first failure.
+Alert 81 sends one urgent message to `console_down.alert_recipient` (builds).
 The message gives the first failure time in the user zone, the cause and the state of the console service.
 The watch retries on each tick until the sender delivers or keeps the message.
 Each outage has one message key, so the sender accepts its alert one time.

@@ -22,27 +22,38 @@ CONSOLE_DOWN_ALERT = 81
 class Health(Enum):
     ANSWERS = ""
     NO_ANSWER = "The console does not answer."
+    READ_TIMEOUT = "The console does not answer within the time limit."
     NO_WRITES = "The disk refuses writes."
 
 
-def health() -> Health:
+def health(no_answer_seconds: int) -> Health:
     try:
         address = console_address()
         connection = HTTPConnection(address.host, address.port, timeout=2)
         try:
             connection.request("GET", "/console/health")
-            response = connection.getresponse()
-            # A server from before the health check answers with 404.
-            if response.status in (200, 404):
-                return Health.ANSWERS
-            if response.status == 503:
-                body = cast(object, json.loads(response.read()))
-                if isinstance(body, dict) and cast(dict[str, object], body).get("code") == "console_down":
-                    return Health.NO_WRITES
+            return read_health(connection, no_answer_seconds)
         finally:
             connection.close()
     except (HTTPException, OSError, ValueError, subprocess.SubprocessError):
         return Health.NO_ANSWER
+
+
+def read_health(connection: HTTPConnection, no_answer_seconds: int) -> Health:
+    if connection.sock is None:
+        return Health.NO_ANSWER
+    _ = connection.sock.settimeout(no_answer_seconds)
+    try:
+        response = connection.getresponse()
+        # A server from before the health check answers with 404.
+        if response.status in (200, 404):
+            return Health.ANSWERS
+        if response.status == 503:
+            body = cast(object, json.loads(response.read()))
+            if isinstance(body, dict) and cast(dict[str, object], body).get("code") == "console_down":
+                return Health.NO_WRITES
+    except TimeoutError:
+        return Health.READ_TIMEOUT
     return Health.NO_ANSWER
 
 
@@ -96,14 +107,14 @@ def send_alert(recipient: str, since: datetime, cause: Health, key: str) -> bool
 
 def check(now: datetime) -> None:
     path = Path(process_stop.user_systemd_environment()["XDG_RUNTIME_DIR"]) / "alerts/console-down"
-    cause = health()
+    settings = conf.read("review_links")
+    cause = health(settings.whole("console_down.no_answer_seconds"))
     if cause is Health.ANSWERS:
         try:
             path.unlink(missing_ok=True)
         except OSError as error:
             print(f"Cannot clear the console outage state. {error}", file=sys.stderr)
         return
-    settings = conf.read("review_links")
     try:
         current = outage(path, now)
     except OSError as error:
@@ -113,7 +124,8 @@ def check(now: datetime) -> None:
         key = f"console-down-unsaved-{now:%Y-%m-%d}"
     else:
         key = f"console-down-{int(current.since.timestamp())}"
-        if current.sent or now - current.since < timedelta(seconds=settings.whole("console_down.alert_after_seconds")):
+        delay = timedelta(seconds=settings.whole("console_down.alert_after_seconds"))
+        if current.sent or (cause is not Health.READ_TIMEOUT and now - current.since < delay):
             return
     if switch.allowed(CONSOLE_DOWN_ALERT) and send_alert(settings.text("console_down.alert_recipient"), current.since, cause, key):
         try:
