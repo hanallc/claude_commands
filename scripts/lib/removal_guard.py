@@ -21,6 +21,7 @@ import sys
 import time
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -1121,6 +1122,18 @@ class ChangedEntry(OSError):
     """The selected entry changed after assessment."""
 
 
+class WalkStopped(OSError):
+    """A stop request ended the walk, so the entry stays."""
+
+
+def _never_stop() -> bool:
+    return False
+
+
+# A walk asks this before each entry. The sweep sets it, so a stop signal ends a long walk at once (List 2901).
+WALK_STOP: ContextVar[Callable[[], bool]] = ContextVar("WALK_STOP", default=_never_stop)
+
+
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_nlink,
             info.st_uid, info.st_gid, info.st_mtime_ns, info.st_ctime_ns)
@@ -1151,9 +1164,12 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
     root: tuple[int, ...] = ()
     mounts: set[tuple[int, str]] = set()
     has_git = False
+    stop_requested = WALK_STOP.get()
 
     def visit(parent: int, name: str, relative: str) -> None:
         nonlocal size, newest, root, has_git
+        if stop_requested():
+            raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         digest.update(json.dumps((relative, _stamp(info))).encode())
         newest = max(newest, info.st_mtime_ns)

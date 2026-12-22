@@ -315,6 +315,16 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertEqual(names - build_folders.BUILD_ROOT_EXCEPTIONS, {"sample"})
         self.assertEqual(names - removal_guard.PROTECTED_TOP, {"sample"})
 
+    def test_a_folder_that_goes_away_during_the_scan_counts_as_absent(self) -> None:
+        """List 2901: a test run removed its folder after the root was listed, and the error ended the sweep."""
+        gone = self.root / "test-run"
+        gone.mkdir()
+        found: set[Path] = set()
+        for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP):
+            found.add(path)
+            gone.rmdir()
+        self.assertEqual(found, {self.target})
+
     def test_named_copy_release_skips_the_archive(self) -> None:
         from scripts.copies import copies
 
