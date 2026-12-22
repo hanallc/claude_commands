@@ -434,6 +434,25 @@ class ClaudeBerthTests(unittest.TestCase):
                     self.assertEqual(phase_reservation.main(args), 0)
                 self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
                 self.assertFalse(phase.directory.exists())
+        base = self.head
+        for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            with self.subTest(kind=kind):
+                self.board_status = ""
+                self.head = commit_repository(self.repo, kind, allow_empty=True)
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                phase, = phase_reservation.open_phases(self.session_dir)
+                if kind == phase_reservation.PENDING:
+                    phase_reservation.committed(phase.directory, self.head)
+                self.map_reservation()
+                self.board_status = "released_after_checkpoint"
+                self.protected_tip = self.head
+                _ = subprocess.run(["git", "-C", str(self.repo), "switch", "--detach", base],
+                                   check=True, capture_output=True)
+                args[-1] = self.head if kind == phase_reservation.ACTIVE else base
+                with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+                    self.assertEqual(phase_reservation.main(args), 0)
+                self.assertFalse(phase.directory.exists())
+                self.protected_tip = ""
         self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
 
     def test_a_checkpoint_in_another_checkout_keeps_the_invoking_checkouts_adhoc_record(self) -> None:
