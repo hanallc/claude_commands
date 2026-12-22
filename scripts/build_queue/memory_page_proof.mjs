@@ -1193,16 +1193,7 @@ try {
     message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
   // A test run row on AWS and on the mac-linux guest: Kill stops its copies.py run (List 1010).
-  const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
-    .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
-      recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
-  if (killEveryRow) {
-    for (const row of readings.remote_verify_kill.walk.filter(row => row.kill_ref)) {
-      const pid = row.machine === 'mac' ? 101 : 102;
-      everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid, started_by:row.unit,
-        recipient_name:row.unit, step:'verify.sh', message:killMessage('verify.sh', pid)};
-    }
-  }
+  const everyRowOffers = {};
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -2156,11 +2147,10 @@ try {
           break browserProof;
         }
         if (killEveryRow) {
-          const reading = readings.verify_calls;
-          const local = reading.walk.find(row => row.queued && row.verify);
-          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
-          const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
-          const guest = readings.guest_gate.walk.find(row => row.guest_run);
+          const reading = readings.kill_running;
+          const local = reading.walk.find(row => row.queued);
+          const aws = reading.walk.find(row => row.scaler_run);
+          const guest = reading.walk.find(row => row.guest_unconfirmed);
           const remote = readings.remote_verify_kill;
           const gpu = remote.walk.find(row => row.machine === 'hana-gpu');
           const mac = remote.walk.find(row => row.kind === 'mac-build');
@@ -2168,37 +2158,81 @@ try {
           const ciMac = readings.step_ci.walk.find(row => row.kind === 'mac-build' && row.ci_label);
           assert.ok(local && aws && guest && gpu && mac && ciLinux && ciMac, 'The fixture needs each run type.');
           const rows = [
-            {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
-            {...aws, key:'every-aws', machine_name:aws.machine, kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
-            // The feed names a guest row by its job, never "gate" (List 834).
-            {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
-              name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
-              name_parts:[{kind:'text',text:'queue: test all'}]},
+            {...local, key:'every-verify', started_at:fixtureTime - 660},
+            {...aws, key:'every-aws', started_at:fixtureTime - 180},
+            {...guest, key:'every-guest', started_at:fixtureTime - 120},
             {...gpu, key:'every-gpu', machine_name:'g6.2xlarge', started_at:fixtureTime - 100},
             {...mac, key:'every-mac', started_at:fixtureTime - 60},
             {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55},
             {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45},
           ];
-          // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
-          const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
+          const below = readings.outside_gate.outside_queue.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
-          const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
-          servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
-            staff_names:{...real.staff_names, ...reading.staff_names, ...remote.staff_names}};
+          for (const row of rows) assert.equal(row.kill_ref, undefined, row.key);
+          // Test the control with supplied offers before we test the references from the feed.
+          const controls = structuredClone(rows);
+          for (const [index, row] of controls.slice(0, 5).entries()) {
+            row.kill_ref = String(index + 1).repeat(64);
+            everyRowOffers[row.kill_ref] = {...killOffer, step:row.title.step};
+          }
+          const outsideBelow = {...below, kill_ref:'f'.repeat(64)};
+          everyRowOffers[outsideBelow.kill_ref] = killOffer;
+          servedReading = {...base, walk:controls, waiters:[], held_places:[], outside_queue:[outsideBelow],
+            staff_names:{...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
-          const result = await evaluate(`(async () => {
+          const readControls = () => evaluate(`(async () => {
             await refreshKill();
             return [...[...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
               row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]),
               ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
                 'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
+          const result = await readControls();
           assert.deepEqual(result, [
             ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
             ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
             ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
             ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
+          const direct = readings.cloud.walk.find(row => row.kind === 'cloud');
+          const placed = readings.mac_plain.walk.find(row => row.kind === 'mac-build');
+          const unplaced = readings.mac_unplaced.walk.find(row => row.kind === 'mac-build');
+          const unknown = readings.outside_unknown.outside_queue.find(row => !row.owner && row.pid !== below.pid);
+          assert.ok(unplaced && unknown, 'The fixture needs an unplaced Mac run and an outside command without a caller.');
+          assert.equal(direct.kill_ref, undefined);
+          assert.equal(unplaced.kill_ref, undefined);
+          assert.equal(readings.macroute_running.walk.find(row => row.kind === 'mac-build').kill_ref, undefined);
+          for (const row of [below, placed, unknown]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
+            everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid:row.pid, started_by:row.ci_label || 'Unknown',
+              recipient_name:'', step:row.command || row.title.step, message:''};
+          }
+          servedReading = {...servedReading, walk:[...rows, {...direct, key:'every-cloud', started_at:fixtureTime - 35},
+            {...placed, key:'every-placed', started_at:fixtureTime - 30},
+            {...unplaced, key:'every-unplaced', started_at:fixtureTime - 20}],
+            outside_queue:[below, unknown]};
+          await navigate('memory_live.html');
+          const withOffers = await readControls();
+          assert.equal(withOffers.length, servedReading.walk.length + servedReading.outside_queue.length);
+          for (const [name, button] of withOffers) {
+            const available = name === 'row:every-placed' || name.startsWith('outside:');
+            assert.equal(button, available ? 'Kill this run' : null, name);
+          }
+          const titles = await evaluate(`[...document.querySelectorAll('#walk tr[data-tip^="row:every-"] .kill')]
+            .filter(cell => !cell.querySelector('.kill-run')).map(cell => cell.title)`);
+          assert.deepEqual(titles, Array(rows.length + 2).fill('Kill is not available for this run yet'));
+          assert.equal(await evaluate(`(() => {
+            document.querySelector('#walk tr[data-tip="row:every-placed"] .kill-run').click();
+            const hidden = document.querySelector('#kill-dialog').open &&
+              getComputedStyle(document.querySelector('#kill-words')).display === 'none';
+            document.querySelector('#kill-cancel').click();
+            return hidden;
+          })()`), true);
+          killResults = [{...killedResult, reference:placed.kill_ref, stop:'Stop unconfirmed', reason:'Stop failed'}];
+          assert.deepEqual(await readControls(), withOffers);
+          assert.match(await evaluate(`document.querySelector('#walk tr[data-tip="row:every-placed"]').textContent`), /Stop failed/);
+          killResults = [];
+          await readControls();
           if (comparison) {
             const clip = await evaluate(`(() => {
               const top = document.querySelector('#walk').getBoundingClientRect();
@@ -2211,7 +2245,7 @@ try {
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
             await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
           }
-          console.log(JSON.stringify({pass:true, rows:result}));
+          console.log(JSON.stringify({pass:true, rows:result, withOffers}));
           break browserProof;
         }
         if (killVerifyShot) {

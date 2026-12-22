@@ -619,7 +619,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 #kill-name .staff-name { filter: brightness(.55); }
 #kill-dialog p { margin: 0 0 12px; }
 #kill-message { padding: 9px 11px; background: #dedcd5; border-radius: 8px; overflow-wrap: anywhere; }
-#kill-dialog textarea { display: block; width: 100%; box-sizing: border-box; min-height: 4em;
+#kill-dialog textarea:not([hidden]) { display: block; width: 100%; box-sizing: border-box; min-height: 4em;
   margin: 5px 0 14px; padding: 8px 10px; resize: vertical; border: 1px solid #9c9a92;
   border-radius: 8px; font: inherit; color: #1b1b1a; background: #fff; }
 .kill-buttons { display: flex; gap: 10px; justify-content: flex-end; }
@@ -1149,7 +1149,7 @@ __BUILDS_PAGE_DIALOGS__
       <dt id="kill-progress-label">Progress</dt><dd id="kill-progress"></dd>
       <dt>Started by</dt><dd id="kill-starter"></dd>
     </dl>
-    <p id="kill-warning">The run stops at once and its work is lost. This message goes to <span id="kill-recipient"></span>:</p>
+    <p id="kill-warning">The run stops at once and its work is lost. <span id="kill-notice">This message goes to <span id="kill-recipient"></span>:</span></p>
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
     <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
@@ -4976,9 +4976,10 @@ function killView(row, item, outside) {
   if (status.stop === "Stop unconfirmed") {
     const reason = status.reason || status.stop;
     if (offer && reason === unavailable) return {text: "Last Kill refused", button: true, title: ""};
-    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(outside && offer), title: ""};
+    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(offer), title: ""};
   }
   if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};
+  if (!status.recipient_name) return {text: `Killed by you at ${status.time}`, button: false, title: ""};
   const delivery = status.delivery === "Message sent" ? `${status.recipient_role} ${status.recipient_name} informed`
     : status.delivery === "Message queued" ? `Message queued for ${status.recipient_role} ${status.recipient_name}`
     : status.delivery === "Message failed" ? `Message failed for ${status.recipient_role} ${status.recipient_name}`
@@ -5090,7 +5091,11 @@ document.addEventListener("click", event => {
   const unit = running ? queueRowLabels(running).unit : outside.unit;
   const unitLabel = unit ? `<strong>${unitName(unit)}</strong>` : "";
   $("kill-name").innerHTML = [unitLabel, offer.step ? esc(offer.step) : ""].filter(Boolean).join(" · ");
-  $("kill-pid").textContent = `${offer.pid} and its child processes`;
+  const notify = Boolean(offer.recipient_name);
+  $("kill-pid").textContent = notify ? `${offer.pid} and its child processes` : String(offer.pid);
+  for (const element of [$("kill-notice"), $("kill-message"), $("kill-words"), document.querySelector('label[for="kill-words"]')]) {
+    element.hidden = !notify;
+  }
   $("kill-progress-label").textContent = running ? "Progress" : "Age";
   if (running) {
     const duration = running.started_at ? ago(running.started_at, latest.read_at) : "";
@@ -5314,7 +5319,7 @@ function renderWalk(d) {
     const kept = className.startsWith("held"), waiting = kept || className.startsWith("wait");
     const hint = tip ? ` data-tip="${esc(tip)}" tabindex="0"` : "";
     const kill = (killRef ? ` data-kill-ref="${esc(killRef)}"` : "") +
-      (!waiting && typeof pid === "number" ? ' title="Kill is not available for this run yet"' : "");
+      (!waiting ? ' title="Kill is not available for this run yet"' : "");
     const step = `<span class="cell-text">${stepText(labels.step, waiting)}</span>`;
     tableRows.push(`<tr class="${className}"${hint}><td class="place"${look.stage ?? ""}>${esc(place)}</td><td class="done"${look.done ?? ""}>${esc(done)}</td>` +
       `<td class="duration"${look.duration ?? ""}>${esc(duration || "—")}</td><th scope="row" class="step"${labels.command && tip ? ` data-tip="call:${esc(tip)}"` : ""}>` +

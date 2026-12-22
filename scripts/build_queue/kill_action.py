@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -28,7 +29,8 @@ from scripts.build_targets.execution_transport import is_box_target
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
-from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, placement
+from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
+from scripts.build_queue import placement, queue_view
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.buildlog import store
@@ -133,10 +135,7 @@ def candidate(step: admission_records.RunningStep, reservation: admission_record
 
 @dataclass(frozen=True)
 class GateRunCandidate:
-    """A run that stops by one TERM to a checked process (List 1010).
-
-    It is a copies.py run with a gate.py or verify.sh child, or a verify.sh that a session shell started.
-    """
+    """The process and session that identify a run on the Builds page."""
 
     row_pid: int
     row_start: str
@@ -243,11 +242,102 @@ class OutsideKillTarget:
     recipient_role: str
 
 
-type AnyKillTarget = KillTarget | OutsideKillTarget | GateKillTarget | TreeKillTarget
+@dataclass(frozen=True)
+class RowProcess:
+    machine: Literal["natedev", "mac"]
+
+
+@dataclass(frozen=True)
+class ProcessTarget:
+    """A single process without a registered caller."""
+    candidate: GateRunCandidate | OutsideKillCandidate
+    route: RowProcess
+    starter: str
+    recipient: staff.StaffId = staff.StaffId("")
+    recipient_name: str = ""
+    recipient_role: str = ""
+
+
+def mac_ci(build: queue_view.MacBuild) -> bool:
+    return build.origin is queue_view.MacBuildOrigin.CI or build.gate_label is queue_view.MacGateLabel.CI
+
+
+def mac_target(build: queue_view.MacBuild) -> ProcessTarget | None:
+    if (mac_ci(build) or build.ci_runner or build.gate_label is not queue_view.MacGateLabel.PLACEMENT
+            or not build.gate_placement or build.verify_call_id
+            or re.search(r"-step-[0-9]+$", build.gate_placement.partition("/")[0])):
+        return None
+    if build.pid <= 1 or build.started_at <= 0 or not float(build.started_at).is_integer():
+        return None
+    step, _ = queue_view.mac_command_step(build)
+    run = GateRunCandidate(build.pid, str(int(build.started_at)), "mac", step or "Mac build")
+    return ProcessTarget(run, RowProcess("mac"), "Mac")
+
+
+# The Mac activity reader stores the epoch second of ps lstart. process_start reads lstart in UTC.
+MAC_PROCESS_CHECK = """
+import calendar, os, signal, subprocess, sys, time
+from scripts.lib import process_start
+if sys.platform != "darwin":
+    sys.exit(1)
+pid, start, send = map(int, sys.argv[1:])
+if pid <= 1 or start <= 0:
+    sys.exit(1)
+identity = process_start.process_start(pid)
+if isinstance(identity, process_start.Unreadable):
+    sys.exit(1)
+if not isinstance(identity, process_start.Started) or calendar.timegm(
+        time.strptime(identity.start, "%a %b %d %H:%M:%S %Y")) != start:
+    print("ended")
+else:
+    try:
+        owner = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "user="], text=True).strip()
+        if not owner or owner == "hana-ci":
+            sys.exit(1)
+        if send:
+            os.kill(pid, signal.SIGTERM)
+        print("running")
+    except ProcessLookupError:
+        print("ended")
+"""
+
+
+def mac_process(pid: int, start: str, send: bool) -> str:
+    settings = conf.read("mac_test")
+    command = 'cd "$HOME/.claude" && scripts/lib/py -c ' + shlex.join(
+        [MAC_PROCESS_CHECK, str(pid), start, str(int(send))])
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o",
+        f"ConnectTimeout={settings.number('connect_timeout_s'):g}", settings.text("host"), command],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=10)
+    status = result.stdout.strip()
+    if status == "ended":
+        raise ProcessLookupError
+    if status != "running":
+        raise ValueError("The Mac did not confirm the process and its owner.")
+    return status
+
+
+@contextmanager
+def checked_process(pid: int, start: str) -> Generator[int]:
+    if not process_stop.supported() or pid <= 1:
+        raise ValueError("The server cannot check this process.")
+    descriptor = os.pidfd_open(pid)
+    try:
+        identity = process_start.proc_table_start(pid, PROC)
+        if isinstance(identity, process_start.Unreadable):
+            raise ValueError(f"The server cannot read the process start. {identity.reason}")
+        if identity != process_start.Started(start):
+            raise ProcessLookupError
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+type AnyKillTarget = KillTarget | OutsideKillTarget | GateKillTarget | TreeKillTarget | ProcessTarget
 
 
 def remote_claims_for(target: AnyKillTarget) -> tuple[placement.ProviderClaimReference, ...]:
-    return () if isinstance(target, OutsideKillTarget) else target.remote_claims
+    return () if isinstance(target, (OutsideKillTarget, ProcessTarget)) else target.remote_claims
 
 
 def notice_recipient(members: staff.StaffSnapshot, caller: staff.StaffRow) -> tuple[staff.StaffId, str, str, str]:
@@ -1011,12 +1101,17 @@ class LiveReads:
         return memory_admit.process_table(PROC)
 
 
-def live_gate_targets(reads: LiveReads) -> dict[str, GateKillTarget]:
+def live_gate_targets(_reads: LiveReads) -> dict[str, GateKillTarget | ProcessTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
-    return gate_targets((entry.step for entry in reads.view.explanation.running), machine,
-                        lambda: reads.members, lambda: reads.processes)
+    targets: dict[str, GateKillTarget | ProcessTarget] = {}
+    reading = queue_view.read_mac_builds()
+    if not queue_view.mac_reading_status(reading, time.time()):
+        for build in reading.builds:
+            if target := mac_target(build):
+                targets[target.candidate.reference] = target
+    return targets
 
 
 def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
@@ -1153,6 +1248,17 @@ class GateStopSent:
 
 
 @dataclass(frozen=True)
+class ProcessStopPending:
+    """Recovery must check the process before it permits another request."""
+
+
+@dataclass(frozen=True)
+class ProcessStopAccepted:
+    request: Literal["TERM"]
+    deadline: float
+
+
+@dataclass(frozen=True)
 class AwaitingRemoteEnd:
     """The local run ended. Recovery checks the remote claims again."""
 
@@ -1178,8 +1284,8 @@ class SavedKillAction:
     result: KillResult
     recipient: staff.StaffId
     message: str
-    stage: StopRequested | OutsidePausePending | GateStopSent | AwaitingRemoteEnd | SendingNotice | FinishedStop
-    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild
+    stage: StopRequested | OutsidePausePending | GateStopSent | ProcessStopPending | ProcessStopAccepted | AwaitingRemoteEnd | SendingNotice | FinishedStop
+    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild | RowProcess
     remote_claims: tuple[placement.ProviderClaimReference, ...] = ()
 
 
@@ -1338,8 +1444,8 @@ class KillActions:
     """Persist each stop, recover its notice, and publish recent results."""
 
     def __init__(self, root: Path,
-                 outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = None) -> None:
-        self._outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = outside_targets
+                 outside_targets: Callable[[LiveReads], Mapping[str, OutsideKillTarget | ProcessTarget]] | None = None) -> None:
+        self._outside_targets: Callable[[LiveReads], Mapping[str, OutsideKillTarget | ProcessTarget]] | None = outside_targets
         self._folder: Path = root / ".review-link-build-kill"
         self._key: bytes = secrets.token_bytes(32)
         self._lock: threading.Lock = threading.Lock()
@@ -1349,7 +1455,8 @@ class KillActions:
         self._worker: threading.Thread | None = None
 
     def handle(self, target: AnyKillTarget, kill_number: int = 0) -> str:
-        data = repr((target.candidate.reference, target.route, target.recipient, kill_number,
+        data = repr((target.candidate.reference, target.candidate.row_pid, target.candidate.row_start,
+                     target.route, target.recipient, kill_number,
                      remote_claims_for(target))).encode()
         return hmac.new(self._key, data, sha256).hexdigest()
 
@@ -1427,7 +1534,7 @@ class KillActions:
             return False
         if isinstance(action.route, DetachedCommand) and self._notice_path(action.run.reference, action.id).exists():
             return False
-        return (isinstance(target, (OutsideKillTarget, GateKillTarget, TreeKillTarget))
+        return (isinstance(target, (OutsideKillTarget, GateKillTarget, TreeKillTarget, ProcessTarget))
                 or action.result.get("reason") == detached_runs.BUILDS_SLICE_STOP_REFUSAL)
 
     def options(self, refresh_seconds: float,
@@ -1482,6 +1589,8 @@ class KillActions:
         return finished
 
     def _advance(self, action: SavedKillAction, *, recover_orphan: bool = False) -> SavedKillAction:
+        if isinstance(action.route, RowProcess) and isinstance(action.stage, (StopRequested, ProcessStopPending, GateStopSent, ProcessStopAccepted)):
+            return self._advance_process(action, action.route)
         if isinstance(action.stage, OutsidePausePending):
             return self._recover_outside_pause(action, action.stage)
         if isinstance(action.stage, AwaitingRemoteEnd):
@@ -1522,6 +1631,39 @@ class KillActions:
             return self._finish(action, {**action.result, "stop": outcome})
         action = replace(action, stage=SendingNotice(), result={**action.result, "stop": StopState.STOPPED})
         self._save(action)
+        return action
+
+    def _advance_process(self, action: SavedKillAction, route: RowProcess) -> SavedKillAction:
+        pid, start = action.run.row_pid, action.run.row_start
+        send = isinstance(action.stage, StopRequested)
+        if send:
+            action = replace(action, stage=ProcessStopPending())
+            self._save(action)
+        try:
+            if route.machine == "mac":
+                _ = mac_process(pid, start, send)
+            else:
+                with checked_process(pid, start) as descriptor:
+                    if send:
+                        if (PROC / str(pid)).owner().startswith("hana-linux-"):
+                            raise ValueError("Kill is not available for this run yet")
+                        signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            if isinstance(action.stage, ProcessStopAccepted) and time.time() >= action.stage.deadline:
+                raise ValueError(f"The process still runs after {action.stage.request}.")
+            if isinstance(action.stage, (ProcessStopPending, GateStopSent)) and not send:
+                raise ValueError("The stop was interrupted. The process still runs.")
+        except ProcessLookupError:
+            outcome = StopState.ALREADY_ENDED if send else StopState.STOPPED
+            return self._finish(action, {**action.result, "stop": outcome, "delivery": DeliveryState.OFF})
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as error:
+            reason = ("The Mac process check failed." if isinstance(error, subprocess.SubprocessError)
+                      and "ssh" in str(error) else str(error))
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
+                                         "reason": reason, "delivery": DeliveryState.OFF})
+        if send:
+            grace = conf.read_or_repository("build_admission").number("program_stop_seconds")
+            action = replace(action, stage=ProcessStopAccepted("TERM", time.time() + grace))
+            self._save(action)
         return action
 
     def _advance_gate_run(self, action: SavedKillAction, route: GateChild) -> SavedKillAction:

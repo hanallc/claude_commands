@@ -13,6 +13,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import subprocess
@@ -34,7 +35,7 @@ from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_size_trial, ledge
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_records as records, admission_wire
-from scripts.build_queue import execution_identity, kill_action, placement
+from scripts.build_queue import execution_identity, kill_action, placement, queue_view
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob, VerifyCall
 from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
@@ -66,6 +67,9 @@ def wait_for_zombie(process: Path) -> None:
 
 LEGACY_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
                '(read -r end) <&0 & exec 0</dev/null; exec "$@"')
+
+
+read_gate_targets = kill_action.live_gate_targets
 
 
 class KillActionTests(unittest.TestCase):
@@ -883,6 +887,136 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.finish_run(target)
             self.assertEqual(self.resume()["stop"], kill_action.StopState.STOPPED)
             deliver.assert_called_once()
+
+    def check_row_process(self, target: kill_action.ProcessTarget) -> None:
+        run = target.candidate
+        reference = run.reference
+        cases = ["success", "reused", "interrupted", "survived"]
+        if target.route.machine == "natedev":
+            cases.extend(["unreadable", "lost reading"])
+        elif target.route.machine == "mac":
+            cases.append("timeout")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as folder:
+                reused = case == "reused"
+                owner = "fixture"
+                sent = case in ("success", "survived", "lost reading")
+                unreadable = case == "unreadable"
+                actions = kill_action.KillActions(Path(folder))
+                start = int(run.row_start) + int(reused)
+
+                descriptors: list[int] = []
+
+                def fixture_descriptor(pid: int) -> int:
+                    self.assertEqual(pid, run.row_pid)
+                    descriptors.append(os.open(folder, os.O_RDONLY))
+                    return descriptors[-1]
+
+                def fixture_start(pid: int, _root: Path) -> process_start.ProcessStart:
+                    self.assertEqual(pid, run.row_pid)
+                    if unreadable:
+                        return process_start.Unreadable("fixture cannot read stat")
+                    return process_start.Started(str(start))
+
+                def fixture_host(_key: str) -> str:
+                    return "fixture"
+
+                def fixture_timeout(_key: str) -> int:
+                    return 1
+
+                def mac_call(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(argv[0], "ssh")
+                    if case == "timeout":
+                        raise subprocess.TimeoutExpired(argv, 10)
+                    command = shlex.split(argv[-1])
+                    output = StringIO()
+                    born = time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(start))
+                    with (patch.object(sys, "platform", "darwin"),
+                          patch.object(sys, "argv", ["-c", *command[-3:]]),
+                          patch.object(subprocess, "check_output", return_value=owner),
+                          patch.object(process_start, "process_start", return_value=process_start.Started(born)) as read,
+                          redirect_stdout(output)):
+                        exec(command[-4], {})
+                    read.assert_called_once_with(run.row_pid)
+                    return subprocess.CompletedProcess(argv, 0, output.getvalue())
+
+                save = actions._save  # pyright: ignore[reportPrivateUsage]
+
+                def save_before_stop(action: kill_action.SavedKillAction) -> None:
+                    save(action)
+                    if case == "interrupted" and isinstance(action.stage, kill_action.ProcessStopPending):
+                        raise InterruptedError("fixture stopped after save")
+
+                with (patch.object(Path, "owner", return_value=owner),
+                      patch.object(actions, "_save", side_effect=save_before_stop),
+                      patch.object(conf, "read_or_repository", return_value=SimpleNamespace(number=fixture_timeout)),
+                      patch.object(kill_action, "live_targets", return_value={reference: target}),
+                      patch.object(kill_action, "user_zone", return_value=timezone.utc),
+                      patch.object(process_stop, "supported", return_value=True),
+                      patch.object(os, "pidfd_open", create=True, side_effect=fixture_descriptor) as pin,
+                      patch.object(process_start, "proc_table_start",
+                                   side_effect=fixture_start),
+                      patch.object(signal, "pidfd_send_signal", create=True) as local,
+                      patch.object(os, "kill") as remote,
+                      patch.object(subprocess, "run", side_effect=mac_call),
+                      patch.object(conf, "read", return_value=SimpleNamespace(text=fixture_host, number=fixture_timeout)),
+                      patch.object(kill_action, "deliver") as notice):
+                    offers, _ = actions.options(15)
+                    result = actions.stop(reference, offers[reference]["handle"], "")
+                    assert not isinstance(result, kill_action.NoStopRoute)
+                    saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+                    if sent:
+                        assert isinstance(saved.stage, kill_action.ProcessStopAccepted), saved.result
+                        self.assertEqual(saved.stage.request, "TERM")
+                    if case in ("lost reading", "survived"):
+                        unreadable = case == "lost reading"
+                        with patch.object(time, "time", return_value=time.time() + (86400 if not unreadable else 0)):
+                            result = actions._advance(saved, recover_orphan=True).result  # pyright: ignore[reportPrivateUsage]
+                    if case == "interrupted":
+                        self.assertIsInstance(saved.stage, kill_action.ProcessStopPending)
+                        result = actions._advance(saved, recover_orphan=True).result  # pyright: ignore[reportPrivateUsage]
+                    if reused:
+                        self.assertEqual(result["stop"], kill_action.StopState.ALREADY_ENDED)
+                    elif case == "success":
+                        self.assertEqual(result["stop"], kill_action.StopState.STOPPING, result)
+                        pending = actions._advance(saved)  # pyright: ignore[reportPrivateUsage]
+                        self.assertEqual(pending.result["stop"], kill_action.StopState.STOPPING)
+                        start += 1
+                        ended = actions._advance(pending)  # pyright: ignore[reportPrivateUsage]
+                        self.assertEqual(ended.result["stop"], kill_action.StopState.STOPPED)
+                    else:
+                        self.assertEqual(result["stop"], kill_action.StopState.UNCONFIRMED, result)
+                        self.assertTrue(result.get("reason"))
+                        retry, _ = actions.options(15, frozenset({reference}))
+                        self.assertEqual(retry[reference]["kill_number"], 1)
+                    if target.route.machine == "mac":
+                        pin.assert_not_called()
+                        local.assert_not_called()
+                        self.assertEqual(remote.call_args_list, [] if not sent
+                                         else [call(run.row_pid, signal.SIGTERM)])
+                    else:
+                        pin.assert_called_with(run.row_pid)
+                        remote.assert_not_called()
+                        self.assertEqual(local.call_args_list, [] if not sent else [call(descriptors[0], signal.SIGTERM)])
+                    notice.assert_not_called()
+
+    def test_placed_mac_keeps_kill_when_admission_fails(self) -> None:
+        build = queue_view.MacBuild(213, "/fixture", 1700000001, "cargo build", gate_label=queue_view.MacGateLabel.PLACEMENT,
+                                    gate_placement="fixture/attempt")
+        with (patch.object(store, "host_name", return_value="natedev"),
+              patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(time.time(), (build,))),
+              patch.object(admission_client, "view", side_effect=admission_wire.AdmissionUnavailable("offline"))):
+            target, = read_gate_targets(kill_action.LiveReads()).values()
+        assert isinstance(target, kill_action.ProcessTarget)
+        self.check_row_process(target)
+
+    def test_unplaced_mac_has_no_kill(self) -> None:
+        build = queue_view.MacBuild(213, "/fixture", 1700000001, "cargo build", gate_label=queue_view.MacGateLabel.UNPLACED)
+        self.assertIsNone(kill_action.mac_target(build))
+
+    def test_kill_outside_without_a_caller_checks_one_process(self) -> None:
+        run = kill_action.OutsideKillCandidate(214, "300", "unittest")
+        self.check_row_process(kill_action.ProcessTarget(run, kill_action.RowProcess("natedev"), "Unknown"))
 
     def test_only_local_running_cargo_is_a_candidate(self) -> None:
         reading = reservation_reading()
