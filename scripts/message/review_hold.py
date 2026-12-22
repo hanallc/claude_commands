@@ -35,6 +35,7 @@ from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
+from scripts.lib.python_startup.message_paths import message_paths
 from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
 
@@ -118,7 +119,7 @@ class DirectorReviewMessage(ReviewMessage):
 
 
 def message_state_directory() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message"
+    return message_paths(Path.home(), os.environ.get("XDG_STATE_HOME", "")).state
 
 
 @contextmanager
@@ -961,7 +962,7 @@ def kept_once(key: str) -> bool:
 
 
 def _pause_root() -> Path:
-    return _review_root() / ".pause-holds"
+    return message_paths(Path.home(), "").pause_holds
 
 
 def _pause_lock_path(identity: StaffId) -> Path:

@@ -158,7 +158,7 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
                 command = container([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
                                      str(self.outside)])
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
-                    result = subprocess.run(command, capture_output=True, text=True)
+                    result = subprocess.run(command, cwd=self.private if container is deque else None, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outside.read_text(), "original")
 

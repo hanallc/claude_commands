@@ -82,6 +82,7 @@ from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            OutsideDailyLimit, daily_limit_scope)
 from scripts.lib import process_group, process_supervisor
+from scripts.lib.python_startup.message_paths import message_paths
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
@@ -1859,9 +1860,9 @@ raise SystemExit(99)
     # Keep an explicit queue owner. Otherwise, name the module as the owner of its requests.
     owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
-    # Preserve the production state path before the module receives its private XDG_STATE_HOME.
-    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_STATE", environment.get("XDG_STATE_HOME")
-                             or str(Path(environment.get("HOME") or Path.home()) / ".local/state"))
+    paths = message_paths(Path(environment.get("HOME") or Path.home()), environment.get("XDG_STATE_HOME", ""))
+    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_STATE", str(paths.state.parent.resolve()))
+    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_PAUSE", str(paths.pause_holds.resolve()))
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,

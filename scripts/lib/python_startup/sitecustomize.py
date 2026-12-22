@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     class _MessageGuard(Protocol):
         def install(self) -> None: ...
         def share_report(self) -> None: ...
-        def check_failures(self) -> None: ...
+        def check_failures(self, *, final: bool = True) -> None: ...
 
     class _CheckoutStartupAttributes(Protocol):
         def __contains__(self, key: Literal["ready"], /) -> bool: ...
@@ -71,7 +71,7 @@ if TYPE_CHECKING:
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py",
                  "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py",
-                 "scripts/lib/python_startup/message_guard_test_support.py")
+                 "scripts/lib/python_startup/message_paths.py", "scripts/lib/python_startup/message_guard_test_support.py")
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
@@ -529,7 +529,9 @@ def _unittest_boundary(module: ModuleType) -> None:
     @wraps(run_text)
     def run_text_tests(runner: TextTestRunner, /, test: TestCase | TestSuite) -> TextTestResult:
         check(test)
-        return run_text(runner, test)
+        result = run_text(runner, test)
+        _message_guard().check_failures()
+        return result
 
     setattr(TestProgram, "runTests", run_tests)
     setattr(TextTestRunner, "run", run_text_tests)
@@ -541,11 +543,11 @@ def _unittest_boundary(module: ModuleType) -> None:
             guard = _message_guard()
             guard.share_report()
             if owner is TestCase and isinstance(test, TestCase):
-                test.addCleanup(guard.check_failures)
+                test.addCleanup(guard.check_failures, final=False)
             result = method(test, *args, **kwargs)
             if isinstance(test, BaseTestSuite):
                 # The last class and module cleanups run after the last case cleanup.
-                guard.check_failures()
+                guard.check_failures(final=False)
             return result
 
         setattr(owner, method.__name__, run)
@@ -976,13 +978,14 @@ if __name__ == "sitecustomize":
         following = sys.path[:]
     try:
         _ = start_process(sys.argv)
-        next_sitecustomize(__file__, following)
-        finish_startup(__file__, sys.argv)
     except Exception as error:
         # Python normally prints the error and continues without the hook.
         if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
             raise SystemExit(f"Test startup failed: {error}") from error
         raise
+    # Python diagnoses an ordinary secondary hook failure and continues.
+    next_sitecustomize(__file__, following)
+    finish_startup(__file__, sys.argv)
 
 
 if __name__ == "__main__":

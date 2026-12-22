@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from typing import final
 
+from scripts.lib.python_startup.message_guard_test_support import check_failures, private_report
 from scripts.lib.py_floor_test_support import cache_file_name
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
@@ -81,12 +82,14 @@ class PythonShimTests(unittest.TestCase):
         _ = environment.pop("VERIFY_SCRIPT_PIN", None)
         _ = environment.pop("VERIFY_PY_ENTRY", None)
         for options in ([], ["-I"], ["-E"], ["-S"]):
-            with self.subTest(options=options):
+            with self.subTest(options=options), private_report():
                 result = subprocess.run([str(SHIM), *options, "-c", "open('message', 'w').close()"],
                                         cwd=self.folder, env=environment, capture_output=True, text=True)
                 self.assertIn("fixture startup failure", result.stderr)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(target.exists())
+                with self.assertRaisesRegex(AssertionError, "Incomplete guard"):
+                    check_failures()
 
     def test_stdin_ignores_a_local_scripts_folder(self) -> None:
         self.check_import(["-"], stale=False)
