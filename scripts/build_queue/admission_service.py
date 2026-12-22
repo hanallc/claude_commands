@@ -12384,7 +12384,11 @@ done
                 changed = True
         if changed:
             self._schedule_pass()
-            self.persist()
+            try:
+                self.persist()
+            except OSError as error:
+                # The caller of a request that a full disk stopped comes here. The scheduled pass writes the state again.
+                print(f"memory admission: state write waits for the next pass: {error}", file=sys.stderr)
         return changed
 
     def _refuse_connection(self, connection: Connection, reason: str) -> None:
