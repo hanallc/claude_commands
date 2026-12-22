@@ -979,6 +979,7 @@ def main() -> int:
     if family is Family.CHANGES:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: picture_checksums() == pictures)
+        proof.check("the second move and release after a restore give the same seen entries", _seen() == seen, 0)
         _check_changes(plan, proof, verdicts, seen, feedback)
     moved_parent = list_records.load(plan.keeper, claim.parent)
     check_released(family, proof)
