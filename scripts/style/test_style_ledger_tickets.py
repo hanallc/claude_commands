@@ -3496,6 +3496,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 (read, missing, 0, 0, ""),
                 (built, missing, 1, 0, hint),
                 (built, approved_renames.AppliedInCode(), 1, 0, ""),
+                (built, approved_renames.NoAppliedCheck("rename"), 1, 0, ""),
                 (built, style_ledger.LedgerError("no tip"), 1, 0, ""),
                 (built, failure, 1, 2, f"style_ledger: {failure}\n"),
             ):

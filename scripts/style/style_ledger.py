@@ -15768,6 +15768,34 @@ def _held_json(finding: HeldFinding) -> dict[str, object]:
 
 
 def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
+    writer = _inventory_writer() if style_config.ticket_source() is style_config.ReaderSource.RUST else None
+    if writer is not None:
+        try:
+            if not _decision(writer, "finding-reopen-check", held_state_name(finding.state),
+                             isinstance(finding.reading, ReadByPerson)):
+                return
+            tip = ledger.synced_commit()
+            check = ledger.applied_check(finding, tip)
+            match check:
+                case RenameNotApplied():
+                    proof = "not_applied"
+                case AppliedInCode():
+                    proof = "applied_in_code"
+                case NoAppliedCheck():
+                    proof = "no_applied_check"
+                case OuterBindingBlocked():
+                    proof = "blocked"
+                case OuterBindingUnproved():
+                    proof = "unproved"
+            proposal = cast(Built, finding.state).proposal
+            hint = _decision(writer, "finding-reopen-hint", proof, tip, str(proposal))
+        except GitReadFailed:
+            raise
+        except LedgerError:
+            return
+        if hint is not None:
+            print(hint, file=sys.stderr)
+        return
     # A repeated add leaves the built row unchanged. Reopen keeps a person's reading.
     # The add succeeded. Omit the hint if the ledger cannot check it.
     if not isinstance(finding.state, Built) or not isinstance(finding.reading, NotReadByPerson):
