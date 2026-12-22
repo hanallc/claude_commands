@@ -33,6 +33,7 @@ class InvestigationDetails(TypedDict):
 
 
 class ProposalDetails(TypedDict):
+    """Keep proposal fields under the report key. The List item supplies the state and the report supplies the words."""
     fields: dict[str, list[str]]
     requested_path: NotRequired[str]
     draft_digest: NotRequired[str]

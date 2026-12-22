@@ -463,6 +463,14 @@ def main() -> int:
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
             question_writes(plan.keeper, proof, server)
         old_forms(proof)
+    elif family is Family.PROPOSALS:
+        from scripts.production import proposal_move_proof
+
+        def post_form(fields: dict[str, str], headers: dict[str, str]) -> None:
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
+                _ = request(server, review_page.PAGE_PATH, fields, headers)
+
+        proposal_move_proof.after_release(plan, proof, post_form)
     return 0 if proof.passed else 1
 
 

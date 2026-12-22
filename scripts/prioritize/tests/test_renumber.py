@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 from scripts.prioritize import renumber
 from scripts.prioritize import writer_lock
+from scripts.production import list_records, list_settings, the_list
+from scripts.review_links.list_page_test_support import MORTY, ListPageFixture
 
 
 GOALS = """# prioritization goals
@@ -682,6 +684,50 @@ class RenumberTests(unittest.TestCase):
         with mock.patch.object(renumber, "PRODUCTION_SCOPE", self.fixture.scope):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(renumber.main(["--require-complete"]), 0)
+
+
+class ProposalDependencyTests(ListPageFixture):
+    def test_moved_dependency_keeps_the_dependent_rank(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root)}))
+        vault = self.root / "rust/hanadocs"
+        scope = renumber.Scope(vault, vault / "issues", vault / "goals.md")
+        scope.issues.mkdir(parents=True)
+        _ = scope.goals.write_text(GOALS)
+        proposal = scope.issues / "Proposal.md"
+        _ = proposal.write_text(issue_text(extra_frontmatter="proposal_id: P1\ntags: [issue, proposal]"))
+        dependent = scope.issues / "Task.md"
+        _ = dependent.write_text(issue_text(extra_frontmatter='depends_on: ["[[proposal]]"]'))
+        item = self.add("Proposal", list_records.ItemState.NEW, item_type=list_records.ItemType.PROPOSAL)
+        _ = the_list.link(MORTY.id, item.id, (f"proposal/{proposal}",), source="nate")
+        renumber.apply_plan(renumber.build_plan(scope))
+        self.assertIn("backlog_rank: 2", dependent.read_text())
+        original = proposal.read_bytes()
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.PROPOSALS: list_settings.Route.MOVED})
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    _ = the_list.close(MORTY.id, item.id, "Finished", source="nate")
+                plan = renumber.build_plan(scope)
+                renumber.apply_plan(plan)
+                self.assertEqual([issue.source.path for issue in plan.valid_open], [dependent])
+                self.assertIn("backlog_rank: 1", dependent.read_text())
+                self.assertIn("backlog_score:", dependent.read_text())
+                self.assertEqual(proposal.read_bytes(), original)
+                self.assertEqual(plan.valid_open[0].open_list_dependencies, () if closed else (item.id,))
+
+        with self.subTest(destination="missing"):
+            draft = scope.issues / "Draft.md"
+            _ = draft.write_text(issue_text(extra_frontmatter="tags: [issue, proposal]"))
+            blocked = scope.issues / "Blocked.md"
+            _ = blocked.write_text(issue_text(extra_frontmatter='depends_on: ["[[Draft]]"]'))
+            before = draft.read_bytes()
+            plan = renumber.build_plan(scope)
+            renumber.apply_plan(plan)
+            self.assertEqual([issue.source.path for issue in plan.needs_prioritization], [blocked])
+            self.assertEqual(plan.needs_prioritization[0].problems, ["depends_on issue not found: [[draft]]"])
+            self.assertEqual([issue.source.path for issue in plan.valid_open], [dependent])
+            self.assertIn("backlog_rank: 1", dependent.read_text())
+            self.assertEqual(draft.read_bytes(), before)
 
 
 if __name__ == "__main__":

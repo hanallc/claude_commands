@@ -6,7 +6,6 @@ from datetime import datetime
 
 from scripts.lib.user_zone import user_zone
 from scripts.production import proposal_issue
-from scripts.production.issues import Issue, frontmatter
 from scripts.review_links import efficiency_reviews, review_items
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewMark
 
@@ -41,7 +40,7 @@ def require_current_waiting(item: review_items.ReviewItem) -> None:
     """Check the current canonical record while its writer holds the lock."""
     source = item.source
     if isinstance(source, review_items.ProposalSource):
-        current = Issue(source.record.path, frontmatter(source.record.path))
+        current = proposal_issue.read_proposal(source.record.path)
         number = source.record.value(proposal_issue.NUMBER_FIELD)
         same_record = current.value(proposal_issue.NUMBER_FIELD) == number if number else current == source.record
         state = review_items.proposal_state(current)

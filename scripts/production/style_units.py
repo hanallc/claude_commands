@@ -21,8 +21,7 @@ from scripts.style import rules, style_config
 from scripts.style import style_ledger
 from scripts.production import display_cells
 from scripts.production import staff, session_staff, unit_lookup
-from scripts.production.issues import Issue, frontmatter
-from scripts.production.proposal_issue import ApprovedDecision, decision_answer
+from scripts.production.proposal_issue import read_proposal, ApprovedDecision, decision_answer
 from scripts.direct import plan_history
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
@@ -106,7 +105,7 @@ def decision_family(path: Path, rule_families: Mapping[str, rules.Family]) -> De
     if not path.is_file():
         return DecisionFileMissing()
     try:
-        issue = Issue(path, frontmatter(path))
+        issue = read_proposal(path)
     except (OSError, UnicodeError):
         return DecisionFileMissing()
     family = rule_families.get(issue.value("style_rule_blob"), rules.NotStyleUnit())

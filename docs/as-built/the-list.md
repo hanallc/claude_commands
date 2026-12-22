@@ -144,9 +144,11 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
-A close of an Efficiency or Proposal report item records `declined` in its source record while the record is open.
-A new owner of an open Efficiency or Proposal report item records it as approved.
-The List saves the item first; a failed record write prints a warning and keeps the item as saved.
+On the source route, a close records a decline for an open Efficiency or Proposal report.
+A new owner records an approval. A failed record write leaves the saved item intact and prints a warning.
+On the moved proposal route, a close and an owner change affect only the List item.
+Neither action changes the proposal approval.
+
 If no item holds the key, Review uses the `Item` cell when it names an open item.
 If the cell has no open item, Review uses an open report for the same change or creates an item.
 When Review adds a report to an item, it keeps the New, Working, and Closed states.
@@ -471,7 +473,15 @@ No command changes these settings in this release.
   The reply links to the item. A repeat with the same request ID saves and sends nothing twice.
 - On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
 - On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
-  The List stores the proposal under `proposal/<owner>/L<n>`.
+  The List stores a new proposal under `proposal/<owner>/L<n>`. A moved file keeps its original key.
+  Both paths reach the item. The report holds the text. The keyed `record_details` entry holds ranking, approval, style and submission fields.
+  The List supplies the state and closing words. Review messages go to `filed_exchanges`.
+  An old Review form saves the action name and words as a message from nate.
+- `family_move.py map proposals --out <map>` records each source checksum, destination and text group.
+  `family_move.py move proposals --map <map>` compares the map under the List stop before writing.
+  The move adds missing reports and replaces earlier text on open items. Closed items keep earlier reports.
+  The check compares the item fields, queue places, file checksums and old links, including keys without files.
+  The source route stays active until `family_move.py release proposals`. Before release, `list_stop.py recover` restores the backup.
 - On `source`, a new efficiency candidate gets its E number from its line in the ledger.
   On `moved`, a new candidate gets only an L number. The List stores it as a Proposal with the `efficiency` tag.
   The nightly command prints the L number and title. Existing ledger lines keep their E numbers.

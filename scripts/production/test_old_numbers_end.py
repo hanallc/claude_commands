@@ -292,7 +292,7 @@ class OldNumbersEndTests(unittest.TestCase):
                         self.assertEqual(first, second)
                         identity = first.split()[-1]
                         self.assertEqual(ledger.read_text(), "# Improvements\n")
-                item, = the_list.records(keeper)
+                item, = the_list.records(keeper, include_closed=maker == "decision")
                 self.assertEqual(identity, item.id)
                 self.assertRegex(identity, r"^L[1-9][0-9]*$")
                 assert isinstance(item.report, list_records.ListReport)
@@ -341,10 +341,10 @@ class OldNumbersEndTests(unittest.TestCase):
             self.assertEqual({row.finding_id for row in ledger.proposal_findings(path)}, {first.finding_id, second.finding_id})
             issue = proposal_issue.read_proposal(path)
             self.assertEqual((issue.value("approved_by"), issue.value("stage")), (f"rule {first.rule}", "active"))
-            original = path.read_bytes()
-            with self.assertRaisesRegex(proposal_issue.Refusal, f"{path.stem}: this change of a List proposal is not available"):
-                _ = proposal_issue.edit(path, {"status": "closed"}, START.date())
-            self.assertEqual(path.read_bytes(), original)
+            _ = proposal_issue.edit(path, {"status": "closed"}, START.date())
+            closed = list_records.load(keeper, path.stem)
+            self.assertEqual(closed.state, list_records.ItemState.CLOSED)
+            self.assertEqual(proposal_issue.read_proposal(path).value("approved_by"), f"rule {first.rule}")
             assert writer.owner is not None
             return keeper, writer.owner, fixture.proposals, path.stem
 

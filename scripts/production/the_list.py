@@ -9674,6 +9674,7 @@ def close_mistaken_report(destination: list_destination.ListDestination, key: st
 
 
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
+          proposal_change: Callable[[ListItem], ListItem] = lambda item: item,
           guarded: frozenset[str] | None = None,
           notice: PageItemNotice | NoPageRequest = NoPageRequest.ABSENT,
           assigned_to: staff.StaffId | AllItems | ListCloseCaller = AllItems.INCLUDED,
@@ -9741,7 +9742,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule, words=words)
             if skips_run and not isinstance(schedule, ScheduledSeries):
                 raise ActionChanged("The source question changed. Try the close again.")
-            return _closed_item(item, moment, words, source, schedule)
+            return _closed_item(proposal_change(item), moment, words, source, schedule)
 
         def close_event(changed: ListItem) -> FieldChange:
             if changed.state is not ItemState.CLOSED:
@@ -9774,6 +9775,25 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         return save_close()
 
 
+def save_proposal(keeper: staff.StaffId, identity: str, change: Callable[[ListItem], ListItem]) -> None:
+    """Merge one proposal with the current item. Keep the original encoding of all other fields."""
+    store = item_store(keeper)
+    with _item_question_lock(store, identity, finish_answers=False), store.locked():
+        stored = store.read(identity)
+        item = list_records.read_item(store, identity, stored.fields, stored.body)
+        changed = change(item)
+        if changed == item:
+            return
+        encoded = _item_record(changed).fields
+        for name in ("report", "later_reports", "record_details", "filed_exchanges"):
+            if getattr(item, name) != getattr(changed, name):
+                if name in encoded:
+                    stored.fields[name] = encoded[name]
+                else:
+                    _ = stored.fields.pop(name, None)
+        _publish_item(store, changed, stored)
+
+
 def _record_decision(edit: ListEdit) -> ListEdit:
     """Write a close of an efficiency or proposal item as a decline, and a new owner as an approval.
 
@@ -9788,6 +9808,8 @@ def _record_decision(edit: ListEdit) -> ListEdit:
     else:
         return edit
     for report in list_records.item_reports(edit.item):
+        if report.kind is ReportKind.PROPOSAL and list_settings.is_moved(list_settings.Family.PROPOSALS):
+            continue
         if report.kind not in DECISION_REPORTS:
             continue
         record = cast(Callable[[ListItem, ListDecision], None], import_module(DECISION_ITEMS).record_decision)

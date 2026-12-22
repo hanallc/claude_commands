@@ -25,8 +25,7 @@ from pathlib import Path
 
 from scripts.lib import berth_board
 from scripts.production import record_store
-from scripts.production.issues import Issue, frontmatter
-from scripts.production.proposal_issue import Refusal, require_generated_body
+from scripts.production.proposal_issue import read_proposal, Refusal, require_generated_body
 from scripts.style import declarations, rules, style_ledger, style_proposals, style_stage_times
 from scripts.style.unit_plans import PilotCrates, PilotScope
 from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
@@ -536,7 +535,7 @@ def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[st
     issue = Path(json_text(effect["issue"]))
     # Refresh notices go to stderr, as in the Python follow step.
     with redirect_stdout(sys.stderr):
-        writer.refresh(Issue(issue, frontmatter(issue)))
+        writer.refresh(read_proposal(issue))
 
 
 def _refresh_folder(effect: Mapping[str, object]) -> Path | Literal["other_effect"]:

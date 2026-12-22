@@ -24,13 +24,14 @@ from enum import Enum, auto
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from typing import TypedDict, cast, final, override
+from typing import NotRequired, TypedDict, cast, final, override
 from urllib.parse import quote
 
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.list_stop import admission, list_stop
 from scripts.production import list_exchange, list_records, list_settings, obsolete_records, staff, the_list, update_registration
+from scripts.production import proposal_issue, proposal_move
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_page, review_events
@@ -51,6 +52,8 @@ class PlannedRecord(TypedDict):
     item: str
     open: bool
     group: str
+    item_digest: NotRequired[str]
+    state: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,31 @@ class Plan:
         return tuple(record for record in self.records if record["item"] != STORED)
 
 
+@dataclass(frozen=True, kw_only=True)
+class ProposalPreparation(Plan):
+    """Keep the items from the digest read until the move has prepared each write."""
+    items: dict[str, list_records.ListItem]
+
+
+class GroupCounts(TypedDict):
+    count: int
+    states: dict[str, int]
+    keys: NotRequired[list[str]]
+
+
+def group_counts(plan: Plan) -> dict[str, GroupCounts]:
+    result: dict[str, GroupCounts] = {}
+    for group in sorted({row["group"] for row in plan.records}):
+        rows = [row for row in plan.records if row["group"] == group]
+        states = Counter(row.get("state", "stored") for row in rows)
+        result[group] = {"count": len(rows), "states": dict(states)}
+        if len(rows) < 5:
+            result[group]["keys"] = [row["key"] for row in rows]
+    return result
+
+
 class _PlanFile(TypedDict):
+    groups: NotRequired[dict[str, GroupCounts]]
     keeper: str
     records: list[PlannedRecord]
     writes: list[str]
@@ -158,7 +185,8 @@ class FamilyMove:
             members = staff.snapshot()
             found: dict[str, History] = {}
             for planned in plan.moved():
-                item = list_records.load(plan.keeper, planned["item"])
+                item = (plan.items[planned["item"]] if isinstance(plan, ProposalPreparation)
+                        else list_records.load(plan.keeper, planned["item"]))
                 missing = difference(plan, planned, item, members, item).missing
                 if not isinstance(missing, HistoryComplete):
                     found[item.id] = join(found[item.id], missing) if item.id in found else missing
@@ -194,6 +222,8 @@ def _private_file(path: Path, value: object) -> None:
 def write_map(plan: Plan, path: Path) -> None:
     saved: _PlanFile = {"family": plan.family, "keeper": plan.keeper, "records": list(plan.records),
                         "writes": list(plan.writes)}
+    if plan.family is Family.PROPOSALS:
+        saved["groups"] = group_counts(plan)
     _private_file(path, saved)
 
 
@@ -217,7 +247,8 @@ def _differences(approved: Plan, current: Plan) -> Iterable[str]:
     for key in sorted(new.keys() - old.keys()):
         yield f"{key}: added"
     for key in sorted(old.keys() & new.keys()):
-        for name in sorted(old[key].keys() | new[key].keys()):
+        # Approval fixes the source digest, item, group and state. The item digest applies only during the stop.
+        for name in sorted((old[key].keys() | new[key].keys()) - {"item_digest"}):
             before, after = old[key].get(name), new[key].get(name)
             if before != after:
                 yield f"{key}: {name}: {before} -> {after}"
@@ -238,6 +269,7 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     members = staff.snapshot()
     records: list[PlannedRecord] = []
     lost: list[str] = []
+    items: dict[str, list_records.ListItem] = {}
     steps = FAMILY_MOVES[family]
     for key, path, is_open in steps.records():
         item = STORED
@@ -249,17 +281,36 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
             lost.append(f"{key}: no destination")
         planned = PlannedRecord(key=key, path=str(path), digest=steps.digest(key, path), item=item, open=is_open,
                                 group="stored" if item == STORED else "history")
+        if family is Family.PROPOSALS and row:
+            store = list_records.item_store(row.keeper)
+            raw = store.path(item).read_bytes()
+            fields, body = store.parse_text(item, raw.decode())
+            snapshot = list_records.read_item(store, item, fields, body)
+            if snapshot != row.item:
+                raise MoveFault(f"{key}: {item} changed during the destination scan.")
+            items[item] = snapshot
+            # A List view can show the previous work state for an Answered item.
+            state = fields["state"]
+            planned["state"] = state
+            original = replace(snapshot, state=list_records.ItemState(state)) if state in list_records.ItemState else snapshot
+            planned["group"] = proposal_move.group(original, key, path)
+            if planned["group"] == "earlier open" and state != list_records.ItemState.NEW:
+                raise MoveFault(f"{key}: {item} is {state} and holds an earlier edition.")
+            planned["item_digest"] = sha256(raw).hexdigest()
         records.append(planned)
     if lost:
         raise MoveFault("\n".join(lost))
     plan = Plan(family, keeper.id, tuple(records))
     _unique(plan.records)
+    if family is Family.PROPOSALS:
+        plan = ProposalPreparation(family, keeper.id, plan.records, items=items)
     for planned in plan.moved():
-        item_row = known.rows[planned["item"]]
-        if isinstance(steps.inspect(plan, planned, item_row.item, members, item_row.item).link, Path):
+        identity = planned["item"]
+        inspected = plan.items[identity] if isinstance(plan, ProposalPreparation) else known.rows[identity].item
+        if isinstance(steps.inspect(plan, planned, inspected, members, inspected).link, Path):
             planned["group"] = "registered"
     writes = steps.pending(plan)
-    return replace(plan, writes=tuple(sorted(writes))), writes
+    return Plan(family, plan.keeper, plan.records, tuple(sorted(writes))), writes
 
 
 def make_plan(family: Family) -> Plan:
@@ -453,6 +504,14 @@ def _change_question_history(keeper: staff.StaffId, identity: str) -> None:
 
 
 FAMILY_MOVES = {
+    Family.PROPOSALS: FamilyMove(
+        moved_fields=frozenset(("report", "later_reports", "record_details", "filed_exchanges")),
+        records=proposal_move.records, digest=proposal_move.digest,
+        read=lambda context: proposal_move.read(context.planned, context.item),
+        compare=lambda context, rows: Comparison(HistoryComplete.MATCH if proposal_move.compare(context.item, rows) else rows),
+        join=proposal_move.join, save=proposal_move.save, describe=proposal_move.describe,
+        verify=lambda context, old: HistoryCheck(proposal_move.verify(context.planned, old, context.item), NoRegistration.UNREGISTERED),
+        change_source=proposal_move.change_source, change_history=proposal_move.change_history),
     Family.QUESTIONS: FamilyMove(
         moved_fields=frozenset(("filed_exchanges", "question_registration", "conversation")),
         records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question, verify=_verify_question,
@@ -482,6 +541,8 @@ def inventory(plan: Plan) -> Inventory:
     store = list_records.item_store(plan.keeper)
     members = staff.authority_snapshot()
     found: Inventory = {}
+    if plan.family is Family.PROPOSALS:
+        found["$old_proposal_links"] = proposal_move.old_links(obsolete_records.old_records())
     queued: dict[staff.StaffId, list[list_records.ListItem]] = {}
     for path in store.folder().glob("L*.md"):
         fields, body = store.parse_text(path.stem, path.read_bytes().decode())
@@ -540,8 +601,11 @@ def _report(plan: Plan, before: Inventory, after: Inventory) -> None:
         return result
 
     path = report_path(plan.family)
-    _private_file(path, {identity: {"before": values(before[identity]), "after": values(after.get(identity, {}))}
-                         for identity in plan.writes})
+    report: dict[str, object] = {identity: {"before": values(before[identity]), "after": values(after.get(identity, {}))}
+                                 for identity in plan.writes}
+    if plan.family is Family.PROPOSALS:
+        report["groups"] = group_counts(plan)
+    _private_file(path, report)
     print(f"Private report: {path}")
 
 
@@ -566,6 +630,11 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     link_faults: list[str] = []
     registered = 0
     route_faults: list[str] = []
+    if family is Family.PROPOSALS:
+        links = before["$old_proposal_links"]
+        registered = len(links)
+        current_links = proposal_move.old_links(known)
+        link_faults.extend(key for key, target in links.items() if current_links.get(key) != target)
     if family is Family.QUESTIONS:
         destinations = {f"{plan.keeper}/{row['item']}.md" for row in plan.moved() if row["group"] == "registered"}
         mapped = {f"{plan.keeper}/{row['item']}.md" for row in plan.moved()}
@@ -624,6 +693,18 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     lines = [_line("source count", total, source_faults), _line("destination count", moved, destination_faults),
             _line("history check", moved, history_faults), _line("number link check", registered, link_faults),
             _line("route check", total, route_faults)]
+    if family is Family.PROPOSALS:
+        sends = list(proposal_move.saved_sends(known))
+        faults: list[str] = []
+        for key in sends:
+            try:
+                destination = proposal_issue.proposal_destination(key)
+            except (OSError, ValueError) as error:
+                faults.append(f"{key}: {error}")
+                continue
+            if destination.keeper != plan.keeper:
+                faults.append(f"{key}: no destination for the saved send")
+        lines.append(_line("saved sends", len(sends), faults))
     if stopped:
         after = inventory(plan)
         lines.append(_inventory_check(plan, before, after))
@@ -666,6 +747,18 @@ def move(family: Family, approved_map: Path) -> bool:
             raise MoveFault("The approved map differs:\n" + "\n".join(differences))
         before = inventory(plan)
         stop.back_up([plan_path(family), inventory_path(family), report_path(family)])
+        if family is Family.PROPOSALS:
+            store = list_records.item_store(plan.keeper)
+            current = {key: proposal_move.digest(key, path) for key, path, _ in proposal_move.records()}
+            if added := current.keys() - {row["key"] for row in approved.records}:
+                raise MoveFault(f"New proposal sources: {sorted(added)}")
+            for row in plan.records:
+                if current.get(row["key"]) != row["digest"]:
+                    raise MoveFault(f"{row['key']}: the source changed after approval.")
+                if row["item"] != STORED:
+                    path = store.path(row["item"])
+                    if sha256(path.read_bytes()).hexdigest() != row.get("item_digest"):
+                        raise MoveFault(f"{row['key']}: {row['item']} changed during the stop.")
         stop.start_change()
         _private_file(inventory_path(family), before)
         write_plan(plan)
@@ -723,7 +816,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 show_plan(family)
                 return 0
             case "map":
-                write_map(make_plan(family), cast(Path, options.path))
+                plan = make_plan(family)
+                write_map(plan, cast(Path, options.path))
+                if family is Family.PROPOSALS:
+                    print(json.dumps(group_counts(plan), ensure_ascii=False, indent=2))
                 return 0
             case "release":
                 return 0 if release(family) else 1

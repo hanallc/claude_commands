@@ -9,7 +9,7 @@ from scripts.production import change_review
 from scripts.review_links.review_items import NoEfficiencyLedger
 from scripts.lib import conf
 from scripts.production import change_routing, staff
-from scripts.production import proposals_folder
+from scripts.production import list_settings, proposals_folder
 from scripts.production.issues import Issue, source_paths
 
 if TYPE_CHECKING:
@@ -121,7 +121,8 @@ def sources(doc: Path, *, identities: QuestionStaff | None = None,
             raise ValueError(str(error)) from error
         listed = []
     found.extend(listed)
-    folder = proposals_folder.issues_folder(doc)
+    moved = list_settings.is_moved(list_settings.Family.PROPOSALS, sources=found)
+    folder = None if moved else proposals_folder.issues_folder(doc)
     if folder is not None:
         found.append(folder)
     queue = proposals_folder.ledger(doc)
@@ -135,7 +136,10 @@ def sources(doc: Path, *, identities: QuestionStaff | None = None,
         efficiency_queue = NoEfficiencyLedger()
     if isinstance(efficiency_queue, Path):
         found.append(efficiency_queue)
-    if own is not None:
+    if moved:
+        if own is None:
+            _ = proposals_folder.open_proposals(doc, sources=found)
+    elif own is not None:
         found.extend(issue.path for issue in own)
     elif folder is not None:
         try:

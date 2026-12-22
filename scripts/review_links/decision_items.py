@@ -353,6 +353,8 @@ def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) ->
 
 
 def move(kind: str, *, write: bool) -> int:
+    if kind == "proposal" and proposal_issue.moved():
+        return 0
     decision = DECISIONS[kind]
     members = staff.snapshot()
     try:
@@ -405,6 +407,9 @@ class ProposalAnswered(ValueError):
 
 
 def record_proposal_decision(item: list_records.ListItem, path: Path, decision: the_list.ListDecision) -> None:
+    if proposal_issue.moved():
+        return
+
     def unanswered(issue: Issue) -> bool:
         return (issue.value("status") == "open"
                 and isinstance(proposal_issue.decision_answer(issue), proposal_issue.UnansweredDecision))
