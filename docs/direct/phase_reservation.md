@@ -203,9 +203,14 @@ Do not dispatch until this contract reaches one of its four persisted states.
    This applies to a plain, a kept (`--keep-work`) and an abandoned release.
    For the last two, the board can state the time of the last claim and not of the release.
    A write between that claim and the release then also goes to the check.
+   The hook records the content of a released path. A `touch` or a `chmod` that Git does not record makes no claim.
+   The first check of a Codex session has no recorded content, so there the change time decides.
+   A check after a silent answer records no order with another holder. It refuses, and the director decides.
    When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn.
+   Codex ends the hook after 30 seconds. The hook ends its steps after 25 seconds and tells the worker.
+   The next shell command does the check again.
    The shell hook needs separate registration.
 5. Use the checkpoint commands for full drift and release.
    These commands select the work name and the recorded reservation.

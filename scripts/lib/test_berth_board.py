@@ -96,6 +96,16 @@ class BerthBoardTests(unittest.TestCase):
                     self.fail(str(result))
                 self.assertEqual([entry.last_activity_ns for entry in result.reservations()], [expected])
 
+    def test_a_wrong_activity_time_leaves_the_board_readable(self) -> None:
+        # List 6006: one wrong time made the whole board unreadable. The last value has no zone.
+        for stated in ("not a time", "2026-13-40T00:00:00Z", "2026-12-22T09:14:06"):
+            with self.subTest(stated=stated):
+                result = self.read_snapshot({**snapshot("holder"), "freshness": {"last_activity_at": stated}})
+                if not isinstance(result, Board):
+                    self.fail(str(result))
+                self.assertEqual([(entry.reservation_id, entry.last_activity_ns) for entry in result.reservations()],
+                                 [("holder", None)])
+
     def read_snapshot(self, reservation: dict[str, object]) -> Board | BoardUnavailable:
         value = envelope(populated=False)
         payload = cast(dict[str, object], value["payload"])

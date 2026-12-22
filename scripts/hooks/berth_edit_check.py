@@ -111,7 +111,7 @@ def _verify_without_claim(root: Path, session_dir: Path, session_id: str, phase:
 
 def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id: str,
                     phases: list[phase_reservation.OpenPhase], owner: staff.StaffRow | None, *,
-                    claude: bool, bound: bool, asked: set[str] | None) -> EditCheck:
+                    claude: bool, bound: bool, asked: set[str] | None, may_order: bool) -> EditCheck:
     enrolled = phase_reservation.enrolled_phases(phases, root, session_id)
     missing = phase_reservation.missing_record_phases(enrolled, scopes, root)
     if missing:
@@ -132,11 +132,12 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
         if phase is not None:
             exact = claude or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
             answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, enrolled,
-                                                       exact=exact, owner=owner)
+                                                       exact=exact, owner=owner, may_order=may_order)
         elif unit_owner:
             if bound:
                 _ = phase_reservation.phase_berth_session(session_dir, session_id)
-            answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id, owner=owner)
+            answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id, owner=owner,
+                                                        may_order=may_order)
         else:
             key = phase_reservation.phase_berth_session(session_dir, session_id)
             answer = phase_reservation.check(root, phase_scopes, key)
@@ -155,11 +156,11 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
 
 
 def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None = None, *,
-               asked: list[str] | None = None, claude: bool = False) -> EditCheck:
+               asked: list[str] | None = None, claude: bool = False, may_order: bool = True) -> EditCheck:
     """Check paths from the hook payload or from the shell status scan.
 
     With `asked`, only those paths go to cargo-berth, which claims a path that it finds free. The other paths
-    get the refusals that need no claim.
+    get the refusals that need no claim. Without `may_order`, a claim that needs an order with another holder is refused.
     """
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     director = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
@@ -213,7 +214,8 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         for root, scopes in edits.items():
             answer = _check_checkout(root, scopes, session_dir, session_id, phases, owner,
                                      claude=exact_claude, bound=bound,
-                                     asked=None if asked_edits is None else set(asked_edits.get(root, [])))
+                                     asked=None if asked_edits is None else set(asked_edits.get(root, [])),
+                                     may_order=may_order)
             if answer.reason:
                 return answer
             ledger_unread |= answer.ledger_unread
