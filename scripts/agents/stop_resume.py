@@ -40,7 +40,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
-from scripts.hooks import staff_session_identity
+from scripts.hooks import compaction_marker, staff_session_identity
 from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
@@ -1264,7 +1264,9 @@ class MoveTurn:
     live: sessions.LiveSessionProcess
     submitted_at: float
 
-    def answered(self) -> bool:
+    def answered_or_compacting(self) -> bool:
+        if compaction_marker.claude_compaction_started_after(self.cursor.transcript.session_id, self.cursor.since):
+            return True
         for _, row in self.cursor.read_turns():
             if row.get("type") != "assistant" or row.get("isApiErrorMessage") is True:
                 continue
@@ -4363,7 +4365,7 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
             if remaining <= 0:
                 return _NO_MOVE_ANSWER
             if now >= next_check:
-                if turn.answered():
+                if turn.answered_or_compacting():
                     return "" if monotonic() < deadline else _NO_MOVE_ANSWER
                 next_check = now + 1.0
             remaining = min(remaining, next_check - now)
