@@ -114,7 +114,15 @@ Each message retains the “release by” time that the sender saw.
 Send saves `notice_at` in each new group message.
 The deadline is one interval after the release time.
 Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
-At or after the deadline, the worker records one notice attempt per late message before it sends the notice.
+At the deadline, the worker checks the staff record for an ordinary producer group.
+If a complete staff list lacks the recipient, the worker tells the sender that the message stays saved.
+The notice starts with the first words of the message and names the sender.
+If the sender has no staff record, the worker sends the notice to the holder of `MESSAGE_OWNER_NOTICES`.
+The worker retries this notice until it has a receipt or saves the notice for delivery.
+An earlier late notice does not prevent this notice.
+The timer continues to retry delivery every 30 seconds so a returning recipient can receive the group.
+
+For other late messages, the worker records one notice attempt before it sends the late notice.
 A refusal or hold ends the notice attempt. The worker continues to retry the original message.
 The worker delivers older messages without a deadline and sends no late notice for them.
 Each producer timer retry checks for late messages.

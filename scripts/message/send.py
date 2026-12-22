@@ -10727,22 +10727,50 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
         if not messages:
             return
         membership = staff.authority_snapshot()
+        missing = False
         if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
             row = (membership.by_current_session(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
                    if isinstance(owner, review_hold.NoDirectorBatchOwner) else membership.by_id(owner))
         else:
             row = membership.by_id(staff.StaffId(key.value))
+            if row is None and membership.completeness is staff.StaffCompleteness.COMPLETE:
+                state = review_hold.reservation_snapshot(key)
+                missing = state.wait is not review_hold.BatchWait.DIRECTOR and not any(
+                    item.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:"))
+                    for item in state.saved)
         receiver = row.name if row else key.value
     except (OSError, ValueError, staff.StaffRefused):
         return
     for message in messages:
         recipients, _ = director_notice_recipients((message,), membership)
-        for identity in recipients:
+        receipt = message.message_id or hashlib.sha256(
+            f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
+        with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
             operation_deadline.check()
-            receipt = message.message_id or hashlib.sha256(
-                f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
-            with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
-                send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}")
+            if missing:
+                report_missing_recipient(message, receiver, receipt, recipients, membership)
+            else:
+                for identity in recipients:
+                    send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}")
+
+
+def report_missing_recipient(message: review_hold.ReviewMessage, receiver: str, receipt: str,
+                             recipients: list[staff.StaffId], membership: staff.StaffSnapshot) -> None:
+    key = f"missing-recipient:group:{receipt}"
+    if once_accepted(key):
+        return
+    reader = membership.by_id(recipients[0]) if recipients else None
+    if reader is None:
+        reader = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    body = (f"“{notice_preview(message.text)}” {receiver} has no staff record. "
+            f"The message from {message.sender} was not delivered. "
+            "It stays saved. The worker will send it if the recipient returns.")
+    send_group_notice(staff_queue_key(reader.id), key, "Recipient has no staff record", body,
+                      operation_deadline.remaining(delivery_timeout()), confirm=True)
+
+
+def notice_preview(text: str) -> str:
+    return " ".join(text.split()[:10])[:120]
 
 
 def delay_notice_attempted(state: KeyState) -> bool:
@@ -10750,7 +10778,7 @@ def delay_notice_attempted(state: KeyState) -> bool:
 
 
 def delay_notice_body(receiver: str, text: str, succeeded: bool) -> str:
-    preview = " ".join(text.split()[:10])[:120]
+    preview = notice_preview(text)
     status = (f"The retry succeeded for {receiver}." if succeeded else
               f"Delivery to {receiver} missed the release time. The message entered recovery.")
     return f"{status} It starts with “{preview}”."
@@ -10767,10 +10795,14 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
             state["delay_notice_attempted"] = True
     body = delay_notice_body(receiver, text, bool(succeeded))
     summary = "Delivery retry succeeded" if succeeded else "Grouped message delivery failed"
+    send_group_notice(address, key, summary, body, timeout, confirm=succeeded is not None)
+
+
+def send_group_notice(address: str, key: str, summary: str, body: str, timeout: float, *, confirm: bool) -> None:
     result = send(Options(RosterLookup(address), "send.py", summary,
                      key, None, LocalThenPeer(), timeout, "note", NoUserRecipient(),
                      body, None, once_per_key=True))
-    if succeeded is None:
+    if not confirm:
         return
     if result.outcome not in ("sent", "queued", "kept") and not (
             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
