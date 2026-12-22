@@ -6179,6 +6179,65 @@ class ProcessRunEvidenceTests(unittest.TestCase):
                 self.assertEqual(actual[88], actual[17])
 
 
+class PassReadTests(unittest.TestCase):
+    def test_a_source_folder_resolves_once_per_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            link = root / "link"
+            for name in ("first", "second"):
+                (root / name).mkdir()
+            link.symlink_to(root / "first")
+            one_pass = service.ProviderConfiguration()
+            self.assertEqual(one_pass.source_folder(str(link)), str(root / "first"))
+            link.unlink()
+            link.symlink_to(root / "second")
+            self.assertEqual(one_pass.source_folder(str(link)), str(root / "first"))
+            self.assertEqual(service.ProviderConfiguration().source_folder(str(link)), str(root / "second"))
+
+    def test_mac_claims_are_read_once_per_pass_and_a_failed_read_stays_a_failure(self) -> None:
+        from scripts.mac_test import claim_state
+
+        for result in ((), claim_state.StateReadError("private claims")):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as raw:
+                paths = claim_state.StatePaths(Path(raw))
+                with (mock.patch.object(claim_state, "state_paths", return_value=paths) as state_paths,
+                      mock.patch.object(claim_state, "read_claims", side_effect=[result, ()]) as read):
+                    one_pass = service.ProviderConfiguration()
+                    for _ in range(2):
+                        if isinstance(result, tuple):
+                            self.assertEqual(one_pass.current_mac_claims("mac"), (paths, ()))
+                        else:
+                            with self.assertRaises(claim_state.StateReadError):
+                                _ = one_pass.current_mac_claims("mac")
+                    read.assert_called_once_with(paths)
+                    state_paths.assert_called_once_with("")
+                    self.assertEqual(service.ProviderConfiguration().current_mac_claims("mac"), (paths, ()))
+
+    def test_a_sample_is_read_again_only_after_a_writer_replaced_it(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            sidecar = Path(raw) / "run.json"
+            loaded: list[Path] = []
+
+            def load(path: Path) -> progress.ProgressCounter | progress.NoCounter:
+                loaded.append(path)
+                return progress.read_counter(path)
+
+            samples = service.SampleReader(lambda path: progress.progress_path(path, "json"), load)
+            for _ in range(2):
+                self.assertEqual(samples.read(sidecar), progress.NoCounter())
+            self.assertEqual(len(loaded), 2)
+            for done in (10, 20):
+                counter = progress.ProgressCounter("build:1", done, 100)
+                progress.publish_counter(sidecar, counter)
+                loaded.clear()
+                for _ in range(2):
+                    self.assertEqual(samples.read(sidecar), counter)
+                    samples.end_reading()
+                self.assertEqual(loaded, [sidecar])
+            samples.end_reading()
+            self.assertEqual(samples.kept, {})
+
+
 class ReplyPublicationTests(unittest.TestCase):
     def test_a_move_publishes_order_at_once_and_updates_reasons_on_the_next_pass(self) -> None:
         with AdmissionFixture() as fixture:

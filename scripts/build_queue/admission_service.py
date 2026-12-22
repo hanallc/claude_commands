@@ -126,6 +126,41 @@ class ProviderConfiguration:
     generations: dict[tuple[str, placement.ProviderSettings], str] = field(default_factory=dict)
     # The live fixed eligibility of each waiting request, read once per pass (List 2602).
     fixed_eligibility: dict[str, dict[str, placement.AllowedHost | placement.FixedExclusion]] = field(default_factory=dict)
+    source_folders: dict[str, str] = field(default_factory=dict)
+    mac_claims: dict[str, tuple[StatePaths, tuple[HeldClaim, ...]] | OSError | ValueError] = field(default_factory=dict)
+
+    def source_folder(self, folder: str) -> str:
+        """Resolve each source folder once per pass."""
+        if folder not in self.source_folders:
+            try:
+                self.source_folders[folder] = str(Path(folder).resolve())
+            except (OSError, RuntimeError):
+                self.source_folders[folder] = os.path.abspath(folder)
+        return self.source_folders[folder]
+
+    def current_mac_claims(self, target: str) -> tuple[StatePaths, tuple[HeldClaim, ...]]:
+        """Read the claims of a Mac target once per pass, without the provider lock."""
+        from scripts.mac_test import claim_state
+
+        if target not in self.mac_claims:
+            try:
+                # The built-in Mac uses a fixed state directory even without an SSH registry entry.
+                paths = claim_state.state_paths("" if target == "mac" else target)
+                self.mac_claims[target] = paths, claim_state.read_claims(paths)
+            except (OSError, ValueError) as error:
+                self.mac_claims[target] = error
+        claims = self.mac_claims[target]
+        if isinstance(claims, (OSError, ValueError)):
+            raise claims
+        return claims
+
+    @cached_property
+    def aws_gate_paths(self) -> tuple[Path, Path, Path]:
+        """Resolve the AWS state folder, the target registry and the account settings once per pass."""
+        from scripts.aws_target.config import account_settings_path
+
+        return (target_config.ssh_target_state_directory("aws").resolve(), conf.path("build_targets").resolve(),
+                account_settings_path().resolve())
 
     def registered_target(self, name: str) -> target_config.Target | records.UnregisteredTarget:
         if name not in self.targets:
@@ -658,10 +693,7 @@ def source_folder(request: wire.AdmitRequest | wire.LaunchRequest | wire.Placeme
 
 
 def resolved_source_folder(folder: str) -> str:
-    try:
-        return str(Path(folder).resolve())
-    except (OSError, RuntimeError):
-        return os.path.abspath(folder)
+    return _provider_configuration().source_folder(folder)
 
 
 def source_process_text(proc: Path, pid: int) -> str:
@@ -1708,6 +1740,29 @@ def _file_stamp(path: Path) -> _FileStamp:
     except OSError:
         return None
     return status.st_ino, status.st_mtime_ns, status.st_size
+
+
+@dataclass
+class SampleReader[Sample]:
+    """Read a sample file again only after a writer replaced it."""
+    sample_path: Callable[[Path], Path]
+    load: Callable[[Path], Sample]
+    kept: dict[Path, tuple[_FileStamp, Sample]] = field(default_factory=dict)
+    used: set[Path] = field(default_factory=set)
+
+    def read(self, sidecar: Path) -> Sample:
+        self.used.add(sidecar)
+        # Stamp before the read: a change after the read gives a new stamp at the next read.
+        stamp = _file_stamp(self.sample_path(sidecar))
+        kept = self.kept.get(sidecar)
+        if kept is None or stamp is None or kept[0] != stamp:
+            kept = self.kept[sidecar] = stamp, self.load(sidecar)
+        return kept[1]
+
+    def end_reading(self) -> None:
+        """Drop the samples that this reading did not use."""
+        self.kept = {sidecar: kept for sidecar, kept in self.kept.items() if sidecar in self.used}
+        self.used.clear()
 
 
 def _global_git_configs() -> tuple[Path, ...]:
@@ -3525,6 +3580,10 @@ class AdmissionServer:
         # Each replay ledger keeps the encoding of each entry, so a new reply encodes one entry, not the whole ledger.
         self.replay_entry_encodings: dict[str, dict[str, tuple[ReplayEntry, str]]] = {}
         self.published: PublishedReplies | NoPass = NoPass()
+        self.counter_samples: SampleReader[progress.ProgressCounter | progress.NoCounter] = SampleReader(
+            lambda sidecar: progress.progress_path(sidecar, "json"), progress.read_counter)
+        self.use_samples: SampleReader[remote_use.RemoteUse | remote_use.NoRemoteUse] = SampleReader(
+            remote_use.use_path, remote_use.read)
         self.view_file: SnapshotFile = SnapshotFile()
         self.queue_file: SnapshotFile = SnapshotFile()
         self.system_reader: SystemReader | NoSystemReader = NoSystemReader()
@@ -6175,11 +6234,11 @@ class AdmissionServer:
             elif hana_gpu:
                 counter, use = hana_gpu_samples(sidecar, consumed_at)
             else:
-                counter = progress.read_counter(sidecar)
+                counter = self.counter_samples.read(sidecar)
                 if guest:
                     use, reported_vcpus = records.read_guest_use(sidecar, assignment.attempt, consumed_at=consumed_at)
                 else:
-                    use = remote_use.read(sidecar)
+                    use = self.use_samples.read(sidecar)
             if isinstance(request.run, wire.RunIdentity):
                 remote_runs.add((request.run.pid, request.run.start_time))
             confirmed = None
@@ -6216,6 +6275,8 @@ class AdmissionServer:
                 what=identity.what,
                 owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun()),
                 item=saved.item or identity.item))
+        self.counter_samples.end_reading()
+        self.use_samples.end_reading()
         if not remote and not preparations:
             return reading
 
@@ -9029,12 +9090,11 @@ done
 
     def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> gate_dispatch.GateDispatchBinding:
         from scripts.aws_target import gate_dispatch
-        from scripts.aws_target.config import account_settings_path
 
         claim = placement.assigned_claim_reference(assignment)
-        directory = target_config.ssh_target_state_directory("aws").resolve()
-        return gate_dispatch.GateDispatchBinding(claim, self._aws_gate_journal(assignment), directory,
-                                               conf.path("build_targets").resolve(), account_settings_path().resolve())
+        directory, registry, account_settings = _provider_configuration().aws_gate_paths
+        return gate_dispatch.GateDispatchBinding(claim, self._aws_gate_journal(assignment), directory, registry,
+                                                 account_settings)
 
     def _aws_gate_journal(self, assignment: placement.PlacementAssignment) -> Path:
         return self.state_dir / f"aws-gate-{placement.assigned_claim_reference(assignment).claim_id}.json"
@@ -9806,11 +9866,8 @@ done
         from scripts.mac_test import claim_state, mac_test
 
         try:
-            # The built-in Mac uses a fixed state directory even without an SSH registry entry.
-            target = destination.target
-            paths = claim_state.state_paths("" if target == "mac" else target)
-            # Read without the provider lock. The runner checks the lane again.
-            claims = claim_state.read_claims(paths)
+            # The runner checks the lane again.
+            paths, claims = _provider_configuration().current_mac_claims(destination.target)
         except (OSError, ValueError):
             return PlacementPassWait("state")
         scope = destination.scope
