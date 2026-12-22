@@ -1889,6 +1889,13 @@ The child has three states.
 2. **Ready.** The child signals readiness and waits for one request. It then reads the current data, writes one page and exits.
 3. **Gone.** The request starts a new child on demand.
 
+Before the ready signal, the child also imports `shutdown_record` for move retries.
+This import loads the staff, unit, build log, build path, Git exclusion and lock modules.
+After the request, the child runs Bash once for each distinct model command, input text and environment.
+The child uses the same result for repeated calls on that page.
+After a complete write, the child flushes stdout and stderr and calls `os._exit(0)` to skip Python cleanup.
+A render or output error follows the normal Python exit path.
+
 The child compares the modification times and sizes of its loaded source files before it reads the page data.
 A changed or unreadable file makes the server use a fresh child within the same deadline.
 The render time excludes the work that the child completed before the request.
