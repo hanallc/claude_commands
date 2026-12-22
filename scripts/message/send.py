@@ -12996,7 +12996,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 return EXIT["failed"]
             copies = record_copy(keys, owner)
         if not worker_expired and copies < limit and not isinstance(member, RemovedStaffMailbox):
-            if worker_result or not director_pending(entry):
+            if worker_result and active_kept(entry) or not director_pending(entry):
                 return EXIT["failed"]
         # A worker can resume a parked copy. The director retry survives parking.
         park = worker_result
@@ -15093,8 +15093,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             token = _result_retries.set(schedule)
             try:
                 delivery = deliver_kept(identity)
-                while schedule.due:
-                    operation_deadline.check()
+                while schedule.due and time.monotonic() < worker_lifecycle.effective_deadline():
                     remaining = len(schedule.due)
                     following = deliver_kept(identity)
                     if isinstance(following, KeptBatchRetry) or not delivery:
@@ -15103,16 +15102,16 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
                         break
             finally:
                 _result_retries.reset(token)
+                if schedule.due:
+                    expiry = min(expiry, at + 1)
+                expiry = min(expiry, schedule.earliest_deferred)
             if isinstance(delivery, KeptBatchRetry):
                 first_delay = min(first_delay, review_hold.batch_retry_seconds())
                 finished = False
             else:
                 finished = not delivery and not review_hold.kept_marker(identity).exists()
-            if schedule.due:
-                schedule.earliest_deferred = min(schedule.earliest_deferred, at + 1)
-            if schedule.earliest_deferred < math.inf:
+            if schedule.due or schedule.earliest_deferred < math.inf:
                 finished = False
-                expiry = min(expiry, schedule.earliest_deferred)
             if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
                 for entry in read_queue(queue_path(staff_queue_key(identity))):
                     if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
