@@ -5264,14 +5264,14 @@ class Ledger:
         """Only pass locked immediately after BEGIN IMMEDIATE, before any writes."""
         if self._connection.in_transaction and not locked and operation != "fold_members":
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
-        action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
+        action = "yield-findings" if operation == "yield_findings" else "checkpoint"
         try:
             request: dict[str, object] = {"operation": operation, **inputs}
             if (operation in ("recheck_merged", "quiet_follow") or (operation == "rename_proofs" and "applied_only" in inputs)
                     or (operation == "reservation" and (inputs["change"] == "assign" or "checkpoint" in inputs))):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
             else:
-                if self._ticket_writer is not None and operation in ("build_proof", "yield_path", "fold_members"):
+                if self._ticket_writer is not None and operation in ("build_proof", "fold_members"):
                     binary, requirements = _requirements(self._ticket_writer)
                     request = {"operation": "checked_read", "requirements": requirements, "request": request}
                 else:
@@ -5316,7 +5316,9 @@ class Ledger:
         def attempt() -> tuple[str, ...]:
             if self._ticket_writer is not None:
                 words = self._reader_word_class.value if self._maintaining_findings else "ascii"
-                plan = self._ticket_read("yield_path", id=id, path=path, reservation=words)
+                if self._connection.in_transaction:
+                    raise LedgerError("yield_path: cannot read a separate snapshot during a transaction")
+                plan = self._proof_read("yield_path", id=id, path=path, reservation=words)
                 if plan["status"] == "matching":
                     return ()
                 with self._connection:
@@ -5324,11 +5326,16 @@ class Ledger:
                     if self.revision() != plan["revision"]:
                         raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
                     ticket = self._ticket(id)
-                    updated = self._reservation_reply(ticket, self.revision(), json_object(plan["reservation"]))
+                    previous = self.open_ticket_reservation(ticket)
+                    reservation = json_object(plan["reservation"])
+                    if "candidate" in plan:
+                        change = {"update": {"previous": self._reservation_data(previous), "release": True}}
+                        reservation.update(json_object(_decision(self._ticket_writer, "reservation-finish", id,
+                                                                 ticket["unit"], change, plan["candidate"])))
+                    updated = self._reservation_reply(ticket, self.revision(), reservation)
                     if isinstance(updated, RefusedReservation):
                         raise LedgerError(updated.reason)
-                    self._rust_ticket_edit(ticket, "yield-path", _now(), {"path": plan["path"]},
-                                           self.open_ticket_reservation(ticket))
+                    self._rust_ticket_edit(ticket, "yield-path", _now(), {"path": plan["path"]}, previous)
                     self._save_reservation(id, updated)
                 return tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"])))
             ticket = self._ticket(id)
@@ -5500,8 +5507,10 @@ class Ledger:
         assert writer is not None
         request: dict[str, object] = {"operation": operation, **inputs}
         try:
-            if self._private_proof() and operation != "build_proof":
+            if operation == "yield_path" or (self._private_proof() and operation != "build_proof"):
                 request = json_object(_decision(writer, "proof-rows", request))
+                if operation == "yield_path" and "status" in request:
+                    return request
             with _rule_request.session(_requirements(writer)):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database),
                                            request=request)
