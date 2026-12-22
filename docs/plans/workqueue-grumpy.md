@@ -744,7 +744,11 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 
 Remove the commands `/next efficiency` and `/next proposal` (simone, Dec 23). After Phases 15 and 16 both always show 0, because their cards are on the List. Before this code, workqueue confirms with simone that the approval of nate covers these two commands.
 
+Remove the command `scripts/production/old_changes.py` and its test (simone, Dec 23). First move its constant `WHOLE_ITEM` to `scripts/review_links/list_page.py`: `on_main_cell` reads it for the rows that the command made. Keep the two `on_main_cell` cases of `test_old_changes.py` in `test_list_page.py`. Take its row out of `docs/as-built/staff-accessors.md`.
+
 **Files:**
+- `scripts/production/old_changes.py`, `scripts/production/test_old_changes.py` — removed
+- `scripts/review_links/list_page.py`, `scripts/review_links/test_list_page.py`, `docs/as-built/staff-accessors.md` — the constant, its cases and the row
 - `commands/next.md`, `scripts/production/next_item.py` and `scripts/production/test_next_item.py` — the two commands
 - `config/console.conf`, `scripts/review_links/console.py` — the menu entry and the attention mark
 - `scripts/review_links/serve.py`, `scripts/review_links/review_page.py` — the shell and its endpoints
@@ -752,7 +756,7 @@ Remove the commands `/next efficiency` and `/next proposal` (simone, Dec 23). Af
 - `docs/as-built/review-links.md` — the pages of the console
 
 **Workers:** 2 writers
-- `impl` — `serve.py`, `review_page.py`, `console.py`, `config/console.conf`, `commands/next.md`, `next_item.py`, the as-built text; hub: `serve.py`
+- `impl` — `serve.py`, `review_page.py`, `console.py`, `config/console.conf`, `commands/next.md`, `next_item.py`, `old_changes.py`, `list_page.py`, the as-built texts; hub: `serve.py`
 - `test` — opens as impl: the test files
 
 **State:** none
