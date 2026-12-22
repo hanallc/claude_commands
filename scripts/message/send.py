@@ -12702,15 +12702,20 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
                 queue_delivery_notice(entry, membership, "The retry deadline passed.")
                 record_once(notice_key)
                 continue
+            receiver = member.name if isinstance(member, staff.StaffRow) else member.address
+            reason = "The retry deadline passed."
+            if isinstance(member, ConversationRecipient):
+                receiver = f"{receiver} (message {receipt})"
+                reason = f"The retry deadline passed for message {receipt}."
             if entry.get("review_batch") and "notice_targets" in entry and "initial_receipt" not in entry:
                 missing = False
                 for target in entry["notice_targets"].split():
                     if not target.startswith(STAFF_PREFIX) or membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX))) is None:
                         missing = True
                     else:
-                        send_delay_notice(target, entry["to"], entry["text"], f"{notice_key}:{target}")
+                        send_delay_notice(target, receiver, entry["text"], f"{notice_key}:{target}")
                 if missing:
-                    _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
+                    _ = keep_for_reader(entry["to"], entry["from"], entry["text"], reason,
                                         kept_attempt_key(entry), membership)
                 record_once(notice_key)
                 continue
@@ -12719,11 +12724,10 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
                 native = entry.get("sender_native_id", "")
                 address = native if native.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
             if not address:
-                _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
+                _ = keep_for_reader(entry["to"], entry["from"], entry["text"], reason,
                                     kept_attempt_key(entry), membership)
                 record_once(notice_key)
                 continue
-            receiver = member.name if isinstance(member, staff.StaffRow) else member.address
             try:
                 if "initial_receipt" not in entry:
                     send_delay_notice(address, receiver, entry["text"], notice_key)

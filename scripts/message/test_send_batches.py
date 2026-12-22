@@ -1242,6 +1242,13 @@ class SendTests(SendFixture):
             message = send.Message(mailbox.address, "send.py", "", body, key, once_per_key=bool(key), review_batch=bool(key))
             send.enqueue(message, f"no live session answers to {mailbox.address}, so it is kept under that name",
                          at, mailbox=mailbox)
+        self.session("author", "author")
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        missing = send.ConversationRecipient(send.machine(), "lost-direct")
+        for _index in range(3):
+            message = send.Message(missing.address, "author", "", "Same report.", None)
+            send.enqueue(message, f"no live session answers to {missing.address}, so it is kept under that name",
+                         at, mailbox=missing)
         send.record_once(receipt)
         self.assertTrue(send.once_accepted(receipt))
         with mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO()):
@@ -1254,6 +1261,10 @@ class SendTests(SendFixture):
         notices = [item.text for item in self.relayed if item.to == f"uds:{self.root / 'owner.sock'}"]
         notices.extend(entry["text"] for entry in send.read_queue(send.queue_path("staff:owner")))
         self.assertEqual(sum("Missing report." in text for text in notices), 1)
+        alerts = [item.text for item in self.relayed if item.to == f"uds:{self.root / 'author.sock'}"]
+        self.assertEqual(len(alerts), 3)
+        for row in send.read_queue(send.queue_for(missing.address)):
+            self.assertEqual(sum(row["kept_id"] in alert for alert in alerts), 1)
         self.assertTrue(send.once_accepted(receipt))
 
     def test_staff_address_keeps_the_waiting_group_with_its_owner(self) -> None:
