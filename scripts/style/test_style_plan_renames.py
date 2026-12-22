@@ -965,6 +965,16 @@ class StylePlanTests(StylePlanFixture):
                 self.assertEqual(result, 1, output)
                 self.assertIn("change is not only the rename", output)
 
+    def test_gate_refuses_a_removed_non_use_line_after_rename_and_split(self) -> None:
+        ticket = self.split_rename_ticket(imports=True)
+        path = "crates/alpha/src/workspace_metadata_store.rs"
+        lines = (self.repo / path).read_text().splitlines(keepends=True)
+        lines.remove("pub struct WorkspaceMetadataStore(WorkspaceMetadata, PackageRecord);\n")
+        self.write(path, "".join(lines))
+        result, output = self.reference_gate(ticket)
+        self.assertEqual(result, 1, output)
+        self.assertIn("change is not only the rename", output)
+
     def test_gate_refuses_extra_edit_after_rename_and_split(self) -> None:
         ticket = self.split_rename_ticket()
         self.write("crates/alpha/src/workspace_metadata_store.rs", "pub struct WorkspaceMetadataStore(u8);\n")
