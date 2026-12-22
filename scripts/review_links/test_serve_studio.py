@@ -1985,6 +1985,36 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(events, ['invalidate', 'respond', 'deliver'])
 
+    def test_change_verdict_reply_does_not_wait_for_the_review_publication(self) -> None:
+        # List 5921: the reply waited up to 46 s for the lock of a New item save.
+        case = self.review_fixture(changes=1)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        key = 'page-owner/C1'
+        replied, published = threading.Event(), threading.Event()
+
+        def publish(row: str) -> None:
+            self.assertEqual(row, key)
+            if replied.wait(TEST_HANG_GUARD_SECS):
+                published.set()
+
+        headers = {review_page.DELIVERY_RESULT_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded'}
+        with (patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
+              patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_page, 'send_to_staff', return_value=None) as send,
+              patch.object(cache, 'publish_delivery_result', side_effect=publish)):
+            try:
+                form = case.card_body(cache.get(), key, 'not works', 'The menu hides a choice.')
+                status, _, result = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+            finally:
+                replied.set()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(status, 200, result)
+        self.assertIs(result['detail_closed'], True)
+        self.assertIs(result['delivery_pending'], False)
+        send.assert_called()
+
     def test_review_words_http_reports_a_retry_and_its_confirmed_replay(self) -> None:
         case = self.review_fixture()
         row = case.question()

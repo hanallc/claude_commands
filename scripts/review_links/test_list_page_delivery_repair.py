@@ -99,12 +99,13 @@ class ListPageDeliveryTests(ListPageFixture):
  const button=recordDetails(item()).querySelector('[value="not works"]');
  const undo=()=>Boolean(document.querySelector("[data-send-undo] button"));
  const held=()=>item().hasAttribute("data-send-held");
+ const inPlace=()=>Boolean(item().getClientRects().length) && item().dataset.state==="Working";
  let duringUndo,afterUndo;
  await new Promise((resolve,reject)=>{{
   const timer=setTimeout(()=>{{observer.disconnect();reject(new Error('Studio did not show the pending delivery.'));}},25000);
   const observer=new MutationObserver(()=>{{
-   if(undo()) duringUndo=held();
-   else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+   if(undo()) duringUndo=inPlace();
+   else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=inPlace();
    const status=recordDetails(item())?.querySelector('[data-send-status]')?.textContent;
    if(!undo() && status==='Saved. Delivery is pending.'){{
     observer.disconnect();clearTimeout(timer);resolve();
@@ -127,7 +128,7 @@ class ListPageDeliveryTests(ListPageFixture):
                 self.assertTrue(not owner_receipt.done())
                 status = f'recordDetails({row})?.querySelector("[data-send-status]")?.textContent'
                 self.studio_wait(f"{status}==='Saved. Delivery is pending.'")
-                self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
+                self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, True])
                 self.assertFalse(owner_receipt.done())
                 self.assertEqual(self.studio_evaluate(status), "Saved. Delivery is pending.")
             finally:

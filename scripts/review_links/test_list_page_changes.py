@@ -1508,7 +1508,7 @@ class ListPageTests(ListPageFixture):
     return response;
    }
    const response=await fetchPage(url,options);
-   if(url===studioCardPath && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
+   if(url==='/console/studio/card' && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
       (await response.clone().json()).words_saved===true){
     return Response.json(null);
    }
@@ -1546,6 +1546,55 @@ class ListPageTests(ListPageFixture):
                               for row in ('C3', 'C4')],
                              ['not works: The first label overlaps.', 'not works: The second label overlaps.'])
             self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.WORKING)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_studio_change_verdict_stays_in_place_during_the_save(self) -> None:
+        # List 5921: a pressed change went away until its slow save ended.
+        with self.studio_linked_changes_fixture() as (_item, page, _status, _deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ const shown=(number,action)=>Boolean(change(number)?.getClientRects().length) &&
+  thumb(number,action).getAttribute('aria-pressed')==='true';
+ const fetchPage=window.fetch.bind(window);
+ const delayed=async(number,action,reply,duringSave)=>{
+  const release=Promise.withResolvers();
+  window.fetch=async(url,options)=>{
+   if(url==='/console/studio/card' && options?.method==='POST') await release.promise;
+   else return fetchPage(url,options);
+   return reply ? reply() : fetchPage(url,options);
+  };
+  try{
+   thumb(number,action).click();
+   const pending=window.fixturePendingChange;
+   const finished=new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
+   await paint();
+   check(shown(number,action),'C'+number+' shows '+action+' in its place at the press.');
+   check(thumb(number,action).disabled,'C'+number+' accepts no second verdict during the save.');
+   await duringSave?.();
+   release.resolve();
+   await finished;
+  }finally{release.resolve();window.fetch=fetchPage;}
+ };
+ await delayed(1,'works',null,async()=>{
+  check(heading()==='Changes · 1 of 5 closed','The count changes at the press.');
+  const toggle=()=>row(1).querySelector('.list-toggle').click();
+  toggle();await paint();toggle();
+  await ready(()=>change(1)?.getClientRects().length,'the item after a close and an open',null);
+  check(shown(1,'works') && heading()==='Changes · 1 of 5 closed','The opened item keeps the verdict of the active save.');
+ });
+ await ready(()=>shown(1,'works') && heading()==='Changes · 1 of 5 closed' && !thumb(1,'works').disabled,
+             'the saved Works verdict',null);
+ for(const [number,action] of [[2,'works'],[4,'not works']]){
+  await delayed(number,action,()=>Response.json({reason:'The verdict could not save.'},{status:400}));
+  await ready(()=>!shown(number,action) && !thumb(number,action).disabled,'the change before the refused verdict',null);
+  check(change(number).getClientRects().length && heading()==='Changes · 1 of 5 closed',
+        'The refused verdict restores C'+number+' and the count.');
+  const notice=change(number).querySelector('[data-change-notice]');
+  check(!notice.hidden && notice.textContent==='The verdict could not save.','C'+number+' shows its failed save.');
+ }
+""")
+            self.assertEqual([change_review.current_verdict(change_page.answer_row(replace(page, rows=(row,)), row)).words
+                              for row in ('C1', 'C2', 'C4')], ['works', '', ''])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_studio_change_icons_save_works_and_showrunner_check(self) -> None:
