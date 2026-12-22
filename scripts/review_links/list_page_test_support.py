@@ -631,6 +631,7 @@ class ListPageFixture(unittest.TestCase):
         _ = write_config_fixture(conf.path("producer_map"))
         words = "Keep the wait time next to the queue name."
         saved: list[tuple[int, Mapping[str, object]]] = []
+        lost: list[int] = []
         new_item_posts = HandlerCalls()
         delivery_workers: list[threading.Thread] = []
         notice_recorded = threading.Event()
@@ -735,11 +736,12 @@ class ListPageFixture(unittest.TestCase):
             def json_response(self, status: int, fields: Mapping[str, object], *,
                               hold: send_hold.HoldHeader | None = None,
                               hold_outcome: Literal["undone", "missing"] | None = None) -> None:
-                if self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and "id" in fields:
+                if "id" in fields and "list_number" in fields:
                     saved.append((status, fields))
-                    if lose_reply and len(saved) <= 2 and status == 200:
-                        self.close_connection = True
-                        return
+                if lose_reply and self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and len(lost) < 2:
+                    lost.append(status)
+                    self.close_connection = True
+                    return
                 super().json_response(status, fields, hold=hold, hold_outcome=hold_outcome)
 
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "key-state"),
@@ -781,13 +783,9 @@ class ListPageFixture(unittest.TestCase):
             assert isinstance(row.report, list_records.ListReport)
             report_kind = list_records.ReportKind.BUG if kind == "bug" else list_records.ReportKind.INVESTIGATION
             self.assertEqual((row.report.kind, row.report.evidence_key), (report_kind, first["key"]))
-            if lose_reply:
-                _, fallback, retry = saved
-                for status, receipt in (fallback, retry):
-                    self.assertEqual(status, 200)
-                    self.assertEqual(receipt, {**first, "version": receipt["version"]})
-            else:
-                self.assertEqual(len(saved), 1)
+            self.assertEqual(len(lost), 2 if lose_reply else 0)
+            for status, receipt in saved:
+                self.assertEqual((status, receipt), (200, {**first, "version": receipt["version"]}))
 
     def studio_avatars(self, *producers: staff.StaffId) -> Path:
         """Point the Studio at a temporary avatar root with one picture for All and for each producer."""
