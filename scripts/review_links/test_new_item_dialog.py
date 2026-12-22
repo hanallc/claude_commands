@@ -20,7 +20,7 @@ from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
-from scripts.production import investigation, producer_map, record_store, staff
+from scripts.production import investigation, producer_map, record_store, staff, workflow
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -4059,6 +4059,26 @@ window.fetch = async (path, options = {}) => {
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
         self.assertIn('data-capture-slot hidden', markup)
+
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        kinds = ("bug", "enhancement", "feature", "investigation", "proposal", "question", "scheduled", "task")
+        for kind in kinds:
+            key = f"types.{kind}.shown="
+            text = text.replace(key + kind.title(), key + f'File "{kind}" & review')
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            changed = new_item_dialog.render()
+        reads.assert_called_once()
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                label = f'File &quot;{kind}&quot; &amp; review'
+                button = changed.split(f'<label class="new-item-chip" data-kind="{kind}"', 1)[1].split("</label>", 1)[0]
+                self.assertIn(f'title="{label}"', button)
+                self.assertIn(f'name="kind" value="{kind}" aria-label="{label}"', button)
+                original = markup.split(f'<label class="new-item-chip" data-kind="{kind}"', 1)[1].split("</label>", 1)[0]
+                self.assertEqual(button.split("data-button-face>", 1)[1], original.split("data-button-face>", 1)[1])
+        with self.assertRaisesRegex(new_item_dialog.ScheduledDraftRequired, 'Start a new File "scheduled" & review draft'):
+            _ = new_item_dialog.read_scheduled_draft_id(None)
 
     def test_build_step_retry_uses_a_receipt_from_before_display_text(self) -> None:
         fixture = DialogFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))

@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
     list_destination, list_records, list_settings, change_routing, delivery_state, investigation, list_exchange, record_store,
-    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
+    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration, workflow,
 )
 from scripts.review_links import (
     console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
@@ -280,7 +280,7 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()))
+                                               staff_names.StaffNames(staff.snapshot()), definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:
                     self.assertIn('>Paused</span>', band)
@@ -731,7 +731,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         members = staff.snapshot()
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members,
                                        parking_label="", schedule=list_records.NoSchedule.UNSET, today=NOW,
-                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset(),
+                                       definition=workflow.FIXED)
         # List 1088: the words box and every button are one box; Ask question and Tell end its bottom bar.
         words = form.split('<div class="list-composer">', 1)[1]
         actions = words.split('<div class="list-actions">', 1)[1].split('<div class="list-tell">', 1)[0]
@@ -771,7 +772,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             list_page.feedback_form(
                 list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members, parking_label="",
                 schedule=list_records.NoSchedule.UNSET, today=NOW, routing=the_list.ListQuestionRouting(members),
-                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP)
+                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP, definition=workflow.FIXED)
             for item, *_ in cases
         ]
         expected = [(item.title, actions, suggested, tell, repair) for item, actions, suggested, tell, repair in cases]
@@ -5853,7 +5854,7 @@ document.body.append(result);
                     reply = list_page.item_reply(item, parked=False, unread_reply=False, open_question=False,
                                                  open_ask=False, agent_question=True)
                     self.assertIs(reply.chip, list_page.ListChip.QUESTION)
-                    pills = list_page.item_state_badges(item, reply.state_pill)
+                    pills = list_page.item_state_badges(item, reply.state_pill, definition=workflow.FIXED)
                     label = "Question"
                     if state is not list_records.ItemState.DELIVERED and (mark is marks.BLOCKED or mark is marks.PAUSED):
                         label = mark.value
