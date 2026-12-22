@@ -8,8 +8,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, cast
 
+from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import list_records, staff
+from scripts.production import list_records, record_store, staff
 
 
 MODEL_FILE = ".model.json"
@@ -92,6 +93,17 @@ def write_model(folder: Path, model: Model) -> None:
 def read_routes(folder: Path) -> dict[Family, Route]:
     fields = _read(folder / ROUTES_FILE)
     return {family: Route(fields.get(family, Route.SOURCE)) for family in Family}
+
+
+def is_moved(family: Family, *, sources: list[Path] | None = None) -> bool:
+    """Tell if the List items hold the records of this family. Read the setting again for each call."""
+    keeper = record_store.list_keeper(conf.read("console"), staff.snapshot())
+    if keeper is None:
+        return False
+    folder = list_records.folder(keeper.id)
+    if sources is not None:
+        sources.append(folder / ROUTES_FILE)
+    return read_routes(folder)[family] is Route.MOVED
 
 
 def write_routes(folder: Path, routes: Mapping[Family, Route]) -> None:

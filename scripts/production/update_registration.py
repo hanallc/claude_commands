@@ -38,7 +38,7 @@ if __name__ == "__main__":
     # The CLI and its readers must use the same QuestionRecord class.
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
-from scripts.production import list_destination, list_records
+from scripts.production import list_destination, list_records, list_settings
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
@@ -1433,6 +1433,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
                               index_only: bool = False) -> list[QuestionRecord]:
     """Select by status and owner before decoding the question registration."""
     def wanted(issue: Issue) -> bool:
+        nonlocal moved
         production = record_store.record_owner(record_store.RecordKind.QUESTION, issue, owner)
         if issue.value("record_type") != "question":
             return False
@@ -1440,7 +1441,11 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
             return False
         if owner_ids is not None:
             owner_ids.add(production)
-        if statuses and issue.value("status") in ("open", "closed") and issue.value("status") not in statuses:
+        status = issue.value("status")
+        if statuses and status == "open" and not list_question_path(issue.path):
+            moved = list_settings.is_moved(list_settings.Family.QUESTIONS, sources=sources) if moved is None else moved
+            status = "closed" if moved else status
+        if statuses and status in ("open", "closed") and status not in statuses:
             return False
         if not shown_id:
             return True
@@ -1451,6 +1456,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
         identity = cast(dict[str, object], fields).get("review_id", issue.path.stem) if isinstance(fields, dict) else ""
         return isinstance(identity, str) and identity.casefold() == shown_id
 
+    moved: bool | None = None
     issues: list[Issue] = []
     keys = frozenset(("record_type", "status", "production_id"))
     if shown_id:
@@ -1471,7 +1477,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
             fields = record_store.read_header(path, sources=sources, keys=keys, select=wanted)
         if fields:
             issues.append(Issue(path, fields))
-    return _question_records(issues, legacy_owner=owner)
+    return _question_records(issues, legacy_owner=owner, sources=sources)
 
 
 def question_records_for_owner(owner: staff.StaffId, *, statuses: tuple[str, ...] = (),
@@ -1491,9 +1497,11 @@ def unowned_question_records(identities: QuestionStaff, *, statuses: tuple[str, 
     return records
 
 
-def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[QuestionRecord]:
-    """Read canonical question fields from their issue records."""
+def _question_records(issues: list[Issue], *, legacy_owner: str = "",
+                      sources: list[Path] | None = None) -> list[QuestionRecord]:
+    """Read canonical question fields. After the move of the questions, each old file is a closed record."""
     records: list[QuestionRecord] = []
+    moved: bool | None = None
     for issue in issues:
         if issue.value("record_type") != "question":
             continue
@@ -1519,6 +1527,9 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         status = issue.value("status")
         if status not in {"open", "closed"}:
             raise RegistrationFailure("questions", f"{path}: question status must be open or closed")
+        if status == "open" and not list_question_path(path):
+            moved = list_settings.is_moved(list_settings.Family.QUESTIONS, sources=sources) if moved is None else moved
+            status = "closed" if moved else status
         closed_by = issue.value("closed_by") or fields.get("closed_by", "")
         if not isinstance(closed_by, str) or "\n" in closed_by or "\r" in closed_by:
             raise RegistrationFailure("questions", f"{path}: invalid question closer")
@@ -2277,6 +2288,8 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                 if record.status == "closed":
                     committed.append(record.path)
         return
+    if list_settings.is_moved(list_settings.Family.QUESTIONS):
+        raise RegistrationFailure("questions", f"{record.path}: the List item holds this question. The old file is read only.")
     write = write_text_atomic if write is None else write
     with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
         if identity := _numbered_question_id(record):

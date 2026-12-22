@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from scripts.production import change_review, list_records, list_settings
+from scripts.production import change_review, list_records, list_settings, staff, update_registration
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import family_routes, page_frame, review_page, send_hold, studio_page
+from scripts.review_links import family_routes, page_frame, review_items, review_page, send_hold, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 
 
@@ -44,6 +45,26 @@ class FamilyRouteTests(ReviewLinksServerFixture):
             save.assert_not_called()
             _ = self.post(review_page.PAGE_PATH, form, headers={send_hold.REPLAY_HEADER: "1"})
             save.assert_called_once()
+
+    def test_an_old_question_file_is_closed_and_read_only_after_the_move(self) -> None:
+        _, key, row = self.filed_studio_team_question()
+        source = self.server.review_cache.get().records[key].source
+        assert isinstance(source, review_items.QuestionSource)
+        path, owner = source.record.path, staff.StaffId(key.split("/")[1])
+        self.assertFalse(update_registration.list_question_path(path))
+        record = update_registration.read_question_record(path, owner)
+        self.assertEqual(record.status, "open")
+        before = path.read_bytes()
+
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+
+        sources: list[Path] = []
+        self.assertEqual(update_registration.selected_question_records([path], ("open",), None, sources, owner), [])
+        self.assertIn(list_records.folder(row.keeper) / list_settings.ROUTES_FILE, sources)
+        self.assertEqual(update_registration.read_question_record(path, owner).status, "closed")
+        with self.assertRaisesRegex(update_registration.RegistrationFailure, "The old file is read only"):
+            update_registration.write_question_record(record)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_a_withdrawn_change_opens_the_item_in_its_row(self) -> None:
         case, _, listed = self.filed_studio_team_question(changes=2)
