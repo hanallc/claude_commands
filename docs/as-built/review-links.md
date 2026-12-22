@@ -3858,6 +3858,7 @@ The old model uses `the_list.owner_queue` and `the_list.queue_json` for Working,
 The new model uses `owner_work.read_many` for the counts and the open queue.
 It counts a Plan by the state of its members across all owners. It excludes Delivered work.
 The new model shows and counts Scheduled rows between Queued and New.
+The right end of each Scheduled row shows the start time or the repeat rule and the next start time.
 The chart hides empty parts. An unreadable order file stops only that owner's queue from opening.
 
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.

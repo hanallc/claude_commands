@@ -259,6 +259,7 @@ border-radius:5px;background:none;color:var(--ink-3);cursor:grab;touch-action:no
 .org-item .list-state{flex:none;height:20px;padding:0 8px;font-size:11.5px}
 .org-end{display:flex;gap:6px;min-width:124px}
 .org-eta{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ink-2);white-space:nowrap}
+.org-when{white-space:normal;overflow-wrap:anywhere;max-width:clamp(18rem,45vw,42rem)}
 .org-end button{display:inline-flex;align-items:center;height:28px;margin:0;padding:0 10px;border:1px solid var(--line);
 border-radius:7px;background:transparent;font-size:13px;font-weight:500;line-height:1;color:var(--ink-2);white-space:nowrap}
 .org-end button:hover{background:var(--hover);color:var(--ink)}
