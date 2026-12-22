@@ -16,6 +16,13 @@ subagent prompt so the reviewer receives the same contract as `/unit:direct`.
 
 **Direct-ready plans.** If the plan follows `~/.claude/docs/direct_plan_format.md` (a `## Delegation Context` section + per-phase `#### Work Order`), this command must keep every remaining phase **dispatch-ready**: learnings are folded *into* the remaining Work Orders (Spec, Files, Acceptance gate, and especially **Constraints from prior phases**), not merely appended as review notes. The test after this command runs: `/unit:direct <plan> phase <next>` can assemble its prompt with zero codebase research. See `<MaintainWorkOrders/>` in Step 5.
 
+**Sequenced plan.** For `### Item` headings, follow “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
+
+- Treat each result as a phase. Use its item number as the phase ID.
+- Review the remaining results. Exclude items that the List shows as Delivered or Closed.
+- Skip the `status: done` edits. The List holds the state.
+- Edit the document in place. Run `plan_tool.py save --plan <document>` after each edit.
+
 **Auto mode.** If `$ARGUMENTS` contains the token `auto` (passed by the `/unit:direct` loop), this command asks the user nothing: significant findings that survive filtering are deferred into the affected phase's Work Order as `**Pending decision:**` blocks (format: `~/.claude/docs/direct_plan_format.md`) instead of being presented. Invocations without `auto` behave exactly as written below.
 
 ## Step 1: Locate the plan doc
