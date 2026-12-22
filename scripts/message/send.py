@@ -14853,7 +14853,7 @@ def unreadable_release_request(request: Path, version: tuple[int, int] | None, e
 
 PEER_HEADER = re.compile(
     r"([^\n]*)\nSender native id: ([^\n]+?)(?:\nShown sender: ([^\n]+?))?"
-    r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32}))?(?=\n|$)")
+    + r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32}))?(?=\n|$)")
 PEER_RECEIPT = re.compile(r"\nBatch receipt: ([0-9a-f]{32})\s*\Z")
 
 
@@ -15047,9 +15047,9 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                         continue
                     case {"type": "queue-operation", "operation": "remove" | "popAll", "content": content}:
                         pass
-                    case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": content}}:
+                    case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": object() as content}}:
                         pass
-                    case {"type": "user", "message": {"content": content}}:
+                    case {"type": "user", "message": {"content": object() as content}}:
                         pass
                     case _:
                         continue
