@@ -1202,6 +1202,27 @@ class InstalledBinaryTests(StylePlanFixture):
                 _ = next_phase(refill, record, at_capacity=True)
             self.assertFalse(pending.exists())
 
+    def test_the_second_board_read_sees_the_committed_wait(self) -> None:
+        _ = self.rule("read")
+        self.sync()
+        unit = ticket_owner_id("names")
+        database = self.ledger().database
+        reads = 0
+
+        def board(_repo: Path) -> berth_board.Board:
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                return self.board(*self.sources)
+            with closing(sqlite3.connect(database, timeout=0)) as db:
+                self.assertEqual(db.execute("SELECT unit FROM sync_waits").fetchall(), [(unit,)])
+            return self.board()
+
+        with mock.patch.object(berth_board, "read_board", side_effect=board):
+            self.assertEqual(self.run_next(), (0, "phase written: 1\n", ""))
+        self.assertEqual(reads, 2)
+        self.assertEqual(self.sync_wait_rows(), [])
+
     def test_a_ticket_that_leaves_assignment_triggers_the_board_read(self) -> None:
         self.proposals_field(self.root / "proposals")
         self.sync()

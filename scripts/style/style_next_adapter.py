@@ -109,6 +109,7 @@ class SelectionState:
     proposals_folder: Path | None
     production_id: str
     mechanical_rules: frozenset[str]
+    wait_registered: bool = False
 
     def value(self) -> dict[str, object]:
         state: dict[str, object] = {
@@ -125,6 +126,10 @@ class SelectionState:
             "production_id": self.production_id,
             "mechanical_rules": sorted(self.mechanical_rules),
         }
+        if self.wait_registered:
+            state["wait_registered"] = True
+        else:
+            state["second_board"] = _board_value(BoardNotRead())
         if self.pending_sync is not None:
             state["pending_sync"] = self.pending_sync
         if self.proposals_folder is not None:

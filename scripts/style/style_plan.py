@@ -4040,8 +4040,13 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
             repeated_refusal = next((refused_new_work[work] for work in added.values() if work in refused_new_work), None)
             try:
                 if times is None:
-                    return _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
-                return times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                    result = _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
+                else:
+                    result = times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                if state.wait_registered or not style_next_adapter.BoardNotRead().required_by(reply):
+                    return result
+                # The wait must commit before the board read. A failed read leaves the wait in place.
+                state = replace(state_with_board(), wait_registered=True)
             except style_next_adapter.RefillNeedsReselection as refusal:
                 if refusal.ticket in added:
                     refused_new_work[added[refusal.ticket]] = str(refusal)
