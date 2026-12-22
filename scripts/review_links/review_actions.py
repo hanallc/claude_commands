@@ -574,7 +574,7 @@ def save_later_question_words(root: Path, key: str, action: str, words: str, req
 
     The same answer gives the saved result. Other words stay on the List item and go to the asker.
     """
-    from scripts.review_links.answer_sources import file_saved_question, filed_question_row
+    from scripts.review_links.answer_sources import file_saved_review, filed_question_row
 
     if not key.startswith('question/') or action not in ('answer', 'feedback', 'question') or not words.strip():
         return None
@@ -586,15 +586,23 @@ def save_later_question_words(root: Path, key: str, action: str, words: str, req
     if not isinstance(source := item.source, review_items.QuestionSource):
         return None
     record = source.record
-    if record.status != 'closed' or 'review_submission' in record.item:
+    if 'review_submission' in record.item:
         return None
+
+    def closed_on_list() -> bool:
+        return (row is not None and row.item.conversation is not None
+                and row.item.conversation.membership() is list_exchange.ConversationMembership.CLOSED)
+
+    # A question on the List keeps its answer there. The record of another question closes itself.
     row = filed_question_row(record)
+    if record.status != 'closed' and not closed_on_list():
+        return None
     answer = _question_answer(record, row)
     if answer is None:
         return None
-    if row is None:
-        # A server stop can leave a saved answer without its List row.
-        file_saved_question(record, members)
+    if not closed_on_list():
+        # A server stop or a List fault can leave a saved answer that the List does not show.
+        file_saved_review(item, members, root)
         row = filed_question_row(record)
     if action != 'question' and words.strip() == answer.strip():
         return change_page.NoMessageDelivery(), answer

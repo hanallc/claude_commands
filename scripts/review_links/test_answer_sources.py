@@ -1467,6 +1467,22 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertGreater(second.destination.number, fresh.number)
                     _ = write_config_fixture(config, f"page.list.owner={KEEPER.id}\n")
 
+    def test_the_source_scan_reads_only_its_own_rows(self) -> None:
+        key = self.native("own-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        linked = the_list.add(KEEPER.id, "Linked row", owner=OWNER.id, source="nate", changes={})
+        for title in ("Other row", "Last row"):
+            _ = the_list.add(KEEPER.id, title, owner=OWNER.id, source="nate", changes={})
+
+        def found(source: str, **options: list_destination.ListDestination) -> list[int]:
+            return sorted(row.item.number for row in the_list.scan_exchange_destinations(source, **options))
+
+        self.assertEqual(found(key), [1])
+        self.assertEqual(found(key, linked=list_destination.ListDestination(KEEPER.id, linked.number)), [1, linked.number])
+        # A row can hold this key in another encoding, so the scan reads each row.
+        self.assertEqual(the_list.exchange_naming("question/owner/a name.md"), ())
+        self.assertEqual(found("question/owner/a name.md"), [1, 2, 3, 4])
+
     def test_corrected_list_batch_uses_the_sequence_recovered_by_another_call(self) -> None:
         key = self.native("interrupted-batch", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
         with patch.object(record_store.NumberedRecords, "finish_reserved_number",

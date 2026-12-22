@@ -5144,6 +5144,10 @@ The page then shows "Undone. Edit and send again." and keeps the draft.
 A failed send restores the item and its draft with the failure message.
 Review keeps the draft when the server saves the record and reports a delivery failure.
 Response sends report delivery failures when Undo is off.
+A second answer to a question with a saved answer gives no error.
+The same words give the saved result. Other words stay on the List item and go to the asker with the saved answer.
+Review files an answer on the List after it releases the save lock. The next try files an answer that the List missed.
+The filing reads only the List rows that name the question, its linked row and its reserved row.
 When Review hides or removes a card, the notice shows its unsaved words.
 The notice uses the current draft. A confirmed retry clears the refusal for that draft.
 The **Not saved** button opens the list of unsent words. Each entry offers the original card action.
@@ -5151,7 +5155,7 @@ A change to the card state, action, or recipient stops the retry.
 The entry shows **Open the card** and asks the user to choose again.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
 The server tries the first alert immediately.
-It includes the page, time, a safe card ID when available, and a fixed reason.
+It includes the page, time, a safe card ID and its action when available, and a fixed reason.
 The alert asks the holder to look for an open List item before making one.
 The server creates and closes no List item. The alert omits the draft words.
 A secret scan alert gives the file, line, and rule ID. It omits the secret.
