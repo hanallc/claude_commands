@@ -2311,6 +2311,46 @@ function installCardTransport(view){
             cache.synchronize()
             self.assertIn(created.key, cache.get().records)
 
+    def test_a_pending_screenshot_at_server_start_does_not_stop_the_first_snapshot(self) -> None:
+        owner = self.ready_submission_recipient()
+        previous = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        created = previous.create_submission(self.submission_request(new_item_dialog.SubmissionKind.BUG, owner.id))
+        saved = created.saved
+        target = new_item_dialog.ScopedSubmissionKey(saved.kind, saved.recipient_id, saved.id, saved.request_id)
+        screenshot = new_item_dialog.PageScreenshot(b'fixture screenshot', new_item_dialog.PageViewport(100, 100, False))
+        published = Mock()
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02, start_worker=False, initialize_on_start=True,
+                                                on_review_publication=published)
+        self.addCleanup(cache.close)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        original = review_page.build_snapshot
+        built = Mock()
+
+        def build(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
+            snapshot = original(root, prepared=prepared)
+            entered.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise TimeoutError('The test did not release the snapshot.')
+            built()
+            return snapshot
+
+        with patch.object(review_page, 'build_snapshot', side_effect=build):
+            cache.start()
+            self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            # The first build has already read the records when each of these writers comes.
+            attached = cache.attach_deferred_page_screenshot(target, screenshot)
+            cache.publish_submission_evidence(saved.request_id)
+            cache.publish_delivery_result(created.key)
+            self.assertIs(attached, review_submissions.ScreenshotAttachment.ATTACHED)
+            release.set()
+            cache.synchronize()
+            submission = review_items.submission_origin(cache.get().records[created.key])
+        assert isinstance(submission, new_item_dialog.ReviewSubmission)
+        self.assertIn(review_submissions.PAGE_SCREENSHOT, submission.images)
+        # The first build publishes, then one more build reads the records that changed during it.
+        self.assertEqual((built.call_count, published.call_count), (2, 2))
+
     def test_sent_proposal_uses_its_own_prerequisite(self) -> None:
         owner = self.ready_submission_recipient()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
