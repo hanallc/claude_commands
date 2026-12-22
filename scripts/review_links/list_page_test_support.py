@@ -3321,7 +3321,6 @@ function until(condition,message,handled){
   let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
-  if(mode==='early' || beforePost) frame.contentDocument.querySelector('[data-list]').dataset.requestTimeoutSeconds='1';
   const intercept=async(path,options={})=>{
    const url=new URL(path,win.location.href),data=options.body;
    if(data?.get?.('action')==='top'){
@@ -3436,7 +3435,14 @@ function until(condition,message,handled){
    if(!top || top.disabled) throw new Error('Make top priority is unavailable.');
    top.click();
   }
-  if(mode!=='invalid-response') pressTop();
+  if(mode!=='invalid-response'){
+   const {dataset}=frame.contentDocument.querySelector('[data-list]');
+   const requestTimeout=dataset.requestTimeoutSeconds;
+   // Only the first priority POST uses the short timeout.
+   if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
+   pressTop();
+   dataset.requestTimeoutSeconds=requestTimeout;
+  }
   if(mode==='invalid-response'){
    for(const response of ['invalid JSON','a missing outcome','a different request ID','an unknown outcome']){
     releaseStatus=undefined;
