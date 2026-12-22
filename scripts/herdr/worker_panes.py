@@ -3240,7 +3240,7 @@ def main(arguments: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start-or-resume")
     _ = start.add_argument("name")
-    _ = start.add_argument("--role", required=True)
+    _ = start.add_argument("--role", choices=staff.ORDINARY_WORKER_ROLES, required=True)
     _ = start.add_argument("--account", default="")
     end = commands.add_parser("close")
     _ = end.add_argument("name")
@@ -3273,13 +3273,10 @@ def main(arguments: list[str] | None = None) -> int:
             return ExitCode.REFUSED
         role = cast(WorkerRole, args.role)
         account = DestinationWorkerAccount(args.account) if args.account else ConfiguredWorkerAccount.CURRENT
-        existing = worker_admission.find_worker(record, owner.id, name.value)
         configuration: models_registry.LaunchModelConfiguration | None = None
 
         def preflight_kind() -> Literal["claude", "codex"] | None:
             nonlocal configuration
-            if role.startswith("astra-"):
-                return resume_launch_kind(role, existing)
             try:
                 configuration = models_registry.launch_snapshot()
             except (OSError, ValueError, subprocess.SubprocessError):

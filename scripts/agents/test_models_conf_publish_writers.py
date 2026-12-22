@@ -52,7 +52,7 @@ class RegistryPublishingTests(RegistryPublishingFixture):
 
     def test_the_agent_admin_command_publishes_its_row_edit(self) -> None:
         before = self.dirty_state()
-        result = self.command("bash", str(AGENTS / "default_models.sh"), "direct.impl", "gpt-b:max")
+        result = self.command("bash", str(AGENTS / "default_models.sh"), "worker.implement", "gpt-b:max")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_published(before)
         self.assertEqual(self.git("rev-list", "--count", f"{self.initial}..HEAD").strip(), "1")

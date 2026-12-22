@@ -90,6 +90,8 @@ The home alone does not prove a successful start.
 
 `StaffRow.role` is `KnownWorkerRole(value)` or `WorkerRoleUnknown()`.
 `WorkerRole` accepts `impl`, `test`, `fix`, `review`, `astra-designer`, and `astra-reviewer`.
+`ORDINARY_WORKER_ROLES` holds the first four. `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` accept only these.
+`astra-reviewer` is the role of the `/astra_review` worker. An old row can hold either Astra role.
 Live worker readers use this staff field without a role-history fallback.
 Stored references keep the staff id and resolve current staff facts when used.
 
