@@ -6819,6 +6819,20 @@ class QueueExplanationTests(MemoryQueueFixture):
                 self.assertEqual(row.decision.state, state)
                 self.assertIsInstance(row.decision.room.basis, basis)
 
+    def test_threshold_includes_the_memory_kept_for_returning_swap(self) -> None:
+        # A shown threshold without this part was below the free memory for a step that did not fit (List 2074).
+        policy = replace(admission_policy_fixture(), agent_swap_share_percent=10)
+        host = admission_records.HostMemory(20 * GIB, 60 * GIB, 32 * GIB, 0, swap_in_window_bytes=20 * GIB)
+        room = 15 * GIB
+        for need, state in ((room, "admit"), (room + 1, "hold")):
+            with self.subTest(state=state):
+                _ = self.waiting(300, need, 20, step="nextest")
+                inputs = replace(self.snapshot_inputs(), host=host)
+                row, = gate.admission_pass(inputs, inputs.now, policy).rows
+                self.assertEqual((row.decision.state, row.decision.room.room), (state, room))
+                self.assertEqual(row.decision.threshold, need + 3 * GIB + 2 * GIB)
+                self.assertEqual(row.decision.threshold <= host.available, state == "admit")
+
     def limit_full_inputs(self, repository: str) -> tuple[admission_records.QueueInputs, admission_records.AdmissionPolicy]:
         """Fill the natedev limit of one repository with a started run (pid 90)."""
         inputs = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB),

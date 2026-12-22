@@ -2431,9 +2431,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                    next_start: NextStartAt) -> list[WaiterAdmission]:
     """Admit local steps in order and name the first local step that waits."""
     if isinstance(room, MemoryRoom):
-        remaining, readable = room.signed_room, True
+        remaining, readable, swap_demand = room.signed_room, True, room.agent_swap_demand
     else:
-        remaining, readable = 0, False
+        remaining, readable, swap_demand = 0, False, 0
     available_for_floor = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
     if any("gpu_claim" in row for _, row in ordered):
         available_for_floor -= gpu_claim_reserve(inputs)
@@ -2577,7 +2577,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                      and isinstance(run_wait, records.RunLimitFree)
                      and isinstance(order_hold, NoOrderHold))
         decision = AdmissionDecision("admit" if can_start else "hold",
-            extra + kept + safety, kept, safety, used,
+            extra + kept + safety + swap_demand, kept, safety, used,
             NO_PRESSURE_HOLD if within else inputs.pressure,
             used + kept,
             room_passes, order_hold, 0.0 if reused else spacing,
