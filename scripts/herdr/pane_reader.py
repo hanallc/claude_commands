@@ -293,6 +293,7 @@ current_pane_evidence: ContextVar[PaneEvidenceRun | ScanAtUse] = ContextVar(
 class PaneObservations:
     """Share read-only pane evidence until the report scope closes."""
     replies: dict[tuple[str, tuple[str, ...]], dict[str, object]] = field(default_factory=dict)
+    fresh_panes: tuple[HerdrPlace, ...] = ()
     process_batches: set[str] = field(default_factory=set)
     linux_process_states: dict[int, ForegroundProcessState | UnreadableLinuxProcessState] = field(default_factory=dict)
 
@@ -363,6 +364,11 @@ class HerdrReader:
 
     def result(self, *arguments: str, deadline: float = math.inf) -> dict[str, object]:
         observed = pane_observations.get()
+        # During restart, only other panes can share process replies. Lists include the source.
+        if observed is not None and observed.fresh_panes and (
+                arguments[:3] != ("pane", "process-info", "--pane")
+                or HerdrPlace(self.session, arguments[-1]) in observed.fresh_panes):
+            observed = None
         key = (self.session, arguments)
         shared = observed is not None and arguments[:2] in (
             ("pane", "list"), ("tab", "list"), ("workspace", "list"),
@@ -449,7 +455,8 @@ class HerdrReader:
             with run.lock:
                 panes = [pane for pane in panes if self._pane_evidence_key(pane) not in run.sessions]
         ids = [json_text(pane.get("pane_id"), "pane id") for pane in panes]
-        missing = [pane for pane in ids if (self.session, ("pane", "process-info", "--pane", pane)) not in observed.replies]
+        missing = [pane for pane in ids if HerdrPlace(self.session, pane) not in observed.fresh_panes
+                   and (self.session, ("pane", "process-info", "--pane", pane)) not in observed.replies]
         for pane in missing:
             try:
                 reply = self.socket_request("pane.process_info", pane_id=pane)

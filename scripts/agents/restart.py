@@ -24,7 +24,7 @@ from contextvars import ContextVar, copy_context
 from threading import Event, Lock
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
-from functools import partial
+from functools import cache, partial
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import SimpleQueue
@@ -2876,7 +2876,14 @@ def _restart_one(reference: str, why: str) -> str:
         source = herdr.IdleRestartSource(client, place.pane, terminal, identity, live.kind, pid,
                                          foreground.process.started, observations.close)
         source.check_idle()
-        destination = herdr.ScopedRestartPane.for_agent(place.pane, terminal, identity, why)
+
+        @cache
+        def observe_start() -> None:
+            # A timeout can return the launch to the readiness loop.
+            observations.enter_context(herdr.process_action())
+            observations.enter_context(herdr.observation_snapshot(fresh_panes=(place,)))
+
+        destination = herdr.ScopedRestartPane.for_agent(place.pane, terminal, identity, why, observe_start)
         opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt | PausedRestartNotice = NO_RESTART_MESSAGE
         if base_kind(row.kind) in ("unit", "showrunner"):
             opening = (PausedRestartNotice(why, row.paused) if isinstance(row.paused, staff.Paused) else
