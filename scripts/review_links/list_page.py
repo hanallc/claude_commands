@@ -1114,6 +1114,14 @@ def state_pill_hidden(item: list_records.ListItem | list_records.ListSummary) ->
     return not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
 
 
+def row_marks(item: list_records.ListItem | list_records.ListSummary, pill: ListChip | None, *,
+              new_answer: bool) -> tuple[list_records.ItemMark, ...]:
+    """Give the marks that a row shows. A reply pill replaces each mark except New answer."""
+    marks = item.marks if pill is None or state_pill_hidden(item) else list_records.NO_ITEM_MARKS
+    marks -= {list_records.ItemMark.NEW_ANSWER}
+    return tuple(list_records.ordered_marks(marks | {list_records.ItemMark.NEW_ANSWER} if new_answer else marks))
+
+
 class ItemBadgeLocation(Enum):
     SUMMARY = "summary"
     SEQUENCE = "Sequence"
@@ -1135,8 +1143,8 @@ def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pi
         pills.append(f'<span class="list-state {MARK_TONES[primary]}">{html.escape(definition.word(primary))}</span>')
     elif not hides_state:
         pills.append(state_badge(item.state, definition=definition))
-    for mark in list_records.ordered_marks(item.marks):
-        if mark is primary or (mark is list_records.ItemMark.NEW_ANSWER and not show_saved_answer):
+    for mark in row_marks(item, pill, new_answer=show_saved_answer and list_records.ItemMark.NEW_ANSWER in item.marks):
+        if mark is primary:
             continue
         answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is list_records.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{html.escape(definition.word(mark))}</span>')
@@ -1146,6 +1154,11 @@ def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pi
 def new_answer_html(definition: workflow.Definition) -> str:
     label = html.escape(definition.word(list_records.ItemMark.NEW_ANSWER))
     return question_path.NEW_ANSWER_HTML.replace(question_path.NEW_ANSWER, label)
+
+
+def shows_new_answer(item: list_records.ListItem, reply: ListReply, replies: UnreadItemReplies) -> bool:
+    """Tell if the row shows New answer. The search uses the same answer."""
+    return reply.chip is ListChip.ANSWERED or (item.conversation is not None and bool(replies.list_ids))
 
 
 def state_note_html(item: list_records.ListItem) -> str:
@@ -4057,6 +4070,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     }
     if conversation_membership(item) is not None:
         attributes["conversation-chip"] = reply.chip.value
+    if item.conversation is not None:
+        attributes["has-conversation"] = "true"
     if delivery := delivered_key(key, item.state, facts["state_entered"]):
         attributes["delivery-key"] = delivery
     for name, active in (
@@ -4105,7 +4120,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if late_reason:
         attributes["late-reason"] = late_reason
         state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
-    if reply.chip is ListChip.ANSWERED or (item.conversation is not None and replies.list_ids):
+    if shows_new_answer(item, reply, replies):
         state += new_answer_html(definition)
     if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
@@ -5834,12 +5849,12 @@ class ListQuery:
                    item, first("reveal") == "1")
 
     def eligible(self, entry: ListRecord, text: SearchText, search: str, labels: SearchLabels, *, parked: bool,
-                 pill: ListChip | None = None) -> bool:
+                 pill: ListChip | None = None, new_answer: bool = False) -> bool:
         item = entry.item
         if self.keys and entry.key not in self.keys:
             return False
         if search:
-            marks = list_records.ordered_marks(item.marks) if pill is None or state_pill_hidden(item) else ()
+            marks = row_marks(item, pill, new_answer=new_answer)
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
                              "state": labels.states[shown_state(item, pill)],
                              "marks": " ".join(labels.marks[mark] for mark in marks),
@@ -6440,7 +6455,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         late_reason = the_list.late_reason(entry.item, today, zone=zone)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
-            and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill)
+            and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill,
+                                   new_answer=shows_new_answer(entry.item, reply, replies))
             and count_list_row(entry, chip, selection.selected, chip_totals, needs_me=needs_me, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
                                parked=parked and not asked_after_park,
@@ -7870,6 +7886,17 @@ function listFilterChips(data){
  }
  return chips;
 }
+const newAnswerMark=''' + json.dumps(list_records.ItemMark.NEW_ANSWER) + r''';
+const showsNewAnswer=data=>listRowChip(data)==='answered' ||
+ Boolean(data.hasConversation || data.conversationChip) && data.unreadAnswer==='true';
+// Give the reply pill and the marks that a row shows. The row and the search use them.
+function rowMarks(data){
+ const saved=itemMarks(data),hiddenState=statePillHidingMarks.find(mark=>saved.includes(mark));
+ const reply=hiddenState ? undefined : replyPills[data.replyPill];
+ const marks=reply ? [] : saved.filter(mark=>mark!==newAnswerMark);
+ if(showsNewAnswer(data)) marks.push(newAnswerMark);
+ return {reply,hiddenState,marks};
+}
 const questionType=''' + json.dumps(type_value(list_records.ItemType.QUESTION)) + r''';
 const replyPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
 const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
@@ -8663,11 +8690,8 @@ function loadRowSearch(active){
 function matchesWords(data,search){
  // Most short searches match the title. Avoid reading the other fields for these rows.
  if(data.title?.includes(search)) return true;
- const savedMarks=itemMarks(data);
- const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
- const pill=hiddenStateMark ? undefined : replyPills[data.replyPill];
- const marks=pill ? [] : savedMarks;
- const state=pill?.[0] ?? primaryMark(data.state,marks) ?? hiddenStateMark ?? data.state;
+ const {reply,hiddenState,marks}=rowMarks(data);
+ const state=reply?.[0] ?? primaryMark(data.state,marks) ?? hiddenState ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
   field==='state' ? stateSearchText[state] :
   field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') :
@@ -8763,7 +8787,7 @@ function syncSuggestedAction(item,form){
 function syncNewAnswer(item){
  const state=item.querySelector('.list-row [data-label="State"]');
  const answerMark=state.querySelector('[data-new-answer]');
- if(listRowChip(item.dataset)==='answered' || (item.dataset.conversationChip && item.dataset.unreadAnswer==='true')){
+ if(showsNewAnswer(item.dataset)){
   if(!answerMark){
    const after=state.querySelector('[data-list-waits]') ?? [...state.querySelectorAll('.list-state')].at(-1);
    after.insertAdjacentHTML('afterend',newAnswerMarkup);
@@ -8989,7 +9013,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','agentQuestion','workQuestion','openFollowup','replyChip','replyPill','conversationChip','questionUpdate',
+        'waitingForAnswer','openAsk','agentQuestion','workQuestion','openFollowup','replyChip','replyPill','conversationChip','hasConversation','questionUpdate',
         'questionReadUpdates','unparkReplyChip','unparkReplyPill']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
@@ -9081,10 +9105,8 @@ function showListState(item,value,marks=item.dataset.marks){
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
  const cell=item.querySelector('.list-row [data-label="State"]');
- const savedMarks=itemMarks(item.dataset);
- const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
- const visibleReply=hiddenStateMark ? undefined : replyPills[item.dataset.replyPill];
- const primary=primaryMark(value,savedMarks);
+ const {reply:visibleReply,hiddenState:hiddenStateMark,marks:shownMarks}=rowMarks(item.dataset);
+ const primary=primaryMark(value,shownMarks);
  const pills=document.createDocumentFragment();
  if(primary || !hiddenStateMark){
   const pill=document.createElement('span');
@@ -9092,8 +9114,8 @@ function showListState(item,value,marks=item.dataset.marks){
   pill.textContent=''' + pill_text("visibleReply?.[0] ?? primary ?? value") + r''';
   pills.append(pill);
  }
- for(const mark of visibleReply ? [] : savedMarks){
-  if(mark===primary || mark==='New answer') continue;
+ for(const mark of shownMarks){
+  if(mark===primary || mark===newAnswerMark) continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
   pill.textContent=''' + pill_text("mark") + r''';
@@ -9111,9 +9133,9 @@ function showListState(item,value,marks=item.dataset.marks){
  }
  cell.prepend(pills);
  const note=cell.querySelector('[data-state-note]');
- if(note) note.hidden=Boolean(visibleReply) || !savedMarks.includes(note.dataset.stateNote);
+ if(note) note.hidden=!shownMarks.includes(note.dataset.stateNote);
  const waits=cell.querySelector('[data-list-waits]');
- if(waits) waits.hidden=!savedMarks.includes('Blocked');
+ if(waits) waits.hidden=!itemMarks(item.dataset).includes('Blocked');
  syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[5]=(visibleReply?.[0] ?? primary ?? hiddenStateMark ?? value).toLowerCase();
