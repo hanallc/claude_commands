@@ -1448,7 +1448,12 @@ window.fetch=(path,options)=>path===location.pathname
         initial = page_frame.with_owner(pages[0], "accounts", page_frame.NoShownOwner(), staff.StaffSnapshot(()),
                                         lambda: "", recipient=page_frame.OwnerNewItem.UNAVAILABLE,
                                         actions=accounts_page.page_actions()).decode()
+        # Give only the countdown a local clock. The refresh still uses the browser timers.
+        countdown = "function countDownMoves(card){"
+        self.assertIn(countdown, initial)
+        initial = initial.replace(countdown, countdown + "const {Date,setTimeout,clearTimeout}=moveClock;", 1)
         setup = r"""<script>
+let moveClock=window;
 const movePages=PAGES, realFetch=fetch;
 let movePage=0, posts=0, reads=0;
 window.fetch=(path,options)=>{
@@ -1511,25 +1516,35 @@ window.fetch=(path,options)=>{
   show()?.click();
   check(!dialog.open && card()?.hidden===false && card().textContent.includes(waitText),'Show opens the waiting card.');
   check(posts===0,'Close and Show send no move command.');
-  const began=performance.now();
-  Date.now=()=>CHECKED+performance.now()-began;
+  let now=CHECKED,timer;
+  moveClock={
+   Date:{now:()=>now},
+   setTimeout(run,delay){
+    timer={run,due:now+delay};
+    return timer;
+   },
+   clearTimeout(id){if(id===timer) timer=undefined;}
+  };
+  function advance(ms){
+   now+=ms;
+   if(!timer || timer.due>now) throw new Error('No countdown update was due.');
+   const {run}=timer;
+   timer=undefined;
+   run();
+  }
   await refresh(4);
   const clocks=()=>[...document.querySelectorAll('[data-accounts] .mv-away b')].map(b=>b.textContent);
-  const until=condition=>new Promise((resolve,reject)=>{
-   const observer=new MutationObserver(()=>{
-    if(!condition()) return;
-    observer.disconnect();clearTimeout(limit);resolve();
-   });
-   const limit=setTimeout(()=>{observer.disconnect();reject(new Error('Countdown did not advance: '+clocks()));},6500);
-   observer.observe(document.querySelector('main'),{childList:true,subtree:true});
-   if(condition()){observer.disconnect();clearTimeout(limit);resolve();}
-  });
   const before=reads;
   check(clocks().join()==='0:05,0:03','Use the two end times.');
-  await until(()=>clocks().join()==='0:04,0:02');
-  await until(()=>clocks().length===1);
-  check(clocks()[0]==='0:02','Remove only the earlier result.');
-  await until(()=>!card());
+  advance(1000);
+  check(clocks().join()==='0:04,0:02','Update both clocks after one second.');
+  // A stalled browser runs one late callback for the two seconds.
+  advance(2000);
+  check(clocks().length===1 && clocks()[0]==='0:02','Remove only the earlier result.');
+  advance(1000);
+  check(clocks().join()==='0:01','Keep the last result until its end time.');
+  advance(1000);
+  check(!card(),'Remove the card when the last move expires.');
   check(reads===before,'Count down and remove both results without a page read.');
   await refresh(4);
   check(!card(),'Ignore expired results from an old render.');
