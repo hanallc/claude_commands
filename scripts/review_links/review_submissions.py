@@ -3411,9 +3411,6 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
             changed = save()
     except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
         raise SubmissionError(str(error)) from error
-    if scoped.kind in (SubmissionKind.BUG, SubmissionKind.INVESTIGATION) and list_settings.is_moved(
-            list_settings.Family.INVESTIGATIONS):
-        return changed
     record = members if members is not None else staff.snapshot()
     file_exchange = cast(Callable[[ScopedSubmissionKey, staff.StaffSnapshot], None],
                          import_module("scripts.review_links.answer_sources").file_saved_submission)

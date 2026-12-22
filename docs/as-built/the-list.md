@@ -894,11 +894,19 @@ Only a read investigation without an item can stay in the store alone.
 The move keeps the source files and stores the map in `family-moves/investigations.json`.
 Each item keeps its owner, state, queue place and existing reports.
 The move adds missing reports and verified exchanges.
+Each unread answer on a visible Review card stays unread on its item, even when the item is Closed.
+The move keeps the read state of answers already on the List.
+Mark read clears the unread mark on the item and leaves the old record unchanged.
+The move map records which answers had a visible Review card.
+The command `investigation.py read` marks replies through the time of the selected answer.
+A newer answer on the same item stays unread.
 Each source has its own `record_details` entry under `investigation/<owner>/I<n>`.
 A later edit keeps the original details under `at_move`.
 The item has no question registration for this move.
 After release, the old file reads as closed. Use `investigation.list_evidence_record(key)` for the current report.
-The Studio row keeps the old investigation keys for search. The detail reads the history from the full item.
+Studio uses the current item owner for the Owner filter and its counts.
+Search accepts the old owner and number. The detail reads the history from the full item.
+A new answer uses the same exchange and unread mark as before the move.
 
 Run `family_move_proof.py investigations` only inside a fresh sealed copy.
 The proof tests a missing bug destination before it prepares any missing links from step 14 rule 1.

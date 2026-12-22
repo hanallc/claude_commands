@@ -570,6 +570,33 @@ def awaits_reply(record: Investigation) -> bool:
         and isinstance(record.list_destination, ListDestination))
 
 
+@dataclass(frozen=True)
+class MovedAnswer:
+    record: Investigation
+    path: Path
+    destination: ListDestination
+    replies: frozenset[list_records.ReturnedAnswerId]
+
+
+def moved_answers(owners: set[staff.StaffId]) -> Iterator[MovedAnswer]:
+    """Read only answers that had a visible Review card at the move."""
+    lookup = cast(Callable[[set[staff.StaffId]], Iterator[MovedAnswer]],
+                  import_module("scripts.production.family_move").investigation_answers)
+    return lookup(owners)
+
+
+def read_command(owner: staff.StaffId, identity: str) -> None:
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        for answer in moved_answers({owner}):
+            if answer.record.id == identity:
+                if answer.replies:
+                    read = cast(Callable[[MovedAnswer], None],
+                                import_module("scripts.production.the_list").read_investigation_answer)
+                    read(answer)
+                return
+    _ = mark_read(owner, identity)
+
+
 def moved_destination(key: str) -> ListDestination | NoListDestination:
     lookup = cast(Callable[[str], ListDestination | NoListDestination],
                   import_module("scripts.production.family_move").investigation_destination)
@@ -662,10 +689,11 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
     store = _store(owner)
     items: list[Investigation] = []
     roots = record_store.known_folders(record_store.RecordKind.INVESTIGATION, owner)
-    listed = list_paths_by_owner(sources=sources)
-    old = () if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources) else record_store.stored_paths(
-        roots, sources=sources)
-    for path in (*old, *listed.get(owner, ())):
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        paths = list_paths_by_owner(sources=sources).get(owner, [])
+    else:
+        paths = record_store.stored_paths(roots, sources=sources)
+    for path in paths:
         if sources is not None:
             sources.append(path)
         if "archive" in path.parts and not _record_id(path):
@@ -980,8 +1008,6 @@ def prepare_answer(owner: staff.StaffId, identity: str, text: str, *,
 
     def save_and_file() -> Investigation:
         record, _ = save()
-        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
-            return record
         file_exchange = cast(Callable[[Investigation], None],
                              import_module("scripts.review_links.answer_sources").file_saved_investigation)
         file_exchange(record)
@@ -1408,7 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
             _ = answer(owner, cast(str, args.id), new_item_answer.checked_text(cast(str, args.text),
                                                                                 cast(str, args.new_item)))
         elif command == "read":
-            _ = mark_read(owner, cast(str, args.id))
+            read_command(owner, cast(str, args.id))
         elif command == "remove":
             identity = cast(str, args.id)
             removed = remove(owner, identity, caller=caller, members=record)

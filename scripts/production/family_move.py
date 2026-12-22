@@ -18,13 +18,14 @@ import json
 import os
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum, auto
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from typing import TypedDict, cast, final, override
+from typing import NotRequired, TypedDict, cast, final, override
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -53,6 +54,7 @@ class PlannedRecord(TypedDict):
     item: str
     open: bool
     group: str
+    unread: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -256,6 +258,15 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
         records.append(planned)
     if lost:
         raise MoveFault("\n".join(lost))
+    if family is Family.INVESTIGATIONS:
+        cards = review_items.investigation_items(members, states=(review_items.ReviewState.OPEN,))
+        zone = ZoneInfo("UTC")
+        index = the_list.ReviewHandoffIndex.from_records(known.rows.values(), zone)
+        visible = {card.key for card in answer_sources.apply_review_handoffs(cards, zone, members=members, index=index)
+                   if card.unread_answer and not review_items.on_list(card)}
+        for planned in records:
+            if planned["key"] in visible:
+                planned["unread"] = True
     plan = Plan(family, keeper.id, tuple(records))
     _unique(plan.records)
     for planned in plan.moved():
@@ -456,6 +467,31 @@ def _change_question_history(keeper: staff.StaffId, identity: str) -> None:
     store.write(identity, {**fields, "filed_exchanges": "[]"}, body)
 
 
+def investigation_answers(owners: set[staff.StaffId]) -> Iterator[investigation.MovedAnswer]:
+    """The map records visibility at the move. The item records which replies remain unread."""
+    plan = read_plan(Family.INVESTIGATIONS)
+    items: dict[str, list_records.ListItem] = {}
+    for row in plan.moved():
+        key = row["key"]
+        if not row.get("unread") or staff.StaffId(key.split("/")[1]) not in owners:
+            continue
+        identity = row["item"]
+        if identity not in items:
+            items[identity] = list_records.load(plan.keeper, identity)
+        item = items[identity]
+        destination = ListDestination(plan.keeper, item.number)
+        record = investigation.item_record(item, destination, key, read_proof=False)
+        origin = record.submission
+        source = (f"submission/{record.kind}/{origin.request_id}"
+                  if isinstance(origin, new_item_dialog.ReviewSubmission) else key)
+        replies = frozenset(reply for reply in list_records.unread_answer_ids(item)
+                            if isinstance(reply, list_records.ReturnedAnswerId) and reply.source_key == source)
+        # Keep the title and command of the source card even on a Closed item.
+        card = replace(record, state=investigation.InvestigationState.ANSWER_READY,
+                       list_destination=investigation.NoListDestination.ABSENT)
+        yield investigation.MovedAnswer(card, Path(row["path"]), destination, replies)
+
+
 def investigation_destination(key: str) -> ListDestination | investigation.NoListDestination:
     plan = read_plan(Family.INVESTIGATIONS)
     for row in plan.records:
@@ -533,7 +569,10 @@ def _read_investigation(context: MoveContext) -> the_list.MovedInvestigations:
                 raise MoveFault(f"{key}: conflicting exchange on {original.id}.")
         else:
             exchanges.append(list_exchange.FiledExchange.from_exchange(exchange))
-    return the_list.MovedInvestigations(added, {key: details}, tuple(exchanges))
+    unread = tuple(entry for entry in exchanges if context.planned.get("unread")
+                   and isinstance(entry.answer, list_exchange.ExchangeAnswer)
+                   and entry.answer.read is list_exchange.AnswerRead.UNREAD)
+    return the_list.MovedInvestigations(added, {key: details}, tuple(exchanges), unread)
 
 
 def _compare_investigation(context: MoveContext, history: the_list.MovedInvestigations
@@ -549,7 +588,7 @@ def _compare_investigation(context: MoveContext, history: the_list.MovedInvestig
 def _join_investigations(before: the_list.MovedInvestigations, added: the_list.MovedInvestigations
                          ) -> the_list.MovedInvestigations:
     return the_list.MovedInvestigations(before.reports + added.reports, before.details | added.details,
-                                        before.exchanges + added.exchanges)
+                                        before.exchanges + added.exchanges, before.unread + added.unread)
 
 
 def _verify_investigation(context: MoveContext, original: list_records.ListItem) -> HistoryCheck:
@@ -565,6 +604,10 @@ def _verify_investigation(context: MoveContext, original: list_records.ListItem)
                 and all(report in list_records.item_reports(item) for report in list_records.item_reports(history.merged(original)))
                 and all(entry in item.filed_exchanges for entry in (*original.filed_exchanges, *history.exchanges))
                 and all(item.record_details.get(k) == v for k, v in original.record_details.items()))
+    if context.planned.get("unread") and admission.is_stopped():
+        unread = list_records.unread_answer_ids(item)
+        complete = complete and bool(history.unread) and all(
+            list_records.ReturnedAnswerId(entry.source_key, entry.exchange_id) in unread for entry in history.unread)
     return HistoryCheck(complete, NoRegistration.UNREGISTERED)
 
 
@@ -652,12 +695,54 @@ def inventory(plan: Plan) -> Inventory:
     return found
 
 
+def _expected_answer_logs(plan: Plan, before: Inventory) -> Inventory:
+    """Compute the allowed log suffix from the original records and their verified exchanges."""
+    store = list_records.item_store(plan.keeper)
+    members = staff.snapshot()
+    returns: dict[str, list[list_records.ItemChange]] = {}
+    originals: dict[str, list_records.ListItem] = {}
+    for row in plan.moved():
+        if not row.get("unread") or row["item"] not in plan.writes:
+            continue
+        identity = row["item"]
+        old = before[identity]
+        fields = {name: value for name, value in old.items() if not name.startswith("$")}
+        item = list_records.read_item(store, identity, fields, old["$body"])
+        originals[identity] = item
+        context = MoveContext(row, item, ListDestination(plan.keeper, item.number), members)
+        for entry in _read_investigation(context).unread:
+            answer = entry.answer
+            if isinstance(answer, list_exchange.ExchangeAnswer) and isinstance(answer.time, datetime):
+                author = entry.answerer
+                source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
+                key = list_records.ReturnedAnswerId(entry.source_key, entry.exchange_id)
+                returns.setdefault(identity, []).append(list_records.ItemChange(
+                    answer.time, list_records.ReturnedAnswer(key, answer.text), source))
+    expected: Inventory = {}
+    for identity, entries in returns.items():
+        item = originals[identity]
+        entries.sort(key=lambda entry: entry.time)
+        latest = entries[-1].time
+        since = latest
+        if item.state is not list_records.ItemState.CLOSED and isinstance(item.unread_since, datetime):
+            since = max(item.unread_since, latest)
+        fields = before[identity].copy()
+        fields["$body"] = the_list.append_answer_log(fields["$body"], entries)
+        if since != item.unread_since:
+            fields["unread_since"] = list_records.time_text(since)
+        if max(item.updated, latest) != item.updated:
+            fields["updated"] = list_records.time_text(latest)
+        expected[identity] = fields
+    return expected
+
+
 def _inventory_check(plan: Plan, before: Inventory, after: Inventory) -> CheckLine:
     faults: list[str] = []
+    expected = _expected_answer_logs(plan, before) if plan.family is Family.INVESTIGATIONS else {}
     for identity in sorted(before.keys() ^ after.keys()):
         faults.append(f"{identity}: {'added' if identity in after else 'missing'}")
     for identity in sorted(before.keys() & after.keys()):
-        old, new = before[identity], after[identity]
+        old, new = expected.get(identity, before[identity]), after[identity]
         fields = old.keys() | new.keys()
         if identity in plan.writes:
             if plan.family is Family.QUESTIONS and not any(

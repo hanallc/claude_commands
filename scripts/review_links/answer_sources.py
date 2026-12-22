@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
@@ -416,7 +416,9 @@ class ExchangeVerifier:
         self.report = (source.source.record if not native and isinstance(source.source, review_items.InvestigationSource)
                        else None)
         self.legacy_bug = (self.report is not None and self.report.kind is investigation.InvestigationKind.BUG
-                           and not self.report.belongs_on_list)
+                           and (not self.report.belongs_on_list or (
+                               self.report.id.startswith("I") and self.report.purpose is investigation.InvestigationPurpose.INVESTIGATE
+                               and list_settings.is_moved(list_settings.Family.INVESTIGATIONS))))
         native_pairs = source.item.get("followups", []) if native else []
         self.prompts = _question_prompts(log)
         self.windows = _reply_windows(log, self.prompts)
