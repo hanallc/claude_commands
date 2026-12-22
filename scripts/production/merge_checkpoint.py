@@ -405,8 +405,9 @@ def report_worktree_result(result: worktrees.Ended | worktrees.Kept) -> None:
         checkpoint_gate.report("worktrees", "kept", f"{result.path}: {result.reason}".replace("\n", "; "))
 
 
-def report_pushed_worktrees(production: ProductionDocument, *, present: bool) -> None:
-    for result in worktrees.end_landed(production.checkout, production.merge_branch, present=present):
+def report_pushed_worktrees(production: ProductionDocument) -> None:
+    """Report or end each landed worktree. The scan can take minutes, so call it after main moves."""
+    for result in worktrees.end_landed(production.checkout, production.merge_branch):
         report_worktree_result(result)
 
 
@@ -2606,8 +2607,8 @@ def checkpoint_destinations(request: MergeRequest | ChildHandoffRequest) -> prod
 
 
 def finish_promotion(request: MergeRequest | ChildHandoffRequest, result: CheckpointPublication) -> None:
-    report_pushed_worktrees(request.production, present=False)
     finish_promotion_targets(checkpoint_destinations(request), label=promotion_label(request), result=result)
+    report_pushed_worktrees(request.production)
 
 
 def promote_targets(destinations: production_doc.NoPromotion | production_doc.PromoteTo,
@@ -3289,8 +3290,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                             tip = publish_checkpoint(request, request.scratch, candidate.tip)
                         if isinstance(shared, PublishNow) or shared.tip != tip:
                             advance_showrunner_checkout(production, tip)
-                        if isinstance(shared, PublishNow) or not shared.tip:
-                            report_pushed_worktrees(request.production, present=True)
                         if bump:
                             paths = tuple(good(git(request.production.checkout, "diff", "--name-only", "--no-renames",
                                                    before_merge_tip, tip), "test").splitlines())
@@ -4198,7 +4197,6 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
                     tip = publish_checkpoint(shared, log.parent, candidate.tip)
                     if isinstance(shared.production, GateProduction):
                         advance_showrunner_checkout(shared.production, tip)
-                    report_pushed_worktrees(shared.production, present=True)
                     if isinstance(batch_checkout.legacy_exclusion, NoBatchDrop):
                         batch_checkout.record.retire()
                     published = promote(shared, tip, local_only=True)
@@ -5629,7 +5627,6 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
     if group.resume_action() is merge_group_record.ResumeAction.PROMOTE:
         group = group.begin(merge_group_record.Step.PROMOTING, tip=tip)
         advance_showrunner_checkout(batch.production, tip)
-        report_pushed_worktrees(batch.production, present=True)
         published = promote(shared, tip, local_only=True)
         for _, request, _ in rows:
             delete_landed_branch(request, checkpoint_work_branch(request, already_merged=True), published, tip)
@@ -6655,7 +6652,7 @@ def finish_handoff_promotion(request: ChildHandoffRequest, merge_head: str,
             _ = prepared.replace(done)
             sync_folder(done.parent)
     else:
-        report_pushed_worktrees(request.production, present=False)
+        report_pushed_worktrees(request.production)
 
 
 def notify_published_style(production: ProductionDocument, merge_head: str, tip: str) -> None:
@@ -6735,7 +6732,6 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                     if candidate.tip != tip:
                         tip = push_git(request.production, candidate.tip)
                     advance_showrunner_checkout(production, tip)
-                    report_pushed_worktrees(request.production, present=True)
                     published = promote_handoff(request, delivery.merge_head, tip)
                 finish_handoff_promotion(request, delivery.merge_head, published)
             else:
@@ -6794,7 +6790,6 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                                         f"ci({request.production.name}): format fixes after {request.child.name} style hand-off",
                                         request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=candidate.tip)
             advance_showrunner_checkout(production, tip)
-            report_pushed_worktrees(request.production, present=True)
             published = promote_handoff(request, merge_head, tip)
         finish_handoff_promotion(request, merge_head, published)
     except CheckpointValidationFailed:

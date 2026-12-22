@@ -203,7 +203,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             return run_git(repo, *arguments, check=check, input_text=input_text)
 
         with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
-            results = worktrees.end_landed(self.repository, "integration", present=False)
+            results = worktrees.end_landed(self.repository, "integration")
 
         self.assertCountEqual(
             [(type(result).__name__, result.path) for result in results],
