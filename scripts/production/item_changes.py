@@ -5,6 +5,7 @@ from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import datetime
 from functools import cached_property, wraps
 from hashlib import sha256
 from importlib import import_module
@@ -26,7 +27,8 @@ class _List(Protocol):
     def change_item_records(self) -> dict[str, ScannedListRow]: ...
     def save_item(self, store: record_store.NumberedRecords, item: ListItem) -> None: ...
     def change_task(self, title: str, owner: staff.StaffId, requester: staff.StaffId | list_exchange.Nate,
-                    key: Callable[[int], str], attach: Callable[[ListItem], ListItem], preview: int) -> ScannedListRow: ...
+                    key: Callable[[int], str], attach: Callable[[ListItem], ListItem], preview: int, *,
+                    merge: str, check: str, live: bool) -> ScannedListRow: ...
 
 
 def _api() -> _List:
@@ -79,6 +81,7 @@ class Index:
         self.items: dict[str, ScannedListRow] = _api().change_item_records()
         self.entries: dict[str, dict[str, dict[str, str]]] = {}
         self.requests: dict[str, str] = {}
+        self.proving: dict[str, dict[str, str]] = {}
         self.preview: int = 1
         for saved in self.items.values():
             self.update(saved)
@@ -92,6 +95,8 @@ class Index:
                 continue
             details = cast(ChangeDetails, item.record_details[key])
             self.entries.setdefault(details["listing"], {})[key] = _row(item, report, details)
+            if _proving(item, details["merge"], key):
+                self.proving.setdefault(details["merge"], {})[item.id] = key
             if details["request"]:
                 self.requests[details["request"]] = key
 
@@ -196,6 +201,31 @@ def warn_reason(binding: Visible, key: str, identity: str, warnings: list[str]) 
                         + f"Use change_review.py move-item --row {key} --from {identity} --item L<number>.")
 
 
+def _proving(item: ListItem, merge: str, key: str) -> bool:
+    return (item.item_type is list_records.ItemType.TASK
+            and list_records.shown_step(item) is list_records.WorkStep.PROVING
+            and any(isinstance(entry.what, list_records.StepStarted) and entry.source == "change review"
+                    and entry.what.event_id == f"change:{merge}:{key}" and entry.what.working_count == item.working_count
+                    for entry in item.log))
+
+
+def on_main(merge: str, moment: datetime, *, preview: bool) -> None:
+    """Deliver only the Tasks that this merge started at Proving."""
+    def deliver(item: ListItem) -> ListItem:
+        if key not in item.record_details or not _proving(item, merge, key):
+            return item
+        details = cast(ChangeDetails, item.record_details[key])
+        check = " ".join(details["check"].split())
+        state, eta = list_records.ItemState.DELIVERED, list_records.EtaStatus.DELIVERED
+        change = list_records.FieldChange("Updated", {"state": state, "eta": eta, "next_step": check})
+        log = (*item.log, list_records.ItemChange(moment, change, "change review"))
+        return replace(item, state=state, eta=eta, next_step=check, updated=moment, log=log)
+
+    for identity, key in index().proving.get(merge, {}).items():
+        if list_settings.read_model(list_records.folder(index().items[identity].keeper)) is list_settings.Model.NEW:
+            _edit(identity, deliver, preview)
+
+
 def _attach(item: ListItem, key: str, words: str, details: ChangeDetails) -> ListItem:
     report = ListReport(ReportKind.CHANGE, key, words)
     return replace(list_records.with_report(item, report), record_details={**item.record_details, key: details},
@@ -206,15 +236,16 @@ def _edit(identity: str, edit: Callable[[ListItem], ListItem], preview: bool) ->
     saved = index().items[identity]
     store = list_records.item_store(saved.keeper)
     with nullcontext() if preview else store.locked():
-        item = edit(saved.item if preview else list_records.load(saved.keeper, identity))
-        if not preview:
+        before = saved.item if preview else list_records.load(saved.keeper, identity)
+        item = edit(before)
+        if not preview and item is not before:
             _api().save_item(store, item)
         index().update(replace(saved, item=item))
 
 
 @session
 def save(path: Path, identity: str, words: str, details: ChangeDetails, preview: bool, *,
-         key: str = "", owner: staff.StaffId = _NO_OWNER,
+         key: str = "", owner: staff.StaffId = _NO_OWNER, live: bool = True,
          requester: staff.StaffId | list_exchange.Nate = list_exchange.Nate.USER) -> dict[str, str]:
     if identity and not key and details["merge"]:
         item = index().items[identity].item
@@ -241,13 +272,17 @@ def save(path: Path, identity: str, words: str, details: ChangeDetails, preview:
             while key in item.record_details:
                 count += 1
                 key = f"{base}-{count}"
+        if (identity and item.item_type is list_records.NoItemType.ABSENT and not list_records.item_reports(item)
+                and list_settings.read_model(list_records.folder(index().items[identity].keeper)) is list_settings.Model.NEW):
+            item = replace(item, item_type=list_records.item_type(item))
         return _attach(item, key, words, details)
 
     if identity:
         _edit(identity, attach, preview)
     else:
         saved = _api().change_task(" ".join(words.split()), owner, requester, make, attach,
-                                   index().preview if preview else 0)
+                                   index().preview if preview else 0, merge=details["merge"],
+                                   check=" ".join(details["check"].split()), live=live)
         index().update(saved)
         if preview:
             index().preview = saved.item.number + 1
@@ -256,7 +291,7 @@ def save(path: Path, identity: str, words: str, details: ChangeDetails, preview:
 
 def _publish(path: Path, item: Visible, production: Path, record: staff.StaffSnapshot,
             requester: staff.StaffId | list_exchange.Nate | None, details: ChangeDetails,
-            preview: bool, warn: Callable[[str], None]) -> dict[str, str]:
+            preview: bool, warn: Callable[[str], None], *, live: bool) -> dict[str, str]:
     warnings: list[str] = []
     label = details["merge"] or details["request"] or item.change
     work = selection(item, item.work_item, index().items, label, warnings)
@@ -266,7 +301,7 @@ def _publish(path: Path, item: Visible, production: Path, record: staff.StaffSna
         router = change_routing.StaffRouting(record, {}, sources=[])
         cells = {"Producer": details["producer"], "Production": details["production"], "Change": item.change}
         owner = owner_for(router, cells, path, production, record)
-        row = save(path, "", item.change, details, preview, owner=owner, requester=requester or owner)
+        row = save(path, "", item.change, details, preview, owner=owner, requester=requester or owner, live=live)
         warn_reason(item, row["#"], row["Item"], warnings)
     for warning in warnings:
         warn(warning)
@@ -309,7 +344,7 @@ def take_back(merge: str) -> list[str]:
 def publish_rows(path: Path, production: Path, record: staff.StaffSnapshot, items: list[Visible],
                  images: dict[int, str], identities: list[str], producers: list[str], merge: str,
                  live: str, request: str, urgency: str, requester: staff.StaffId | list_exchange.Nate | None,
-                 preview: bool, warn: Callable[[str], None]) -> list[dict[str, str]]:
+                 preview: bool, warn: Callable[[str], None], *, before_push: bool) -> list[dict[str, str]]:
     saved: list[dict[str, str]] = []
     for position, image in images.items():
         item = items[position]
@@ -318,5 +353,5 @@ def publish_rows(path: Path, production: Path, record: staff.StaffSnapshot, item
             "production": identities[position], "producer": producers[position], "from_record": item.from_record,
             "listing": path.name, "request": request, "urgency": urgency,
         }
-        saved.append(_publish(path, item, production, record, requester, details, preview, warn))
+        saved.append(_publish(path, item, production, record, requester, details, preview, warn, live=not before_push))
     return saved

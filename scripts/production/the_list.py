@@ -44,7 +44,7 @@ from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
 from scripts.production import list_design, list_questions, list_settings, list_workflows, step_events
 from scripts.production import list_destination
-from scripts.production import list_records, new_records
+from scripts.production import list_records, new_records, step_events
 from scripts.production.list_records import (
     AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
     AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
@@ -3207,8 +3207,16 @@ def _change_item(number: int, title: str, owner: staff.StaffId, review_key: str,
                      requested_by=requested_by, reviews=(review_key,))
 
 
+def _first_step(item: ListItem, event_id: str, step: list_records.WorkStep, source: str) -> ListItem:
+    item = step_events.begin_again(item)
+    moment = item.log[0].time
+    event = list_records.StepStarted(event_id, item.working_count, source, str(item.owner), step, moment)
+    return step_events.record(item, event, source=source, moment=moment)
+
+
 def change_task(title: str, owner: staff.StaffId, requester: staff.StaffId | list_exchange.Nate,
-                key: Callable[[int], str], attach: Callable[[ListItem], ListItem], preview: int) -> ScannedListRow:
+                key: Callable[[int], str], attach: Callable[[ListItem], ListItem], preview: int, *,
+                merge: str, check: str, live: bool) -> ScannedListRow:
     """Save the new Task and its first report together. A preview only assigns the number."""
     members = staff.authority_snapshot()
     route = report_route(owner, members)
@@ -3216,8 +3224,17 @@ def change_task(title: str, owner: staff.StaffId, requester: staff.StaffId | lis
     store = item_store(route.keeper)
     with nullcontext() if preview else _list_allocation(store):
         number = max(preview, store.next_number())
-        item = _change_item(number, title, owner, key(number), "change review", ItemType.TASK, route,
-                            requested_by=requested_by)
+        review_key = key(number)
+        if live and _new_model(route.keeper):
+            item = _new_item(number, title, owner, route.keeper, "change review",
+                             {"producer": route.producer, "unit": route.unit, "item_type": ItemType.TASK,
+                              "state": ItemState.DELIVERED, "eta": EtaStatus.DELIVERED, "next_step": check},
+                             requested_by=requested_by, reviews=(review_key,))
+        else:
+            item = _change_item(number, title, owner, review_key, "change review", ItemType.TASK, route,
+                                requested_by=requested_by)
+            if item.state is ItemState.WORKING:
+                item = _first_step(item, f"change:{merge}:{review_key}", list_records.WorkStep.PROVING, "change review")
         item = attach(item)
         _require_active_producers((item.producer,), members)
         if not preview:
@@ -5028,6 +5045,11 @@ def move_review_waits(root: Path, members: staff.StaffSnapshot) -> list[list_des
     return moved
 
 
+@dataclass(frozen=True)
+class TypedRecord(new_records.ReservedRecord):
+    item_type: ItemType
+
+
 class NewReportItem(Enum):
     ALLOCATE = "allocate a report without selecting a linked item"
 
@@ -5284,6 +5306,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             members = staff.authority_snapshot()
             unit_name = _review_unit_name(unit, members) if isinstance(unit, ReviewListUnit) else unit
             new_fields: ItemChanges = {"producer": producer, "unit": unit_name, "state": state}
+            if isinstance(reservation, TypedRecord):
+                new_fields["item_type"] = reservation.item_type
             if isinstance(reservation, new_records.ReservedRecord) and report.kind is ReportKind.EFFICIENCY:
                 new_fields["tags"] = (EFFICIENCY_TAG,)
             if list_records.TYPE_BY_REPORT[report.kind] is ItemType.TASK and _new_model(keeper):
@@ -5294,6 +5318,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                                      reviews=reviews, requested_by=requested_by), report=report)
             if isinstance(reservation, new_records.ReservedRecord):
                 item = replace(item, record_details=reservation.details)
+            if isinstance(reservation, TypedRecord) and state is ItemState.WORKING:
+                item = _first_step(item, f"create:{report.evidence_key}", list_records.WorkStep.WRITING, source)
             if _new_model(keeper):
                 _require_proposal_request(item)
             if report.kind in (ReportKind.BUG, ReportKind.ENHANCEMENT, ReportKind.FEATURE):

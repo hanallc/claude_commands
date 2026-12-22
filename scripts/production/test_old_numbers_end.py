@@ -240,7 +240,10 @@ class OldNumbersEndTests(unittest.TestCase):
                 if maker == "decision":
                     keeper, owner, folder, identity = self.style_proposal(cleanup)
                 else:
+                    _ = cleanup.enter_context(patch.object(test_review_submissions, "OWNER", staff.StaffId(str(uuid4()))))
                     keeper = self.page_keeper(cleanup)
+                    if route is Route.MOVED:
+                        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
                     list_settings.write_routes(list_records.folder(keeper), {Family.PROPOSALS: route})
                     owner = test_review_submissions.OWNER
                     root = record_store.state_root().parent
@@ -298,6 +301,15 @@ class OldNumbersEndTests(unittest.TestCase):
                 assert isinstance(item.report, list_records.ListReport)
                 self.assertEqual((item.report.kind, item.report.evidence_key),
                                  (list_records.ReportKind.PROPOSAL, f"proposal/{owner}/{identity}"))
+                if maker == "form":
+                    self.assertEqual((list_records.item_type(item), item.requested_by),
+                                     (list_records.ItemType.PROPOSAL, list_records.RequestedBy.NATE))
+                else:
+                    self.assertEqual((list_records.item_type(item), item.requested_by),
+                                     (list_records.ItemType.ENHANCEMENT, owner))
+                if maker == "decision":
+                    self.assertEqual((item.state, list_records.shown_step(item)),
+                                     (list_records.ItemState.WORKING, list_records.WorkStep.WRITING))
                 self.assertEqual(list(folder.glob("*.md")), [])
                 self.assertEqual(list((record_store.state_root() / "record-ids").glob("proposal.*")), [])
 
@@ -329,6 +341,7 @@ class OldNumbersEndTests(unittest.TestCase):
         fixture.setUp()
         fixture.standing_units("names")
         keeper = fixture.configure_list_keeper().id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
         list_settings.write_routes(list_records.folder(keeper), {Family.PROPOSALS: Route.MOVED})
         with fixture.ledger() as ledger, redirect_stdout(io.StringIO()):
             first = fixture.hold(ledger, rule=fixture.always)
@@ -354,9 +367,14 @@ class OldNumbersEndTests(unittest.TestCase):
             def flush(self) -> None:
                 raise InterruptedError("The report stopped after one candidate.")
 
-        for route, stop in ((Route.MOVED, False), (Route.MOVED, True), (Route.SOURCE, False)):
-            with self.subTest(route=route, stop=stop), ExitStack() as cleanup:
+        for route, stop, model in ((Route.MOVED, False, list_settings.Model.NEW),
+                                   (Route.MOVED, True, list_settings.Model.NEW),
+                                   (Route.MOVED, False, list_settings.Model.OLD),
+                                   (Route.SOURCE, False, list_settings.Model.NEW)):
+            with self.subTest(route=route, stop=stop, model=model), ExitStack() as cleanup:
+                _ = cleanup.enter_context(patch.object(test_review_submissions, "OWNER", staff.StaffId(str(uuid4()))))
                 keeper = self.page_keeper(cleanup)
+                list_settings.write_model(list_records.folder(keeper), model)
                 list_settings.write_routes(list_records.folder(keeper), {Family.EFFICIENCY: route})
                 root = record_store.state_root().parent
                 note = root / "nightly.md"
@@ -403,7 +421,11 @@ class OldNumbersEndTests(unittest.TestCase):
                 self.assertEqual({card.id for card in cards}, {f"builds/{item.id}" for item in items})
                 for item in items:
                     self.assertRegex(item.id, r"^L[1-9][0-9]*$")
-                    self.assertEqual(list_records.item_type(item), list_records.ItemType.PROPOSAL)
+                    if model is list_settings.Model.OLD:
+                        self.assertEqual(list_records.item_type(item), list_records.ItemType.PROPOSAL)
+                    else:
+                        self.assertEqual((list_records.item_type(item), item.requested_by),
+                                         (list_records.ItemType.ENHANCEMENT, test_review_submissions.OWNER))
                     self.assertEqual(item.tags, (list_records.Tag("efficiency"),))
                     assert isinstance(item.report, list_records.ListReport)
                     key = f"efficiency/{test_review_submissions.OWNER}/{item.id}"
@@ -472,6 +494,9 @@ class OldNumbersEndTests(unittest.TestCase):
         self.assertEqual(the_list.records(keeper), before)
         first, later = publish(change, second)
         self.assertEqual(preview[:2], [first, later])
+        task_preview, = change_review.append_rows(path, [separate], change_review.today(), separate.checkpoint,
+            fixture.doc, record=members, repo=fixture.repo, bind_items=True,
+            rehearsal=change_review.ListRehearsal.of(home))
         new, = publish(separate)
         self.assertEqual(publish(change, second), [])
         saved, task = sorted(the_list.records(keeper), key=lambda item: item.number)
@@ -481,6 +506,9 @@ class OldNumbersEndTests(unittest.TestCase):
         self.assertEqual([change_review.row_id(row) for row in (first, later, new)],
                          [key, key + "-2", f"change/{task.owner}/{task.id}/bbbbbbbb"])
         self.assertEqual(task.item_type, list_records.ItemType.TASK)
+        self.assertEqual((task.state, task.eta, task.next_step),
+                         (list_records.ItemState.DELIVERED, list_records.EtaStatus.DELIVERED, separate.item.how()))
+        self.assertEqual(task_preview, new)
         self.assertEqual([report.words for report in list_records.item_reports(saved)], [line.change, second.item.change])
         self.assertEqual(set(saved.record_details), {key, key + "-2"})
         self.assertEqual([file.stem for file in sorted(folder.glob("L*.md"))], [work.id, task.id])
@@ -616,6 +644,29 @@ class OldNumbersEndTests(unittest.TestCase):
         self.assertEqual(len(written), 2)
         self.assertEqual(scan("7" * 40, unnamed, named, copy), [])
         self.assertEqual(path.read_bytes(), original)
+        legacy = the_list.add(keeper, "Bug: check the menu", owner=fixture.unit.id, source="test", changes={})
+        store = list_records.item_store(keeper)
+        with store.locked():
+            the_list.save_item(store, replace(legacy, item_type=list_records.NoItemType.ABSENT))
+        _ = publish(replace(change, item=replace(line, change="Open the menu", work_item=change_review.WorkListItem(legacy.id))))
+        self.assertEqual(list_records.load(keeper, legacy.id).item_type, list_records.ItemType.BUG)
+
+        pending = replace(separate, checkpoint=source, item=replace(separate.item, change="Keep the draft", from_record=True))
+        early, = change_review.append_rows(path, [pending], change_review.today(), merge, fixture.doc,
+            record=members, repo=fixture.repo, bind_items=True, before_push=True)
+        early_key = change_review.row_id(early)
+        identity = early_key.split("/")[2]
+        proving = list_records.load(keeper, identity)
+        self.assertEqual((proving.state, proving.eta, list_records.shown_step(proving)),
+                         (list_records.ItemState.WORKING, list_records.EtaStatus.NO_ETA_YET, list_records.WorkStep.PROVING))
+        _ = fixture.git("push", "origin", "HEAD:main")
+        for attempt in range(2):
+            with self.subTest(scan=attempt):
+                _ = change_review.list_ready_rows(fixture.repo, fixture.doc, "main", review_list=path, record=members)
+                delivered = list_records.load(keeper, identity)
+                self.assertEqual((delivered.state, delivered.eta, delivered.next_step, len(delivered.log)),
+                                 (list_records.ItemState.DELIVERED, list_records.EtaStatus.DELIVERED,
+                                  pending.item.how(), len(proving.log) + 1))
         list_settings.write_routes(folder, {Family.CHANGES: Route.SOURCE})
         source_row, = publish(change)
         self.assertEqual(change_review.row_id(source_row), "C1")
