@@ -89,7 +89,7 @@ It refuses only when the folder lease proves that the holder ended or the PID wa
 The refusal lists each path and gives one `copies.py mirror-remove` command for it.
 The scratch coordinator handles removal of build clones and older clones in the scratch root or session folders.
 A Mac test claim keeps a local task clone when its work folder is the clone or a folder inside it.
-Cleanup checks all claims and lost Mac fences for the recorded repository.
+Cleanup checks all claims and lost Mac fences across all repositories.
 It keeps the clone if it cannot determine the work folders or if a claim covers all repositories.
 A repository claim keeps every Mac mirror of that repository. The same rule applies to remote hosts and other mirrors.
 The lease, process, busy lock and Git publication checks still apply.

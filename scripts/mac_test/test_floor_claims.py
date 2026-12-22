@@ -48,12 +48,12 @@ class FloorClaimReplyTests(unittest.TestCase):
         self.assertEqual(cast(object, json.loads(output.getvalue())), {
             "repositories": ["hana", "scripts"],
             "mirrors": [{"host": "mac", "path": "mirror", "session": "mirror holder"}],
-            "worktrees": {
-                "hana": [{"path": str(root / "one"), "session": "work holder",
-                          "what": ("mac-linux test-affected " + "w" * limit)[:limit]},
-                         {"path": str(root / "two"), "session": "second", "what": "lost test"}],
-                "scripts": [{"session": "s" * limit, "what": "gate tests"}],
-            },
+            "worktrees": [
+                {"path": str(root / "one"), "session": "work holder",
+                 "what": ("mac-linux test-affected " + "w" * limit)[:limit]},
+                {"session": "s" * limit, "what": "gate tests"},
+                {"path": str(root / "two"), "session": "second", "what": "lost test"},
+            ],
             "holders": {
                 "hana": {"session": "work holder", "what": ("mac-linux test-affected " + "w" * limit)[:limit]},
                 "scripts": {"session": "s" * limit, "what": "gate tests"},
@@ -84,9 +84,8 @@ class LocalClaimReadTests(unittest.TestCase):
             del deadline
             commands.append(command)
             host = "remote" if command[0] == "ssh" else "local"
-            folders = {"hana": [{"path": str(root / host / "work"), "session": host, "what": "tests"}],
-                       host: [{"path": str(root / host)}]}
-            return {"repositories": ["hana", "local", "remote"], "mirrors": [], "worktrees": folders}
+            folders = [{"path": str(root / host / "work"), "session": host, "what": "tests"}, {}]
+            return {"repositories": ["hana", host], "mirrors": [], "worktrees": folders}
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         with (mock.patch.object(store, "host_name", return_value="mac"),
@@ -95,7 +94,7 @@ class LocalClaimReadTests(unittest.TestCase):
         self.assertEqual([command[0] for command in commands][1:], ["ssh"])
         for host in ("local", "remote"):
             with self.subTest(host=host):
-                self.assertEqual(snapshot.clone_claim("hana", root / "original", root / host),
+                self.assertEqual(snapshot.clone_claim(root / "original", root / host),
                                  floor_claims.RepositoryClaimHolder(host, "tests"))
-                self.assertIsInstance(snapshot.clone_claim(host, root / "other", root / "other"),
-                                      floor_claims.UnknownClaimHolder)
+        self.assertIsInstance(snapshot.clone_claim(root / "other", root / "other"),
+                              floor_claims.UnknownClaimHolder)

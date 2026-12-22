@@ -141,21 +141,20 @@ type ClaimHolder = RepositoryClaimHolder | UnknownClaimHolder
 
 
 @dataclass(frozen=True)
-class KnownWorktrees:
-    folders: tuple[tuple[Path, ClaimHolder], ...]
+class UnknownWorktree:
+    """The claim does not identify a work folder."""
 
 
 @dataclass(frozen=True)
-class UnknownWorktrees:
+class WorktreeClaim:
+    folder: Path | UnknownWorktree
     holder: ClaimHolder
 
 
-def claim_worktrees(value: object, fallback: ClaimHolder) -> KnownWorktrees | UnknownWorktrees:
-    if value is None:
-        return UnknownWorktrees(fallback)
+def claim_worktrees(value: object) -> list[WorktreeClaim]:
     if not isinstance(value, list) or not value:
         raise ValueError("claim worktrees invalid")
-    folders: list[tuple[Path, ClaimHolder]] = []
+    claims: list[WorktreeClaim] = []
     for entry in cast(list[object], value):
         if not isinstance(entry, dict):
             raise ValueError("claim worktree invalid")
@@ -166,11 +165,12 @@ def claim_worktrees(value: object, fallback: ClaimHolder) -> KnownWorktrees | Un
             raise ValueError("worktree holder invalid")
         holder = RepositoryClaimHolder(session, what) if session.strip() else UnknownClaimHolder()
         if path is None:
-            return UnknownWorktrees(holder)
-        if not isinstance(path, str) or "\0" in path or not Path(path).is_absolute():
+            claims.append(WorktreeClaim(UnknownWorktree(), holder))
+        elif isinstance(path, str) and "\0" not in path and Path(path).is_absolute():
+            claims.append(WorktreeClaim(Path(path), holder))
+        else:
             raise ValueError("claim worktree invalid")
-        folders.append((Path(path), holder))
-    return KnownWorktrees(tuple(folders))
+    return claims
 
 
 @dataclass(frozen=True)
@@ -193,23 +193,24 @@ class ClaimSnapshot:
     repositories: frozenset[str]
     mirrors: tuple[HeldMirror, ...] = ()
     repository_holders: Mapping[str, RepositoryClaimHolder] = field(default_factory=dict[str, RepositoryClaimHolder])
-    worktrees: Mapping[str, KnownWorktrees | UnknownWorktrees] = field(
-        default_factory=dict[str, KnownWorktrees | UnknownWorktrees])
+    worktrees: tuple[WorktreeClaim, ...] = ()
 
-    def clone_claim(self, repository: str, canonical: Path, current: Path) -> ClaimHolder | NoMatchingClaim:
-        worktrees = self.worktrees.get(repository)
-        if worktrees is None:
-            return self.repository_holders.get(repository, UnknownClaimHolder())
-        if isinstance(worktrees, UnknownWorktrees):
-            return worktrees.holder
-        for folder, holder in worktrees.folders:
+    def clone_claim(self, canonical: Path, current: Path) -> ClaimHolder | NoMatchingClaim:
+        if self.repositories and not self.worktrees:
+            return UnknownClaimHolder()
+        fallback: ClaimHolder | NoMatchingClaim = NoMatchingClaim()
+        for claim in self.worktrees:
+            if isinstance(claim.folder, UnknownWorktree):
+                fallback = claim.holder
+                continue
             try:
-                resolved = Path(os.path.realpath(folder, strict=os.path.ALLOW_MISSING))
+                resolved = Path(os.path.realpath(claim.folder, strict=os.path.ALLOW_MISSING))
             except (OSError, RuntimeError, ValueError):
-                return holder
+                fallback = claim.holder
+                continue
             if resolved.is_relative_to(canonical) or resolved.is_relative_to(current):
-                return holder
-        return NoMatchingClaim()
+                return claim.holder
+        return fallback
 
     def holds_checked_mirror(self, path: Path, current: Path, record: dict[str, object], *,
                              exemption: MirrorIdentity) -> bool:
@@ -325,7 +326,7 @@ def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = Fal
     names: set[str] = set()
     mirrors: list[HeldMirror] = []
     holders: dict[str, RepositoryClaimHolder] = {}
-    worktrees: dict[str, KnownWorktrees | UnknownWorktrees] = {}
+    worktrees: list[WorktreeClaim] = []
     script = Path(__file__).resolve()
     commands = [[str(script.parents[1] / "lib/py"), str(script), "--serve"]]
     claim_host = "natedev"
@@ -348,10 +349,6 @@ def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = Fal
             reply = cast(dict[str, object], value)
             repositories = reply.get("repositories")
             leases = reply.get("mirrors")
-            raw_worktrees = reply.get("worktrees", {})
-            if not isinstance(raw_worktrees, dict):
-                raise ValueError("claim worktrees invalid")
-            reply_worktrees = cast(dict[str, object], raw_worktrees)
             raw_holders = reply.get("holders")
             reply_holders = cast(dict[str, object], raw_holders) if isinstance(raw_holders, dict) else {}
             if not isinstance(repositories, list) or not isinstance(leases, list):
@@ -364,11 +361,11 @@ def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = Fal
                 if not isinstance(host, str) or not isinstance(path, str) or not isinstance(session, str):
                     raise ValueError("mirror lease invalid")
                 mirrors.append(HeldMirror(MirrorIdentity(host, path), session))
+            fallback: ClaimHolder = UnknownClaimHolder()
             for name in cast(list[object], repositories):
                 if not isinstance(name, str) or (name != "*" and (Path(name).name != name or name in (".", ".."))):
                     raise ValueError("claim scope invalid")
                 names.add(name)
-                fallback: ClaimHolder = UnknownClaimHolder()
                 holder = reply_holders.get(name)
                 if isinstance(holder, dict):
                     fields = cast(dict[str, object], holder)
@@ -376,17 +373,15 @@ def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = Fal
                     if name != "*" and isinstance(session, str) and session.strip() and isinstance(what, str):
                         fallback = RepositoryClaimHolder(session, what)
                         _ = holders.setdefault(name, fallback)
-                incoming = claim_worktrees(reply_worktrees.get(name), fallback)
-                previous = worktrees.get(name)
-                if isinstance(previous, KnownWorktrees) and isinstance(incoming, KnownWorktrees):
-                    worktrees[name] = KnownWorktrees(previous.folders + incoming.folders)
-                elif not isinstance(previous, UnknownWorktrees):
-                    worktrees[name] = incoming
+            if "worktrees" in reply:
+                worktrees.extend(claim_worktrees(reply["worktrees"]))
+            elif repositories:
+                worktrees.append(WorktreeClaim(UnknownWorktree(), fallback))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         names = {"*"}
     if "*" in names:
         return ClaimSnapshot(frozenset(names), tuple(mirrors))
-    return ClaimSnapshot(frozenset(names), tuple(mirrors), holders, worktrees)
+    return ClaimSnapshot(frozenset(names), tuple(mirrors), holders, tuple(worktrees))
 
 
 def claim_reader_reply(command: list[str], deadline: float) -> object:
@@ -439,7 +434,7 @@ def serve() -> int:
                 _ = list(entries)
         names: set[str] = set()
         holders: dict[str, dict[str, str]] = {}
-        worktrees: dict[str, list[dict[str, str]]] = {}
+        worktrees: list[dict[str, str]] = []
         held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
             import_module("scripts.copies.remote_copy_records").held_remote_mirrors)
         mirrors = [{"host": held.identity.host, "path": held.identity.path,
@@ -477,7 +472,7 @@ def serve() -> int:
                         holder = {"session": clean_session, "what": claim_display_field(what)}
                         _ = holders.setdefault(name, holder)
                         entry.update(holder)
-                worktrees.setdefault(name, []).append(entry)
+                worktrees.append(entry)
         reply: dict[str, object] = {"repositories": sorted(names), "mirrors": mirrors}
         if worktrees and "*" not in names:
             reply["worktrees"] = worktrees

@@ -913,13 +913,11 @@ def register_scratch_clone(path: Path, source: CloneSourceCommit | CloneSource, 
 
 def clone_repository(source: Path) -> str:
     """Use the same upstream name as remove --repo and the mirror registry."""
-    from scripts.lib.build_copies import CopyGitFailure
-
     try:
         name = repository_name(source)
         _ = repository_scope(SelectedRepository(name))
         return name
-    except (CopyError, CopyGitFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (CopyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise CopyError(f"Give --repository because Git cannot identify the repository for {source}.") from error
 
 
@@ -3886,8 +3884,7 @@ def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: d
     """Use the record from the held directory to identify any claim holder."""
     from scripts.mac_test import floor_claims
 
-    repository = raw.get("repo")
-    if "*" in claims.repositories or not isinstance(repository, str):
+    if "*" in claims.repositories:
         raise MirrorClaimRefused(tree)
     for held in claims.mirrors:
         if held.identity == exemption or held.identity.host != exemption.host:
@@ -3899,15 +3896,21 @@ def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: d
             raise MirrorClaimRefused(tree) from error
         if matches:
             raise MirrorClaimRefused(tree, held.session)
-    if repository in claims.repositories:
-        holder = (claims.clone_claim(repository, canonical, current) if clone_path
-                  else claims.repository_holders.get(repository, floor_claims.UnknownClaimHolder()))
-        if isinstance(holder, floor_claims.NoMatchingClaim):
+    if clone_path:
+        holder = claims.clone_claim(canonical, current)
+    else:
+        repository = raw.get("repo")
+        if not isinstance(repository, str):
+            raise MirrorClaimRefused(tree)
+        if repository not in claims.repositories:
             return
-        if isinstance(holder, floor_claims.UnknownClaimHolder):
-            check = "mirror root changed" if canonical != current else ""
-            raise MirrorClaimRefused(tree, check=check)
-        raise MirrorClaimRefused(tree, holder.session, what=holder.what, repository_claim=True)
+        holder = claims.repository_holders.get(repository, floor_claims.UnknownClaimHolder())
+    if isinstance(holder, floor_claims.NoMatchingClaim):
+        return
+    if isinstance(holder, floor_claims.UnknownClaimHolder):
+        check = "mirror root changed" if canonical != current else ""
+        raise MirrorClaimRefused(tree, check=check)
+    raise MirrorClaimRefused(tree, holder.session, what=holder.what, repository_claim=True)
 
 
 @contextmanager
