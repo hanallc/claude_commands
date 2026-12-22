@@ -16,6 +16,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
+from scripts.production.list_exchange import ConversationAction, Nate
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
@@ -405,6 +406,77 @@ class MovedSaveTests(ReviewLinksServerFixture):
         notice, = [entry.what for entry in after.log if isinstance(entry.what, list_records.PageFeedback)]
         self.assertIn("Close item", notice.words)
         self.assertIn(review_page.card_url(key), notice.words)
+
+    def moved_submission(self, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
+        """File one old question of nate, give it a List item and register it as the move does."""
+        case, _, row = self.filed_studio_team_question()
+        saved = self.staged_legacy_question(replace(
+            case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper), words=words,
+            page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        record = update_registration.read_question_record(saved.path)
+        review_actions.ensure_submission_list_item(saved.address)
+        item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        the_list.save_moved_history(row.keeper, item.id, answer_sources.moved_question(
+            record, item, ListDestination(row.keeper, item.number), staff.snapshot(), was_open=True))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        return saved, item.id, row.keeper
+
+    def test_a_notice_of_a_moved_question_has_the_words_of_the_item(self) -> None:
+        saved, identity, keeper = self.moved_submission("Which width should the page use?")
+        text = saved.path.read_text(encoding="utf-8")
+        _ = saved.path.write_text(text.replace("Which width", "Which obsolete width"), encoding="utf-8")
+        with review_submissions.submission_for_delivery(saved.address) as located:
+            assert isinstance(located, review_submissions.LocatedSubmission)
+            self.assertEqual(located.saved().path, list_records.item_store(keeper).path(identity))
+            self.assertEqual(located.saved().words, "Which width should the page use?")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            review_actions.recover_submission_deliveries(self.server.delivery_status, review_page.PAGE_PATH)
+            sent.assert_called_once()
+            notice = cast(str, sent.call_args.args[2])
+        self.assertIn("Which width should the page use?", notice)
+        self.assertNotIn("obsolete", notice)
+
+    def test_reply_resend_and_delivery_agree_for_a_moved_question(self) -> None:
+        saved, identity, keeper = self.moved_submission("Which width should the page use?")
+        path = list_records.item_store(keeper).path(identity)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            self.assertEqual(change_page.resend_submission_reply(saved.key), saved.id)
+            sent.assert_called_once()
+        self.assertTrue(update_registration.pending_review_reply(update_registration.read_question_record(path)))
+        # The second question replaces the first. The owner answers it, nate reads the answer, and the item closes.
+        opened = list_records.load(keeper, identity).conversation
+        assert opened is not None
+        first = opened.messages[0].id
+        ask = the_list.save_message(keeper, identity, sender=Nate.USER, action=ConversationAction.ASK,
+                                    words="Which one is wide?", request="second", recipient=keeper,
+                                    supersedes=frozenset({first}))
+        assert ask is not None
+        _ = the_list.save_message(keeper, identity, sender=keeper, action=ConversationAction.REPLY,
+                                  words="The left one.", request="reply", reply_to=ask.message.id)
+        closed = the_list.mark_read(keeper, identity, source=list_records.PAGE_SOURCE)
+        self.assertIs(closed.state, list_records.ItemState.CLOSED)
+        assert closed.conversation is not None
+        self.assertEqual(closed.conversation.cancelled, {first})
+        with self.assertRaisesRegex(Exception, "not waiting for a reply"):
+            _ = change_page.resend_submission_reply(saved.key)
+        with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
+            _ = review_submissions.answer(saved.key, "Use the wide one.", saved.reply_token)
+
+    def test_reply_and_resend_agree_for_a_stored_question(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        saved = self.staged_legacy_question(replace(
+            case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),
+            page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        review_actions.ensure_submission_list_item(saved.address)
+        before = saved.path.read_bytes()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff") as sent:
+            with self.assertRaisesRegex(Exception, "not waiting for a reply"):
+                _ = change_page.resend_submission_reply(saved.key)
+            with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
+                _ = review_submissions.answer(saved.key, "Use the wide one.", saved.reply_token)
+            sent.assert_not_called()
+        self.assertEqual(saved.path.read_bytes(), before)
 
     def test_late_screenshot_uses_the_original_submission(self) -> None:
         case, _, row = self.filed_studio_team_question()

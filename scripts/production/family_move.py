@@ -377,7 +377,7 @@ def _read_question(context: MoveContext) -> the_list.MovedQuestion:
                     if "review_submission" in record.item else old_record_key)
     previous = tuple(row for row in original.filed_exchanges if row.source_key == exchange_key)
     raw = replace(record, status="open" if context.planned["open"] else "closed")
-    history = answer_sources.source_messages(raw, context.members, previous)
+    history = answer_sources.source_messages(raw, context.members, previous, original.opened)
     turns = history.turns
     replies = [row for row in moved.exchanges if isinstance(row.answer, list_exchange.ExchangeAnswer)]
     answers = sum(row.answerer is list_exchange.Nate.USER for row in replies)
@@ -449,7 +449,7 @@ def _verify_question(context: MoveContext, original: list_records.ListItem) -> H
     key = "submission/question/" + update_registration.review_submission(record).request_id if submission else planned["key"]
     previous = {row.exchange_id: row for row in original.filed_exchanges if row.source_key == key}
     actual = {row.exchange_id: row for row in item.filed_exchanges if row.source_key == key}
-    history = answer_sources.source_messages(record, context.members, tuple(previous.values()))
+    history = answer_sources.source_messages(record, context.members, tuple(previous.values()), original.opened)
     turns = {turn.identity: turn for turn in history.turns}
     if actual.keys() != previous.keys() | turns.keys():
         raise list_records.ListError(f"{item.id}: unexpected or missing exchange for {key}.")
