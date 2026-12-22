@@ -1889,13 +1889,61 @@ class Herdr(pane_reader.HerdrReader):
         """Keep the pane label independent of its agent lifecycle."""
         _ = self.run("pane", "rename", pane, text)
 
+    def _terminal_title(self, pane: str, deadline: float) -> str:
+        row = self.result("pane", "get", pane, deadline=deadline)
+        title = pane_reader.json_object(row.get("pane"), "pane get").get("terminal_title")
+        return title if isinstance(title, str) else ""
+
+    def _wait_for_title(self, pane: str, marker: str, deadline: float) -> bool:
+        while time.monotonic() < deadline:
+            try:
+                if self._terminal_title(pane, deadline) == marker:
+                    return True
+            except (HerdrFailure, OSError, subprocess.SubprocessError):
+                # A failed read gives no proof that Herdr processed the reset.
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(PANE_POLL_SECONDS, remaining))
+        return False
+
+    def _reset_keyboard(self, pane: str, deadline: float) -> bool:
+        """The title confirms that Herdr read the reset before it encodes Ctrl-G."""
+        try:
+            device = pane_reader.shell_terminal(self, pane, deadline)
+            if device is None:
+                return True
+            title = self._terminal_title(pane, deadline)
+            marker = secrets.token_hex(16)
+            reset = f"\x1b[<99u\x1b]2;{marker}\x07".encode()
+            restore = b"\x1b]2;" + "".join(filter(str.isprintable, title)).encode() + b"\x07"
+            fd = os.open(device, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                if os.write(fd, reset) != len(reset):
+                    raise OSError("incomplete keyboard reset")
+                confirmed = self._wait_for_title(pane, marker, deadline)
+                if os.write(fd, restore) != len(restore):
+                    raise OSError("incomplete title restore")
+                return confirmed
+            finally:
+                os.close(fd)
+        except (OSError, HerdrFailure, subprocess.SubprocessError) as error:
+            detail = " ".join(str(error).splitlines())
+            print(f"herdr {self.session}:{pane}: cannot reset the shell keyboard: {detail}", file=sys.stderr)
+            return True
+
     def _clear_shell_input(self, pane: str, deadline: float) -> None:
         # Ctrl-G clears unfinished input even before zsh shows a continuation prompt.
         try:
-            self._send_keys(pane, "ctrl+g")
+            send_ctrl_g = True
             while time.monotonic() < deadline:
+                if send_ctrl_g:
+                    if not self._reset_keyboard(pane, deadline) or time.monotonic() >= deadline:
+                        break
+                    self._send_keys(pane, "ctrl+g")
                 screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
-                if not _continuation_prompt(screen):
+                send_ctrl_g = screen.rstrip().endswith("3;5u")
+                if not send_ctrl_g and not _continuation_prompt(screen):
                     return
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
