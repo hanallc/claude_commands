@@ -97,6 +97,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_writer_different_builds(self) -> None:
         suffix = ".dylib" if sys.platform == "darwin" else ".so"
         extension = Path(os.environ["STYLE_READER_BINARY"]).resolve().with_name("libcargo_style_ticket" + suffix)
+        program = Path(os.environ["STYLE_READER_BINARY"])
+        for field, value, reason in (("build", "a" * 64, "different builds"),
+                                     ("ticket", 0, "protocol mismatch"), ("protocol", 0, "protocol mismatch"),
+                                     ("minimum", [999, 0, 0], "older than")):
+            with self.subTest(field=field):
+                requirements: dict[str, object] = {"protocol": 1, "ticket": 1, "minimum": [0, 0, 0], "build": "a" * 64}
+                requirements[field] = value
+                request = json.dumps({"operation": "checked_read", "requirements": requirements, "request": "invalid"})
+                result = subprocess.run([program, "ticket", "checkpoint", "--repo", self.repo, "--ledger", self.root / "absent"],
+                                        input=request, text=True, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse((self.root / "absent").exists())
         binary = self._ticket_program(1)
         binary.with_name(extension.name).symlink_to(extension)
         with closing(sqlite3.connect(":memory:")) as db, mock.patch.object(subprocess, "run") as start:
@@ -2528,6 +2541,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("waive-held",) * 4, exercise)
         self.assertEqual(replies[0], replies[1])
+
+        manifest = "crates/alpha/Cargo.toml"
+        self.write(manifest, (self.repo / manifest).read_text() + "\n# New input\n")
+        changed = self.commit("Change the manifest between declines")
+        definition = self.rule_dir / "manifest.md"
+        original = definition.read_text()
+
+        def refresh(copy: style_ledger.Ledger) -> None:
+            actor = style_ledger.WaiveByPerson("ana")
+            self.assertIsInstance(copy.decline_findings(ids[:1], "Keep", actor)[ids[0]], style_ledger.CellStillHeld)
+            copy.set_tip(changed)
+            self.assertIsInstance(copy.decline_findings(ids[1:], "Keep", actor)[ids[1]], style_ledger.InputChangedSinceJudged)
+            copy.set_tip(self.initial_tip)
+            definition.unlink()
+            try:
+                self.assertIsInstance(copy.decline_findings(ids, "Keep", actor)[ids[0]], style_ledger.InputChangedSinceJudged)
+            finally:
+                _ = definition.write_text(original)
+
+        self.compare_ticket_writers(seed, ("waive-held", "set-tip", "waive-held", "set-tip", "waive-held"), refresh)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_checkpoint_inputs(self) -> None:
