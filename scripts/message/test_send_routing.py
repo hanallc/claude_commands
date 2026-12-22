@@ -4291,8 +4291,27 @@ class PaneWorkerMessageTests(unittest.TestCase):
             notice.assert_not_called()
         prompt, = [cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)]
         self.assertIn("Detached run: expired-run", prompt)
-        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        source, = send.read_queue(send.queue_path(owner))
+        self.assertEqual(source.get("worker_delivery"), "consumed")
+        self.assertEqual(source.get("director_delivery"), "pending")
         self.assertNotIn(worker.id, retries)
+
+        director = self.fixture.parent.id
+        received: list[str] = []
+
+        def receive(message: send.QueuedMessage, receipt: str) -> send.Result:
+            self.assertEqual(message["to"], send.staff_queue_key(director))
+            received.append(message["text"])
+            return send.Result("sent", f"The director accepted {receipt}.")
+
+        with (mock.patch.object(send, "now", return_value=clock.return_value),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "send_kept", receive)):
+            send.release_kept(director, retries, ready=True)
+        delivered, = received
+        self.assertIn(body, delivered)
+        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        self.assertEqual([cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)], [prompt])
 
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
         for state in ("blocked", "stopped", "closed", "unknown", "uncertain", "unknown-status"):
