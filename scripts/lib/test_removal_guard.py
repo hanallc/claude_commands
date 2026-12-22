@@ -609,7 +609,8 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertTrue(self.target.is_dir())
 
     def test_cleanup_removal_refuses_new_or_replaced_entries(self) -> None:
-        for change, name in (("new file", "new"), ("replacement", "approved"), ("bare Git", "HEAD")):
+        for change, name in (("new file", "new"), ("replacement", "approved"), ("bare Git", "HEAD"),
+                             ("same size and mtime", "approved")):
             with self.subTest(change=change):
                 candidate = self.home / change
                 folder = candidate / "nested"
@@ -629,6 +630,10 @@ class RemovalGuardTests(unittest.TestCase):
                             replacement = self.home / "replacement-payload"
                             _ = replacement.write_text("keep the new entry")
                             _ = replacement.replace(original)
+                        elif change == "same size and mtime":
+                            info = original.stat()
+                            _ = original.write_text("new output")
+                            os.utime(original, ns=(info.st_atime_ns, info.st_mtime_ns))
                         else:
                             _ = changed.write_text("keep the new entry")
                             if change == "bare Git":
@@ -644,6 +649,9 @@ class RemovalGuardTests(unittest.TestCase):
                     with (mock.patch.object(os, "listdir", side_effect=change_before_listing),
                           self.assertRaisesRegex(removal_guard.ChangedEntry, reason)):
                         removal_guard.remove_cleanup(checked, approval)
+                if change == "same size and mtime":
+                    self.assertEqual(original.read_text(), "new output")
+                    continue
                 self.assertEqual(changed.read_text(), "keep the new entry")
                 if change != "replacement":
                     self.assertEqual(original.read_text(), "old output")
@@ -704,22 +712,23 @@ class RemovalGuardTests(unittest.TestCase):
                 removal_guard.remove_cleanup(checked, approval)
         self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
 
-    def test_plain_cleanup_cannot_authorize_nested_git_removal(self) -> None:
-        candidate = self.home / "old"
-        nested = candidate / "nested/.git"
-        nested.mkdir(parents=True)
-        head = nested / "HEAD"
-        _ = head.write_text("ref: refs/heads/main\n")
-        bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
-        guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
-                                                       mount_reader=lambda: (Path("/"),))
-        with guard.check(candidate) as checked:
-            entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
-            _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
-            approval = removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.PLAIN)
-            with self.assertRaisesRegex(removal_guard.ChangedEntry, "holds Git work"):
-                removal_guard.remove_cleanup(checked, approval)
-        self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
+    def test_plain_cleanup_keeps_top_level_and_nested_git_data(self) -> None:
+        for marker, content in ((".git", "gitdir: ../repo\n"), ("nested/.git/HEAD", "ref: refs/heads/main\n")):
+            with self.subTest(marker=marker):
+                candidate = self.home / ("top" if marker == ".git" else "nested")
+                file = candidate / marker
+                file.parent.mkdir(parents=True)
+                _ = file.write_text(content)
+                bounds = cleanup_old_folders.CleanupBounds(self.home, self.root, self.names.repositories)
+                guard = cleanup_old_folders.read_cleanup_guard(frozenset((candidate,)), bounds,
+                                                               mount_reader=lambda: (Path("/"),))
+                with guard.check(candidate) as checked:
+                    entries: dict[Path, cleanup_old_folders.CleanupEntry] = {}
+                    _ = cleanup_old_folders.inspect_cleanup_tree(checked, entries)
+                    approval = removal_guard.ApprovedCleanup(entries, removal_guard.CleanupRemoval.PLAIN)
+                    with self.assertRaisesRegex(removal_guard.ChangedEntry, "holds Git work"):
+                        removal_guard.remove_cleanup(checked, approval)
+                self.assertEqual(file.read_text(), content)
 
     def test_each_form_checks_depth_and_number(self) -> None:
         cases = (

@@ -407,6 +407,8 @@ for folder in masks:
             masked, (sys.executable, "-B", "-c", program, str(source), str(clone),
                      str(cargo), str(old_cache), str(staff_alias.parent)),
         )
+        drop = command.index("--cap-drop")
+        self.assertEqual(command[drop + 1], "ALL")
         result = subprocess.run(command, env=os.environ | {"STAFF_FILE": str(staff_file)},
                                 text=True, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1092,6 +1094,30 @@ assert not loaded, sorted(loaded)
             self.assertEqual(head.read_text(), "ref: refs/heads/main\n")
         self.assertFalse(ordinary.exists())
 
+    def test_gate_keeps_a_folder_when_its_lease_changes_before_deletion(self) -> None:
+        path = self.candidate("t-lease", home=self.gate)
+        self.write_settings(str(path))
+        path.with_suffix(".lock").touch()
+        lease = build_folders.lease_path(path)
+        _ = lease.write_text('{"pid": 42, "process_start": "123"}')
+        changed = '{"pid": 43, "process_start": "4567"}'
+        remove = removal_guard.remove_cleanup
+
+        def change_lease(checked: removal_guard.CheckedCleanupPath, approved: removal_guard.ApprovedCleanup,
+                         *additional: removal_guard.CleanupTarget,
+                         before_delete: Callable[[], None] | None = None) -> None:
+            _ = lease.write_text(changed)
+            remove(checked, approved, *additional, before_delete=before_delete)
+
+        with mock.patch.object(process_start, "process_start", return_value=process_start.Gone()):
+            approval = self.approval("--host-list")
+            with mock.patch.object(removal_guard, "remove_cleanup", side_effect=change_lease):
+                status, output, errors = self.command("--host-list", "--go", approval)
+        self.assertEqual((status, errors), (1, ""), output)
+        self.assertIn("the folder records changed", output)
+        self.assertEqual(lease.read_text(), changed)
+        self.assertEqual((path / "payload").read_text(), "old content\n")
+
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
     def test_gate_keeps_a_source_opened_during_the_removal_walk(self) -> None:
         cleanup = cleanup_old_folders
@@ -1111,10 +1137,18 @@ assert not loaded, sorted(loaded)
                 opened.symlink_to(payload)
             return mount_id(fd)
 
+        remove = removal_guard.remove_cleanup
+
+        def during_preflight(checked: removal_guard.CheckedCleanupPath, approved: removal_guard.ApprovedCleanup,
+                             *additional: removal_guard.CleanupTarget,
+                             before_delete: Callable[[], None] | None = None) -> None:
+            with mock.patch.object(removal_guard, "mount_id", side_effect=open_during_walk):
+                remove(checked, approved, *additional, before_delete=before_delete)
+
         with mock.patch.object(cleanup, "PROC_ROOT", str(proc)):
             review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV)
             self.assertIsInstance(next(row.outcome for row in review.rows if row.path == path), cleanup.WouldRemove)
-            with (mock.patch.object(removal_guard, "mount_id", side_effect=open_during_walk),
+            with (mock.patch.object(removal_guard, "remove_cleanup", side_effect=during_preflight),
                   redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(cleanup.apply(review, bounds), 1, output.getvalue())
         self.assertIn("the program fixture-process (pid 42) holds a file open in this folder", output.getvalue())
@@ -1486,9 +1520,15 @@ assert not loaded, sorted(loaded)
         file.touch()
         link = targeted / "alias"
         link.symlink_to(large)
+        configured = self.candidate("t-relative", home=self.gate)
+        self.write_settings(str(configured))
+        relative = configured / "nested/alias"
+        relative.parent.mkdir()
+        relative.symlink_to("../payload")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for place, reason in (
+            (configured, f"it holds a link or another special file, so this tool does not remove it: {relative}"),
             (file, "this tool does not know what made this file, so it does not remove it"),
             (targeted, f"it holds a link or another special file, so this tool does not remove it: {link}"),
         ):
