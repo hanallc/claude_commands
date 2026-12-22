@@ -138,6 +138,36 @@ If the local tip does not hold the origin tip, the origin branch stays and the c
 Open case: a direct switch in this checkout to another worker's published round branch passes these checks.
 The exact-path approval for each discard and the `discarded.log` line cover this case.
 
+### Discard a branch without a work folder
+
+Get approval from the producer and the showrunner for each branch. The command does not check these approvals.
+
+Run `worktrees.py finish --discard --repo <word> --branch <name> --tip <commit>`.
+Give the full commit ID. Repeat `--tip` when the local branch and the origin branch have different tips.
+Give no path. The command refuses an unapproved tip.
+
+The following branches stay in the repository.
+
+- `main` and the default branch of origin.
+- A branch that a registered worktree, a worktree record or a Git operation holds.
+- A present or parked branch of a unit or test unit on either machine.
+- A protected production branch.
+- A branch that a rebase reserves with `--update-refs`.
+- A branch of a unit in an unfinished merge group.
+- A branch whose local or origin tip matches a commit in an unfinished merge group.
+
+The command stops if it cannot check staff or the merge group.
+It refuses a shallow repository or a repository that uses an alternate object store.
+It fetches missing commits by ID. It saves each distinct tip in the main repository on this machine.
+The hidden ref is `refs/rescue/discarded/<branch>/<first 12 characters of the commit ID>`.
+The command checks each ref and its objects before it writes the tips to `discarded.log`.
+It deletes the origin branch with a lease. It then deletes the local branch and its settings.
+If the local branch appears again, the command keeps its settings.
+After an interruption, repeat the command with the same tips.
+If both branches are absent, the command requires a verified rescue ref for each approved tip in this repository.
+
+To restore a tip, run the printed command `git push origin <id>:refs/heads/<branch>`.
+
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
 An idle worktree is on the local `origin/main` history, clean and free of processes.
 The refusal prints one finish command for each idle worktree.
