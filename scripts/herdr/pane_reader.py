@@ -1375,13 +1375,8 @@ def standalone_hook_client(scan: CodexProcessScan, home: Path, thread: str) -> b
     if problems:
         return False
 
-    @cache
-    def ancestors() -> dict[int, str]:
-        budget = process_start.ProcessReadDeadline(worker_lifecycle.effective_deadline())
-        return process_start.running_ancestor_starts(strict=True, budget=budget)
-
     standalone: list[int] = []
-    unclaimed: list[int] = []
+    unclaimed = 0
     for pid, arguments in scan.client_arguments.items():
         operation_deadline.check()
         if "--no-daemon" in arguments and homes.get(pid) == home:
@@ -1389,16 +1384,19 @@ def standalone_hook_client(scan: CodexProcessScan, home: Path, thread: str) -> b
             if isinstance(launch, LaunchArgument) and launch.id == thread:
                 return True
             standalone.append(pid)
-            if not isinstance(launch, LaunchArgument):
-                unclaimed.append(pid)
+            if not unclaimed and not isinstance(launch, LaunchArgument):
+                unclaimed = pid
+    if not standalone:
+        return False
+    budget = process_start.ProcessReadDeadline(worker_lifecycle.effective_deadline())
+    chain = process_start.running_ancestor_starts(strict=True, budget=budget)
     for pid in standalone:
-        chain = ancestors()
         if pid in chain:
             if chain[pid] != scan.starts[pid]:
                 raise ValueError(f"process {pid}: ancestor generation changed")
             return True
     if unclaimed:
-        raise ValueError(f"process {unclaimed[0]}: standalone Codex client has no thread claim")
+        raise ValueError(f"process {unclaimed}: standalone Codex client has no thread claim")
     return False
 
 
@@ -2435,7 +2433,10 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False, wit
             raise HerdrFailure("user process descendants changed or are incomplete")
         for pid in commands.keys() - listed:
             # Only the second listing saw this process. Reject possible clients and unreadable commands.
-            if not with_start or not (args := shlex.split(commands[pid])) or _client_arguments(args):
+            command_text = commands[pid]
+            if (not with_start or not command_text.strip()
+                    or re.search(r"(?:^|/|\()codex(?:\.js)?(?:\)|\s|$)", command_text)
+                    or _client_arguments(command_text.split())):
                 raise HerdrFailure("user process descendants changed or are incomplete")
     return processes
 

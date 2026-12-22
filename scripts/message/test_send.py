@@ -6099,6 +6099,68 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual("incomplete scan" in result.arrival_warning, bool(line))
             self.assertNotIn("Forged", result.arrival_warning)
 
+    def test_peer_rejects_only_the_notice_option(self) -> None:
+        options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report", "--delivery-notice"])
+        message = send.Message(options.to, "fixture", "Report", "Report", None, message_kind=options.message_kind)
+        replies = [(2, "", "send.py: error: unrecognized arguments: --delivery-notice"), (0, "SENT: accepted", "")]
+        with mock.patch.object(send.peer_reach, "run", side_effect=replies) as peer:
+            self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
+        first, second = peer.call_args_list
+        original = cast(list[str], first.args[1])[0]
+        self.assertIn("--delivery-notice", original)
+        self.assertEqual(original.replace(" --delivery-notice", ""), cast(list[str], second.args[1])[0])
+
+    def test_remote_receipt_replays_arrival(self) -> None:
+        options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report"])
+        message = send.Message(options.to, "fixture", "Report", "Report", "key", once_per_key=True)
+        report = 'CODEX_ARRIVAL {"recipient":"codex:recipient","reason":"incomplete scan"}'
+        for delivery in ("", "receipt"):
+            with (self.subTest(delivery=delivery), mock.patch.object(send.peer_reach, "run",
+                  return_value=(0, "SKIPPED: " + send.ONCE_ACCEPTED, report))):
+                result = send.remote(message, "mac", options._replace(once_per_key=True, delivery_id=delivery))
+                self.assertEqual(result.outcome, "skipped")
+                self.assertIn("incomplete scan", result.arrival_warning)
+
+    def test_peer_replays_arrival_after_a_lost_reply(self) -> None:
+        options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report"])
+        options = options._replace(peer_receipt="lost", forwarded_kept=True)
+        arrival = codex_daemon.UnknownClient("scan incomplete", options.to)
+        with mock.patch.object(send, "send_with_membership", return_value=send.Result("sent", "OK", arrival=arrival)) as submit:
+            self.assertEqual(send.send(options).outcome, "sent")
+            repeated = send.send(options)
+            self.assertEqual(repeated.outcome, "skipped")
+            submit.assert_called_once()
+            self.assertEqual(repeated.arrival, arrival)
+            with send.key_states() as states:
+                states["peer-results"]["peer_results"] = {"lost": "accepted"}
+            self.assertIs(send.send(options).arrival, codex_daemon.ClientPresence.UNCHECKED)
+
+    def test_unknown_client_survives_queue_failure(self) -> None:
+        target = send.CodexSessionRecipient("codex:recipient", "recipient", "Recipient", self.daemon_owner())
+        message = send.Message(target.address, "fixture", "Report", "Report", None)
+        arrival = codex_daemon.UnknownClient("scan incomplete", target.address)
+        for failure in (codex_daemon.QueueTimedOut(1, True, arrival), codex_daemon.QueueTimedOut(1, False, arrival),
+                        codex_daemon.QueueFailed("refused", arrival)):
+            with self.subTest(failure=failure), mock.patch.object(codex_daemon, "queue", return_value=failure):
+                result = send.deliver_codex(message, target, 10, selection=send.RosterLookup(target.address))
+                self.assertEqual(result.arrival, arrival)
+
+    def test_legacy_notices_have_no_arrival_sources(self) -> None:
+        for prefix in ("missing-recipient:", "group-delay:", "repeat:"):
+            with self.subTest(prefix=prefix):
+                row = send._queued_message({"time": "", "from": "send.py", "to": "session:recipient", "summary": "",
+                                            "text": "Report", "reason": "busy", "key": prefix + "old", "kept_id": "old"})
+                assert row is not None
+                self.assertEqual(send.arrival_sources([row]), [])
+
+    def test_failed_repeat_notice_cannot_create_a_notice(self) -> None:
+        options = local_options(["--to", "codex:recipient", "--from", repeat_guard.NOTICE_SENDER,
+                                 "--text", "Report", "--delivery-notice", "--key", "repeat:fixture"])
+        with (mock.patch.object(send, "_attempt_send", return_value=send.Result("failed", "Offline")),
+              mock.patch.object(send, "keep_for_reader") as reader):
+            _ = send._send(options, membership=staff.snapshot())
+            reader.assert_not_called()
+
     def test_default_sender_gets_a_notice(self) -> None:
         thread = self.warning_target()
         native = fixture_runtime_id("author")

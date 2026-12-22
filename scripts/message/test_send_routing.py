@@ -3503,6 +3503,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 _ = send.deliver_kept(director.id)
         duty.assert_called_once()
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertEqual(notice["text"], notice_row["text"])
         self.assertEqual(notice["key"], "missing-recipient:owner:" + send.kept_attempt_key(entry))
         self.assertIn("Read this.", notice["text"])
 
@@ -3599,6 +3600,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
             for _ in range(send.delivery_copy_limit() + 1):
                 _ = send.deliver_kept(reader.id)
             notice, = send.read_queue(send.queue_path(send.staff_queue_key(alternate.id)))
+            self.assertEqual(notice["text"], "Delivery to gone from job. Absent.\nRead this.")
             self.assertIn("Read this.", notice["text"])
             for _ in range(send.delivery_copy_limit() + 1):
                 _ = send.deliver_kept(alternate.id)

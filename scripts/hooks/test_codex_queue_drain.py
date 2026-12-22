@@ -160,7 +160,9 @@ class CodexQueueDrainTests(StaffTestCase):
                     self.assert_hook_fallback(event, "timed out")
 
     def test_darwin_shell_changes_do_not_block_absence(self) -> None:
-        for starts in (True, False):
+        for command in ("/bin/sh -c true", "", "/Users/One User/bin/codex resume " + THREAD, "(codex)"):
+            starts = bool(command)
+
             def ps(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
                 if argv[-2:] == ["-p", "42"]:
                     return subprocess.CompletedProcess(argv, 1, "", "")
@@ -169,13 +171,16 @@ class CodexQueueDrainTests(StaffTestCase):
                     if not starts:
                         listing = f"42 1 {os.getuid()} /bin/sh\n"
                 elif starts:
-                    listing = "42 1 Mon Dec 21 12:00:00 2026 /bin/sh -c true\n"
+                    listing = f"42 1 Mon Dec 21 12:00:00 2026 {command}\n"
                 return subprocess.CompletedProcess(argv, 0, listing, "")
 
-            with (self.subTest(starts=starts), mock.patch.dict(os.environ, {"HERDR_PLATFORM": "darwin"}),
+            with (self.subTest(command=command), mock.patch.dict(os.environ, {"HERDR_PLATFORM": "darwin"}),
                   mock.patch.object(pane_reader, "run_program", side_effect=ps),
                   mock.patch.object(os, "kill", side_effect=ProcessLookupError)):
-                self.assertEqual(pane_reader.codex_process_scan().client_claims, ({}, []))
+                if "codex" in command:
+                    self.assertTrue(pane_reader.codex_process_scan().client_claims[1])
+                else:
+                    self.assertEqual(pane_reader.codex_process_scan().client_claims, ({}, []))
 
     def test_standalone_match_precedes_an_unclaimed_client(self) -> None:
         home = {"CODEX_HOME": os.environ["CODEX_HOME"]}
@@ -191,7 +196,8 @@ class CodexQueueDrainTests(StaffTestCase):
 
     def test_hook_saves_notices_together_or_reports_each_sender(self) -> None:
         fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", THREAD], {})
-        for fault in ("none", "expired", "busy"):
+        for fault in ("none", "expired", "busy", "late", "SessionStart", "PostToolUse"):
+            hook_event = fault in ("SessionStart", "PostToolUse")
             _ = self.keep(THREAD, "First report")
             _ = self.keep(THREAD, "Second report")
             elapsed = 0.0
@@ -202,13 +208,16 @@ class CodexQueueDrainTests(StaffTestCase):
                 nonlocal elapsed
                 if rows:
                     writes.append(path)
-                elif fault == "expired":
-                    elapsed = 10.0
+                elif fault in ("expired", "late"):
+                    elapsed = 10.0 if fault == "expired" else 9.99
                 save(path, rows)
 
             lock = review_hold.lock_message_state
 
             def acquire(directory: Path, *, timeout: float | None = None) -> AbstractContextManager[None]:
+                if hook_event and timeout is None and sys.stdout.tell():
+                    self.assertEqual(log.getvalue().count("builder"), 2)
+                    self.assertIn("Arrival is not sure", log.getvalue())
                 if fault == "busy" and timeout == 0:
                     raise review_hold.MessageStateBusy("busy")
                 return lock(directory, timeout=timeout)
@@ -217,10 +226,10 @@ class CodexQueueDrainTests(StaffTestCase):
                   mock.patch.object(review_hold, "lock_message_state", side_effect=acquire),
                   mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
                   redirect_stderr(io.StringIO()) as log):
-                text = self.invoke("PostToolUse")
+                text = self.invoke(fault if hook_event else "PostToolUse")
                 self.assertIn("First report", text)
                 self.assertIn("Second report", text)
-                self.assertEqual(len(writes), 1 if fault == "none" else 0)
+                self.assertEqual(len(writes), 1 if fault in ("none", "SessionStart", "PostToolUse") else 0)
                 if fault != "none":
                     self.assertEqual(log.getvalue().count("builder"), 2)
                     self.assertIn("Arrival is not sure", log.getvalue())

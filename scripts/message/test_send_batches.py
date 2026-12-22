@@ -4659,6 +4659,14 @@ class SendTests(SendFixture):
                 self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
                 path = send.queue_path("staff:" + author)
                 self.assertFalse(send.read_queue(path))
+                record = send.record_once
+
+                def interrupt(receipt: str) -> None:
+                    record(receipt)
+                    raise InterruptedError("after confirmation")
+
+                with mock.patch.object(send, "record_once", side_effect=interrupt), self.assertRaises(InterruptedError):
+                    _ = send.release_producer_batch(key)
                 self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
                 _ = send.release_producer_batch(key)
                 self.assertEqual(len(submitted), 1)
