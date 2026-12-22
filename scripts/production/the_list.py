@@ -2224,6 +2224,7 @@ def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) ->
     return _scan_projections(repair=True, stopping=stopping)
 
 
+@record_store.shared_record_folders()
 def _scan_projections(*, repair: bool = False, defer_imports: DeferredImports | None = None,
                       sources: record_store.RecordReadFailures | None = None,
                       aliases: dict[Path, list[staff.StaffId]] | None = None,

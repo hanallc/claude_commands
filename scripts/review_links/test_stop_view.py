@@ -68,6 +68,14 @@ class StopViewTests(ReviewLinksServerFixture):
         detail = self.studio_detail(self.keeper, item)
         self.assertIn((label + " details").encode(), detail.body)
 
+    def test_scan_reads_the_view_once(self) -> None:
+        self.prepare_item()
+        with patch.object(record_store, "current_list_view", wraps=record_store.current_list_view) as view:
+            for scan in (the_list.list_projections, the_list.refresh_list_projections):
+                view.reset_mock()
+                self.assertTrue(scan().rows)
+                view.assert_called_once_with()
+
     def test_pages_and_held_edit_across_release(self) -> None:
         self.prepare_item()
         self.check_pages("Original")
