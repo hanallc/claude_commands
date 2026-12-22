@@ -108,7 +108,7 @@ def validate_cargo_result(row: dict[str, object], task: dict[str, object]) -> No
 
 
 # The candidate supplies the supervisor for both tested trees.
-PAIRED_GUEST = f'STYLE, STYLE_BASE = {style_tools.NAMES!r}\n' + r'''from pathlib import Path
+PAIRED_GUEST = r'''from pathlib import Path
 import math, signal, tempfile
 from scripts.production.gate import process_memory_mib, test_module_environment
 
@@ -151,9 +151,7 @@ def paired_trial():
                     with tempfile.TemporaryDirectory(dir=root) as temporary:
                         work = Path(temporary)
                         environment = test_module_environment(work, dict(os.environ))
-                        if STYLE in links:
-                            name = STYLE_BASE if variant == 'base' and STYLE_BASE in links else STYLE
-                            environment['PATH'] = str(root / name) + os.pathsep + environment['PATH']
+                        environment = module_path(environment, Path('scripts') / gate_request['module'], variant)
                         if warming:
                             environment.pop('TEST_TIMES_OUT', None)
                         environment['CONF_DIR'] = str(repo / 'config')
@@ -382,6 +380,19 @@ def put(name, content=None, *, source=None):
 
 
 CANDIDATE_GUEST = r'''import contextlib, json, os, pathlib, subprocess, threading, time, traceback
+def run_test_suites(*args, **options):
+    # Import checks also use test_module_environment. Select the path at job launch.
+    start = gate_runner.start_gate_job
+    def launch(suite, path, argv, repo, environment, log, **job):
+        if job.get('kind', gate_runner.GateJobKind.TEST_MODULE) is gate_runner.GateJobKind.TEST_MODULE:
+            environment = module_path(environment, path.relative_to(repo))
+        return start(suite, path, argv, repo, environment, log, **job)
+    gate_runner.start_gate_job = launch
+    try:
+        return gate_runner.run_suites(*args, **options)
+    finally:
+        gate_runner.start_gate_job = start
+
 def busy_cpu_seconds():
     ticks = list(map(int, pathlib.Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
     return (sum(ticks) - ticks[3] - ticks[4] - ticks[7]) / os.sysconf('SC_CLK_TCK')
@@ -449,7 +460,7 @@ try:
             if 'imports' in gate_request:
                 from scripts.production.gate_modules import read_import_paths
                 import_options['imports'] = read_import_paths(gate_request['imports'])
-            gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
+            gate = run_test_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
                                         fail_fast=gate_request.get('fail_fast') is True,
@@ -467,7 +478,7 @@ try:
                 print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "
                       + f'of {len(measured)} modules', flush=True)
         else:
-            gate = gate_runner.run_suites(repo, full=True, machine=machine,
+            gate = run_test_suites(repo, full=True, machine=machine,
                                         suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
         result['max_running_jobs'] = getattr(gate, 'max_jobs', result['vcpus'])
@@ -517,11 +528,26 @@ finally:
 '''
 
 
+def module_path(root: Path, links: dict[str, object], request: dict[str, object],
+                environment: dict[str, str], module: Path, variant: str = 'changed') -> dict[str, str]:
+    if style_tools.STYLE not in links or (variant == 'base' and request.get('style_base_missing')):
+        return environment
+    name = style_tools.BASE if variant == 'base' and style_tools.BASE in links else style_tools.STYLE
+    folder = root / name
+    result = {**environment, 'PATH': str(folder) + os.pathsep + environment['PATH']}
+    if module.is_relative_to('scripts/style'):
+        binary = str(folder / style_tools.PROGRAM)
+        result.update(STYLE_READER_BINARY=binary, STYLE_TEST_FINDING_BINARY=binary)
+    return result
+
+
 def run_guest(root: Path, links: dict[str, object], result: dict[str, object]) -> None:
     """Run the verified candidate with its own suite and record code."""
     request = (cast(dict[str, object], json.loads((root / 'request.json').read_text()))
                if links.get('production') else {})
+    from functools import partial
     namespace: dict[str, object] = {
+        'module_path': partial(module_path, root, links, request),
         'root': root, 'links': links, 'result': result, 'log': root / 'gate.log', 'gate_request': request,
         'encode_run': encode_run, 'completion_record': completion_record,
     }
@@ -1092,7 +1118,7 @@ def wait_for_metadata(root: Path) -> None:
 
 
 # The live bootstrap verifies the tree before it calls the candidate entry point.
-GUEST = (_SOURCE_COPY_SUPERVISOR + f'STYLE = {style_tools.STYLE!r}\n' + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
+GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
 os.environ.pop('box_dir', None)
 links = json.loads((root / 'links.json').read_text())
@@ -1230,13 +1256,7 @@ try:
             from scripts.aws_target import cargo_box
             result.update(cargo_box.run_guest(root, gate_request, links, get))
         else:
-            original_path = os.environ['PATH']
-            try:
-                if STYLE in links and gate_request.get("task") != "paired":
-                    os.environ["PATH"] = str(root / STYLE) + os.pathsep + original_path
-                entry(root, links, result)
-            finally:
-                os.environ["PATH"] = original_path
+            entry(root, links, result)
 except Exception as error:
     source_copy_reply(cancel=True)
     timing_transfer.close()
@@ -1462,7 +1482,7 @@ GATE_IMAGE_OWNER_TAG = 'cloud-claude-gate-image'
 
 STYLE_INSTALL = r"""
 printf '%s  %s\n' "$2" "$1" | sha256sum -c - || { echo "cargo-style sha256 failed" >&2; exit 21; }
-mkdir "$3" && tar -xzf "$1" -C "$3" || exit 22
+rm -rf -- "$3" && mkdir "$3" && tar -xzf "$1" -C "$3" || exit 22
 nix-store --import < "$3/closure" >/dev/null || exit 23
 rm "$3/closure" "$1"
 """

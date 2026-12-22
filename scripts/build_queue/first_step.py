@@ -769,15 +769,20 @@ def admitted_run(command: Sequence[str], source: Path, *,
             and is_claude_gate_source(source)):
         from scripts.build_targets.gate_targets import gate_scalers, scaler_gate_exclusion
 
-        try:
-            registry = conf.read("build_targets")
-            if any(target.name in selection.names and not scaler_gate_exclusion(registry, target)
-                   for target in gate_scalers(registry)):
-                from scripts.aws_target import style_tools
+        registry = conf.read("build_targets")
+        for target in gate_scalers(registry):
+            if target.name not in selection.names:
+                continue
+            from scripts.aws_target import style_tools
 
+            try:
                 style_tools.prepare_gate(source)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            raise FirstStepRefused(f"Cannot prepare cargo-style: {error}", 1) from error
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                reason = "Cannot prepare cargo-style: " + " ".join(str(error).splitlines())
+                if not scaler_gate_exclusion(registry, target):
+                    raise FirstStepRefused(reason, 1) from error
+                print(reason, file=sys.stderr, flush=True)
+            break
     start = records.process_start_time(os.getpid())
     if start is None:
         raise FirstStepRefused('the command has no live process identity')

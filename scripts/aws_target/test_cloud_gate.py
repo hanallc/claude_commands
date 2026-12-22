@@ -42,7 +42,7 @@ from weakref import ReferenceType, ref
 
 from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_availability, gate_box, gate_dispatch, gate_source, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
-from scripts.aws_target.cloud_gate_test_support import FakeGateAws
+from scripts.aws_target.cloud_gate_test_support import FakeGateAws, fixture_pack
 from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, gate_spot_policy, read_settings
 from scripts.aws_target import launch_watch, machines, style_tools
 from scripts.aws_target.test_gate_box import unpack_boot_script
@@ -369,13 +369,6 @@ def assigned_cloud_fixture(fixture: PlacementFixture, book: ledger.CostLedger, c
     binding = gate_dispatch.GateDispatchBinding.read(gate_dispatch.gate_dispatch_binding_path(sidecar))
     assert binding.directory == book.directory
     return assignment, binding, sidecar
-
-
-def fixture_pack(state: Path, commit: str = 'b' * 40) -> Path:
-    pack = style_tools.path(state, commit)
-    pack.parent.mkdir(parents=True, exist_ok=True)
-    _ = pack.write_bytes(b'fixture style pack')
-    return pack
 
 
 class CloudGateTests(CloudGateHangGuard, CostFixture):
@@ -3309,6 +3302,18 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                                  {'status': 'fallback', 'reason': 'The fixture stops after the upload'})
         self.assertEqual(order, ['first starts', 'first ends', 'second starts', 'second ends'])
 
+    def test_style_failure_wins_over_source_expiry(self) -> None:
+        self.current_files_fixture()
+        worker = self.pack_worker()
+
+        def upload(_bucket: str, item: cloud_gate.Upload) -> None:
+            if item.kind == 'cargo-style':
+                raise cloud_gate.StylePackFailed('style upload refused')
+
+        with (mock.patch.object(worker, 'upload', side_effect=upload),
+              self.assertRaisesRegex(cloud_gate.StylePackFailed, 'style upload refused')):
+            _ = worker.upload_current_files(self.folder, self.request, self.deployment, lambda: 0)
+
     def test_small_inputs_upload_in_parallel_while_the_source_pack_lock_is_held(self) -> None:
         self.current_files_fixture()
         lock_path = self.root / 'build-targets' / cloud_gate.GATE_SOURCE_UPLOAD_LOCK
@@ -3326,8 +3331,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 request.update(expires=start + lifetime, retry_launch={'variant': 0, 'variants': [
                     dict(region='us-east-2', instance_type='m7a.8xlarge', subnet_id='fixture-a', zone='a')]})
                 cloud_gate.save(folder / 'request.json', request)
-                inputs_ready = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
-                inputs_released = threading.Barrier(3, timeout=TEST_HANG_GUARD_SECS)
+                inputs_ready = threading.Barrier(3, timeout=TEST_HANG_GUARD_SECS)
+                inputs_released = threading.Barrier(4, timeout=TEST_HANG_GUARD_SECS)
                 input_threads: set[int] = set()
                 keys: list[str] = []
                 waits: list[float] = []
@@ -3343,7 +3348,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     if 'put-object' in arguments:
                         key = arguments[arguments.index('--key') + 1]
                         keys.append(key)
-                        if key.startswith('requests/'):
+                        if key.startswith('requests/') or key == f'source/{attempt}.style.tar.gz':
                             input_threads.add(threading.get_ident())
                             _ = inputs_ready.wait()
                     return self.fake(arguments, **options)
@@ -6575,7 +6580,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         # The worker checks the booking before and after upload. Each check takes one lock.
-        self.assertEqual(at_upload, [2, 2, 2])
+        self.assertEqual(at_upload, [2, 2, 2, 2])
         self.assertEqual(at_launch, [(3, 2, 1)])
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
@@ -8935,7 +8940,6 @@ print('200', end='')
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = fixture_pack(self.state, conf.read_or_repository('style_reader').text(style_tools.KEY))
         _ = self.enterContext(mock.patch.object(process_stop, 'read_user_unit',
             return_value=process_stop.UserUnitReading(process_stop.UserUnitState.GONE, '', '')))
         _ = self.settings.write_text(self.settings.read_text().replace('region=us-east-1', 'region=us-east-2'))
@@ -8943,6 +8947,7 @@ print('200', end='')
         override_fixture_settings(self.root / 'cloud_gate.conf',
             'credential_file=~/.config/aws-build/credentials\n')
         self.repo = self.root / 'repo'
+        _ = fixture_pack(self.state, repo=self.repo)
         folder = self.repo / 'scripts/fixture'
         folder.mkdir(parents=True)
         for name in ('test_one.py', 'test_two.py'):
@@ -10163,6 +10168,12 @@ print('200', end='')
         self.assertNotEqual(pending, folders[0])
         self.assertFalse((pending / 'request.json').exists())
         self.assertFalse((pending / 'launch.json').exists())
+
+    def test_missing_style_pin_refuses_the_request(self) -> None:
+        (self.repo / 'config/style_reader.conf').unlink()
+        _ = commit_repository(self.repo, 'Remove the pin')
+        with self.assertRaisesRegex(cloud_gate_run.GateRequestRefused, style_tools.KEY):
+            _ = cloud_gate_run.prepare_request(self.repo, self.root / 'attempt', gate.SuiteMode.GATE, 1800)
 
     def test_main_commit_needs_no_bundle(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf',
@@ -12130,9 +12141,11 @@ print('200', end='')
         checkout_account = self.settings.read_text()
         numeric_settings(self.settings, {'daily_limit_usd': '.01'})
         checkout = self.repo / 'config'
-        checkout.mkdir()
+        checkout.mkdir(exist_ok=True)
         for source in self.root.glob('*.conf'):
             _ = (checkout / source.name).write_bytes(source.read_bytes())
+        # The checkout now selects the copied pin instead of the original fixture pin.
+        _ = fixture_pack(self.state, conf.read(checkout / 'style_reader.conf').text(style_tools.KEY))
         for missing_minimum in (True, False):
             with self.subTest(missing_minimum=missing_minimum):
                 contents = checkout_account

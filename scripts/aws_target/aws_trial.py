@@ -657,6 +657,11 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                 runs = list(ledger.rows(row, 'runs'))
             except (ValueError, KeyError, TypeError) as error:
                 print('paired trial: ' + str(error), file=sys.stderr)
+        elif (path / 'outcome.json').is_file():
+            outcome = cloud_gate.read(path / 'outcome.json')
+            if outcome.get('status') != 'complete':
+                print(f"paired trial: {attempt}: {outcome.get('reason', outcome.get('status'))}", file=sys.stderr)
+                failed = True
         if not runs and (path / 'gate.log').exists():
             # A stopped guest can leave complete samples before its final reply.
             for line in (path / 'gate.log').read_text().splitlines():
@@ -814,9 +819,13 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         source_fields: dict[str, object] = {}
         if isinstance(trial, PairedTrialRequest):
             pins = style_tools.commits(args.repo, trial.changed.commit, '' if args.cpu_box_type else trial.base.commit)
-            for pin in pins.values():
+            if style_tools.BASE in pins and pins[style_tools.BASE] is None:
+                print(f'Base {trial.base.commit} has no {style_tools.KEY}. Its tests run without cargo-style.', flush=True)
+                source_fields['style_base_missing'] = True
+            packs = {name: pin for name, pin in pins.items() if pin is not None}
+            for pin in packs.values():
                 _ = style_tools.pack(directory, pin)
-            source_fields['style_commits'] = pins
+            source_fields['style_commits'] = packs
         expires = int(time.time()) + cloud_gate.settings().whole('lifetime_minutes') * 60
         folder.mkdir(parents=True)
         folder_created = True

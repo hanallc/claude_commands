@@ -32,7 +32,8 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cargo_box, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger, style_tools
+from scripts.aws_target.cloud_gate_test_support import fixture_pack
+from scripts.aws_target import admin_secrets, aws_trial as trial, cargo_box, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
@@ -347,7 +348,7 @@ class GuestTests(unittest.TestCase):
             original_run = gate.run_suites
             def run_suites(repo: Path, *, full: bool, machine: gate.WholeMachine,
                            suite_location: gate.GateSuiteLocation, module_time_limit_s: float) -> gate.GateRun:
-                self.assertEqual(os.environ['PATH'].split(os.pathsep)[0], str(root / 'style'))
+                self.assertNotIn(str(root / 'style'), os.environ['PATH'].split(os.pathsep))
                 self.assertEqual(machine.module_seconds, timings)
                 # The box suites go under the configured gate root, not the box disk.
                 self.assertEqual(suite_location, gate.GateBoxParent(gate_root))
@@ -409,6 +410,7 @@ class GuestTests(unittest.TestCase):
                 call = ledger.mapping(cast(object, json.loads((root / path.name).read_text())))
                 self.assertEqual(call['args'], [str(suite), path.name])
                 environment = ledger.mapping(call['env'])
+                self.assertIn(str(root / 'style'), str(environment['PATH']).split(os.pathsep))
                 self.assertEqual(environment['HERDR_BIN'], MISSING_HERDR_BIN)
                 for key in ('TEST_TIMES_OUT', 'TMPDIR', 'STAFF_FILE', 'BUILDLOG_DIR', 'BUILDLOG_LIVE_MEMORY_TRIPWIRE'):
                     self.assertIn(key, environment)
@@ -451,13 +453,6 @@ class PairedTrialTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        def fixture_pack(state: Path, commit: str) -> Path:
-            path = style_tools.path(state, commit)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _ = path.write_bytes(b'fixture')
-            return path
-
-        _ = self.enterContext(mock.patch('scripts.aws_target.style_tools.pack', side_effect=fixture_pack))
         _ = self.settings.write_text(self.settings.read_text().replace('region=us-east-1', 'region=us-east-2'))
         _ = self.enterContext(mock.patch.object(trial, 'account_settings_path', return_value=self.settings))
         record = self.root / 'staff.json'
@@ -472,6 +467,7 @@ class PairedTrialTests(CostFixture):
         for args in (('init', '-q'), ('config', 'user.name', 'Fixture'), ('config', 'user.email', 'fixture@example.invalid')):
             _ = trial.checked_git(self.repo, *args)
         copy_test_runner(self.repo)
+        _ = fixture_pack(self.state, repo=self.repo)
         for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py', 'scripts/aws_target/style_tools.py',
                          'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/snapshot_codec.py',
                          'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
@@ -1647,6 +1643,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
             folder.mkdir(parents=True)
             cloud_gate.save(folder / 'request.json', {'attempt': name, 'module': name, 'rounds': 1})
         context = multiprocessing.get_context('fork')
+        cloud_gate.save(cohort / 'second/outcome.json', {'status': 'run word refused', 'reason': 'style import failed'})
         cost_check = context.Event()
         pipe_closed = context.Event()
         received = cohort / 'received'
@@ -1677,6 +1674,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
               redirect_stdout(StringIO()), redirect_stderr(errors)):
             self.assertEqual(trial.coordinate_trial(cohort, self.state, self.settings), 1)
         self.assertIn('second: The module ended before launch', errors.getvalue())
+        self.assertIn('style import failed', errors.getvalue())
         self.assertEqual(received.read_text(), 'abort')
 
     def test_paired_launch_send_failure_aborts_only_workers_still_waiting(self) -> None:

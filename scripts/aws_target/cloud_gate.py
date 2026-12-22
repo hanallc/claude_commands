@@ -1203,11 +1203,9 @@ class GateWorker:
         with ThreadPoolExecutor(max_workers=1 + len(inputs)) as pool:
             writes = [pool.submit(upload_input, item) for item in inputs]
             source = pool.submit(upload_packs)
-        if not source.result():
-            return False
         for write in writes:
             write.result()
-        return True
+        return source.result()
 
     def download(self, bucket: str, key: str, path: Path) -> bool:
         try:

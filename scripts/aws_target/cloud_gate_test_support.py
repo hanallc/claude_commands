@@ -8,9 +8,21 @@ from pathlib import Path
 import subprocess
 from typing import cast
 
-from scripts.aws_target import ledger
+from scripts.aws_target import ledger, style_tools
 from scripts.aws_target.aws_target import AwsUnavailable
 from scripts.aws_target.ledger_test_support import account_reply
+
+
+def fixture_pack(state: Path, commit: str = 'b' * 40, *, repo: Path | None = None) -> Path:
+    """Give the fixture and its children the same pin and pack."""
+    if repo is not None:
+        config = repo / 'config/style_reader.conf'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        _ = config.write_text(f'{style_tools.KEY}={commit}\n')
+    pack = style_tools.path(state, commit)
+    pack.parent.mkdir(parents=True, exist_ok=True)
+    _ = pack.write_bytes(b'fixture style pack')
+    return pack
 
 
 class FakeGateAws:

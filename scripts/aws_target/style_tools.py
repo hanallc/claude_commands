@@ -25,10 +25,9 @@ def checked(commit: str) -> str:
     return commit
 
 
-def pin(repo: Path, revision: str) -> str:
+def pin(repo: Path, revision: str) -> str | None:
     from scripts.lib import conf
 
-    # Older revisions use the controller pin.
     git = ['git', '--no-replace-objects', '-C', str(repo)]
     name = 'config/style_reader.conf'
     if subprocess.check_output([*git, 'ls-tree', revision, '--', name]):
@@ -37,12 +36,14 @@ def pin(repo: Path, revision: str) -> str:
             config = conf.read(Path(file.name))
             if KEY in config.keys():
                 return checked(config.text(KEY, recover_invalid=False))
-    return checked(conf.read_or_repository('style_reader').text(KEY))
+    return None
 
 
-def commits(repo: Path, revision: str, base: str = '') -> dict[str, str]:
+def commits(repo: Path, revision: str, base: str = '') -> dict[str, str | None]:
     changed = pin(repo, revision)
-    result = {STYLE: changed}
+    if changed is None:
+        raise ValueError(f'{revision} has no {KEY} in config/style_reader.conf')
+    result: dict[str, str | None] = {STYLE: changed}
     if base and (other := pin(repo, base)) != changed:
         result[BASE] = other
     return result
@@ -84,14 +85,9 @@ def path(state: Path, commit: str) -> Path:
 
 def prepare_gate(source: Path) -> None:
     from scripts.build_targets import target_config
-    from scripts.lib import conf
-
-    # Read the selected copy before admission. An old tree can lack the key.
-    file = source / 'config/style_reader.conf'
-    settings = conf.read(file) if file.is_file() else None
-    if settings is None or KEY not in settings.keys():
-        settings = conf.read_or_repository('style_reader')
-    _ = pack(target_config.ssh_target_state_directory('aws'), settings.text(KEY, recover_invalid=False))
+    commit = pin(source, 'HEAD')
+    if commit is not None:
+        _ = pack(target_config.ssh_target_state_directory('aws'), commit)
 
 
 def pack(state: Path, commit: str, repo: Path = REPO, *,
@@ -105,7 +101,7 @@ def pack(state: Path, commit: str, repo: Path = REPO, *,
     from scripts.build_queue.queue_place import QueuePlaceRefused
 
     if builder is None:
-        if runtime_test_proof.within_test_limit() or 'BUILDLOG_LIVE_MEMORY_TRIPWIRE' in os.environ:
+        if runtime_test_proof.within_test_limit():
             raise ValueError('A test cannot build cargo-style. Supply a fixture pack or a test builder.')
         builder = build
     print(f'Waiting for the cargo-style build for {commit}', file=sys.stderr, flush=True)
@@ -127,7 +123,9 @@ def make_pack(work: Path, final: Path, commit: str, repo: Path,
     output.mkdir()
     git = ['git', '--no-replace-objects', '-C', str(repo)]
     if subprocess.run([*git, 'cat-file', '-e', commit + '^{commit}'], stderr=subprocess.DEVNULL).returncode:
-        _ = subprocess.run([*git, 'fetch', '--no-tags', 'origin', commit], check=True)
+        from scripts.lib import conf
+        timeout = conf.read_or_repository('cloud_gate').number('git_network_timeout_s')
+        _ = subprocess.run([*git, 'fetch', '--no-tags', 'origin', commit], check=True, timeout=timeout)
     archive = work / 'source.tar'
     _ = subprocess.run([*git, 'archive', '--output', archive, commit], check=True)
     with tarfile.open(archive) as tree:
@@ -135,7 +133,7 @@ def make_pack(work: Path, final: Path, commit: str, repo: Path,
     builder(source, output)
     export_closure(output)
     temporary = work / final.name
-    with tarfile.open(temporary, 'w:gz', compresslevel=1) as bundle:
+    with tarfile.open(temporary, 'w:gz', compresslevel=9) as bundle:
         for name in (PROGRAM, TICKET, 'closure'):
             bundle.add(output / name, arcname=name)
     pending = final.with_suffix('.partial')
