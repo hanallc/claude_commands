@@ -11805,7 +11805,8 @@ class MoveNowTests(unittest.TestCase):
                 _ = stack.enter_context(patch.object(stop_resume, "_early_exit", return_value="Claude exited."))
             _ = stack.enter_context(patch.object(stop_resume.MoveTurn, "answered_or_compacting", new=check_answer))
             _ = stack.enter_context(patch.object(stop_resume, "monotonic", lambda: clock.elapsed))
-            _ = stack.enter_context(patch.object(time, "sleep", advance))
+            # The hook timeout in subprocess must use the real sleep.
+            _ = stack.enter_context(patch.object(stop_resume, "time", Mock(wraps=time, sleep=advance)))
             _ = stack.enter_context(patch.object(stop_resume, "wait_for_native_session", return_value=identity,
                                                  side_effect=OSError("gone") if proof == "gone" else None))
             relay = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt", return_value=expected))
