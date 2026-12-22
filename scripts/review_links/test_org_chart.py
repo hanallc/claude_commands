@@ -17,9 +17,10 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records
-from scripts.production import list_exchange, staff, the_list
+from scripts.production import list_destination, list_exchange, staff, the_list, workflow
 from scripts.review_links import (
     change_page, console, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
 )
@@ -246,6 +247,36 @@ class OrgChartTests(ListPageFixture):
                          ["queue-bottom", "queue-top", "queue-start"])
         self.assertNotIn('class="org-queue"', org_chart.fragment(self.root / "reviews", ""))
 
+        _ = the_list.update(MORTY.id, working.id, {"marks": frozenset({list_records.ItemMark.PAUSED})},
+                            source=MORTY.name)
+        reply = self.add("Check the layout", owner=ALPHA.id, item_type=list_records.ItemType.TASK)
+        key = "submission/question/layout"
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", NOW, list_exchange.Nate.USER, ALPHA.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                        linked=list_destination.ListDestination(MORTY.id, reply.number),
+                                        owner=ALPHA.id, members=staff.snapshot())
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
+        text = text.replace("states.queued.shown=Queued", "states.queued.shown=In line")
+        text = text.replace("states.new.shown=New", "states.new.shown=Fresh")
+        text = text.replace("marks.paused.shown=Paused", "marks.paused.shown=On hold")
+        text = text.replace("marks.new_answer.shown=New answer", "marks.new_answer.shown=New reply")
+        text = text.replace("types.bug.shown=Bug", "types.bug.shown=Defect")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            changed = org_chart.fragment(self.root / "reviews", ALPHA.id)
+        reads.assert_called_once()
+        self.assertEqual(re.findall(r'data-org-part="([^"]+)"><header><h3>([^<]+)</h3>', changed),
+                         [("Working", "In progress"), ("Queued", "In line"), ("New", "Fresh")])
+        bug = changed.split(f'data-org-row="{working.id}"', 1)[1].split("</li>", 1)[0]
+        self.assertIn('aria-label="Defect" title="Defect" data-item-type="bug"', bug)
+        self.assertIn(">On hold</span>", bug)
+        answer = changed.split(f'data-org-row="{reply.id}"', 1)[1].split("</li>", 1)[0]
+        self.assertIn('<span class="list-state state-working">New reply</span>', answer)
+
     def test_list_read_routes_skip_large_unneeded_sections(self) -> None:
         large = self.item("A large List item", ALPHA)
         _ = the_list.update(MORTY.id, large.id, {"evidence": "é" * 600_000, "description": "x" * 600_000},
@@ -470,7 +501,7 @@ class OrgChartTests(ListPageFixture):
         self.assertEqual(second - first, timedelta(hours=3))
 
     def test_an_empty_queue_says_so(self) -> None:
-        context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW)
+        context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW, workflow.FIXED)
         markup = org_chart.queue_html(OTHER, {"owner": OTHER.id, "items": []}, context, Path(self.root / "avatars"))
         self.assertIn('<p class="org-empty">The queue is empty.</p>', markup)
         self.assertIn("<small>0 items</small>", markup)
