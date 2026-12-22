@@ -39,7 +39,7 @@ from uuid import UUID
 
 from scripts.aws_target import config as aws_config
 from scripts.aws_target import gpu_trial_records
-from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines, run_cost
+from scripts.aws_target import cloud_gate, deploy, gpu_size_trial as trial, hana_placement_adapter, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, largest_gate_vcpus
 from scripts.aws_target.controller_lock import control_lock
@@ -2909,13 +2909,12 @@ gpu_size_trial_lifetime_minutes=60
         gates = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'sidecar',
                                      clock=self.fake.clock, pause=self.fake.pause)
 
-        def read_object(bucket: str, key: str, target: Path) -> bytes:
-            _ = api.execute(['https', '--profile', api.profile, '--region', api.region, 's3api', 'get-object',
+        def read_object(bucket: str, key: str, target: Path, region: str) -> None:
+            _ = api.execute(['https', '--profile', api.profile, '--region', region, 's3api', 'get-object',
                              '--bucket', bucket, '--key', key, str(target)],
                             capture_output=True, text=True, timeout=api.timeout_s, check=False)
-            return b''
 
-        _ = self.enterContext(mock.patch.object(gates.artifacts, '_read', side_effect=read_object))
+        _ = self.enterContext(mock.patch.object(gates.artifacts, '_download', side_effect=read_object))
         _ = self.enterContext(mock.patch.object(gates, 'charges'))
         _ = self.enterContext(mock.patch.object(gates, 'start_reconcile', return_value=None))
         self.worker = trial.GpuTrialWorker(gates, launch_times)
@@ -4200,7 +4199,15 @@ print('\n200', end='')
         self.assertNotIn('bundle_sizes', active)
         self.assertNotEqual(active['guest_sha256'], replaced['guest_sha256'])
 
+    def test_gpu_export_timeout_keeps_its_type(self) -> None:
+        reader = s3_presign.Reader(self.worker.gates.api, mock.Mock(side_effect=trial.GpuAwsTimeout('secret')))
+        with self.assertRaises(trial.GpuAwsTimeout) as error:
+            _ = reader.download('bucket', 'key', self.folder / 'result')
+        self.assertNotIn('secret', str(error.exception))
+        self.assertIsNone(error.exception.__context__)
+
     def test_hana_resume_uses_the_uploaded_bucket_region_for_signing_and_transfer(self) -> None:
+        self.fake.session_token = 'fixture-session'
         _ = self.prepare_assigned_trial()
         rate = Decimal('.02')
         override_fixture_settings(conf.path('cloud_gate'), f'# range: 0..\ngpu_size_trial.transfer_usd_per_gb={rate}')
@@ -4217,8 +4224,29 @@ print('\n200', end='')
         prior = gpu_trial_records.read_json(path)
         prior['guest_sha256'] = '0' * 64
         trial.write_json(path, prior)
-        with mock.patch.object(self.worker.gates, 'api', self.worker.gates.api.in_region(remote)):
+        from scripts.aws_target.test_cloud_gate import S3Reply
+        gates = self.worker.gates
+        api = gates.api.in_region(remote)
+        reader = s3_presign.Reader(api, gates.artifacts.credentials)
+        targets: list[str] = []
+
+        def request(method: str, target: str) -> None:
+            self.assertEqual(method, 'GET')
+            targets.append(target)
+
+        def response() -> S3Reply:
+            return S3Reply(200, self.fake.objects[urlsplit(targets[-1]).path.lstrip('/')])
+
+        connection = mock.Mock(host=f'fixture-bucket.s3.{bucket_region}.amazonaws.com', request=request, getresponse=response)
+        with (mock.patch.object(gates, 'api', api), mock.patch.object(gates, 'artifacts', reader),
+              mock.patch.object(s3_presign, 'HTTPSConnection', return_value=connection) as connect):
             self.worker.run_trial(self.folder, self.deployment, self.fake.manifest)
+        self.assertTrue(targets)
+        for target in targets:
+            scope, = parse_qs(urlsplit(target).query)['X-Amz-Credential']
+            self.assertEqual(scope.split('/')[2], bucket_region)
+        for call in connect.call_args_list:
+            self.assertEqual(call.args[0], f'fixture-bucket.s3.{bucket_region}.amazonaws.com')
 
         booking, = self.book.read_snapshot().gate_reservations
         self.assertEqual(booking.region, remote)
@@ -4778,7 +4806,7 @@ print('\n200', end='')
                     document['steps'] = saved_steps
                     self.fake.objects[result] = json.dumps(document).encode()
 
-                def stop_after_download(api: AwsCli, instance_id: str, bucket: str, key: str, path: Path) -> bool:
+                def stop_after_download(api: AwsCli, instance_id: str, bucket: trial.GpuTrialBucket, key: str, path: Path) -> bool:
                     if result_download(api, instance_id, bucket, key, path):
                         raise InterruptedError('The fixture stops after downloading the result')
                     return False
@@ -6303,7 +6331,8 @@ print('\n200', end='')
                 with mock.patch.object(self.worker.gates, 'pause', side_effect=finish_next_poll) as pause:
                     self.worker.collect_nextest(box,
                         {'attempt': 'fixture-attempt', 'started': started, 'stop_at': started + 60},
-                        {'region': self.fake.region, 'bucket': 'fixture-bucket'}, 10, instance=instance)
+                        {'region': self.fake.region, 'bucket': 'fixture-bucket', 'bucket_region': self.fake.region},
+                        10, instance=instance)
                 self.assertEqual(pause.call_count, int(bool(blocked_sample)))
                 use = remote_use.read(sidecar)
                 counter = progress_profile.read_counter(sidecar)

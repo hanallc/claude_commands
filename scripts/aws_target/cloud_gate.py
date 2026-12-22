@@ -36,7 +36,7 @@ from typing import Final, Literal, cast, final, get_args
 from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, launch_watch, ledger,
     machines, run_cost, s3_presign)
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
-from scripts.aws_target.s3_presign import AwsServiceFailure as AwsServiceFailure
+from scripts.aws_target.s3_presign import AwsServiceFailure as AwsServiceFailure, aws_down as aws_down
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch,
     cloud_gate_off_reason, default_gate_types, gate_spot_policy, lane_spot_policy, read_settings, trial_spot_policy)
@@ -521,12 +521,6 @@ class _NoGateCliTiming:
         return nullcontext()
 
 
-def aws_down(reason: str) -> bool:
-    return any(code in reason for code in ('Could not connect to the endpoint', 'EndpointConnectionError',
-                                           'ServiceUnavailable', 'InternalError', 'RequestTimeout', 'Connection timed out',
-                                           'InternalFailure', 'ServerInternal', '(Unavailable)'))
-
-
 @dataclass
 class _PollOutage:
     started_at: float | None = None
@@ -978,8 +972,6 @@ _GATE_ATTEMPT_ERRORS = (OSError, ValueError, KeyError, TypeError, AwsUnavailable
 @dataclass
 class _GatePoll:
     instance: str
-    region: str
-    zone: str
     owner: ledger.GateWorkerOwner
     bucket: str
     unreachable_wait_s: float
@@ -994,7 +986,6 @@ class _GatePoll:
     interruption_code: str = ''
     result_seen_at: int | None = None
     guest_error: bool = False
-    outcome: dict[str, object] | None = None
 
     def completed(self) -> dict[str, object]:
         return {'status': 'complete', 'instance': self.instance, 'result_file': RESULT_FILE}
@@ -2376,7 +2367,7 @@ class GateWorker:
     def _credentials(self) -> s3_presign.SigningKey:
         row = self.api.call('export-credentials', '--format', 'process', service='configure')
         return s3_presign.SigningKey(ledger.text(row, 'AccessKeyId'), ledger.text(row, 'SecretAccessKey'),
-                                     ledger.text(row, 'SessionToken') if 'SessionToken' in row else '')
+                                     ledger.text(row, 'SessionToken') if row.get('SessionToken', '') != '' else '')
 
     @staticmethod
     def _uploads(folder: Path, request: dict[str, object]) -> list[tuple[str, Path]]:
@@ -2480,19 +2471,17 @@ class GateWorker:
                 return poll
             try:
                 try:
-                    self.announce_poll(folder, request, poll)
-                    while poll.outcome is None:
-                        self.observe_poll(folder, request, poll)
-                        if poll.outcome is None:
-                            self.pause(settings().number('result_poll_s'))
-                except _GATE_ATTEMPT_ERRORS as error:
-                    poll.outcome = poll.failure(error, paired=request.get('task') == 'paired')
-            finally:
-                _ = self.finish_poll(folder, request, poll)
-            assert poll.outcome is not None
-            return poll.outcome
+                    self.announce_poll(folder, request)
+                    while (result := self.observe_box(folder, request, poll)) is None:
+                        self.pause(settings().number('result_poll_s'))
+                    return result
+                finally:
+                    self.finish_poll(folder, request, poll)
+            except _GATE_ATTEMPT_ERRORS as error:
+                return poll.failure(error, paired=request.get('task') == 'paired')
         finally:
-            self.discard_poll_source(folder, request)
+            if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
+                discard_settled_source_archive(folder, self.book, ledger.text(request, 'attempt'))
 
     def begin_poll(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> _GatePoll | dict[str, object]:
         attempt = ledger.text(request, 'attempt')
@@ -2595,36 +2584,25 @@ class GateWorker:
                 return worker_declined(launched)
             start.owner = None
             now = time.monotonic()
-            return _GatePoll(launched, self.box_region, self.box_zone, owner, ledger.text(deployment, 'bucket'),
+            return _GatePoll(launched, owner, ledger.text(deployment, 'bucket'),
                              unreachable_wait_s, now, now)
         except _GATE_ATTEMPT_ERRORS as error:
             self.settle_unlaunched(folder, request, start)
             return {'status': 'fallback', 'reason': str(error)}
 
-    def poll_launch(self, folder: Path, poll: _GatePoll) -> dict[str, object]:
-        self.box_region, self.box_zone = poll.region, poll.zone
+    def announce_poll(self, folder: Path, request: dict[str, object]) -> None:
         launch = read(folder / 'launch.json')
         size = ledger.text(ledger.mapping(launch['arguments']), 'InstanceType')
         self.size_vcpus = ledger.gate_vcpus(size) or CPU_TRIAL_VCPUS.get(size, 0)
-        return launch
-
-    def announce_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
-        launch = self.poll_launch(folder, poll)
         cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
             stage='launch', region=self.box_region, zone=self.box_zone))
         self.publish_use()
         if not float(str(launch.get('gate_time_limit_s', 0))) and python_gate(request):
             print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
 
-    def observe_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
-        try:
-            poll.outcome = self.observe_box(folder, request, poll)
-        except _GATE_ATTEMPT_ERRORS as error:
-            poll.outcome = poll.failure(error, paired=request.get('task') == 'paired')
-
     def observe_box(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> dict[str, object] | None:
         launch_path = folder / 'launch.json'
-        launch = self.poll_launch(folder, poll)
+        launch = read(launch_path)
         arguments = ledger.mapping(launch['arguments'])
         limit = float(str(launch.get('gate_time_limit_s', 0)))
         attempt = ledger.text(request, 'attempt')
@@ -2816,36 +2794,25 @@ class GateWorker:
             raise GateMachineLost('The gate reached its time limit without a complete result')
         return None
 
-    def finish_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> bool:
+    def finish_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
         attempt = ledger.text(request, 'attempt')
         paired = request.get('task') == 'paired'
-        self.box_region = poll.region
         seen_at = poll.result_seen_at if poll.result_seen_at is not None else ledger.GATE_RESULT_NOT_RECEIVED
-        cleaned = False
-        try:
-            with cancellation.defer_cleanup_signals():
+        with cancellation.defer_cleanup_signals():
+            try:
+                if poll.result_seen_at is not None and not paired:
+                    save(folder / 'outcome.json', poll.completed())
+            finally:
                 try:
-                    if poll.result_seen_at is not None and not paired:
-                        save(folder / 'outcome.json', poll.completed())
-                finally:
-                    try:
-                        cause = self.terminate(attempt, poll.instance, poll.owner, result_seen_at=seen_at)
-                        cleaned = cause is None
-                        if cause is not None:
-                            print(booking_close_pending_message(cause), file=sys.stderr)
-                    except GateTerminationUnconfirmed as error:
-                        if paired:
-                            raise
-                        print(str(error), file=sys.stderr, flush=True)
-                        alert_gate_fault(f'aws-gate-stop-{attempt}',
-                            f'AWS gate {attempt}: termination of {poll.instance} in {self.box_region} is unconfirmed.')
-        except _GATE_ATTEMPT_ERRORS as error:
-            poll.outcome = poll.failure(error, paired=paired)
-        return cleaned
-
-    def discard_poll_source(self, folder: Path, request: dict[str, object]) -> None:
-        if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
-            discard_settled_source_archive(folder, self.book, ledger.text(request, 'attempt'))
+                    cause = self.terminate(attempt, poll.instance, poll.owner, result_seen_at=seen_at)
+                    if cause is not None:
+                        print(booking_close_pending_message(cause), file=sys.stderr)
+                except GateTerminationUnconfirmed as error:
+                    if paired:
+                        raise
+                    print(str(error), file=sys.stderr, flush=True)
+                    alert_gate_fault(f'aws-gate-stop-{attempt}',
+                        f'AWS gate {attempt}: termination of {poll.instance} in {self.box_region} is unconfirmed.')
 
 
 def record_history_limit_stop(request: dict[str, object], launch: dict[str, object]) -> None:

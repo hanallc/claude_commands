@@ -722,7 +722,7 @@ The final fallback row includes the interruption count when retries or capacity 
 
 The AWS user unit starts `cloud_gate.py --worker FOLDER`.
 The worker owns the booking until it terminates the box and closes the booking.
-It saves the result in `outcome.json`.
+For a complete gate, `outcome.json` refers to the result in `remote-result.json`.
 After a stop, `cloud_gate.py --cleanup FOLDER` confirms termination and writes the receipt after the booking closes.
 Both commands require `--directory` and `--sidecar`.
 
@@ -730,7 +730,9 @@ The worker lists the artifacts in S3 every `result_poll_s` seconds (default 2).
 It checks the box every `instance_check_s` seconds (default 30).
 It compares log ETags and downloads the log when it changes.
 The worker signs each read for the bucket region and sends it over one shared HTTPS connection.
-It serializes concurrent reads and retries once if S3 closes an idle connection.
+It reads one response at a time. It reconnects once if S3 closes an idle connection.
+The worker makes up to three attempts for connection failures and HTTP 500, 502, 503 and 504.
+All attempts share one request deadline.
 If S3 rejects the credentials, the worker reads them again and retries once.
 A download replaces the destination only after the worker receives the complete body.
 
@@ -835,7 +837,6 @@ The guest uploads the final log first so it can report a log upload error in the
 Only the final log footer contains `Cloud gate: uploading` before the UTC timestamp.
 If the listing misses the result, the worker requests it as soon as it reads that footer.
 If the result is still absent, the normal poll continues.
-During a run, the worker can download a changed log and a listed result in parallel.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.

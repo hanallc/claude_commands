@@ -1,7 +1,8 @@
 """Sign S3 object URLs with SigV4; gate and Hana transports share it."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -12,7 +13,9 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Lock, Thread
+from functools import partial
+from socket import SHUT_RDWR
 import time
 from urllib.parse import quote
 from xml.etree import ElementTree
@@ -56,6 +59,88 @@ class AwsServiceFailure(AwsUnavailable):
         self.first_attempt: bool = first_attempt
 
 
+def aws_down(reason: str) -> bool:
+    return any(code in reason for code in ('Could not connect to the endpoint', 'EndpointConnectionError',
+                                           'ServiceUnavailable', 'InternalError', 'RequestTimeout', 'Connection timed out',
+                                           'InternalFailure', 'ServerInternal', '(Unavailable)'))
+
+
+class GpuAwsTimeout(AwsUnavailable):
+    """The AWS command reached its time limit."""
+
+
+def _before[T](deadline: float, call: Callable[[], T]) -> T:
+    """Bound DNS, TLS and all socket reads even when the peer sends one byte at a time."""
+    result = Future[T]()
+
+    def run() -> None:
+        try:
+            result.set_result(call())
+        except BaseException as error:
+            result.set_exception(error)
+
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    Thread(target=run, daemon=True).start()
+    return result.result(timeout=deadline - time.monotonic())
+
+
+def _body(response: HTTPResponse, deadline: float) -> Iterator[bytes]:
+    try:
+        size = response.getheader('Content-Length')
+        remaining = int(size) if size is not None else None
+        while time.monotonic() < deadline:
+            chunk = response.read1(65536)
+            if not chunk:
+                if remaining:
+                    break
+                return
+            if remaining is not None:
+                remaining -= len(chunk)
+            yield chunk
+        else:
+            raise TimeoutError
+    except TimeoutError:
+        raise
+    except Exception:
+        pass
+    raise AwsUnavailable('EndpointConnectionError')
+
+
+def _exchange[T](connection: HTTPSConnection, target: str, deadline: float,
+                 consume: Callable[[Iterator[bytes]], T], signing: SigningKey) -> T:
+    try:
+        connection.request('GET', target)
+        response = connection.getresponse()
+    except TimeoutError:
+        raise
+    except Exception:
+        pass
+    else:
+        try:
+            if response.status == 200:
+                return consume(_body(response, deadline))
+            status = response.status
+            code = ''
+            with suppress(AwsUnavailable, ElementTree.ParseError, ValueError, LookupError):
+                xml = ElementTree.fromstring(b''.join(_body(response, deadline)))
+                code = xml.findtext('{*}Code') or ''
+            if (not re.fullmatch('[A-Z][a-z][A-Za-z0-9]{1,63}', code)
+                    or any(value and value in code for value in (signing.access, signing.secret, signing.token))):
+                code = str(status)
+            raise _Refusal(status, code)
+        finally:
+            with suppress(Exception):
+                response.close()
+    raise ConnectionError
+
+
+@dataclass
+class _Refusal(Exception):
+    status: int
+    code: str
+
+
 class Reader:
     """Share one S3 connection between the result and log readers."""
 
@@ -67,27 +152,32 @@ class Reader:
         self.lock: Lock = Lock()
 
     def close(self) -> None:
-        if self.connection:
+        connection, self.connection = self.connection, None
+        if connection:
             with suppress(Exception):
-                self.connection.close()
-            self.connection = None
+                if connection.sock:
+                    _ = connection.sock.shutdown(SHUT_RDWR)
+            with suppress(Exception):
+                connection.close()
 
     def etags(self, bucket: str, prefix: str) -> dict[str, str]:
+        fields = (('list-type', '2'), ('prefix', prefix))
         with self.lock:
-            body = self._read(bucket, prefix, None)
+            body = self._request('list-objects-v2', bucket, self.api.region, '', fields, b''.join)
         try:
             listing = ElementTree.fromstring(body)
             return {row.findtext('{*}Key') or '': row.findtext('{*}ETag') or ''
                     for row in listing.findall('{*}Contents')}
         except (ElementTree.ParseError, ValueError, LookupError):
-            raise AwsUnavailable('list-objects-v2: invalid reply') from None
+            pass
+        raise AwsUnavailable('list-objects-v2: invalid reply')
 
-    def download(self, bucket: str, key: str, path: Path) -> bool:
+    def download(self, bucket: str, key: str, path: Path, *, region: str = '') -> bool:
         with NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', delete=False) as file:
             pending = Path(file.name)
         try:
             with self.lock:
-                _ = self._read(bucket, key, pending)
+                self._download(bucket, key, pending, region or self.api.region)
             _ = pending.replace(path)
             return True
         except AwsServiceFailure as error:
@@ -97,84 +187,74 @@ class Reader:
         finally:
             pending.unlink(missing_ok=True)
 
-    def _read(self, bucket: str, key: str, path: Path | None) -> bytes:
-        operation = 'get-object' if path else 'list-objects-v2'
-        fields = () if path else (('list-type', '2'), ('prefix', key))
-        region = self.api.region
+    def _download(self, bucket: str, key: str, pending: Path, region: str) -> None:
+        def write(chunks: Iterator[bytes]) -> None:
+            with pending.open('r+b') as output:
+                output.writelines(chunks)
+                _ = output.truncate()
+
+        self._request('get-object', bucket, region, key, (), write)
+
+    def _request[T](self, operation: str, bucket: str, region: str, key: str,
+                    fields: tuple[tuple[str, str], ...], consume: Callable[[Iterator[bytes]], T]) -> T:
         host = f'{bucket}.s3.{region}.amazonaws.com'
         deadline = time.monotonic() + self.api.timeout_s
         refreshed = reconnected = False
+        failures = 0
         while True:
             if self.signing is None:
-                try:
-                    self.signing = self.credentials()
-                except (TimeoutError, subprocess.TimeoutExpired):
-                    raise subprocess.TimeoutExpired(operation, self.api.timeout_s) from None
-                except Exception:
-                    raise AwsUnavailable('export-credentials failed') from None
+                self.signing = self._export(deadline)
             reused = self.connection is not None and self.connection.host == host
+            failure = 'EndpointConnectionError'
+            retry = True
             try:
                 if not reused:
                     self.close()
                     self.connection = HTTPSConnection(host, timeout=self.api.timeout_s)
                 connection = self.connection
                 assert connection is not None
-                self._timeout(deadline)
-                url = presign('GET', host, key if path else '', region, self.signing, datetime.now(UTC), 60,
-                              query_fields=fields)
-                connection.request('GET', url[len('https://') + len(host):])
-                self._timeout(deadline)
-                with connection.getresponse() as response:
-                    reused = False
-                    status = response.status
-                    if status == 200:
-                        if path:
-                            self._download(response, path, deadline)
-                            return b''
-                        return response.read()
-                    body = response.read()
+                url = presign('GET', host, key, region, self.signing, datetime.now(UTC), 60, query_fields=fields)
+                target = url[len('https://') + len(host):]
+                return _before(deadline, partial(_exchange, connection, target, deadline, consume, self.signing))
+            except _Refusal as error:
+                status, code = error.status, error.code
+                if status < 500:
+                    if not refreshed and (code in KEY_REFUSED_CODES or code in ('InvalidToken', 'TokenRefreshRequired')):
+                        self.signing = None
+                        refreshed = True
+                        continue
+                    raise AwsServiceFailure(operation, code, first_attempt=not (refreshed or reconnected or failures))
+                failure = 'ServiceUnavailable'
+                retry = status in (500, 502, 503, 504)
             except TimeoutError:
-                self.close()
-                raise subprocess.TimeoutExpired(operation, self.api.timeout_s) from None
-            except Exception:
-                # HTTP exceptions can include the request target or response headers.
-                self.close()
+                break
+            except ConnectionError:
                 if reused and not reconnected:
+                    self.close()
                     reconnected = True
                     continue
-                raise AwsUnavailable(f'{operation}: EndpointConnectionError') from None
-            try:
-                code = ElementTree.fromstring(body).findtext('{*}Code') or ''
-            except (ElementTree.ParseError, ValueError, LookupError):
-                code = ''
-            if (not re.fullmatch('[A-Z][a-z][A-Za-z0-9]{1,63}', code)
-                    or code in (self.signing.access, self.signing.secret, self.signing.token)):
-                code = str(status)
-            if status >= 500:
-                raise AwsUnavailable(f'{operation}: ServiceUnavailable')
-            if not refreshed and (code in KEY_REFUSED_CODES or code in ('InvalidToken', 'TokenRefreshRequired')):
-                self.signing = None
-                refreshed = True
-                continue
-            raise AwsServiceFailure(operation, code, first_attempt=not (refreshed or reconnected))
+            except AwsUnavailable:
+                pass
+            except OSError:
+                self.close()
+                raise
+            self.close()
+            failures += 1
+            if not retry or failures == 3:
+                raise AwsUnavailable(f'{operation}: {failure}')
+            time.sleep(min(.1, max(0, deadline - time.monotonic())))
+        self.close()
+        raise subprocess.TimeoutExpired(operation, self.api.timeout_s)
 
-    def _timeout(self, deadline: float) -> None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        assert self.connection is not None
-        if self.connection.sock:
-            _ = self.connection.sock.settimeout(remaining)
-        self.connection.timeout = remaining
-
-    def _download(self, response: HTTPResponse, path: Path, deadline: float) -> None:
-        remaining = int(response.getheader('Content-Length') or '-1')
-        with path.open('wb') as output:
-            while remaining > 0:
-                self._timeout(deadline)
-                chunk = response.read1(min(remaining, 65536))
-                if not chunk:
-                    break
-                remaining -= output.write(chunk)
-        if remaining:
-            raise OSError('Incomplete S3 body')
+    def _export(self, deadline: float) -> SigningKey:
+        failure: Exception
+        try:
+            return _before(deadline, self.credentials)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            failure = subprocess.TimeoutExpired('export-credentials', self.api.timeout_s)
+        except GpuAwsTimeout:
+            failure = GpuAwsTimeout('export-credentials: TimeoutExpired')
+        except Exception as error:
+            failure = AwsUnavailable('export-credentials: EndpointConnectionError' if aws_down(str(error))
+                                     else 'export-credentials failed')
+        raise failure

@@ -13,6 +13,9 @@ from decimal import Decimal
 from functools import cached_property, partial
 from hashlib import sha256
 from io import BytesIO, StringIO, TextIOWrapper
+from http.client import HTTPConnection, IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from scripts.aws_target.s3_presign import Reader
 import base64
 import errno
 import faulthandler
@@ -232,7 +235,7 @@ class S3Reply(BytesIO):
 class ArtifactReadTests(unittest.TestCase):
     def credentials(self) -> s3_presign.SigningKey:
         self.exports += 1
-        return s3_presign.SigningKey('access', 'secret', 'token')
+        return s3_presign.SigningKey(f'access{self.exports}', 'secret', 'token')
 
     def __init__(self, methodName: str = 'runTest') -> None:
         super().__init__(methodName)
@@ -242,6 +245,8 @@ class ArtifactReadTests(unittest.TestCase):
         self.replies: list[S3Reply | Exception] = []
         self.requests: list[str] = []
         self.connections = 0
+        self.first = threading.Event()
+        self.second = threading.Event()
 
     @override
     def setUp(self) -> None:
@@ -256,6 +261,9 @@ class ArtifactReadTests(unittest.TestCase):
             self.requests.append(target)
 
         def reply() -> S3Reply:
+            if len(self.requests) == 2 and self.requests[1].startswith('/x?'):
+                self.first.set()
+                _ = self.second.wait(2)
             result = self.replies.pop(0)
             if isinstance(result, Exception):
                 raise result
@@ -273,7 +281,18 @@ class ArtifactReadTests(unittest.TestCase):
         self.assertEqual(self.reader.etags('bucket', 'a b/'), {'a b/x': '"1"'})
         self.assertIn('list-type=2&prefix=a%20b%2F', self.requests[0])
         with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [pool.submit(self.reader.download, 'bucket', key, self.folder / key) for key in ('x', 'y')]
+            jobs = [pool.submit(self.reader.download, 'bucket', 'x', self.folder / 'x')]
+            self.assertTrue(self.first.wait(2))
+            started = threading.Event()
+
+            def second_read() -> bool:
+                started.set()
+                return self.reader.download('bucket', 'y', self.folder / 'y')
+
+            jobs.append(pool.submit(second_read))
+            self.assertTrue(started.wait(2))
+            self.assertFalse(jobs[1].done() or self.second.wait(.1) or len(self.requests) > 2)
+            self.second.set()
             self.assertTrue(all(job.result() for job in jobs))
         for target, expected in zip(self.requests[1:], (b'x' * 150000, b'y'), strict=True):
             self.assertEqual((self.folder / target[1]).read_bytes(), expected)
@@ -292,22 +311,123 @@ class ArtifactReadTests(unittest.TestCase):
             _ = self.reader.etags('bucket', 'prefix')
         self.assertEqual(str(refused.exception), 'list-objects-v2: ExpiredToken')
         self.assertEqual(self.exports, 2)
+        self.assertIn('Credential=access1%2F', self.requests[0])
+        self.assertIn('Credential=access2%2F', self.requests[1])
+
+    def test_retries_share_the_budget_except_for_an_idle_reset(self) -> None:
+        path = self.folder / 'log'
+        for status in (500, 502, 503, 504):
+            with self.subTest(status=status):
+                self.replies = [S3Reply(404, b''), ConnectionResetError(), S3Reply(status, b''),
+                                S3Reply(status, b''), S3Reply(200, b'ok')]
+                self.assertFalse(self.reader.download('bucket', 'key', path))
+                self.assertTrue(self.reader.download('bucket', 'key', path))
+                self.assertFalse(self.replies)
+        self.reader.close()
+        self.replies = [ConnectionResetError() for _ in range(3)]
+        with self.assertRaises(AwsUnavailable):
+            _ = self.reader.etags('bucket', 'prefix')
+        self.assertFalse(self.replies)
+
+    def test_export_outage_preserves_classification_and_hides_credentials(self) -> None:
+        self.reader.credentials = mock.Mock(side_effect=AwsUnavailable('EndpointConnectionError secret'))
+        with self.assertRaises(AwsUnavailable) as caught:
+            _ = self.reader.etags('bucket', 'prefix')
+        self.check_chain(caught.exception)
+        self.assertTrue(cloud_gate.aws_down(str(caught.exception)))
+
+    def check_chain(self, error: BaseException) -> None:
+        self.assertNotRegex(repr(error), 'access|secret|token|private|X-Amz')
+        for other in (error.__cause__, error.__context__):
+            if other is not None:
+                self.check_chain(other)
+
+    def test_local_error(self) -> None:
+        path = self.folder / 'log'
+        self.replies = [S3Reply(200, b'body')]
+        with mock.patch.object(Path, 'open', side_effect=OSError('disk full')), self.assertRaisesRegex(OSError, 'disk full'):
+            _ = self.reader.download('bucket', 'key', path)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_cut_refusal(self) -> None:
+        path = self.folder / 'log'
+        cut = S3Reply(403, b'')
+        self.replies = [cut]
+        with (mock.patch.object(cut, 'read', side_effect=IncompleteRead(b'secret')),
+              mock.patch.object(cut, 'read1', side_effect=IncompleteRead(b'secret')),
+              self.assertRaises(cloud_gate.AwsServiceFailure) as caught):
+            _ = self.reader.download('bucket', 'key', path)
+        self.assertEqual(caught.exception.code, '403')
+        self.check_chain(caught.exception)
+
+    def test_http_framing_and_slow_server(self) -> None:
+        class Server(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                with suppress(OSError):
+                    if mode == 'headers':
+                        for byte in b'HTTP/1.1 200 OK':
+                            _ = self.wfile.write(bytes([byte]))
+                            time.sleep(.06)
+                        return
+                    self.send_response(403 if mode == 'error' else 200)
+                    if mode == 'chunked':
+                        self.send_header('Transfer-Encoding', 'chunked')
+                    self.end_headers()
+                    if mode in ('chunked', 'close'):
+                        _ = self.wfile.write(b'2\r\nok\r\n0\r\n\r\n' if mode == 'chunked' else b'ok')
+                    else:
+                        for byte in b'<ListBucketResult/>':
+                            _ = self.wfile.write(bytes([byte]))
+                            time.sleep(.06)
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Server) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                for mode in ('chunked', 'close', 'headers', 'listing', 'download', 'error'):
+                    reader = Reader(AwsCli('fixture', 'us-east-1', .3), self.credentials)
+                    path = self.folder / mode
+                    connection = HTTPConnection('127.0.0.1', server.server_port)
+                    with self.subTest(mode=mode), mock.patch.object(s3_presign, 'HTTPSConnection', return_value=connection):
+                        if mode in ('chunked', 'close'):
+                            self.assertTrue(reader.download('bucket', 'key', path))
+                            self.assertEqual(path.read_bytes(), b'ok')
+                        else:
+                            start = time.monotonic()
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                if mode == 'download':
+                                    _ = reader.download('bucket', 'key', path)
+                                else:
+                                    _ = reader.etags('bucket', 'prefix')
+                            self.assertLess(time.monotonic() - start, .8)
+                    reader.close()
+            finally:
+                server.shutdown()
 
     def test_failures_hide_the_request_and_preserve_the_destination(self) -> None:
         path = self.folder / 'log'
         _ = path.write_bytes(b'previous')
         for failure, message in (
             (S3Reply(403, b'<Error><Code>AccessDenied</Code><Message>secret</Message></Error>'), 'AccessDenied'),
+            (S3Reply(403, b'<Error><Code>Badaccess1Value</Code></Error>'), '403'),
             (S3Reply(503, b'token'), 'ServiceUnavailable'), (S3Reply(200, b'x', short=True), 'EndpointConnectionError'),
             (OSError('access token secret X-Amz-Signature'), 'EndpointConnectionError'),
             (TimeoutError('secret'), 'timed out')):
             with self.subTest(message=message):
                 self.reader.close()
                 self.replies = [failure]
+                if message == 'ServiceUnavailable':
+                    self.replies.extend(S3Reply(503, b'token') for _ in range(2))
+                elif isinstance(failure, OSError) and not isinstance(failure, TimeoutError):
+                    self.replies.extend([failure, failure])
                 with self.assertRaises((AwsUnavailable, subprocess.TimeoutExpired)) as caught:
                     _ = self.reader.download('bucket', 'private', path)
                 self.assertIn(message, str(caught.exception))
                 self.assertNotRegex(repr(caught.exception), 'access|secret|token|private|X-Amz')
+                self.check_chain(caught.exception)
                 self.assertEqual(path.read_bytes(), b'previous')
         self.assertEqual(self.exports, 1)
 
@@ -329,7 +449,7 @@ class FixtureArtifacts(s3_presign.Reader):
         return {ledger.text(row, 'Key'): ledger.text(row, 'ETag') for row in ledger.rows(listing, 'Contents')} if listing else {}
 
     @override
-    def download(self, bucket: str, key: str, path: Path) -> bool:
+    def download(self, bucket: str, key: str, path: Path, *, region: str = '') -> bool:
         try:
             _ = self.request('get-object', bucket, '--key', key, str(path))
             return True
@@ -1947,6 +2067,22 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(gate_box.decode_run(result['gate']).jobs[0].returncode, 124)
         stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
 
+    def test_final_listing_retries_503_at_expiry(self) -> None:
+        def expire(_seconds: float) -> None:
+            self.now = ledger.instant(self.request, 'expires')
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 2, execute=self.fake),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=expire)
+        worker.artifacts = Reader(worker.api, worker.artifacts.credentials)
+        listing = b'<ListBucketResult><Contents><Key>artifacts/attempt/result.json</Key><ETag>1</ETag></Contents></ListBucketResult>'
+        replies = [S3Reply(200, b'<ListBucketResult/>'), S3Reply(503, b''), S3Reply(200, listing),
+                   S3Reply(200, json.dumps(self.fake.result).encode()), S3Reply(200, b'complete')]
+        connection = mock.Mock(host='fixture-bucket.s3.fixture-region.amazonaws.com', getresponse=mock.Mock(side_effect=replies))
+        with mock.patch.object(s3_presign, 'HTTPSConnection', return_value=connection):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['status'], 'complete', outcome.get('reason'))
+        self.assertEqual(cloud_gate_run.outcome_result(self.folder, outcome), self.fake.result)
+
     def test_finished_result_wins_when_polling_crosses_the_time_limit(self) -> None:
         import sqlite3
         self.record_gate_startup()
@@ -2157,6 +2293,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     self.assertEqual(cloud_gate_run.retryable_cloud_failure(outcome), cloud_gate.RetryableCloudFailure.SPOT)
                 else:
                     self.assertEqual(outcome['status'], 'machine-lost')
+                if event == 'lifetime':
+                    self.assertEqual(outcome['reason'], 'The instance expired without a final result')
+                if event == 'history':
+                    self.assertEqual(outcome['reason'], 'The gate reached its time limit without a complete result')
                 if event == 'silence':
                     self.assertIn('unreachable', ledger.text(outcome, 'reason'))
                 booking, = book.read_snapshot().gate_reservations
