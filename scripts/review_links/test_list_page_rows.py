@@ -32,18 +32,10 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.list_page_test_support import (
+    WAIT_FOR_LIST_CHANGE,
     ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW, AWAIT_STUDIO_FORM, complete_studio_detail,
 )
 
-
-WAIT_FOR_LIST_CHANGE = r"""
- const changed=test=>new Promise(resolve=>{
-  const observer=new MutationObserver(ready);
-  function ready(){if(test()){observer.disconnect();resolve();}}
-  observer.observe(document.body,{attributes:true,childList:true,subtree:true,characterData:true});
-  ready();
- });
-"""
 
 REFUSE_REVIEW = r"""
  const original=window.fetch;
@@ -477,29 +469,6 @@ class ListPageTests(ListPageFixture):
   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
  }
 """)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_sequence_edits_show_the_choice_and_restore_the_controls_on_failure(self) -> None:
-        source = self.add("Check the sequence", number=1)
-        _ = self.add("Write the reader", number=2)
-        self.add_after(source, 2)
-        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
- const section=recordDetails(row).querySelector('[data-sequence]'),error=section.querySelector('[data-unlink-error]');
- const choice=section.querySelector('[data-start-delay-choice]'),line=choice.closest('[data-start-delay]');
- choice.value='1';choice.dispatchEvent(new Event('change',{bubbles:true}));
- check(line.hidden && line.previousElementSibling.textContent.includes('1 hour later'),'The wait changes before the reply.');
- finishPost({reason:'Disk full.'});
- await changed(()=>!line.hidden && !error.hidden);
- check(choice.value==='0' && error.textContent.includes('Disk full.'),'The old wait returns with the failure.');
- section.querySelector('[data-sequence-add]').click();
- const input=section.querySelector('[data-link-add-input]'),add=input.closest('[data-link-add]');
- input.value='#3';
- input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
- check(add.hidden && add.previousElementSibling.textContent==='#3','The new item appears before the reply.');
- finishPost({reason:'Link refused.'});
- await changed(()=>!add.hidden && error.textContent.includes('Link refused.'));
- check(input.value==='#3','The failed link keeps the number.');
-""", add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approval_and_words_retry_return_with_words_after_failure(self) -> None:

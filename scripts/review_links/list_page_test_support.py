@@ -23,6 +23,7 @@ from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedD
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
+from xml.etree import ElementTree
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
@@ -259,6 +260,25 @@ def closes_idle_chrome[**P](test: Callable[P, None]) -> Callable[P, None]:
     _RUNS_LAST.add(test.__name__)
     return test
 
+
+WAIT_FOR_LIST_CHANGE = r"""
+ const changed=test=>new Promise(resolve=>{
+  const observer=new MutationObserver(ready);
+  function ready(){if(test()){observer.disconnect();resolve();}}
+  observer.observe(document.body,{attributes:true,childList:true,subtree:true,characterData:true});
+  ready();
+ });
+"""
+
+
+def sequence_section(markup: str) -> ElementTree.Element:
+    body = markup.split('<section class="item-sequence"', 1)[1].split('</section>', 1)[0]
+    return ElementTree.fromstring(re.sub(r' (data-[a-z-]+|hidden)(?=[ >])', r' \1=""', f'<section{body}</section>'))
+
+
+def sequence_numbers(section: ElementTree.Element) -> list[list[int]]:
+    return [[int(box.attrib["data-sequence-number"]) for box in column.findall("ol/li")]
+            for column in section.findall(".//ol[@class='sequence-line']/li")]
 
 
 class ListPageFixture(unittest.TestCase):
@@ -884,6 +904,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
             "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
             "clickCount": 0 if kind == "mouseMoved" else 1,
         }, browser.session)
+
+    def render_sequence_detail(self, item: list_records.ListItem) -> str:
+        root = self.root / "reviews"
+        return list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                           status=change_page.DeliveryStatus(root), review_records={}).decode()
 
     def add_after(self, item: list_records.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
         """Make an item come After the named items, as the Order choice saves it."""
