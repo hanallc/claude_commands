@@ -69,12 +69,14 @@ class ListPageTests(ListPageFixture):
         text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
         _ = conf.path("workflow").write_text(text, encoding="utf-8")
         original = list_page.render(root, include_counts=False).decode()
-        self.assertIn(f'data-script-version="{list_page.SCRIPT_VERSION}"', original)
+        self.assertIn(f'data-script-version="{list_page.WORK_VERSION}"', original)
         text = text.replace("types.bug.shown=Bug", "types.bug.shown=Defect")
         _ = conf.path("workflow").write_text(text, encoding="utf-8")
         renamed = list_page.render(root, include_counts=False).decode()
         version = renamed.split('data-script-version="', 1)[1].split('"', 1)[0]
-        self.assertNotEqual(version, list_page.SCRIPT_VERSION)
+        self.assertNotEqual(version, list_page.WORK_VERSION)
+        self.assertIn('"Working": "working"', renamed.split("const stateSearchText=", 1)[1].split(";", 1)[0])
+        self.assertIn('"Needs me": "needs me"', renamed.split("const markSearchText=", 1)[1].split(";", 1)[0])
 
         text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
         text = text.replace("states.delivered.shown=Delivered", "states.delivered.shown=Ready")
@@ -96,8 +98,15 @@ class ListPageTests(ListPageFixture):
         chip = page.split('id="filter-type-bug"', 1)[1].split("</button>", 1)[0]
         self.assertIn('data-filter-value="bug"', chip)
         self.assertIn('</span>Defect', chip)
-        self.assertIn('"Working": "working"', page.split("const stateSearchText=", 1)[1].split(";", 1)[0])
-        self.assertIn('"Needs me": "needs me"', page.split("const markSearchText=", 1)[1].split(";", 1)[0])
+        self.assertIn('"Working": "in progress"', page.split("const stateSearchText=", 1)[1].split(";", 1)[0])
+        self.assertIn('"Needs me": "my turn"', page.split("const markSearchText=", 1)[1].split(";", 1)[0])
+        for words, match, other in (("In progress", bug, question), ("My turn", request, bug)):
+            with self.subTest(search=words):
+                result = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+                rows = {row_match[1]: row_match[2].endswith(" hidden") for row_match in re.finditer(
+                    r'<tbody data-list-item data-key="([^"]+)"([^>]*)>', result)}
+                self.assertFalse(rows[f"{MORTY.id}/{match.id}"])
+                self.assertTrue(rows[f"{MORTY.id}/{other.id}"])
         self.assertIn("Click Ready to retry.", page)
         request_detail = self.render_sequence_detail(request)
         self.assertIn("The next item starts when all items before it are Ready.", request_detail)
@@ -1804,6 +1813,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the org chart actions.")
     def test_browser_org_chart_actions_change_at_the_press_and_roll_back_on_failure(self) -> None:
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
         _ = self.add("Check the new row", list_records.ItemState.NEW, number=51)
         for title, number in (("First queued", 52), ("Second queued", 53)):
             queued = self.add(title, list_records.ItemState.NEW, number=number)
@@ -1848,6 +1860,13 @@ window.fetch=(path,options)=>{
   check(await until(()=>part(row())==='New'),'A failed save puts the row back.');
   check(await until(()=>chart.querySelector('[data-org-error]')?.textContent==='The queue save failed.'),
    'The queue head shows the save failure.');
+  await settle();
+  save=gate();orgTest.save=save.promise;
+  row().querySelector('[data-org-action="queue-start"]').click();
+  check(part(row())==='Working' && chart.querySelector('[data-org-part="Working"] h3')?.textContent==='In progress',
+   'Start now creates the Working section with the configured heading.');
+  save.release();
+  check(await until(()=>part(row())==='New'),'A failed start restores the New row.');
   await settle();
   save=gate();orgTest.save=save.promise;
   const order=queued();

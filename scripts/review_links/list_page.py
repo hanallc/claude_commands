@@ -226,10 +226,6 @@ SEARCH_NUMBER_PREFIX = r"^#?l?(?=[0-9])"
 SEARCH_FIELDS = {"number": SEARCH_NUMBER_PREFIX, "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
-STATE_SEARCH_TEXT: dict[str, str] = {state: search_fold.fold(state.value)
-                                     for state in (*list_records.ItemState, *STATE_PILL_HIDING_MARKS)}
-STATE_SEARCH_TEXT.update({chip.label: search_fold.fold(chip.label) for chip in QUESTION_PILLS})
-MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in list_records.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
 RETIRED_UNREAD_SHOW = "unread"
 LINK_REVEAL_FIELDS = (("openQuestion", "true"),)
@@ -419,6 +415,19 @@ def chip_word(chip: ListChip, definition: workflow.Definition) -> str:
     if chip is ListChip.QUESTION:
         return definition.word(list_records.ItemType.QUESTION)
     return chip.label
+
+
+class SearchLabels(NamedTuple):
+    states: dict[str, str]
+    marks: dict[str, str]
+
+
+def search_labels(definition: workflow.Definition) -> SearchLabels:
+    states = {member.value: search_fold.fold(definition.word(member))
+              for member in (*list_records.ItemState, *STATE_PILL_HIDING_MARKS)}
+    states.update({chip.label: search_fold.fold(chip_word(chip, definition)) for chip in QUESTION_PILLS})
+    marks = {mark.value: search_fold.fold(definition.word(mark)) for mark in list_records.ItemMark}
+    return SearchLabels(states, marks)
 
 
 def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool, questions_to_me: bool,
@@ -5796,7 +5805,7 @@ class ListQuery:
         }, read_tag_query(first("tag")), first("q"), keys,
                    item, first("reveal") == "1")
 
-    def eligible(self, entry: ListRecord, text: SearchText, search: str, *, parked: bool,
+    def eligible(self, entry: ListRecord, text: SearchText, search: str, labels: SearchLabels, *, parked: bool,
                  pill: ListChip | None = None) -> bool:
         item = entry.item
         if self.keys and entry.key not in self.keys:
@@ -5804,8 +5813,8 @@ class ListQuery:
         if search:
             marks = list_records.ordered_marks(item.marks) if pill is None or state_pill_hidden(item) else ()
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
-                             "state": STATE_SEARCH_TEXT[shown_state(item, pill)],
-                             "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in marks),
+                             "state": labels.states[shown_state(item, pill)],
+                             "marks": " ".join(labels.marks[mark] for mark in marks),
                              "parkingLabel": PARKED_SEARCH_LABEL if parked else "", "requestWords": text.request}
             if not (any(re.sub(pattern, "", search) in search_values[field]
                         for field, pattern in SEARCH_FIELDS.items() if pattern)
@@ -6355,6 +6364,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     search = normalize_search_text(selection.words.strip(QUERY_WHITESPACE))
+    labels = search_labels(definition)
     owners: set[list_records.ItemOwner] = set()
     rows: list[str] = []
     linked_row = ''
@@ -6401,7 +6411,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         late_reason = the_list.late_reason(entry.item, today, zone=zone)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
-            and selection.eligible(entry, search_text, search, parked=parked, pill=reply.state_pill)
+            and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill)
             and count_list_row(entry, chip, selection.selected, chip_totals, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
                                parked=parked and not asked_after_park,
@@ -6439,7 +6449,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text), search, parked=False):
+        if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text),
+                                              search, labels, parked=False):
             _ = record_table.count_filter_row(
                 FILTER_FACETS, {"itemType": type_value(list_records.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
@@ -7720,6 +7731,8 @@ def list_script_parts(definition: workflow.Definition) -> tuple[str, ...]:
         words = json.dumps(labels).replace("<", r"\u003c")
         return f"{words}[{expression}] ?? {expression}"
 
+    search = search_labels(definition)
+
     def quoted_text(member: workflow.Member) -> str:
         return json.dumps(definition.word(member))[1:-1].replace("'", r"\u0027").replace("<", r"\u003c")
 
@@ -7758,8 +7771,8 @@ const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
 const staffFilters=''' + json.dumps(STAFF_FILTERS) + r''';
 const linkRevealFields=''' + json.dumps(LINK_REVEAL_FIELDS) + r''';
 const parkedSearchLabel=''' + json.dumps(PARKED_SEARCH_LABEL) + r''';
-const stateSearchText=''' + json.dumps(STATE_SEARCH_TEXT) + r''';
-const markSearchText=''' + json.dumps(MARK_SEARCH_TEXT) + r''';
+const stateSearchText=''' + json.dumps(search.states).replace("<", r"\u003c") + r''';
+const markSearchText=''' + json.dumps(search.marks).replace("<", r"\u003c") + r''';
 const [foldRanges,searchCaseFold]=''' + json.dumps(
     (search_fold.RANGES, search_fold.EXCEPTIONS), ensure_ascii=False, separators=(",", ":")) + r''';
 for(const [start,end,step,offset] of foldRanges)
@@ -13252,7 +13265,7 @@ void loadListCounts();
 // A new batch can move the end marker before the browser reports its position.
 if(!pendingStudioRows.size) watchClosedRowsEnd();
 loadClosedRowsWhenShown();
-''' + studio_page.ORG_SCRIPT + '''})();''')
+''' + studio_page.org_script(pill_text("state")) + '''})();''')
 
 
 def list_script(definition: workflow.Definition, *, work: bool) -> str:
