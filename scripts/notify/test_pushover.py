@@ -1262,12 +1262,13 @@ class PushoverTests(unittest.TestCase):
                         self.assertEqual(form["title"], [title])
                         self.assertEqual(form["priority"], [posted_priority])
 
-    def test_another_nixos_template_sends_with_both_alerts_off(self) -> None:
+    def test_another_template_sends_with_both_alerts_off(self) -> None:
         _ = write_config_fixture(self.keys.parent / "alerts.conf", "off=6 7\n")
         with redirect_stdout(io.StringIO()):
-            code, form = self.run_send(["--text-id", "nixos.disk_low", "--value", "free=149", "--value", "shortfall=1"])
+            code, form = self.run_send(["--text-id", "nightly.not_run", "--value", "branch=main", "--value", "time=02:17 EDT",
+                                         "--value", "reason=GitHub credentials are cold", "--value", "action="])
         self.assertEqual(code, 0)
-        self.assertEqual(form["title"], ["Builds need more disk space"])
+        self.assertEqual(form["title"], ["Nightly check did not run"])
 
     def test_no_action_send_with_session_posts_session_and_body(self) -> None:
         code, form = self.run_send(["--no-action", "Owner is ready", "Session: Owner\nThe check passed."])

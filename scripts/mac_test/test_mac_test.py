@@ -38,9 +38,7 @@ from zoneinfo import ZoneInfo
 from scripts.lint.memory_test_support import write_config_fixture, commit_config_fixture, config_environment
 
 from scripts.production import hold_words, staff
-from scripts.build_hold.build_hold_test_support import (
-    FIXTURE_HOLD_CLI, fixture_hold_words, fixture_words_patch, hold_cli_arguments,
-)
+from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
@@ -469,14 +467,11 @@ class MacTestCommandTests(NotificationGuardedTestCase):
         environment: dict[str, str] | None = None,
         timeout: float = test_hang_guard.TEST_HANG_GUARD_SECS,
         subprocess_cli: bool = False,
-        verified: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         selected_environment = self.environment if environment is None else environment
-        command_arguments = hold_cli_arguments(list(arguments)) if verified else list(arguments)
         if subprocess_cli:
-            wrapper = ["-c", FIXTURE_HOLD_CLI] if verified and arguments[0] == "block" else []
             return subprocess.run(
-                [sys.executable, *wrapper, str(SCRIPT), *command_arguments], cwd=self.root,
+                [sys.executable, str(SCRIPT), *arguments], cwd=self.root,
                 env=selected_environment, stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, check=False, timeout=timeout, pass_fds=(self.writer_write_fd,))
         real_run = subprocess.run
@@ -524,17 +519,13 @@ class MacTestCommandTests(NotificationGuardedTestCase):
 
         with (mock.patch.object(subprocess, "run", side_effect=run),
               mock.patch.object(mac_test, "start_hold_recorder", side_effect=record)):
-            if verified:
-                with fixture_words_patch():
-                    return invoke_cli(mac_test, mac_test.main, command_arguments, selected_environment, self.root)
-            return invoke_cli(mac_test, mac_test.main, command_arguments, selected_environment, self.root)
+            return invoke_cli(mac_test, mac_test.main, list(arguments), selected_environment, self.root)
 
     def start_command(
         self, *arguments: str, environment: dict[str, str] | None = None
     ) -> subprocess.Popen[str]:
-        wrapper = ["-c", FIXTURE_HOLD_CLI] if arguments[0] == "block" else []
         process = subprocess.Popen(
-            [sys.executable, *wrapper, str(SCRIPT), *hold_cli_arguments(list(arguments))],
+            [sys.executable, str(SCRIPT), *arguments],
             cwd=self.root,
             env=self.environment if environment is None else environment,
             stdin=subprocess.DEVNULL,
@@ -628,6 +619,10 @@ class MacTestCommandTests(NotificationGuardedTestCase):
             dict[str, object],
             json.loads((self.state_directory / "block.json").read_text(encoding="utf-8")),
         )
+
+    def save_old_block_words(self, block: dict[str, object]) -> None:
+        block["words"] = hold_words.words_record(fixture_hold_words())
+        _ = (self.state_directory / "block.json").write_text(json.dumps(block), encoding="utf-8")
 
     def write_block(
         self,
@@ -1731,7 +1726,6 @@ from datetime import datetime, timedelta, timezone
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import mac_test
-from scripts.build_hold.build_hold_test_support import fixture_words_patch, hold_cli_arguments
 
 class Clock(datetime):
     tick: int = 0
@@ -1747,9 +1741,8 @@ for arguments in (
     ["unblock", "--holder", "alice"],
     ["block", "--holder", "alice", "--for", "second block"],
 ):
-    sys.argv = ["mac_test.py", *hold_cli_arguments(arguments)]
-    with fixture_words_patch():
-        assert mac_test.main() == 0
+    sys.argv = ["mac_test.py", *arguments]
+    assert mac_test.main() == 0
 """
         result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT.parent)],
                                 env=self.environment, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
@@ -1767,16 +1760,13 @@ for arguments in (
         first = self.command("block", "--holder", "alice", "--for", "rendering")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         initial = self.block_state()
-        words = fixture_hold_words()
-        new_quote = "Keep the Mac blocked for the next render."
-        renewed = self.command("block", "--holder", "alice", "--for", "more rendering", "--hours", "5",
-                               "--quote", new_quote, "--source", str(words.source))
+        self.save_old_block_words(initial)
+        renewed = self.command("block", "--holder", "alice", "--for", "more rendering", "--hours", "5")
         self.assertEqual(renewed.returncode, 0, renewed.stdout + renewed.stderr)
         self.assertEqual(len(self.hold_events()), 1)
         self.assertEqual(self.block_state()["since"], initial["since"])
-        self.assertEqual(self.block_state()["words"], {
-            "quote": new_quote, "source": str(words.source), "said_at": words.said_at.isoformat(),
-        })
+        self.assertEqual(self.block_state()["for"], "more rendering")
+        self.assertNotIn("words", self.block_state())
         result = self.command("unblock", "--holder", "alice")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rows = self.hold_events(2)
@@ -1824,8 +1814,11 @@ for arguments in (
         block = self.block_state()
         self.assertEqual(block["state"], "pending")
         self.assertEqual([(row["event"], row["hold_key"]) for row in self.hold_events()], [("began", block["since"])])
+        self.save_old_block_words(block)
         _ = self.release_claim(os.getpid())
-        _ = self.command("status")
+        status = self.command("status")
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        self.assertIn(f'nate: "{fixture_hold_words().quote}" (2026-10-01 11:30 EDT)', status.stdout)
         self.assertEqual(self.block_state()["state"], "active")
         self.assertEqual(self.block_state()["words"], block["words"])
         self.assertEqual(len(self.hold_events()), 1)
@@ -1890,18 +1883,6 @@ for arguments in (
         self.assertEqual(self.read_fixture_variable(), "false")
         self.assertEqual(self.logged_arguments("send-delivered"), [])
 
-    def test_block_refuses_unverified_words_before_changing_state(self) -> None:
-        arguments = ["block", "--holder", "alice", "--for", "rendering"]
-        for proof in ([], hold_cli_arguments(arguments)[len(arguments):]):
-            with self.subTest(proof=proof):
-                result = self.command(*arguments, *proof, verified=False)
-                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("--quote" if not proof else "the source does not verify Nate's quote", result.stderr)
-                self.assertFalse((self.state_directory / "block.json").exists())
-                self.assertFalse((self.state_directory / "control.lock").exists())
-                self.assertEqual(self.logged_arguments("gh"), [])
-                self.assertEqual(self.read_fixture_variable(), "true")
-
     def test_block_records_state_and_turns_the_switch_off(self) -> None:
         environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": "session-123"}
         result = self.command(
@@ -1934,7 +1915,6 @@ for arguments in (
                 "state",
                 "free_message",
                 "ci",
-                "words",
             },
         )
         self.assertEqual(block["version"], 2)
@@ -1943,16 +1923,15 @@ for arguments in (
         self.assertEqual(block["state"], "active")
         self.assertEqual(block["free_message"], {"kind": "not_needed"})
         self.assertEqual(block["ci"], "off_by_this_block")
-        words = fixture_hold_words()
-        self.assertEqual(block["words"], {
-            "quote": words.quote, "source": str(words.source), "said_at": words.said_at.isoformat(),
-        })
+        self.assertNotIn("words", block)
         self.assertEqual(self.gh_calls("variable set"), 1)
         self.assertIn("--body", self.logged_arguments("gh")[1])
         self.assertEqual(self.read_fixture_variable(), "false")
         status = self.command("status")
         self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
-        self.assertIn(f'nate: "{words.quote}" (', status.stdout)
+        self.assertIn(": rendering\n", status.stdout)
+        self.assertNotIn("nate's words", status.stdout)
+        self.assertNotIn("nate:", status.stdout)
 
     def test_invalid_block_hours_write_nothing(self) -> None:
         for hours in ("0", "-1", "nan", "inf", "49"):
@@ -2231,7 +2210,6 @@ for arguments in (
             "free\n"
             + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
-            + "nate's words: not recorded\n"
             + "CI's Mac switch: off (this block)\n"
             + "The block is past its time limit but could not lift: CI's Mac switch "
             + "could not be turned back on (gpg-agent is cold). Run github-warmup, "
@@ -2261,7 +2239,6 @@ for arguments in (
             "free\n"
             + "block pending for alice (a CI run may still use the Mac), "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
-            + "nate's words: not recorded\n"
             + "CI's Mac switch: off (this block)\n"
             + "The block is past its time limit but could not lift: CI's Mac switch "
             + "could not be turned back on (gpg-agent is cold). Run github-warmup, "
@@ -2284,7 +2261,6 @@ for arguments in (
             "free\n"
             + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
-            + "nate's words: not recorded\n"
             + "CI's Mac switch: off (this block)\n",
         )
 
@@ -2307,7 +2283,6 @@ for arguments in (
             "free\n"
             + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
             + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: rendering\n"
-            + f'nate: "{fixture_hold_words().quote}" (2026-10-01 11:30 EDT)\n'
             + "CI's Mac switch: still on (request lost)\n",
         )
 
@@ -3151,7 +3126,7 @@ subprocess.run = expire_gh
         self.assertEqual(upgraded["version"], 2)
         self.assertEqual(upgraded["since"], since)
         self.assertEqual(upgraded["ci"], "off_by_this_block")
-        self.assertIn("nate's words: not recorded", status.stdout)
+        self.assertNotIn("nate's words", status.stdout)
         released = self.command("unblock", "--holder", "alice")
         self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
         self.assertFalse((self.state_directory / "block.json").exists())
@@ -3494,7 +3469,7 @@ fi
             send.assert_not_called()
 
     def test_retired_lost_claim_keeps_its_fence_until_the_mac_answers(self) -> None:
-        from scripts.mac_test import eligibility, offload
+        from scripts.mac_test import eligibility, offload, offload_folder_record
 
         path, remote = self.saved_mirror_claim()
         claim, = claim_state.read_claims(self.paths)
@@ -3518,12 +3493,12 @@ fi
             self.assertEqual(mac_test.free_now(self.paths, eligibility.DEFAULT_MAC_SETTINGS,
                                               self.root, mac_scope=claim.scope), "busy")
 
-        ended = offload.LeftoversEnded()
+        ended = offload_folder_record.LeftoversEnded()
         answer = (f"dispatch_mac_id={self.machine_id}\n"
                   + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(offload, "read_leftovers", side_effect=(
-                  offload.LeftoverObservation(offload.LeftoverCheckFailed("fixture unreachable"), ""),
+                  offload.LeftoverObservation(offload_folder_record.LeftoverCheckFailed("fixture unreachable"), ""),
                   offload.LeftoverObservation(ended, answer))) as observe,
               mock.patch.object(eligibility, "read_connection_settings")):
             self.assertTrue(mac_test.watch_lost_mac_fences(self.paths, (saved,)))
@@ -3641,7 +3616,7 @@ fi
         self.assertEqual(start.call_args_list, [mock.call(self.paths), mock.call(self.paths)])
 
     def test_floor_reader_protects_a_retired_mirror_until_reconciliation(self) -> None:
-        from scripts.mac_test import eligibility, floor_claims, offload
+        from scripts.mac_test import eligibility, floor_claims, offload, offload_folder_record
 
         path, _ = self.saved_mirror_claim()
         claim, = claim_state.read_claims(self.paths)
@@ -3675,7 +3650,7 @@ fi
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(eligibility, "read_connection_settings"),
               mock.patch.object(offload, "read_leftovers",
-                                return_value=offload.LeftoverObservation(offload.LeftoversEnded(), observed))):
+                                return_value=offload.LeftoverObservation(offload_folder_record.LeftoversEnded(), observed))):
             self.assertFalse(mac_test.claim_watch_pass(self.paths, mac_test.read_config()))
         self.assertEqual(reply(), {"repositories": [], "mirrors": []})
 
@@ -4081,13 +4056,21 @@ fi
                          + 'what="alpha tests" result=LeftoverCheckFailed leftovers=1 rc=0 '
                          + 'detail="remote work still holds the mirror"\n')
 
-        reply = subprocess.CompletedProcess(["ssh"], 0, reply.stdout, "")
-        with self.watch_mirror(mac_test.MacIdle(), remote=lambda *_args, **_options: reply) as check:
-            output = self.watch_once()
-        self.assertTrue(path.exists())
-        self.assertTrue(fence.exists())
-        check.assert_called_once()
-        self.assertIn("result=LeftoversRemain leftovers=1 rc=0 count=1", output)
+        claim, = claim_state.read_claims(self.paths)
+        key = claim_state.pending_start_key(claim_state.claim_identity(claim.record))
+        for stdout, expected in (
+            (reply.stdout, "result=LeftoversRemain leftovers=1 rc=0 count=1"),
+            (f"dispatch_mac_id={self.machine_id}\ndispatch_start_pending={key}\nleftovers=1\nrc=0\n",
+             'result=LeftoversRemain leftovers=1 rc=0 count=1 fence="the remote start fence is held"'),
+        ):
+            with self.subTest(stdout=stdout):
+                reply = subprocess.CompletedProcess(["ssh"], 0, stdout, "")
+                with self.watch_mirror(mac_test.MacIdle(), remote=lambda *_args, **_options: reply) as check:
+                    output = self.watch_once()
+                self.assertTrue(path.exists())
+                self.assertTrue(fence.exists())
+                check.assert_called_once()
+                self.assertIn(expected, output)
 
     def start_orphan_fence_holder(self, fence: Path) -> int:
         """Start a process that holds the start fence like the Mac tree of a stopped run, with no parent to wait for it."""
@@ -4802,7 +4785,7 @@ exec(program)
 
     def test_stopped_holder_release_ends_remote_work_before_the_fence_settles(self) -> None:
         from scripts.copies import copies
-        from scripts.mac_test import eligibility, offload, claim_state
+        from scripts.mac_test import eligibility, offload, offload_folder_record, claim_state
         from scripts.mac_test.mirror_root import MacMirrorRoot
 
         _ = self.enterContext(mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"))
@@ -4829,9 +4812,9 @@ exec(program)
                 self.assertEqual(self.read_claim(), record)
                 self.assertTrue(pending.exists())
 
-                def end_work(repository: offload.MirrorScope, target: str, slot: int, *,
+                def end_work(repository: offload_folder_record.MirrorScope, target: str, slot: int, *,
                              fence: Path, mode: offload.LeftoverCheckMode, mirror_root: MacMirrorRoot | None) -> str:
-                    self.assertEqual((repository, target, slot), (offload.ALL_MIRRORS, self.paths.target, 1))
+                    self.assertEqual((repository, target, slot), (offload_folder_record.ALL_MIRRORS, self.paths.target, 1))
                     self.assertEqual(self.root / fence, fence_directory / (pending.name + ".lock"))
                     self.assertIs(mode, offload.LeftoverCheckMode.STOP_FENCE_GROUPS)
                     self.assertIsNone(mirror_root)
@@ -4875,19 +4858,19 @@ exec(program)
                     self.paths.run.unlink()
 
     def test_stopped_legacy_claim_counts_all_mirrors_without_a_pending_fence(self) -> None:
-        from scripts.mac_test import eligibility, offload, claim_state
+        from scripts.mac_test import eligibility, offload, offload_folder_record, claim_state
 
         record = self.write_claim()
         identity = claim_state.ClaimIdentity(cast(str, record["claim_id"]), cast(str, record["episode"]),
                                              cast(str, record["attempt"]))
         stopped = mac_test.EndStoppedWork(eligibility.KnownRepository("alpha"))
-        observation = offload.LeftoverObservation(offload.LeftoversRemain(1), "leftovers=1\nrc=0\n")
+        observation = offload.LeftoverObservation(offload_folder_record.LeftoversRemain(1), "leftovers=1\nrc=0\n")
         with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
                 mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
                 mock.patch.object(offload, "read_leftovers", return_value=observation), \
                 mock.patch.object(offload, "leftover_check_script", return_value="count all mirrors") as check:
             result = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "", remote_work=stopped)
-        check.assert_called_once_with(offload.ALL_MIRRORS, self.paths.target, 1,
+        check.assert_called_once_with(offload_folder_record.ALL_MIRRORS, self.paths.target, 1,
                                       fence=None, mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS, mirror_root=None)
         self.assertEqual(result, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
         self.assertEqual(self.read_claim(), record)

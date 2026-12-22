@@ -41,6 +41,7 @@ import urllib.request
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from functools import partial
 from collections.abc import Callable, Generator, Iterator
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -62,7 +63,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
 )
 from scripts.agents import stop_resume
-from scripts.agents import remote, stop_results, worker_lifecycle
+from scripts.agents import detached_run_process, remote, stop_results, worker_lifecycle
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
 from scripts.message import codex_daemon, process_table, sessions
@@ -152,6 +153,10 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(patch.object(accounts, "_local_codex_processes", return_value={}))
     _ = cast(object, unittest.enterModuleContext(patch.object(accounts, "import_module", side_effect=imports_with_nix_loader(fake_nix_loader()))))
     _ = unittest.enterModuleContext(patch.object(role_map, "is_role_map_host", return_value=True))
+    # Keep status reads off the host process table. Tests with live supervisors supply their own records.
+    processes = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory(prefix="accounts-processes-")))
+    _ = unittest.enterModuleContext(patch.object(detached_run_process, "supervisor_records",
+                                                 new=partial(detached_run_process.supervisor_records, processes)))
 
 
 def accounts_reader_calls(source: str) -> dict[str, set[str]]:
@@ -1756,7 +1761,7 @@ class AccountsTests(unittest.TestCase):
 
         self.enterContext(patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "status-history"),
                                                 "UNIT_QUEUE_STATE_DIR": str(self.root / "unit-queues")}))
-        from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
+        from scripts.agents import detached_runs, worker_lifecycle
 
         states = [("busy", "", "busy", "none"), ("idle", "", "idle", "none"), ("shell", "", "busy", "none"),
                   ("busy", "pause", "paused", "none"), ("", "pause", "paused", "none"),
@@ -2035,7 +2040,7 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(rows["codex2"]["role_counts"], [
             {"busy": 0, "idle": 0, "paused": 0, "exited": 0, "total": 0}])
 
-        from scripts.agents import detached_run_process, detached_runs
+        from scripts.agents import detached_runs
 
         claude_worker = fixture_worker("live-claude-worker", member.id)
         run = self.root / "worker-classification"
@@ -3791,7 +3796,7 @@ class AccountsTests(unittest.TestCase):
                 "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1",
             }), patch.object(sys.stdin, "isatty", return_value=True), patch.object(os, "execvpe") as launch:
                 self.assertEqual(self.run_cli("exec", label, *arguments), (0, "", ""))
-                launch.assert_called_once_with(str(self.home / ".local/bin/codex"), [str(self.home / ".local/bin/codex"), *arguments],
+                launch.assert_called_once_with(str(self.home / ".local/bin/codex"), [str(self.home / ".local/bin/codex"), "--no-daemon", *arguments],
                                                {**os.environ, "CODEX_HOME": str(directory)})
 
     def test_exec_workers_follows_the_stored_selection_instead_of_the_callers_home(self) -> None:
@@ -9275,6 +9280,21 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                     self.assertIn(note.removeprefix("* "), cast(list[str], problems))
                     self.assertFalse(any(problem.startswith("* ") for problem in cast(list[str], problems)))
                     self.assertNotIn("refused", note)
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    row = next(row for row in reading.rows if row.label == "claude2")
+                    rendered = next(item for item in reading.notes if item == note)
+                    assert isinstance(rendered, status_note.StatusNote)
+                    self.assertEqual(row.attempted_at, at)
+                    self.assertEqual(rendered.usage_failure, status_note.UsageAlertRule.HOLD_ONLY
+                                     if outcome == agent_accounts.UsageReadOutcome.STALE_TOKEN else row.attempted_at)
+                    if outcome == agent_accounts.UsageReadOutcome.RATE_LIMITED_429:
+                        claim = usage_store.claim_read("idle@example.invalid", at + timedelta(minutes=10))
+                        self.assertIsInstance(claim, agent_accounts.UsageReadClaim)
+                        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                        pending = next(item for item in reading.notes if "the usage service is busy" in item)
+                        assert isinstance(pending, status_note.StatusNote)
+                        self.assertEqual(pending.usage_failure, status_note.UsageAlertRule.READ_IN_PROGRESS)
+                        self.assertEqual(account_faults.fault_key(pending), account_faults.fault_key(rendered))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
@@ -11201,7 +11221,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.stop.assert_not_called()
 
     def test_worker_name_collision_between_units_has_no_detached_context(self) -> None:
-        from scripts.agents import detached_run_process, detached_runs
+        from scripts.agents import detached_runs
 
         row = self.worker("w74", live=False)
         other_unit = fixture_member("unit", name="other-director", parent=self.owner.parent)

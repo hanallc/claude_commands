@@ -793,7 +793,7 @@ mac.hosts=mac-fixture.local
                 patch.object(fcntl, "flock", observe_lock), ThreadPoolExecutor(max_workers=1) as executor:
             def start_save(checkout: Path, rows: waiting_rows.WaitingRows,
                            environment: dict[str, str] | None = None) -> None:
-                if environment is None:
+                if environment is not None and environment["GIT_INDEX_FILE"].endswith("/waiting-rows.index"):
                     saves.append(executor.submit(save))
                     self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
                     self.assertTrue(blocked.is_set(), "The Save acquired the lock during the move")
@@ -1151,7 +1151,7 @@ class LaunchSettingsTests(unittest.TestCase):
         agents = Path(__file__).resolve().parents[1] / "agents"
         commands = (
             ["bash", "-c", 'source "$1"; agents_resolve direct.impl', "resolver", str(agents / "models_config.sh")],
-            ["bash", str(agents / "default_models.sh"), "direct"],
+            ["bash", str(agents / "default_models.sh"), "worker"],
         )
         _ = (self.root / "cli.conf").write_text("interactive.family=claude\n")
         cases = [(section, f"[{section}]\n") for section in (

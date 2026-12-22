@@ -193,7 +193,7 @@ class CodexCommand:
 
 
 def codex_command(arguments: Sequence[str] = (), *,
-                  operation: Literal["start", "resume", "fork", "interactive", "exec"] = "start",
+                  operation: Literal["options", "start", "resume", "fork", "interactive", "exec"] = "options",
                   identity: str = "", program: str = "codex",
                   settings: models_registry.LaunchSettings | ConfiguredLaunch | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
                   sandbox: str = "", trust_folder: Path | str = "",
@@ -228,8 +228,19 @@ def codex_command(arguments: Sequence[str] = (), *,
     if operation == "exec":
         options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]
     else:
-        if sandbox:
-            options.insert(0, "--no-daemon")
+        # A saved policy can also supply options to a noninteractive command.
+        if operation in ("start", "interactive") or sandbox:
+            from scripts.herdr.pane_reader import codex_option, interactive_codex
+
+            remaining = iter(options)
+            flags: set[str] = set()
+            for argument in remaining:
+                option, _ = codex_option(argument, remaining)
+                if option == "--":
+                    break
+                flags.add(option)
+            if interactive_codex(options) and flags.isdisjoint({"--no-daemon", "--remote", "--version", "-V", "--help", "-h"}):
+                options.insert(0, "--no-daemon")
         if operation in ("resume", "fork"):
             options[:0] = [operation, identity]
     env = dict(environment)

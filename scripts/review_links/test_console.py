@@ -129,15 +129,14 @@ class ConsoleTests(unittest.TestCase):
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(()))):
             need.add_need("natedev", revision, "Apply the console settings.", "admin-console", "morty")
-            payload = console.for_you_payload()
+            payload = console.for_you_payload(delivery_status=change_page.DeliveryStatus(self.root / "reviews"))
         self.assertTrue(payload["available"])
         assert payload["available"] is True
         self.assertEqual((payload["count"], [row["key"] for row in payload["entries"]]), (1, ["rebuild/natedev"]))
         self.assertEqual(payload.get("partial", False), not saved_mac_path)
         studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
         source = console.render((studio,), console.UnavailablePage())
-        counts = {**payload, "go_count": 0, "needs_me_count": 0}
-        setup = b"<script>const fixture=" + json.dumps(counts).encode() + br""";
+        setup = b"<script>const fixture=" + json.dumps(payload).encode() + br""";
 const nativeFetch=window.fetch.bind(window);
 window.fetch=(url,options)=>String(url).includes('for-you.json')
  ? Promise.resolve(Response.json(fixture))
@@ -1203,8 +1202,118 @@ addEventListener('load',async()=>{
         self.assertEqual((seen["changes"], seen["questions"]), (["a/C1"], ["question/q1"]))
 
 
+class ConsoleMenuTests(unittest.TestCase):
+    def test_the_version_changes_only_with_the_menu(self) -> None:
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                     console.AvailablePage("/console/studio.html"))
+        changes = console.ConsolePage("changes", "Changes", "inbox", "Changes", console.UnavailablePage())
+        version = console.menu_version((studio, changes), console.UnavailablePage())
+        self.assertIn(f'data-menu-version="{version}"',
+                      console.render((studio, changes), console.UnavailablePage()).decode())
+        with patch.object(console, "_unavailable_owner_controls", return_value="<p>A new owner name</p>"):
+            page = console.render((studio, changes), console.UnavailablePage()).decode()
+        self.assertIn("A new owner name", page)
+        self.assertIn(f'data-menu-version="{version}"', page)
+        renamed = replace(changes, label="Change list")
+        self.assertNotEqual(console.menu_version((studio, renamed), console.UnavailablePage()), version)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_a_new_menu_loads_after_words_and_sends_end_and_keeps_the_place(self) -> None:
+        setup = b"""<script>
+const nativeFetch=window.fetch.bind(window);
+const loads=Number(sessionStorage.getItem('loads') || 0)+1;
+sessionStorage.setItem('loads',loads);
+let answers=0,menu='';
+window.fetch=async(url,options)=>{
+ if(String(url)!=='/console/news') return nativeFetch(url,options);
+ answers++;
+ return Response.json({new:[],menu});
+};
+</script>"""
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const pause=milliseconds=>new Promise(resolve=>setTimeout(resolve,milliseconds));
+ const until=async(test,label)=>{
+  const end=performance.now()+8000;
+  while(!test()){if(performance.now()>end) throw new Error(label);await pause(20);}
+ };
+ const page=name=>document.querySelector('iframe[data-console-page="'+name+'"]');
+ const news=async()=>{const before=answers;dispatchEvent(new Event('focus'));await until(()=>answers>before,'No news answer.');};
+ const report=()=>nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+ const type=(field,value)=>{field.value=value;field.dispatchEvent(new InputEvent('input',{bubbles:true}));};
+ try{
+  if(loads>1){
+   const stage=sessionStorage.getItem('stage');
+   if(stage!=='free') failures.push('The menu loaded again during: '+stage);
+   if(location.href!==sessionStorage.getItem('address')) failures.push('The address changed to '+location.href);
+   if(page('studio').contentWindow.location.hash!=='#item=L35') failures.push('The Studio lost its place.');
+   menu='new menu';
+   await news();
+   await pause(1300);
+   await report();
+   return;
+  }
+  menu=document.getElementById('console-shell').dataset.menuVersion;
+  sessionStorage.setItem('stage','the same menu');
+  await news();
+  await pause(1300);
+  document.querySelector('[data-page="review"]').click();
+  await until(()=>page('review')?.contentDocument?.querySelector('textarea'),'Review did not open.');
+  const hidden=page('review').contentDocument.querySelector('textarea');
+  document.querySelector('[data-page="studio"]').click();
+  const studio=page('studio').contentWindow,box=studio.document.querySelector('textarea');
+  await until(()=>studio.document.querySelector('iframe').contentDocument?.querySelector('textarea'),'The card did not open.');
+  const card=studio.document.querySelector('iframe').contentDocument.querySelector('textarea');
+  let answer;
+  const holds=[
+   ['words in the open page',()=>type(box,'My words'),()=>type(box,'')],
+   ['words in a hidden page',()=>type(hidden,'My words'),()=>type(hidden,'')],
+   ['words in a card in the page',()=>type(card,'My words'),()=>type(card,'')],
+   ['an active save',()=>{void studio.save(new Promise(resolve=>{answer=resolve;}));},()=>answer()],
+   ['a send without a result',()=>{studio.document.sendActive=()=>true;},()=>{delete studio.document.sendActive;}],
+   ['an open dialog',()=>studio.document.querySelector('dialog').showModal(),()=>studio.document.querySelector('dialog').close()],
+  ];
+  menu='new menu';
+  let release=()=>{};
+  for(const [label,hold,end] of holds){
+   hold();
+   sessionStorage.setItem('stage',label);
+   release();
+   await news();
+   await pause(1300);
+   release=end;
+  }
+  sessionStorage.setItem('address',location.href);
+  sessionStorage.setItem('stage','free');
+  release();
+  await pause(8000);
+  failures.push('The new menu did not load.');
+ }catch(error){failures.push(String(error));}
+ await report();
+},{once:true});
+</script>"""
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                     console.AvailablePage("/console/studio.html"))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                     console.AvailablePage("/console/review.html"))
+        shell = console.render((studio, review), console.UnavailablePage())
+        shell = shell.replace(b"<head>", b"<head>" + setup, 1).replace(b"</body>", probe + b"</body>", 1)
+        studio_page = (b"<script>let saved;window.fetch=()=>saved;"
+                       + b"function save(answer){saved=answer;return fetch('/console/studio.html',{method:'POST'});}"
+                       + page_frame.REFRESH_SCRIPT.encode()
+                       + b'</script><textarea></textarea><dialog>Item</dialog><iframe src="/card"></iframe>')
+        query = urlencode({"page": "studio", "at.studio": "/console/studio.html#item=L35"})
+        self.assertEqual(window_probe_results({
+            "/console/": shell, "/console/studio.html": studio_page, "/console/review.html": b"<textarea></textarea>",
+            "/card": b"<textarea></textarea>"}, "/console/?" + query, "firefox"), [[]])
+
+
 class ForYouNotifierTests(unittest.TestCase):
     'Use fixture snapshots for the notifier and browser controls.'
+
+    def delivery_status(self) -> change_page.DeliveryStatus:
+        return change_page.DeliveryStatus(Path(self.enterContext(tempfile.TemporaryDirectory())))
 
     @staticmethod
     def action(key: str = "action/fixture", status: Literal["open", "done", "withdrawn", "unknown"] = "open") -> for_you.ForYouRow:
@@ -1216,7 +1325,7 @@ class ForYouNotifierTests(unittest.TestCase):
         rows = (self.action(), replace(self.action("rebuild/mac"), kind="rebuild", machine="mac"),
                 self.action("action/third"), replace(self.action("action/done"), status="done"))
         with patch.object(for_you, "read", return_value=for_you.ForYouSnapshot(rows, ())):
-            result = console.for_you_payload()
+            result = console.for_you_payload(delivery_status=self.delivery_status())
         self.assertTrue(result["available"])
         assert result["available"] is True
         self.assertEqual(result["count"], 3)
@@ -1227,7 +1336,7 @@ class ForYouNotifierTests(unittest.TestCase):
     def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
         for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
             with self.subTest(available=available), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot((), failures)):
-                answer = console.for_you_payload()
+                answer = console.for_you_payload(delivery_status=self.delivery_status())
                 self.assertEqual(answer["available"], available)
                 expected: console.ForYouPayload = ({"available": True, "count": 0, "entries": []} if available
                                                   else {"available": False, "unavailable": ["fixture"]})
@@ -1265,13 +1374,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  try{
   await flush();
   check(badge(document).hidden,'The first failed read leaves the count hidden.');
-  answer=Response.json({available:true,count:0,go_count:0,needs_me_count:0,entries:[]});
+  answer=Response.json({available:true,count:0,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'A confirmed zero leaves the count hidden.');
-  answer=Response.json({available:true,count:3,go_count:0,needs_me_count:0,entries:[]});
+  answer=Response.json({available:true,count:3,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
   check(show(document,3),'A complete read shows the count.');
-  answer=Response.json({available:true,count:0,go_count:0,needs_me_count:0,entries:[],stale:true,partial:true});
+  answer=Response.json({available:true,count:0,entries:[],stale:true,partial:true});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'The count hides when the current count is zero.');
   const frame=document.createElement('iframe');
@@ -1315,10 +1424,10 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
             studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
             source = console.render((studio,), console.UnavailablePage())
-        fixture = json.dumps({"confirmed": confirmed, "interim": {**interim, "go_count": 0, "needs_me_count": 0}, "failure": failure, "expected": expected})
+        fixture = json.dumps({"confirmed": confirmed, "interim": interim, "failure": failure, "expected": expected})
         setup = b"<script>const fixture=" + fixture.encode() + br""";
 const nativeFetch=window.fetch.bind(window);
-let answer={available:true,count:fixture.confirmed,go_count:0,needs_me_count:0,entries:[]};
+let answer={available:true,count:fixture.confirmed,entries:[]};
 let finishRead;
 const nextRead=()=>new Promise(resolve=>{finishRead=resolve;});
 const firstRead=nextRead();
@@ -1388,7 +1497,7 @@ window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
   const payload=unavailable ? {available:false}
-   : {available:true,count:mode==='zero'?0:2,go_count:mode==='zero'?0:3,needs_me_count:mode==='zero'?0:1,entries:[]};
+   : {available:true,count:mode==='zero'?0:6,entries:[]};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
@@ -1412,7 +1521,7 @@ try{
  check(badge.hidden,'A failed first read leaves the count hidden.');
  check(header?.hidden,'A failed first read leaves the header control hidden.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
- check(!badge.hidden && badge.textContent==='6','The Studio entry shows the sum of the three counts.');
+ check(!badge.hidden && badge.textContent==='6','The Studio entry shows the Studio count.');
  check(!header?.hidden && header?.querySelector('b').textContent==='6','The header control shows the same count.');
  check(Boolean(header?.getBoundingClientRect().width)===(innerWidth<=680),'Only the phone displays the header control.');
  check(document.querySelector('[data-page=review]'),'Review stays in navigation.');

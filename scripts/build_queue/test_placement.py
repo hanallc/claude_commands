@@ -34,7 +34,6 @@ from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, Pinned, gate_pin
 from scripts.aws_target.ledger_test_support import account_fixture_path
 from scripts.build_hold import build_hold
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service, placement
@@ -6575,10 +6574,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 elif case == "claim":
                     claim = replace(claim, claim_id="another-claim")
                 for restart in (False, True):
+                    key = fixture.server.host_evidence_key(request, original.destination)
                     if restart:
                         fixture.restart()
+                        # A new service has no evidence before its first background read. Without this, "claim" races that read.
+                        fixture.server.publish_host_evidence(fixture.provider_evidence[key])
                     if case in ("stale", "unavailable"):
-                        key = fixture.server.host_evidence_key(request, assignment.destination)
                         evidence = (placement.StaleHostEvidence(key, fixture.clock.now() - 20, "provider evidence expired")
                             if case == "stale" else placement.HostEvidenceUnavailable(key, fixture.clock.now(), "claim read failed"))
                         fixture.provider_evidence[key] = evidence
@@ -8793,7 +8794,7 @@ class NamedTargetHoldTests(unittest.TestCase):
             directory = build_hold.holder_directory()
             identity = build_hold.HolderIdentity("hold-fixture", "hold fixture")
             _ = build_hold.write_hold(directory, identity, "inspect target", build_hold.NoReleaseEta(),
-                                      datetime.now(UTC), keep, words=fixture_hold_words())
+                                      datetime.now(UTC), keep)
             return build_hold.holder_path(directory, identity.key)
 
     def test_a_named_hold_keeps_a_waiter_in_place_until_release(self) -> None:

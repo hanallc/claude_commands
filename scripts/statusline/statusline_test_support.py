@@ -45,6 +45,11 @@ SHELLS = ("/bin/sh", "zsh") if shutil.which("zsh") else ("/bin/sh",)
 ZONE_FILES = {"TZDIR": os.environ["TZDIR"]} if "TZDIR" in os.environ else {}
 
 
+def shared_rows(home: Path) -> Path:
+    """Return the file that holds the rows of all sessions for one test home."""
+    return home / ".local/state/showrunner/counts/statusline/rows.json"
+
+
 def fixture_actions(home: Path) -> Path:
     """Return the private action store for one test."""
     return home / ".local/state/for-you/actions"
@@ -129,13 +134,12 @@ def status_lines(*inputs: object, labels: Path | None = None, account: str = "cl
 
     `colors` is a file path or temporary config text; empty text omits the argument.
     """
-    record = assignment.staff_record(staff_text)
+    record = assignment.staff_record(staff_text) or staff.StaffSnapshot(())
     label, role = assignment.assignment(record, str(cast(dict[str, object], inputs[0]).get("session_id", "")) if isinstance(inputs[0], dict) else "")
-    branch = assignment.current_branch(cast(dict[str, object], inputs[0]), "/tmp") if role == "unit-director" else ""
     stdin = "\n".join(json.dumps(each) for each in inputs)
     stored = [] if labels is None else ["--slurpfile", "labels", str(labels)]
     parent = ["--arg", "assignment", label, "--arg", "role", role,
-              "--arg", "rebuild", rebuild, "--arg", "adhoc", adhoc, "--arg", "branch", branch,
+              "--arg", "rebuild", rebuild, "--arg", "adhoc", adhoc,
               "--arg", "for_you", marks.pop("for_you", "")]
     with tempfile.TemporaryDirectory() as directory:
         configured: list[str] = []
@@ -233,7 +237,11 @@ class RoleFixture(ConfiguredShellTests):
         return ANSI.sub("", self.command_lines({"session_id": session_id}, **marks)[0])
 
     def command_lines(self, payload: object, *, command: str = "", shell: str = "/bin/sh", **marks: str) -> list[str]:
-        """Run the statusLine command as Claude Code does, with only `marks` beside a bare environment."""
+        """Run the statusLine command as Claude Code does, with only `marks` beside a bare environment.
+
+        The command makes new shared rows, because rows of an earlier command can be some seconds old.
+        """
+        shared_rows(self.home).unlink(missing_ok=True)
         seed_rebuild_cache(self.home, self.runtime / "config/statusline.conf")
         read_log = {"CONF_READ_LOG": os.environ["CONF_READ_LOG"]} if "CONF_READ_LOG" in os.environ else {}
         env = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home),
@@ -257,7 +265,10 @@ class RoleFixture(ConfiguredShellTests):
         _ = (adhoc / WORKER.id).write_text("2", encoding="utf-8")
         launcher = self.home / "python-fixture"
         _ = launcher.write_text(
-            f'#!/bin/sh\nprintf "Python\\n" >> "$HOME/python-invocations"\nexec {shlex.quote(sys.executable)} "$@"\n',
+            '#!/bin/sh\nprintf "Python\\n" >> "$HOME/python-invocations"\n'
+            # A test makes the file python-hold to keep one read open, for 20 seconds at most.
+            + 'turns=0\nwhile [ -e "$HOME/python-hold" ] && [ "$turns" -lt 200 ]; do sleep 0.1; turns=$((turns + 1)); done\n'
+            + f'exec {shlex.quote(sys.executable)} "$@"\n',
             encoding="utf-8")
         launcher.chmod(0o700)
         seed_interpreter_cache(self.home / ".cache", launcher)

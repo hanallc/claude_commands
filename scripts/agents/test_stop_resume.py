@@ -64,7 +64,7 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
     fixture_list_producer,
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
-    isolated_staff_file, isolated_unread_requests, write_staff_launch_accounts,
+    isolated_staff_file, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
@@ -1016,6 +1016,21 @@ class StopResumeTests(unittest.TestCase):
                         arguments = world.arguments[-1]
                         window = arguments.index("--autocompact")
                         self.assertEqual(arguments[window + 1], "300000")
+                    elif interruption == "complete":
+                        activity = case.client.pane_activity
+                        reads: list[str] = []
+
+                        def delayed_shell(pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
+                            if pane == old_pane and not world.active:
+                                reads.append(pane)
+                                if len(reads) == 1:
+                                    return herdr.PaneRunning(("python3",))
+                            return activity(pane)
+
+                        with (patch.object(case.client, "pane_activity", side_effect=delayed_shell),
+                              patch.object(herdr, "time", Mock(wraps=time, monotonic=lambda: case.clock.elapsed, sleep=case.advance))):
+                            result = resume_dwight()
+                        self.assertEqual(reads, [old_pane, old_pane])
                     else:
                         result = resume_dwight()
                     self.assertIsInstance(result, stop_resume.ClaudeUp, result)
@@ -1214,6 +1229,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(row.worktree, staff.PresentWorktree(remote.local_machine(), world.folder))
                 self.assertEqual(row.doc, staff.LiveDoc(remote.local_machine(), world.folder))
                 self.assertEqual(world.case.client.opened[0][1:4], ("producers", "dwight", str(world.folder)))
+                self.assertEqual(world.arguments[0].count("--no-daemon"), int(kind == "codex"))
                 self.assertNotIn("--resume", world.arguments[0])
                 self.assertNotIn("resume", world.arguments[0])
                 self.assertEqual(world.arguments[0][world.arguments[0].index("--model") + 1],
@@ -1820,20 +1836,50 @@ class StopResumeTests(unittest.TestCase):
                 read.assert_called_once_with(identity, kind)
         self.kill.assert_not_called()
 
-    def test_codex_stop_confirms_the_thread_without_a_delay(self) -> None:
+    def daemon_client(self, identity: str) -> None:
+        process = pane_reader.NativeAgentProcess(codex_daemon.DaemonThread(identity), "generation-1", {})
+        _ = self.enterContext(patch.object(pane_reader, "native_process", return_value=process))
+
+    def test_no_daemon_stop_does_not_wait_for_a_listed_thread(self) -> None:
         identity = self.entry["session_id"]
         self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: ()}, ())):
+            result = stop_resume.stop(identity, "codex", exact_native=True,
+                                      codex=herdr.CodexConversations({identity: (123,)}, ()))
+        self.assertIsInstance(result, stop_resume.StopUnproved)
+        self.wait.assert_not_called()
+
+    def test_daemon_stop_finishes_on_the_first_read_without_its_thread(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        other = fixture_runtime_id("other-thread")
         with patch.object(herdr, "codex_conversations", side_effect=[
+                herdr.CodexConversations({identity: (), other: (456,)}, ()),
+                herdr.CodexConversations({other: (456,)}, ())]) as scan:
+            result = stop_resume.stop(identity, "codex", exact_native=True,
+                                      codex=herdr.CodexConversations({identity: (123,)}, ()))
+        self.assertEqual(result, stop_resume.Stopped(identity, 123))
+        self.assertEqual(scan.call_count, 2)
+        self.assertAlmostEqual(self.clock.elapsed, 0.1)
+
+    def test_codex_stop_confirms_the_thread_without_a_delay(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with redirect_stdout(io.StringIO()) as output, patch.object(herdr, "codex_conversations", side_effect=[
                 herdr.CodexConversations({identity: (123,)}, ()), herdr.CodexConversations({}, ())]) as scan:
             self.assertEqual(stop_resume.stop(identity, "codex", exact_native=True), stop_resume.Stopped(identity, 123))
         self.assertEqual(scan.call_count, 2)
+        self.assertEqual(output.getvalue(), "")
         self.wait.assert_not_called()
 
     def test_codex_stop_accepts_proof_at_the_budget_boundaries(self) -> None:
         identity = self.entry["session_id"]
+        self.daemon_client(identity)
         grace = STOP_GRACE_SECONDS
-        budget = STOP_BUDGET_SECONDS
-        for exit_time, drop_time, read_time in ((grace, grace + 1, 0), (0, 0, budget + 1), (budget + 1, 0, 0)):
+        budget = STOP_BUDGET_SECONDS + 60
+        for exit_time, drop_time, read_time in ((grace, grace + 60, 0), (0, 0, budget + 1), (budget + 1, 0, 0)):
             self.clock.elapsed = 0.0
 
             def process(*_args: object) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
@@ -1856,10 +1902,11 @@ class StopResumeTests(unittest.TestCase):
 
     def test_codex_stop_uses_the_earlier_deadline_when_the_thread_remains(self) -> None:
         identity = self.entry["session_id"]
+        self.daemon_client(identity)
         row = staff.StaffRow(staff.StaffId("stable-row"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
         grace = STOP_GRACE_SECONDS
-        budget = STOP_BUDGET_SECONDS
+        budget = STOP_BUDGET_SECONDS + 60
         for rows, name, limit in (((row,), "alpha", grace / 2), ((), identity, budget * 2)):
             self.clock.elapsed = 0.0
             self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
@@ -1869,8 +1916,8 @@ class StopResumeTests(unittest.TestCase):
                 result = stop_resume.stop(identity, "codex", exact_native=True, deadline=limit,
                                           codex=herdr.CodexConversations({identity: (123,)}, ()))
                 assert isinstance(result, stop_resume.StopUnproved), result
-                self.assertIn("daemon still lists the thread after the process ended", result.reason)
-                self.assertIn(f"agents resume {name}", result.reason)
+                self.assertEqual(result.reason, "Codex still holds the conversation: another Codex session has it open, "
+                    + "or a message started a turn. Close the other session if there is one, then run the command again.")
                 self.assertAlmostEqual(self.clock.elapsed, min(limit, budget))
         self.start.assert_not_called()
 
@@ -2887,6 +2934,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-test")
         self.assertIn('model_reasoning_effort="high"', arguments)
         self.assertEqual(arguments[0], str(self.root / "bin" / "codex"))
+        self.assertEqual(arguments.count("--no-daemon"), 1)
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CODEX_HOME"], str(workers))
         self.assertNotIn("Continue this conversation.", arguments)
@@ -3644,7 +3692,7 @@ class StopResumeTests(unittest.TestCase):
         with patch.object(agent_program, "resolve_program", return_value=program):
             command = stop_resume._pane_command(  # pyright: ignore[reportPrivateUsage]
                 herdr.TabSession("w1:p2", "test", "w1", "thread"), entry, "workers")
-        self.assertEqual(command[-7:], [program, "-C", folder, "-c", 'projects={' + json.dumps(folder)
+        self.assertEqual(command[-8:], [program, "--no-daemon", "-C", folder, "-c", 'projects={' + json.dumps(folder)
             + '={trust_level="trusted"}}', "resume", "thread"])
 
     def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration | None = None) -> None:
@@ -3717,7 +3765,6 @@ class StopResumeTests(unittest.TestCase):
         install_launch_accounts(self.root)
         sessions.sessions_dir().mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        _ = self.enterContext(isolated_unread_requests(self.root))
         read_local_staff = staff.local_snapshot
 
         def local_staff() -> staff.StaffSnapshot:
@@ -11611,6 +11658,18 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(events, [director.id, "wait"])
         self.assertEqual(saved_move_progress().moved_count, 0)
 
+    def test_compaction_during_submission_counts_the_copied_session(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="compaction")
+
+    def test_compaction_before_launch_does_not_count(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="old marker", detached=True)
+
+    def test_another_sessions_compaction_does_not_count(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="other marker", detached=True)
+
+    def test_an_unreadable_compaction_marker_does_not_count(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="unreadable marker", detached=True)
+
     def test_missing_answer_keeps_the_request_and_alerts(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT, proof="no turn", detached=True)
 
@@ -11648,7 +11707,8 @@ class MoveNowTests(unittest.TestCase):
         folder = self.root / ".claude3"
         entry = pane_record.launch(tab.pane_id, identity, str(self.root), {"CLAUDE_CONFIG_DIR": str(folder)}, ["claude"])
         message = "Resume the last step."
-        destination = str(uuid4()) if proof == "copy" else identity
+        destination = str(uuid4()) if proof in ("copy", "compaction") else identity
+        timeout = proof in ("no turn", "errors", "old marker", "other marker", "unreadable marker")
         delay = {"copy": 2, "quick answer": 2, "slow answer": 30}.get(proof)
         path = folder / "projects" / "fixture" / f"{destination}.jsonl"
         live = sessions.LiveSessionProcess(900, "generation")
@@ -11663,7 +11723,7 @@ class MoveNowTests(unittest.TestCase):
             move.independent_unit = not proof.startswith("late")
             with ExitStack() as launch:
                 if proof.startswith("late"):
-                    _ = launch.enter_context(patch.object(stop_resume, "monotonic", side_effect=[1.0, 1.0, 22.0]))
+                    _ = launch.enter_context(patch.object(stop_resume, "monotonic", side_effect=[1.0, 1.0, 1.0, 1.0, 22.0]))
                 _ = stop_resume._start_session(tab, entry, "claude3", message)  # pyright: ignore[reportPrivateUsage]
             return self.up(session)
 
@@ -11683,7 +11743,24 @@ class MoveNowTests(unittest.TestCase):
 
             rows = record("assistant", -1, message={"model": "opus"})
             rows += record("user", 1, message={"content": "Another task" if proof == "other message" else message})
-            if proof == "errors":
+            marker = self.root / ".local/state/compaction" / f"{destination}.json"
+            if proof == "compaction":
+                hook = Path(__file__).resolve().parents[1] / "hooks/pre-compact-marker.py"
+                _ = write_config_fixture(self.root / "config/compaction_marker.conf", "retention_hours=24\n")
+                _ = subprocess.run([sys.executable, str(hook), "--family", "claude"],
+                    input=json.dumps({"session_id": destination, "hook_event_name": "PreCompact"}),
+                    text=True, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS,
+                    env={**os.environ, "HOME": str(self.root), "CONF_DIR": str(self.root / "config")})
+                self.assertTrue(marker.is_file())
+            elif proof.endswith(" marker"):
+                marker.parent.mkdir(parents=True)
+                if proof == "unreadable marker":
+                    marker.mkdir()
+                else:
+                    started = _since + timedelta(seconds=-1 if proof == "old marker" else 1)
+                    _ = marker.write_text(json.dumps({"session_id": str(uuid4()) if proof == "other marker" else destination,
+                        "family": "claude", "started_at": started.isoformat()}))
+            elif proof == "errors":
                 rows += record("assistant", 2, message={"model": "<synthetic>"})
                 rows += record("assistant", 3, message={"model": "opus"}, isApiErrorMessage=True)
                 rows += record("assistant", 4, message={"model": ""})
@@ -11711,14 +11788,14 @@ class MoveNowTests(unittest.TestCase):
                 return_value=account.ConfiguredClaudeFolder(folder)))
             _ = stack.enter_context(patch.object(accounts, "claude_config_label",
                                                  return_value="claude4" if proof == "wrong" else "claude3"))
-            if proof == "copy":
+            if destination != identity:
                 _ = stack.enter_context(patch.object(stop_resume, "_continue_account_copy", return_value=self.up(destination)))
             watch = stack.enter_context(patch.object(stop_resume, "_watch_resume"))
             push = stack.enter_context(patch.object(stop_resume, "_send_move_push", return_value=True))
             clock = ResumeClock()
             checks: list[float] = []
             ticks: list[float] = []
-            answered = stop_resume.MoveTurn.answered
+            check_turn = stop_resume.MoveTurn.answered_or_compacting
 
             def check_answer(turn: stop_resume.MoveTurn) -> bool:
                 checks.append(clock.elapsed)
@@ -11726,7 +11803,7 @@ class MoveNowTests(unittest.TestCase):
                     with path.open("a") as stream:
                         _ = stream.write(json.dumps({"type": "assistant", "message": {"model": "opus"},
                             "timestamp": (turn.cursor.since + timedelta(seconds=delay)).isoformat()}) + "\n")
-                return answered(turn)
+                return check_turn(turn)
 
             def advance(delay: float) -> None:
                 clock.elapsed += delay
@@ -11740,9 +11817,10 @@ class MoveNowTests(unittest.TestCase):
 
                 _ = stack.enter_context(patch.object(stop_resume, "_same_process", side_effect=same_process))
                 _ = stack.enter_context(patch.object(stop_resume, "_early_exit", return_value="Claude exited."))
-            _ = stack.enter_context(patch.object(stop_resume.MoveTurn, "answered", new=check_answer))
+            _ = stack.enter_context(patch.object(stop_resume.MoveTurn, "answered_or_compacting", new=check_answer))
             _ = stack.enter_context(patch.object(stop_resume, "monotonic", lambda: clock.elapsed))
-            _ = stack.enter_context(patch.object(time, "sleep", advance))
+            # The hook timeout in subprocess must use the real sleep.
+            _ = stack.enter_context(patch.object(stop_resume, "time", Mock(wraps=time, sleep=advance)))
             _ = stack.enter_context(patch.object(stop_resume, "wait_for_native_session", return_value=identity,
                                                  side_effect=OSError("gone") if proof == "gone" else None))
             relay = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt", return_value=expected))
@@ -11763,6 +11841,12 @@ class MoveNowTests(unittest.TestCase):
                 self.assertEqual(result, stop_resume.ResumePending(identity, "claude3", "never started"))
                 request_row, failure = moves.read_moves()
                 self.assertEqual(failure["kind"], "failed")
+                failed, = saved_move_progress().members
+                self.assertIsInstance(failed.state, moves.MemberMoveFailed)
+                for step in (moves.MoveStep.EXIT_TO_SUBMIT, moves.MoveStep.COMMAND_SUBMIT,
+                             moves.MoveStep.TRANSCRIPT_OFFSETS, moves.MoveStep.PROGRESS_PUBLISH):
+                    self.assertGreaterEqual(failed.step_times[step], 0)
+                self.assertNotIn(moves.MoveStep.NATIVE_PROOF, failed.step_times)
                 complete()
                 relay.assert_not_called()
                 target = moves.ClaudeMoveTarget(identity, folder)
@@ -11799,7 +11883,7 @@ class MoveNowTests(unittest.TestCase):
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture", cause="auto", request=request)
             else:
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
-        if proof in ("no turn", "errors", "exit"):
+        if timeout or proof == "exit":
             watch.assert_not_called()
         else:
             watch.assert_called_once()
@@ -11807,7 +11891,7 @@ class MoveNowTests(unittest.TestCase):
         if proof not in ("wrong", "gone", "unreadable"):
             self.assertEqual(checks[0], 0)
             self.assertTrue(all(b - a >= 1 for a, b in zip(checks, checks[1:])))
-            if proof in ("no turn", "errors"):
+            if timeout:
                 self.assertAlmostEqual(ticks[-1], conf.read("shutdown").number("opening_prompt_seconds"))
             elif proof == "exit":
                 self.assertGreaterEqual(ticks[-1], 12.5)
@@ -11819,7 +11903,7 @@ class MoveNowTests(unittest.TestCase):
         progress = saved_move_progress()
         member, = progress.members
         self.assertIs(member.resume_message, expected)
-        if proof in ("no turn", "errors", "exit"):
+        if timeout or proof == "exit":
             assert isinstance(result, stop_resume.ResumePending), result
             self.assertEqual(result.reason, "Claude exited." if proof == "exit" else "Claude did not answer the resume message.")
             self.assertEqual(progress.moved_count, 0)
@@ -11834,13 +11918,17 @@ class MoveNowTests(unittest.TestCase):
                 self.assertEqual(alert.values["title"], "Some sessions still need to move")
 
             check_alert(push.call_args.args)
-        elif proof in ("target", "other message") or delay is not None:
+        elif proof in ("target", "other message", "compaction") or delay is not None:
             self.assertEqual(result, self.up(destination))
             self.assertEqual(progress.moved_count, 1)
             assert isinstance(member.state, moves.MemberMoved)
             self.assertEqual(member.state, moves.MemberMoved(member.state.ended, member.state.elapsed, target="claude3"))
             for step in (moves.MoveStep.PROMPT_RETIRE, moves.MoveStep.PANE_PROOF, moves.MoveStep.COMMAND_SUBMIT,
-                         moves.MoveStep.NATIVE_PROOF, moves.MoveStep.NATIVE_START, moves.MoveStep.COUNT):
+                         moves.MoveStep.NATIVE_PROOF, moves.MoveStep.NATIVE_START, moves.MoveStep.COUNT,
+                         moves.MoveStep.ADMISSION_TO_STOP, moves.MoveStep.DELIVERY_LOCK_WAIT,
+                         moves.MoveStep.DIRECTOR_RELEASE, moves.MoveStep.PROGRESS_LOCK_WAIT,
+                         moves.MoveStep.PROGRESS_FILE_LOCK_WAIT, moves.MoveStep.PROGRESS_PUBLISH,
+                         moves.MoveStep.TRANSCRIPT_OFFSETS, moves.MoveStep.EXIT_TO_SUBMIT):
                 self.assertGreaterEqual(member.step_times[step], 0)
         else:
             self.assertIsInstance(member.state, moves.MemberMoveFailed)
@@ -12022,6 +12110,8 @@ class MoveNowTests(unittest.TestCase):
             self.assertEqual(set(row.step_times), {
                 moves.MoveStep.ROW_LOCK, moves.MoveStep.CLAIM, moves.MoveStep.SOURCE_READ,
                 moves.MoveStep.FIRST_SIGNAL, moves.MoveStep.CONFIRMED_EXIT,
+                moves.MoveStep.ADMISSION_TO_STOP, moves.MoveStep.DELIVERY_LOCK_WAIT,
+                moves.MoveStep.DIRECTOR_RELEASE, moves.MoveStep.PROGRESS_LOCK_WAIT,
             })
             self.assertTrue(stopped)
             return self.up(session, target)
@@ -12337,6 +12427,7 @@ class MoveNowTests(unittest.TestCase):
         self.assertIsInstance(row.state, moves.MemberMoveFailed)
         self.assertEqual(set(row.step_times), {
             moves.MoveStep.ROW_LOCK, moves.MoveStep.CLAIM, moves.MoveStep.SOURCE_READ, moves.MoveStep.FIRST_SIGNAL,
+            moves.MoveStep.ADMISSION_TO_STOP, moves.MoveStep.DELIVERY_LOCK_WAIT, moves.MoveStep.PROGRESS_LOCK_WAIT,
         })
         self.assertGreater(row.step_times[moves.MoveStep.FIRST_SIGNAL], 0)
 

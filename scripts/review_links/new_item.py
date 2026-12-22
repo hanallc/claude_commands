@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from scripts.production import list_records
+from scripts.list_stop.admission import admitted
+from scripts.production import list_records, list_settings
 from scripts.agents import catch_up, staff_record
 from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, transcripts
 from scripts.lib.file_lock import exclusive
@@ -34,7 +35,9 @@ from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
 )
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_page, review_submissions
+from scripts.review_links import (
+    change_page, for_you, list_draft, new_item_dialog, page_frame, review_page, review_submissions, send_hold,
+)
 from scripts.console_text import check as console_text
 
 if TYPE_CHECKING:
@@ -413,7 +416,23 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
     if not isinstance(payload, dict):
         raise _unavailable(f"the console server at {origin} sent HTTP {status} without a JSON object",
                            sent=method == "POST")
-    return ServerReply(status, cast(dict[str, object], payload))
+    fields = cast(dict[str, object], payload)
+    if method == "POST" and status == 202 and isinstance(hold := fields.get("hold"), str):
+        return _held_result(address, hold)
+    return ServerReply(status, fields)
+
+
+def _held_result(address: for_you.ConsoleAddress, hold: str) -> ServerReply:
+    """Read the result of a send that the server holds, for example in a List stop. Each read waits on the server."""
+    print("The console server holds the send until it can apply it. This command waits for the result.",
+          file=sys.stderr)
+    while True:
+        try:
+            reply = exchange(address, "GET", f"{send_hold.HOLD_PATH}/{hold}")
+        except ServerUnavailable as error:
+            raise _unavailable(str(error), sent=True) from error
+        if reply.status != 202:
+            return reply
 
 
 def _server_error(reply: ServerReply) -> str:
@@ -751,7 +770,7 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
 
 
 DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT, ItemType.FEATURE})
-"""nate's words for these kinds are the description, not a title (List 2493)."""
+"""These types also skip the title and text checks for a session’s own words."""
 
 
 def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refusal: str = "") -> None:
@@ -759,8 +778,6 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
 
     A title limit or fixed-rule refusal is the one refusal of the draft, and it also gives the model findings (List 2474).
     """
-    if kind in DESCRIPTION_KINDS:
-        return  # nate's own words: no check refuses them or asks him to revise them.
     title, _, body = words.lstrip().partition("\n")
     original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
     title_findings = "\n".join(filter(None, (title_refusal, console_text.fast_refusal(original_title.strip(), "list field"))))
@@ -772,14 +789,6 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
         raise record_store.SubmissionError("\n".join(filter(None, (title_findings, str(error))))) from None
     if title_findings:
         raise record_store.SubmissionError(title_findings)
-
-
-def require_submitted_title(words: str, kind: object) -> None:
-    """Check the title line of a New item submission. A Bug, Enhancement or Feature has no title line."""
-    if kind in DESCRIPTION_KINDS:
-        return
-    if title := new_item_dialog.submitted_title(words, kind):
-        the_list.require_title_limit(title)
 
 
 def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:
@@ -828,7 +837,7 @@ def _filing_label(reply: ServerReply, item_type: ItemType, words: str) -> str:
     if type(number) is int and number > 0:
         return filing_number_label(number)
     title = new_item_dialog.submitted_title(words, FILED_KINDS[item_type])
-    return review_submissions.submission_title(title, word_cut=item_type in DESCRIPTION_KINDS)
+    return review_submissions.submission_title(title)
 
 
 def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
@@ -857,17 +866,7 @@ def _checked_schedule(words: str) -> Scheduled:
         schedule = read_schedule(words, now=the_list.now(), zone=user_zone())
     except (ValueError, OverflowError) as error:
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
-    try:
-        the_list.require_title_limit(scheduled_title(schedule))
-    except list_records.ListError as error:
-        raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
     return schedule
-
-
-def scheduled_title(schedule: Scheduled) -> str:
-    """Use the proposed instruction as the title."""
-    run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
-    return " ".join(run.words.split())
 
 
 @dataclass(frozen=True)
@@ -880,19 +879,24 @@ class ScheduledFiling:
     readback: tuple[str, str]
 
     @property
-    def title(self) -> str:
-        return scheduled_title(self.schedule)
+    def instruction(self) -> str:
+        run = self.schedule.first if isinstance(self.schedule, list_records.ScheduledSeries) else self.schedule
+        return run.words
 
     def save(self, *,
              new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
              before_save: Callable[[int], None] | None = None, source: str = SOURCE,
              requested_by: list_records.ListRequester = list_records.RequestedBy.NATE) -> list_records.ListItem:
+        model = list_settings.read_model(list_records.folder(self.keeper))
         changes: the_list.ItemChanges = {
             "state": list_records.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
-            "unit": self.member.name if base_kind(self.member.kind) == "unit" else "", "item_type": list_records.ItemType.TASK,
+            "description": self.instruction,
+            "unit": self.member.name if base_kind(self.member.kind) == "unit" else "",
+            "item_type": list_records.ItemType.SCHEDULED if model is list_settings.Model.NEW else list_records.ItemType.TASK,
         }
-        return the_list.add(self.keeper, self.title, owner=self.member.id, source=source, changes=changes,
+        return the_list.add(self.keeper, review_submissions.submission_title(self.instruction), owner=self.member.id,
+                            source=source, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,
                             requested_by=requested_by)
 
@@ -1030,7 +1034,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
             filing = prepare_scheduled(owner, schedule, members, producer=producer)
             notices, warning = _assignment_notices(
-                filing.title, filing.producer, filing.keeper, owner, members,
+                filing.instruction, filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))
             claim = review_submissions.ListDraftClaim(digest, filing.keeper, filing.assignment, filing.readback, notices, warning)
             draft = review_submissions.NewItemDraft(request.request_id, claim)
@@ -1062,12 +1066,20 @@ def recover_scheduled_notices(root: Path, *, stopping: Callable[[], bool] = lamb
             print(f"Review Scheduled notice {draft_id.value}: {error}", file=sys.stderr)
 
 
+@admitted
+def _save_scheduled(filing: ScheduledFiling, source: str, requester: list_records.ListRequester,
+                    members: staff.StaffSnapshot) -> tuple[list_records.ListItem, str]:
+    """Save a Scheduled item from the command and tell its keeper, as one List operation."""
+    saved = filing.save(source=source, requested_by=requester)
+    return saved, scheduled_notice(saved, filing.keeper, members)
+
+
 def scheduled_notice(item: list_records.ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
     """Send the assignment notices after filing the item."""
     member = members.by_id(staff.StaffId(item.owner))
     if member is None:
         return "The owner is unavailable. The List item is saved."
-    notices, warning = _assignment_notices(item.title, item.producer, keeper, member, members)
+    notices, warning = _assignment_notices(item.description or item.title, item.producer, keeper, member, members)
     send = cast(AssignmentSender, getattr(the_list, "_send_assignment_notice"))
     if warning and notices:
         print(f"the_list: {item.id} was saved. The showrunner notice to {item.owner} failed. "
@@ -1099,6 +1111,7 @@ class ResendArguments(argparse.Namespace):
     item: str = ""
 
 
+@admitted
 def resend_reply(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="new_item.py resend-reply",
                                      description="Send the reply command of a waiting item to its current owner.",
@@ -1275,25 +1288,32 @@ def main(arguments: list[str] | None = None) -> int:
         elif isinstance(caller, staff.LegacyOwner):
             args.session = caller.row.id
         command_filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling = new_item_dialog.NoCommandFiling.RECORDED
+        words_author = new_item_dialog.FilingWords.NATE
         if session:
             words_author = (new_item_dialog.FilingWords.NATE if args.for_nate
                             else args.forwarded_words or _filing_words(session, args.description))
             command_filing = _command_filing(session, words_author, members)
+        check_words = words_author is new_item_dialog.FilingWords.FILER and args.item_type not in DESCRIPTION_KINDS
         if args.item_type == new_item_dialog.SCHEDULED_KIND:
             words = f"{args.description} {args.extra}"
             schedule = _checked_schedule(words)
             filing = prepare_scheduled(args.assignee, schedule, members)
-            run = filing.schedule.first if isinstance(filing.schedule, list_records.ScheduledSeries) else filing.schedule
             key = console_text.draft_key("new-item", args.session, filing.member.id, args.item_type)
-            _review_draft(key, args.item_type, run.words)
+            if check_words:
+                limit = the_list.title_limit_failure(" ".join(filing.instruction.split()))
+                try:
+                    _review_draft(key, args.item_type, filing.instruction, title_refusal=limit)
+                except record_store.SubmissionError as error:
+                    if limit:
+                        raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
+                    raise
             _say_schedule(filing.readback)
             requester = (list_records.RequestedBy.NATE if isinstance(caller, LegacyFilingCaller)
                          else caller.row.id)
             source = command_filing.source if isinstance(command_filing, new_item_dialog.CommandFiling) else SOURCE
-            saved = filing.save(source=source, requested_by=requester)
+            saved, warning = _save_scheduled(filing, source, requester, members)
             console_text.clear_refusal(key)
             print(filing_receipt(filing.assignment, saved.id))
-            warning = scheduled_notice(saved, filing.keeper, members)
             if warning:
                 print(warning)
             return Outcome.FILED
@@ -1327,12 +1347,6 @@ def main(arguments: list[str] | None = None) -> int:
                     return draft_session, path, draft
             return args.session, scope, NoPendingListDraft()
 
-        title_refusal = ""
-        try:
-            require_submitted_title(words, FILED_KINDS[item_type])
-        except list_records.ListError as error:
-            # A new draft gets the title refusal with the text review: one refusal (List 2474).
-            title_refusal = str(error)
         scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         producer_note = ""
         with ExitStack() as locks:
@@ -1353,7 +1367,9 @@ def main(arguments: list[str] | None = None) -> int:
                     print(f"new_item: {recipient.reason}", file=sys.stderr)
                     return Outcome.REFUSED
                 key = console_text.draft_key("new-item", args.session, member.id, item_type)
-                _review_draft(key, item_type, words, title_refusal=title_refusal)
+                if check_words:
+                    title = new_item_dialog.submitted_title(words, FILED_KINDS[item_type])
+                    _review_draft(key, item_type, words, title_refusal=the_list.title_limit_failure(title))
                 draft = PendingListDraft("r6-" + secrets.token_hex(16), recipient.id,
                                          new_item_dialog.PageRecipient.PRODUCER, member.id, reference, requester)
                 path = scope / f"{draft.request_id}.draft"

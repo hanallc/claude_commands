@@ -648,7 +648,7 @@ The last step releases the hold when it ends.
 A caller can end its plan early. Later releases from the active reservation create no hold.
 The caller's exit also releases the hold.
 Requests from older callers use the 10-second gap. The run holds no CPU token during the gap.
-A younger run that fits in memory can start during the gap.
+A younger run that fits in memory can start during the gap when no step ahead of it waits.
 The service logs each such grant once with both run IDs, the earlier gate's repository, and the machine.
 When the run ends, waiting steps use their own arrival times for order again.
 The service persists run places with waiter places through the generic codec in `state.json`.
@@ -727,8 +727,8 @@ The display shows zero room for a shortfall. The cap explanation shows the short
 These readings never reduce a promise from history.
 
 Waiting steps follow priority, first run arrival, step arrival, and PID order.
-A younger run starts only when its need fits after the first run's need remains protected.
-The first run can start despite insufficient room when no admitted run or held slot remains.
+A step that waits for memory holds back all later local steps, also a later step that fits in the room.
+The first step starts without sufficient room only when its need is above total memory less the safety reserve and nothing else runs.
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
 New starts have five seconds of spacing through `recovery_start_seconds`.
 
@@ -1175,7 +1175,7 @@ It compares Cargo waits and pressure holds with and without overlapping gate int
 `head_policy` resolves the deployed head rule and ordered walk from one frozen snapshot.
 Admission, queue readers, blocker searches, and release searches use that result.
 The head keeps its accepted need while it waits.
-Younger runs can start only if they leave room for that need.
+While the head waits for memory, no later local step starts.
 The rule applies with and without queue priority.
 
 The Phase 20 calibration has insufficient evidence.
@@ -2101,10 +2101,10 @@ The hourly task can retry the exchange.
 ### Build hold (`scripts/build_hold/build_hold.py`, `commands/build/hold.md`)
 
 **Holder files.** `BUILD_HOLD_DIR` defaults to `~/.local/state/build-hold/`.
-Each holder has one file with one JSON line: `{holder, since, for, release_eta, keep, words}`.
+Each holder file contains one JSON line with `holder`, `since`, `for`, `release_eta`, and `keep`.
 `release_eta` stores the release instant; old `"unknown"` values remain readable.
 `keep` holds PID/start-time pairs and defaults to empty for old files.
-`words` holds Nate's verified quote, session record path, and UTC time.
+Status and the Builds page show the saved quote when the file contains `words`.
 Installed scripts refuse directory overrides or a changed `HOME`.
 Unset the override or use a shell with the user's home.
 The shell guard also refuses a read-only `HOME`.
@@ -2113,14 +2113,15 @@ An unreadable or malformed regular file remains a hold.
 The types include `HolderIdentity`, `HoldState = NoHolders | ActiveHolders`, and `Holder`.
 `ReleaseEta = KnownReleaseEta | UnknownReleaseEta` describes the release time.
 `ReleaseRequest = NoReleaseEta | ClockReleaseEta | DatedReleaseEta` describes the request.
-`write_hold` and `start_hold` take the resolved identity and verified words.
+`write_hold` and `start_hold` take the resolved identity and the reason.
+Agents quote Nate's request in `--for`. The command does not verify the words.
 Holder files supply state to status and Rust release checks.
 `home_holds(directory) -> HomeHolds(in_force)` reads holder files once and never reads the cycle.
 Every present holder file remains in force, including when the cycle has `released_at` or `release_started_at`.
 There is no releasing state.
 Only removal ends the holder's hold.
 
-**Drain.** `build_hold.py drain --for '<why>' --release-eta HH:MM --zone IANA --quote "<Nate's exact typed words>" --source <natedev session record>` keeps the natedev runs that work until they finish.
+**Drain.** `build_hold.py drain --for '<why>' --release-eta HH:MM --zone IANA` keeps the natedev runs that work until they finish.
 It captures outermost gates that work, CI `Runner.Worker` processes, and builds that the enforcer could stop.
 A gate works when it has a cargo child, an admission reservation, or a Mac or AWS claim.
 A live step record also counts as a claim when the call cannot run on natedev, or waits for or runs on the Mac or AWS.
@@ -2217,7 +2218,9 @@ A `doc` step takes the slot like each other step. In a step list, it uses its li
 The service verifies each process in that chain by PID, start time, and parent PID.
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
-A run that waits only for its repository limit holds back no step of another repository.
+A run that waits for its repository limit holds back no step of another repository.
+This also applies when the run does not fit in memory or waits for a GPU test slot, and to each step of its repository behind it.
+A step that has its run place and waits for a GPU test slot or for memory holds back all later steps.
 The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
@@ -2232,7 +2235,7 @@ The Builds page shows the count, limit, repository, and machine for a run-limit 
 The snapshot codec writes the gate wait as `BehindHead` with a `_run_limit` field, and current readers restore it.
 An existing CI reservation continues when the enforcer cannot stop its account.
 No process permission changes support these checks.
-**Clear.** `build_hold.py clear --for '<why>' --release-eta HH:MM --zone IANA --quote "<Nate's exact typed words>" --source <natedev session record>` stops queued gates and running work outside the hold's allow rules.
+**Clear.** `build_hold.py clear --for '<why>' --release-eta HH:MM --zone IANA` stops queued gates and running work outside the hold's allow rules.
 It retains explicit keep entries and their children.
 The command leaves the target held until release.
 `clear` and `drain` accept an optional positional target before their options.
@@ -2814,7 +2817,9 @@ The build uses the build hold, cargo token, memory admission, and a call record 
 The build saves no pass record and does not use Mac offload.
 Use this command for smoke and shot helpers.
 
-A gate run is `test [<pkg>]` without `--filter` or `--test`; `--features` is allowed.
+A gate run uses `test [<pkg>[,<pkg>...]]` without `--filter` or `--test`. It accepts `--features`.
+For `test a,b`, Verify selects both packages with `-E '(package(=a) | package(=b))'`.
+The queue uses full test history for this selection. The display option `--show-progress none` adds no test name.
 A test without a package uses the workspace figure for memory admission and estimates.
 Gate runs and `final` read `cargo metadata --no-deps --format-version 1` once into `GATE_METADATA`.
 They run `UNTESTED_EXAMPLES_PY` before the cache lookup and any build.
@@ -3247,7 +3252,13 @@ The admission walk uses signed room.
 The first two minutes use the same formula. Use and kept bytes never count the need twice.
 
 The first eligible step follows queue priority, first run arrival, step arrival, and PID.
-A younger run starts only if its need fits room minus the first run's need.
+The walk reads the steps in that order. Each step that starts reduces the room for the later steps.
+A step that waits for memory holds back all later local steps, also a later step that fits in the room.
+Two cases differ:
+
+- The step of a process that holds a live Hana GPU claim does not wait in this line (List 1142).
+- A step whose queue client stopped keeps its place but holds back no later step (List 1188).
+
 Pressure or unreadable pressure holds new starts and extra memory only while it lasts.
 An unreadable pressure file shows `pressure unreadable: <path>` with a short error or `incomplete` when available.
 The client and the queue explanation retain the pressure failure reason.
@@ -3258,8 +3269,13 @@ The service measures the hold with its clock. A daemon thread sends the message 
 The sender reuses `scripts.message.session_send.session_send_argv` with sender `build-admission` and sends the text through stdin.
 The `build-admission-reading` claim prevents repeated delivery during the same unreadable stretch.
 Failed delivery releases the claim for retry. Restored readings clear the claim.
-The first run can start without sufficient room when no admission or held slot remains.
-It still needs readable host memory, clear pressure, a current estimate, and due spacing.
+The first step can start without sufficient room only when both conditions are true:
+
+- Its need is above total memory less the safety reserve, so it can never fit.
+- No other step of ours is admitted, and no other run holds a slot.
+
+Each other step waits until it fits.
+A step that starts without sufficient room still needs readable host memory, clear pressure, a current estimate, and due spacing.
 CI and ownerless scopes do not count as admitted runs for this exception.
 
 Each new start sets the next start time through `start_spacing_after`.

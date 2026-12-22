@@ -186,8 +186,8 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertEqual(kind, "codex")
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             self.assertNotIn("--remote-control", agent_arguments)
-            self.assertEqual(agent_arguments[:3], ["-C", folder, "-c"])
-            self.assertEqual(cast(object, tomllib.loads(agent_arguments[3])),
+            self.assertEqual(agent_arguments[:4], ["--no-daemon", "-C", folder, "-c"])
+            self.assertEqual(cast(object, tomllib.loads(agent_arguments[4])),
                              {"projects": {folder: {"trust_level": "trusted"}}})
             environment.update(accounts.configured_launch_environment(configured), HERDR_SESSION=host, HERDR_PANE_ID=pane)
             self.assertEqual(agent_arguments[-2:], ["--", first_turn])

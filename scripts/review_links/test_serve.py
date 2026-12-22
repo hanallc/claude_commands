@@ -37,7 +37,7 @@ from typing import Literal, cast, override
 from urllib.parse import urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
-from scripts.disks import disks_page
+from scripts.disks import disks_page, report_health
 from scripts.lib import session_folder
 from scripts.aws_target import aws_page, quota_amounts
 from scripts.accounts import login_sittings, moves
@@ -50,7 +50,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    console_tune, page_frame, review_link, studio_cache, accounts_page, change_page, console, image_store, images,
+    console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, refusal_answer_index, review_page, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
@@ -88,7 +88,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             status, _, reply = self.head("/disks/sizes.json")
             self.assertEqual(status, 404)
             answer = cast(dict[str, object], json.loads(reply))
-            self.assertIs(answer["size_report_fault"], False)
+            self.assertEqual(answer["size_report_state"], "no_setting")
             self.assertIsNone(answer["last_report"])
             samples.assert_not_called()
             cached.assert_not_called()
@@ -147,7 +147,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(disks_page, "session_name_registry", return_value={}),
               patch.object(session_folder, "session_root", return_value=self.root) as session_root,
               patch.object(sessions, "session_report", side_effect=OSError("The sessions are unavailable."))):
-            self.assertEqual(self.head("/disks/sizes.json")[0], 404)
+            with (patch.object(report_health, "STATE_ROOT", self.root),
+                  patch.object(report_health, "run", return_value=subprocess.CompletedProcess([], 0, b"loaded"))):
+                self.assertEqual(self.head("/disks/sizes.json")[0], 404)
             _ = path.write_text('{"version": 1}')
             self.assertEqual(self.head("/disks/sizes.json")[0], 503)
             report = measure.read_report(FIXTURES / "additive-fields.json")
@@ -207,10 +209,21 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         url = "/disks/sizes.json"
         self.assertEqual(self.head(url)[0], 200)
         path.unlink()
-        status, _, body = self.head(url)
+        with (patch.object(report_health, "STATE_ROOT", self.root),
+              patch.object(report_health, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, b"not-found\n"),
+                  subprocess.CompletedProcess([], 0, b"loaded\n"),
+              ])):
+            status, _, body = self.head(url)
+            self.assertEqual(status, 404)
+            reply = cast(dict[str, object], json.loads(body))
+            self.assertEqual(reply["size_report_state"], "not_on_yet")
+            saved = cast(measure.SizeReport, reply["last_report"])
+            self.assertEqual(saved["roots"][0]["folders"], report["roots"][0]["folders"])
+            status, _, body = self.head(url)
         self.assertEqual(status, 404)
         reply = cast(dict[str, object], json.loads(body))
-        self.assertIs(reply["size_report_fault"], True)
+        self.assertEqual(reply["size_report_state"], "fault")
         saved = cast(measure.SizeReport, reply["last_report"])
         self.assertEqual(saved["roots"][0]["folders"], report["roots"][0]["folders"])
         self.assertIn(registry.DISKS_REPORT_ALERT, active.active())
@@ -346,7 +359,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(reply.status, 200)
                     payload = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
-                        "available": True, "count": 0, "entries": [], "go_count": 0, "needs_me_count": 0,
+                        "available": True, "count": 0, "entries": [],
                         "accounts_quota": {"level": "none", "name": ""},
                     })
                     form = urlencode({"quota_account": "codex1", "quota_level": "urgent",
@@ -2898,6 +2911,38 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
               patch.object(accounts_page, "render_with_facts", return_value=first)):
             recovered = cache.get()
         self.assertNotIn(b'data-read-error', recovered)
+
+    def test_two_initial_accounts_requests_share_one_prepared_program(self) -> None:
+        entered = threading.Event()
+        joined = threading.Event()
+
+        class RequestCondition(threading.Condition):
+            @override
+            def __enter__(self) -> bool:
+                acquired = super().__enter__()
+                if entered.is_set():
+                    joined.set()
+                return acquired
+
+        program = accounts_ready.ReadyProgram(accounts_page.CHILD)
+
+        def render(_deadline: float) -> subprocess.CompletedProcess[bytes]:
+            entered.set()
+            if not joined.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The second request did not enter the cache.")
+            return subprocess.CompletedProcess((), 0, b"shared page", b"")
+
+        self.server.accounts_cache.render_page = lambda: accounts_page.render_with_facts(program)
+        self.server.reset_accounts_cache()
+        cache = self.server.accounts_cache
+        cache.condition = RequestCondition()
+        with (patch.object(program, "run", side_effect=render) as run, ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(cache.get)
+            self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            second = pool.submit(cache.get)
+            self.assertEqual(first.result(TEST_HANG_GUARD_SECS), b"shared page")
+            self.assertEqual(second.result(TEST_HANG_GUARD_SECS), b"shared page")
+            run.assert_called_once()
 
     def test_accounts_first_request_waits_for_its_render(self) -> None:
         cache = serve.AccountsPageCache()

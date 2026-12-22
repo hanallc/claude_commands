@@ -2735,10 +2735,15 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
                     prior = None
             except OSError:
                 prior = None
-        if prior is not None and (prior.device, prior.inode, prior.observed_size, prior.modified_ns) == (
-            stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        if prior is not None and (prior.device, prior.inode, prior.observed_size) == (
+            stat.st_dev, stat.st_ino, stat.st_size
         ):
-            continue
+            if prior.modified_ns == stat.st_mtime_ns:
+                continue
+            if path.suffix != ".zst":
+                saved.files[name] = replace(prior, modified_ns=stat.st_mtime_ns)
+                changed = True
+                continue
         if (prior is not None and path.suffix != ".zst"
                 and prior.device == stat.st_dev and prior.inode == stat.st_ino
                 and stat.st_size > prior.observed_size):

@@ -30,7 +30,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.production import list_destination
+from scripts.production import list_design, list_destination, list_settings
 from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
@@ -318,6 +318,147 @@ class TheListTests(unittest.TestCase):
             limit.assert_called_once_with()
         self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
 
+    def test_refresh_repairs_damaged_index_entries(self) -> None:
+        item = self.add("Recover this title")
+        folder = list_records.folder(MORTY.id)
+        entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+        complete = entry.read_bytes()
+        cache: dict[Path, tuple[record_store.FileStamp, the_list.ValidatedListProjection]] = {}
+        for damage, content in (("empty", b""), ("short", complete[:len(complete) // 2]),
+                                ("zeros", bytes(len(complete)))):
+            with self.subTest(damage=damage), patch.object(the_list, "_decoded_projections", cache):
+                _ = entry.write_bytes(content)
+                cache.clear()
+                scan = the_list.list_projections()
+                self.assertTrue(scan.unindexed)
+                self.assertEqual(scan.rows, ())
+                self.assertFalse(the_list.refresh_list_projections().unindexed)
+                cache.clear()
+                row, = the_list.list_projections().rows
+                self.assertEqual((row.number, row.summary.title), (item.number, item.title))
+
+    def test_record_save_flushes_to_disk_but_index_refresh_does_not(self) -> None:
+        flushed: list[os.stat_result] = []
+        fsync = os.fsync
+
+        def observe(fd: int) -> None:
+            flushed.append(os.fstat(fd))
+            fsync(fd)
+
+        def was_flushed(path: Path) -> bool:
+            saved = path.stat()
+            return any(os.path.samestat(saved, observed) for observed in flushed)
+
+        with patch.object(os, "fsync", observe):
+            item = self.add()
+            folder = list_records.folder(MORTY.id)
+            self.assertTrue(was_flushed(folder / f"{item.id}.md"))
+            self.assertTrue(was_flushed(folder))
+            entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+            self.assertFalse(was_flushed(entry))
+            self.assertFalse(was_flushed(entry.parent))
+            flushed.clear()
+            entry.unlink()
+            _ = entry.with_name(f".{entry.name}.0.locked.tmp").write_bytes(b"interrupted")
+            row, = the_list.refresh_list_projections().rows
+            self.assertEqual(row.number, item.number)
+            self.assertFalse(was_flushed(entry))
+            self.assertFalse(was_flushed(entry.parent))
+
+    def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        for version, change, decodes in ((7, "copy", 0), (6, "copy", 0), (6, "same", 0),
+                                          (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
+            with self.subTest(version=version, change=change):
+                item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
+                                    changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW},
+                                    mockup=list_design.MockupChoice.FIRST if change == "design"
+                                    else list_records.NoDesign.ABSENT)
+                if change == "later_reports":
+                    for key in ("runner/C14", "runner/C13"):
+                        _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
+                    item = list_records.load(MORTY.id, item.id)
+                path = folder / f"{item.id}.md"
+                entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+                if version == 6:
+                    data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+                    data["version"] = 6
+                    fields = cast(dict[str, str], data["studio_fields"])
+                    _ = fields.pop("design", None)
+                    _ = fields.pop("later_reports", None)
+                    _ = entry.write_bytes(zlib.compress(json.dumps(data).encode()))
+                if change == "copy":
+                    atomic_file.write_bytes_atomic(path, path.read_bytes())
+                if change == "title":
+                    _ = path.write_text(path.read_text().replace("Old title", "New title"))
+                expected = "New title" if change == "title" else item.title
+                with patch.object(the_list, "read_item", wraps=list_records.read_item) as decode:
+                    for scan in (the_list.list_projections(), the_list.list_projections()):
+                        row, = (row for row in scan.rows if row.number == item.number)
+                        self.assertEqual(row.summary.title, expected)
+                        self.assertEqual(row.studio.display.design, item.design)
+                        if change == "later_reports":
+                            later, = row.studio.display.later_reports
+                            self.assertEqual(later.evidence_key, "runner/C13")
+                        self.assertEqual(scan.unindexed, bool(decodes))
+                    self.assertEqual(decode.call_count, decodes)
+                    self.assertFalse(the_list.refresh_list_projections().unindexed)
+                    self.assertEqual(decode.call_count, decodes)
+                repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+                self.assertEqual(repaired["version"], 7)
+                self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
+                self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
+                if change == "later_reports":
+                    self.assertIn("runner/C13", cast(dict[str, str], repaired["studio_fields"])["later_reports"])
+                stamp = record_store.file_stamp(entry)
+                _ = the_list.refresh_list_projections()
+                self.assertEqual(record_store.file_stamp(entry), stamp)
+
+    def test_command_uses_copied_projections_without_a_full_read(self) -> None:
+        items = (self.add("First"), self.add("Second"))
+        for item in items:
+            path = list_records.folder(MORTY.id) / f"{item.id}.md"
+            atomic_file.write_bytes_atomic(path, path.read_bytes())
+        with patch.object(the_list, "read_item", wraps=list_records.read_item) as decode:
+            titles = the_list.display_projected_list_records(
+                lambda row: row.summary.title, lambda keeper, item, row: self.fail(f"Full read of {keeper}/{item.id} with {row}"))
+            self.assertCountEqual(titles, [item.title for item in items])
+            decode.assert_not_called()
+
+    def test_save_between_repairs_and_resume_after_a_stop(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        first, second, third = self.add("First"), self.add("Second"), self.add("Third")
+        entries: list[Path] = []
+        for item in (first, second, third):
+            path = folder / f"{item.id}.md"
+            atomic_file.write_bytes_atomic(path, path.read_bytes())
+            entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+            entries.append(entry)
+        before = [record_store.file_stamp(entry) for entry in entries]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def stop_after_save() -> bool:
+                if record_store.file_stamp(entries[0]) == before[0]:
+                    return False
+                if record_store.file_stamp(entries[1]) == before[1]:
+                    save = pool.submit(the_list.update, MORTY.id, second.id, {"title": "Saved"}, source="nate")
+                    self.assertEqual(save.result(timeout=10).title, "Saved")
+                return True
+
+            self.assertTrue(the_list.refresh_list_projections(stopping=stop_after_save).unindexed)
+        stopped = [record_store.file_stamp(entry) for entry in entries]
+        self.assertNotEqual(stopped[0], before[0])
+        self.assertNotEqual(stopped[1], before[1])
+        self.assertEqual(stopped[2], before[2])
+        for entry, title in zip(entries, ("First", "Saved", "Third"), strict=True):
+            self.assertEqual(json.loads(zlib.decompress(entry.read_bytes()))["fields"]["title"], title)
+        scan = the_list.refresh_list_projections()
+        self.assertFalse(scan.unindexed)
+        self.assertCountEqual([row.summary.title for row in scan.rows], ["First", "Saved", "Third"])
+        resumed = [record_store.file_stamp(entry) for entry in entries]
+        self.assertEqual(resumed[:2], stopped[:2])
+        self.assertNotEqual(resumed[2], stopped[2])
+
     def test_projection_repair_decodes_only_the_new_projection(self) -> None:
         item = self.add("Old title")
         path = list_records.folder(MORTY.id) / f"{item.id}.md"
@@ -588,6 +729,28 @@ class TheListTests(unittest.TestCase):
         self.assertIs(list_records.load(MORTY.id, follower.id).state, list_records.ItemState.WORKING)
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
+
+    def test_server_start_sends_a_saved_follower_notice_once_after_a_stop(self) -> None:
+        first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
+        follower = self.add("Waits", changes={
+            "marks": frozenset({list_records.ItemMark.BLOCKED}),
+            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        self.send_patch.stop()
+        with patch.object(change_page, "send_to_staff", side_effect=SystemExit) as stopped, self.assertRaises(SystemExit):
+            _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
+        saved = list_records.load(MORTY.id, follower.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertNotIn(list_records.ItemMark.BLOCKED, saved.marks)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for _ in range(2):
+                list_page.recover_pending(self.root / "reviews")
+                sent.assert_called_once()
+            self.assertEqual(sent.call_args, stopped.call_args)
+            self.assertTrue(sent.call_args.kwargs["key"])
+            self.assertEqual(sent.call_args.args[0], RUNNER.id)
+            self.assertEqual(sent.call_args.args[2], f"Item {follower.number} can start: Waits\n"
+                             + f"The items before it are done: item {first.number} (First item). The item is Working now.")
+        self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, follower.id)))
 
     def test_a_start_delay_schedules_the_follower_and_a_new_wait_moves_its_start(self) -> None:
         """List 1126: the clock starts when the items before are complete; the item starts the wait later."""
@@ -3204,6 +3367,39 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(reader.call_count, calls)
             self.assertEqual(list_records.load(MORTY.id, out.strip()).next_step, "Refused step.")
 
+    def test_a_filed_item_with_the_same_settings_keeps_the_refusal_of_another(self) -> None:
+        """List 2474: a save of a second item with the same settings does not cause a second refusal of the first."""
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
+        done = ("--done-when", "The page opens at once.")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            code, _, errors = self.command(*add, "--title", "Make the page fast", "--next-step", "Check it.", *done)
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            code, _, errors = self.command(*add, "--title", "Remove the token row", "--next-step", "You do nothing.")
+            self.assertEqual((code, errors), (0, ""))
+            code, _, errors = self.command(*add, "--title", "Open the page fast", "--next-step", "Check the page.", *done)
+            self.assertEqual((code, errors), (0, ""))
+            # The refusal is used, so the next new item gets its own review.
+            code, _, errors = self.command(*add, "--title", "Show the date", "--next-step", "Check the date.")
+            self.assertEqual(code, 1)
+            self.assertIn("Name the check.", errors)
+
+    def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
+        """List 2474: a new item of another unit gets its own review and keeps the refusal of the first item."""
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--unit")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            for unit, title in (("queue", "Make the page fast"), ("aws", "Remove the token row")):
+                code, _, errors = self.command(*add, unit, "--title", title)
+                self.assertEqual(code, 1)
+                self.assertIn("Name the check.", errors)
+            for unit, title in (("aws", "Remove the row"), ("queue", "Open the page fast")):
+                code, _, errors = self.command(*add, unit, "--title", title)
+                self.assertEqual((code, errors), (0, ""))
+
     def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
         """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
         rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")
@@ -3262,12 +3458,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_list_add_accepts_a_repeat_after_model_feedback(self) -> None:
         command = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id)
         refused = review.QuestionReviewFailed("", ("Name the panel.",))
-        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
-              patch.object(review, "review_question", return_value=refused) as reader):
-            for title, step in (("Keep the icons visible", "Open the panel."),
-                                ("Keep the settings icons visible", ""),
-                                ("Show the current image", "Open the image.")):
-                with self.subTest(title=title):
+        with patch.object(review, "review_question", return_value=refused) as reader:
+            for number, (title, step) in enumerate((("Keep the icons visible", "Open the panel."),
+                                                    ("Keep the settings icons visible", ""),
+                                                    ("Show the current image", "Open the image."))):
+                # A save that shares no text leaves the refusal to the first texts, so each case has its own state.
+                with (self.subTest(title=title),
+                      patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / str(number))})):
                     before = the_list.records(MORTY.id)
                     reader.reset_mock()
                     first = (*command, "--title", "Keep the icons visible", "--next-step", "Open the panel.")
@@ -4963,6 +5160,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(verdicts[-1], (moved, "Check (picture deleted)"))
             self.assertEqual(retried.log, saved.log)
 
+        with self.subTest(retry="picture cleanup on a later report"):
+            other = self.add("Check a later picture")
+            words = "Check /console/images.html#image=abcdef123456"
+            _ = the_list.file_change_verdict_report(other.id, "runner/C14", "Keep this.", title=other.title)
+            _ = the_list.file_change_verdict_report(other.id, "runner/C13", words, title=other.title)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(images.main(["clean-links", "--write"]), 0)
+            retried = list_records.load(MORTY.id, other.id)
+            self.assertEqual(retried.later_reports[0].words, "Check (picture deleted)")
+            self.assertEqual(retried.report, list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C14", "Keep this."))
+
         with self.subTest(retry="cleanup removes just one of two stale links"):
             other = self.add("Check two stale pictures")
             first = self.register_list_picture("First picture")
@@ -5362,6 +5570,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         args = ("ask", item.id, "--target", OWNER.id, "--what", "Merge.", "--why", "It needs nate.", "--kind")
         for kind, fields, reason in (
+            ("approval", ("--answer", "Keep"), "only a choice can use --answer or --then"),
+            ("go", ("--then", "We continue."), "only a choice can use --answer or --then"),
+            ("choice", ("--answer", "Keep"), "a choice needs 2 to 4 different answers"),
+            ("choice", ("--answer", "Keep", "--answer", "Keep"), "a choice needs 2 to 4 different answers"),
+            ("choice", ("--answer", "Keep", "--answer", "Undo"), "--then must have one nonempty line"),
+            ("choice", ("--answer", "A", "--answer", "B", "--answer", "C", "--answer", "D", "--answer", "E"),
+             "a choice needs 2 to 4 different answers"),
             ("approval", ("--team", RUNNER.id), "an approval cannot use --team, --stops or --command"),
             ("go", ("--team", RUNNER.id), "use --team and --stops together for a Go request"),
             ("go", ("--team", "unknown", "--stops", "The merge waits."), "--team must name a staff id"),
@@ -5375,6 +5590,47 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
             self.assertEqual(self.command(*args, "go", "--team", RUNNER.id, "--stops", "The merge waits."),
                              (0, f"{item.id} A1\n", ""))
+
+    def test_choice_state_in_table_and_owner_withdrawal(self) -> None:
+        item = self.add()
+        choice = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
+            what="Which view?", why="The report has two views.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        with self.subTest("state"):
+            self.assertIn("Which view? (Keep / Undo)", the_list.table(MORTY.id).splitlines()[-1].split("|")[5])
+        with self.subTest("current owner"):
+            the_list.withdraw_ask(MORTY.id, item.id, choice.ask_id, "The report changed.", caller=RUNNER)
+            self.assertNotIn("Which view?", the_list.table(MORTY.id))
+
+    def test_owner_names_answers_and_withdraws_the_choice(self) -> None:
+        item = self.add()
+        args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--what", "Which view?",
+                "--why", "The report has two views.", "--then", "The team updates the report.",
+                "--answer", "Keep", "--answer", "Undo")
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
+            self.assertEqual(self.command(*args), (0, f"{item.id} A1\n", ""))
+        ask, = list_records.load(MORTY.id, item.id).asks
+        self.assertEqual(ask.details, list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        with patch.object(staff, "runtime_id", return_value=RUNNER.current_session):
+            self.assertEqual(self.command("withdraw-ask", item.id, "--ask", "A1", "--reason", "The report changed."),
+                             (0, f"withdrew {item.id} A1\n", ""))
+        self.assertTrue(list_records.load(MORTY.id, item.id).asks[0].withdrawn)
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
+        lines = path.read_text().splitlines(keepends=True)
+        index = next(i for i, line in enumerate(lines) if line.startswith("asks: "))
+        original, = cast(list[dict[str, object]], json.loads(cast(str, json.loads(lines[index][6:]))))
+        for key, value in (("kind", "approval"), ("answer", "Keep"), ("answers", ["Only"]), ("then", "a\nb"),
+                           ("answers", ["A", "B\nC"]), ("answers", None), ("then", None)):
+            with self.subTest(key=key, value=value):
+                invalid = original.copy()
+                if value is None:
+                    del invalid[key]
+                else:
+                    invalid[key] = value
+                lines[index] = "asks: " + json.dumps(json.dumps([invalid])) + "\n"
+                _ = path.write_text("".join(lines))
+                with self.assertRaises(list_records.ListError):
+                    _ = list_records.load(MORTY.id, item.id)
 
     def test_old_go_requests_load_with_their_open_or_closed_state(self) -> None:
         item = self.add()
@@ -7531,6 +7787,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIsInstance(retry, the_list.UnchangedEdit)
         self.assertEqual(list_records.load(MORTY.id, item.id), read)
 
+        for state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED):
+            with self.subTest(state=state):
+                other = self.add(changes={"state": state, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
+                current = self.page_read(other).item
+                self.assertIn(f"now {state.value}", the_list.feedback_requests(current)["read"].words)
+
     def test_page_mark_read_notice_command_writes_the_next_step_for_each_producer(self) -> None:
         for producer in (MORTY, BOB):
             with self.subTest(producer=producer.name):
@@ -7607,6 +7869,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn("Producers and the List producer must supply --keeper for a legacy item.", help_text)
         self.assertIn("Owner updates refuse --keeper. They try a unique legacy folder "
                       + "if the item is absent from the configured List folder.", help_text)
+
+        for command in ("add", "update"):
+            with self.subTest(command=command):
+                help_output = io.StringIO()
+                with redirect_stdout(help_output), self.assertRaises(SystemExit):
+                    _ = the_list.main([command, "--help"])
+                self.assertIn("ask --kind choice", " ".join(help_output.getvalue().split()))
 
     def test_update_without_keeper_edits_mortys_item(self) -> None:
         # bob's own legacy folder holds a copy with the same number, and update still edits morty's item.
@@ -7834,6 +8103,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((unproved.state, unproved.latest_status, unproved.next_step),
                          (list_records.ItemState.WORKING, "\n".join((the_list.NOT_PROVED, *lines)), "Build the button."))
         self.assertEqual(the_list.delivered_status_lines(unproved), ())
+        self.assertEqual(unproved.proofs, ())
         with patch.object(the_list, "now", return_value=live):
             self.assertEqual(self.command("deliver", "--id", item.id, "--how", "Open New item at any scroll position.",
                                           "--where", "Each console page, top right.", "--proof",

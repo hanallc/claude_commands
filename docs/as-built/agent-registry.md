@@ -9,7 +9,7 @@ Agent launchers resolve their family, model, effort, and service tier from `conf
 Python uses `scripts/lib/models_registry.py`. Bash uses `scripts/agents/models_config.sh`.
 Consumers include unit workers, production unit directors and CLI aliases.
 The registry gives each task one source for its launch settings.
-`/default_models` changes a function's family or a task's model and effort.
+`/default_models` uses the role names in `config/models.conf` to change families, models, efforts, and tiers.
 
 ## How it works
 
@@ -76,15 +76,18 @@ The `claude_account` launch option selects the Claude account for a task.
 Use `claude_account.<subtask>` for a task override.
 The default is `workers`. A `caller` task uses the caller's account.
 
-A function names a consumer. A task has the form `<function>.<subtask>`.
-A family change keeps each role that lacks a model entry for that family.
+The resolver and saved launches use internal task IDs.
+The command accepts the role names in the first column.
 
-| Function | Sub-tasks |
+| Role or tool | Internal task ID |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review` |
-| `cli` | `merge_branch`, `interactive` |
-| `production` | `director` |
-| `design_roles` | `designer`, `reviewer` |
+| `producer` | `producer_defaults.model` |
+| `showrunner` | `production.showrunner` |
+| `unit` | `production.director` |
+| `worker.implement` | `direct.impl` |
+| `worker.test`, `worker.fix`, `worker.review` | `direct.test`, `direct.fix`, `direct.review` |
+| `designer`, `design_reviewer` | `design_roles.designer`, `design_roles.reviewer` |
+| `cli.merge_branch`, `cli.interactive`, `message_review.reviewer` | Same as the public name |
 
 `[codex.agents]` and `[codex.families]` come from catalog synchronization.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
@@ -276,9 +279,9 @@ Sourcing the file defines functions without reading or synchronizing the registr
 |---|---|
 | `models_config_trim <value>` | Removes surrounding whitespace. |
 | `agents_resolve <task>` | Sets the four resolved launch values. |
-| `agents_resolve_print <task>` | Prints task, family, agent, effort, and tier. |
-| `agents_list_assignments [filter]` | Lists each active task once and reports invalid rows. |
-| `agents_list_function <function>` | Lists both family sets and marks active rows. |
+| `agents_resolve_print <task>` | Prints the role or tool name in `task=`, then family, agent, effort, and tier. |
+| `agents_list_assignments [filter]` | Lists each active role or tool once and reports invalid rows. |
+| `agents_list_function <function>` | Lists the entries for an internal function or task ID and marks active rows. |
 | `agents_set_assignment <function> <family>` | Selects an existing family entry for each role in the function. For `cli`, saves eligible tool families in `cli.conf`. |
 | `agents_set_all_assignments <family>` | Selects existing family entries across roles and leaves CLI choices in effect. |
 | `agents_set_model <agent> [function]` | Changes role models and preserves valid efforts. |
@@ -398,17 +401,22 @@ No-mode `shell` reads and `store` bypass the gate, so synchronization cannot cal
 | Arguments | Operation |
 |---|---|
 | None | Lists active assignments and usage. |
-| `skills` | Lists function names. |
-| `<function>` | Lists both family sets. |
+| `skills` | Lists role names, `worker`, `cli`, and `message_review`. |
+| `<role>` | Lists the entries for that role and marks the active entry. |
+| `worker` | Lists all four worker roles. |
 | `<family>` | Selects the family for roles with a matching entry. |
 | `<agent>` | Changes supported model rows and keeps their efforts. |
-| `<function> <family or agent>` | Changes one function. |
-| `<function>.<subtask> <agent>[:<effort>]` | Changes one task row. |
-| A tier, alone or after a function or task | Changes the matching service-tier override. |
+| `<role> <family>` | Selects a family for one role. |
+| `<role> <agent>[:<effort>]` | Changes one role. An omitted effort selects the client default. |
+| `worker <agent>` | Changes all four worker models and keeps each effort. |
+| A tier alone or after a role or tool | Sets the Codex tier. Use `inherit` to clear it. |
 
-The output lists roles that keep their family and marks inactive entries.
-Invalid argument counts print usage and return 1.
-`commands/default_models.md` relays the script output and renders resolved rows as a table.
+Use `/default_models unit opus:high` for the unit director.
+Use `/default_models worker.review sol:high` for the review worker.
+Use `/default_models worker.test flex` for the test worker tier.
+A change for all roles excludes the producer.
+A family change reports each role that lacks an entry for the new family or must stay on Claude.
+The command refuses internal task IDs and lists the public names.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
 `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.

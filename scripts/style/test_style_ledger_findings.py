@@ -1213,6 +1213,20 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                 raise RuntimeError("preview failed")
         self.assertFalse(folder.exists())
 
+    def test_preview_reuses_the_first_name_and_removes_later_ended_copies(self) -> None:
+        capture = self._preview_capture()
+        ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True)
+        for suffix in ("", "-3"):
+            spec = build_folders.BuildFolderSpec(kind="tool", parent=capture, purpose="style-ledger-preview",
+                                                 suffix=suffix, suffix_length=0, owner_pid=int(ended.stdout))
+            with build_folders.temporary_build_folder(spec, keep_on_exit=lambda: True) as folder:
+                (folder / "old").touch()
+        self.assertEqual(len(list(capture.glob("*/old"))), 2)
+        with style_ledger.preview_ledger(self.repo) as ledger:
+            self.assertEqual(ledger.database.parent, capture / "style-ledger-preview")
+            self.assertEqual(list(capture.glob("*/old")), [])
+        self.assertEqual(list(capture.iterdir()), [])
+
     def test_preview_ledger_removes_only_the_ended_run(self) -> None:
         capture = self._preview_capture()
         capture.mkdir(parents=True)
@@ -1325,12 +1339,12 @@ class StyleLedgerFindingsTests(LedgerTestCase):
     def test_binding_merge_keeps_unapplied_and_unproved_findings_filed(self) -> None:
         source = "fn f() {\n    let old = input;\n    consume(old);\n    let second = input;\n    consume(second);\n}\n"
         ledger, issue, _ = self.binding_ticket(source, ((2, "old", "fresh"), (4, "second", "next")))
-        # One declaration changed without its use; the other rename was never attempted.
+        # The first rename missed a use. The second kept the original declaration.
         self.write(self.sources[0], source.replace("let old", "let fresh"))
         checkpoint = self.commit("Incomplete rename")
         findings = ledger.proposal_findings(issue)
         by_old = {f.before: ledger.applied_check(f, checkpoint) for f in findings}
-        self.assertEqual(by_old, {"old": NoAppliedCheck("rename"), "second": RenameNotApplied(self.sources[0])})
+        self.assertEqual(by_old, {"old": RenameNotApplied(self.sources[0]), "second": RenameNotApplied(self.sources[0])})
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
         not_built = merged_not_built(ledger.ticket_merge("1"))

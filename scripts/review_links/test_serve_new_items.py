@@ -3,7 +3,7 @@ from __future__ import annotations
 from scripts.review_links import review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
+    list_destination, list_records, list_settings, list_exchange, change_review, change_routing, investigation, record_store,
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration, waiting_why,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1075,6 +1075,31 @@ addEventListener('DOMContentLoaded', async () => {
                             send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_a_page_can_save_after_the_server_restarts(self) -> None:
+        token = self.server.new_item_token
+        path = self.server.store_folder / serve.PAGE_TOKEN_FILE
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.request("/" + serve.PAGE_TOKEN_FILE).status, 404)
+        journal = StringIO()
+        with redirect_stderr(journal):
+            self.assertEqual(serve.page_token(self.server.store_folder), token)
+            self.assertEqual(journal.getvalue(), "")
+            for damage in ("open to others", "cut"):
+                with self.subTest(damage=damage):
+                    if damage == "cut":
+                        _ = path.write_text(token[:20], encoding="ascii")
+                    else:
+                        path.chmod(0o644)
+                    changed = serve.page_token(self.server.store_folder)
+                    self.assertNotEqual(changed, token)
+                    self.assertEqual(path.read_text(encoding="ascii"), changed)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    token = changed
+            path.unlink()
+            path.mkdir()
+            self.assertNotEqual(serve.page_token(self.server.store_folder), token)
+        self.assertNotIn(token, journal.getvalue())
+
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
@@ -1131,7 +1156,6 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 </script>"""
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
-        pages["for-you"] = for_you_page.PAGE_PATH
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1352,6 +1376,8 @@ addEventListener('DOMContentLoaded', async () => {
         routes = {**serve.CONSOLE_DOCUMENTS, **{f"/published/{leaf}": page for leaf, page in static_routes.items()}}
         routes[list_page.PAGE_PATH] = "studio"
         routes[studio_page.PAGE_PATH] = "studio"
+        # A window that opens the old For you page changes to the Studio.
+        del routes[for_you_page.PAGE_PATH]
         redirects = {
             list_page.PAGE_PATH: studio_page.PAGE_PATH,
             "/console/changes.html": review_page.PAGE_PATH,
@@ -2468,6 +2494,12 @@ addEventListener('DOMContentLoaded', async () => {
  sessionStorage.removeItem('console.list.pending-send.state.' + {json.dumps(draft["request"])});
  sessionStorage.setItem('console.list.pending-send', {json.dumps(draft["request"])});
 }})()""")
+                    else:
+                        _ = evaluate("""(async () => {
+ while (sessionStorage.getItem('console.new-item.submitted') !== null)
+  await new Promise(resolve => setTimeout(resolve, 20));
+})()""")
+                    lookups = [] if storage == "submitted" else [draft["request"]]
                     restored = evaluate(r"""
 (async () => {
  const requestId = __ID__;
@@ -2495,7 +2527,7 @@ addEventListener('DOMContentLoaded', async () => {
 })()
 """.replace("__ID__", json.dumps(draft["request"])))
                     self.assertEqual(restored, {"button": "Send", "words": "", "separate": False, "submitted": False,
-                                                "pointer": False, "lookups": [draft["request"]]})
+                                                "pointer": False, "lookups": lookups})
             self.finish_new_item_posts()
             self.assertEqual(the_list.records(keeper.id), saved_rows)
             self.assertEqual(send.call_count, send_count)
@@ -6458,6 +6490,39 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, replay = self.held_http("GET", hold)
             self.assertEqual((status, replay), (200, json.loads(saved.body)))
         self.assertEqual(len(the_list.records(keeper.id)), 1)
+
+    def test_task_and_scheduled_choices_by_model(self) -> None:
+        case = self.review_fixture()
+        producer = fixture_member("producer", name="dwight")
+        morty = fixture_member("producer", name="morty")
+        unit = case.fixture.unit
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        for model, task_state, scheduled_type in ((list_settings.Model.OLD, "New", "Task"),
+                                                  (list_settings.Model.NEW, "Working", "Scheduled")):
+            list_settings.write_model(list_records.folder(morty.id), model)
+            with (self.subTest(model=model), patch.object(self.server, "review_cache", cache),
+                  patch.object(self.server, "delivery_status", case.status), capture_sender("send_message"),
+                  patch.object(unrouted_alert, "message_outcome", return_value=(sent, ""))):
+                task = new_item_dialog.NewItemRequest(
+                    "r6-" + uuid4().hex, "task", producer.id, "Read the page.", new_item_dialog.NoEvidence(), page="list",
+                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(unit.id))
+                reply = self.new_item_http(self.new_item_body(task), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                row = list_records.load(morty.id, f"L{json.loads(reply.body)['list_number']}")
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), ("Task", task_state, unit.id))
+                request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
+                           "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
+                           "recipient_id": producer.id, "assignee_id": unit.id,
+                           "words": "Check the page. Start 2099-11-30T09:00Z."}
+                reply = self.new_item_http(json.dumps(request).encode(), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                saved = cast(dict[str, str], json.loads(reply.body))
+                row = list_records.load(morty.id, saved["id"])
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), (scheduled_type, "Scheduled", unit.id))
 
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()

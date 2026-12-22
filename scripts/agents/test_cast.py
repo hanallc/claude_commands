@@ -20,10 +20,10 @@ from scripts.agents import cast, pane_record, producer_creation, producer_lifecy
 from scripts.agents.test_stop_resume import (
     STOP_BUDGET_SECONDS, STOP_GRACE_SECONDS, ProducerAdmissionWorld, producer_first_fixture, set_producer_profile,
 )
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import fake_herdr, herdr, pane_launch, pane_reader
 from scripts.lib import models_registry, session_footer
 from scripts.lib.test_models_registry import write_registry
-from scripts.message import roster
+from scripts.message import codex_daemon, roster
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_list_producer, fixture_runtime_id
 from scripts.worktree import worktrees
@@ -268,6 +268,21 @@ class CastTests(unittest.TestCase):
             (world.folder / "README.md").unlink()
             self.live_pane(world, "original")
             yield world
+
+    def test_cast_preview_reads_a_plain_daemon_client_without_a_pane_report(self) -> None:
+        native = pane_reader.native_process
+        with self.journal_fixture() as world:
+            world.case.client.rows[-1]["session_id"] = ""
+            proc = Path(os.environ["HERDR_PROC"])
+            fake_herdr.write_argv(proc, 456, ["codex"])
+            (proc / "456/cwd").symlink_to(world.folder)
+            session = codex_daemon.DaemonSession(world.identity, str(world.folder), "idle", user_thread=True)
+            with (patch.object(pane_reader, "native_process", native),
+                  patch.object(pane_reader, "process_environment", return_value=world.environment),
+                  patch.object(codex_daemon, "loaded_sessions", return_value=[session])):
+                status, text = self.invoke(world.identity, "producer", "dwight", "--dry-run")
+            self.assertEqual(status, 0, text)
+            self.assertIn(world.identity, text)
 
     def test_cast_test_producer_keeps_home_without_blocking_a_unit_branch(self) -> None:
         with self.journal_fixture() as world, patch.object(remote, "local_machine", return_value="natedev"):
@@ -641,6 +656,7 @@ class CastTests(unittest.TestCase):
         with self.journal_fixture() as world:
             case = world.case
             remaining = 2
+            native = pane_reader.NativeAgentProcess(codex_daemon.DaemonThread(world.identity), "generation-1", world.environment)
 
             def same_process(_pid: int, _started: str) -> bool:
                 return world.active
@@ -665,7 +681,8 @@ class CastTests(unittest.TestCase):
                     return current
                 return stop_resume.ClaudeUp(world.identity, world.pane, "codex1")
 
-            with (patch.object(stop_resume, "stop_producer", stop),
+            with (patch.object(pane_reader, "native_process", return_value=native),
+                  patch.object(stop_resume, "stop_producer", stop),
                   patch.object(stop_resume, "_signal_process", side_effect=signal_exit),
                   patch.object(stop_resume, "_same_process", side_effect=same_process),
                   patch.object(herdr, "check_native_target", return_value=True),
@@ -675,9 +692,9 @@ class CastTests(unittest.TestCase):
                 status, text = self.invoke(world.identity, "producer", "dwight")
             if not drops:
                 self.assertEqual(status, 2, text)
-                self.assertIn("agents resume dwight", text)
+                self.assertIn("Codex still holds the conversation", text)
                 start.assert_not_called()
-                self.assertAlmostEqual(case.clock.elapsed, STOP_BUDGET_SECONDS)
+                self.assertAlmostEqual(case.clock.elapsed, STOP_BUDGET_SECONDS + 60)
                 return
             self.assertEqual(status, 0, text)
             start.assert_called_once()

@@ -143,6 +143,31 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def test_report_reuses_only_an_unchanged_index_before_the_deadline(self) -> None:
+        path = index.index_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as writer, closing(memory_feed.ReportRefresh(7)) as reports, (
+            mock.patch.object(memory_feed, "report_reading", wraps=memory_feed.report_reading)
+        ) as read:
+            _ = writer.execute("CREATE TABLE events (at INTEGER)")
+            first, read_again = reports.current(scheduled=True)
+            self.assertTrue(read_again)
+            self.assertIn('"top":', first)
+            self.assertEqual(reports.current(scheduled=False), (first, False))
+            read.assert_called_once()
+            _ = writer.execute("INSERT INTO events VALUES (1)")
+            writer.commit()
+            _ = reports.current(scheduled=False)
+            self.assertEqual(read.call_count, 2)
+            _ = reports.current(scheduled=True)
+            self.assertEqual(read.call_count, 3)
+            replacement = path.with_suffix(".new")
+            with closing(sqlite3.connect(replacement)) as other:
+                _ = other.execute("CREATE TABLE replacement (at INTEGER)")
+            _ = replacement.replace(path)
+            _ = reports.current(scheduled=False)
+            self.assertEqual(read.call_count, 4)
+
     def test_outside_queue_counts_only_the_live_command_below_the_launcher(self) -> None:
         owners = memory_feed.FeedStaff(write_outside_queue_fixture(self.root))
         set_outside_launcher(self.root)
@@ -3126,7 +3151,7 @@ document.getElementById("result").textContent =
             (["--tests-only", "--full"], StepJob("test-all", branch="")),
             (["--tests-only", "--module", "a", "--module=b"], StepJob("test-modules", modules=2)),
             (["--tests-only"], StepJob("test-all")),
-            (["--nightly"], StepJob("test-nightly", branch="sdlc")),
+            (["--types-only"], StepJob("test-nightly", branch="sdlc")),
         )
         names = read_step_names()
         with tempfile.TemporaryDirectory() as folder:
@@ -3154,7 +3179,7 @@ document.getElementById("result").textContent =
              StepJob("integrate", unit="handler", branch="sdlc")),
             (["gate.py", "--tests-only"], StepJob("test-all")),
             (["gate.py", "--tests-only", "--module=a", "--module", "b"], StepJob("test-modules", modules=2)),
-            (["gate.py", "--nightly", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
+            (["gate.py", "--types-only", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
             (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--merge-branch", "main"],
              StepJob("test-nightly", branch="main")),
             # The daily type check keeps the nightly job name.
@@ -3165,7 +3190,7 @@ document.getElementById("result").textContent =
             (["python3", "-m", "scripts.production.gate", "--tests-only"], StepJob("test-all")),
             (["python3", "-m", "scripts.production.gate", "--tests-only", "--module=a"],
              StepJob("test-modules", modules=1)),
-            (["python3", "-mscripts.production.gate", "--nightly", "--merge-branch=sdlc"],
+            (["python3", "-mscripts.production.gate", "--types-only", "--merge-branch=sdlc"],
              StepJob("test-nightly", branch="sdlc")),
             (["python3", "-m", "scripts.production.gate", "--promote-only", "--merge-branch", "sdlc"],
              StepJob("promote", branch="sdlc")),
@@ -3185,7 +3210,7 @@ document.getElementById("result").textContent =
             (["python3", "-Bc", "pass", "gate.py"], OTHER_COMMAND),
             (["python3", "-", "gate.py"], OTHER_COMMAND),
             (["bash", "-c", "true", "verify.sh"], OTHER_COMMAND),
-            (["python3", "-Xdev", "-mscripts.production.gate", "--nightly"], StepJob("test-nightly")),
+            (["python3", "-Xdev", "-mscripts.production.gate", "--types-only"], StepJob("test-nightly")),
             (["python3", "-u", "-W", "ignore", "gate.py", "--tests-only", "--full"], StepJob("test-all")),
             (["cargo", "build"], OTHER_COMMAND),
         ):

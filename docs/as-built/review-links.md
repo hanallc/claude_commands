@@ -266,8 +266,8 @@ The first line names the recipient, the producer when different, and the List it
 The receipt omits the source when it repeats the producer.
 The next two lines show the start and repeat.
 An assignment notice warning appears on the last line.
-If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
-A retry of a filed Scheduled draft returns the same List number.
+If the server does not confirm the save, the page sends the original submitted fields again by itself.
+A repeated Send of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, staff names in log sources, and showrunner names in the count strip.
 The log shows the staff name for a stored unit ID when the staff snapshot has the ID.
@@ -694,13 +694,15 @@ Each result includes `live_value` from a fresh configuration read.
 An unavailable live value is `null`.
 
 Needs me in the Studio shows the rows that stop work now above its item rows (List 3193).
+For a question with fixed answers, name the answers with `ask --kind choice`.
 The console has no For you page and no For you or Go menu entry.
 The group heading says "Stops work now · <n> · oldest first". The oldest request comes first.
 The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
-An old `?page=for-you` link opens the Studio at `#show=needs-me`.
+A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
+An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
@@ -793,7 +795,7 @@ Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
 The status line names waiting rebuilds and counts other open actions under `For you:`.
-`assignment.py` reads both rows before it replaces itself with jq.
+`assignment.py` reads both for the shared rows of all sessions, which can be some seconds old (`docs/as-built/statusline.md`).
 The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
 The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
 `tailscale ip -4` returns the peer address.
@@ -811,6 +813,10 @@ While the Rebuilds page is open, it posts an empty `open=`, which records no pag
 A window without focus also posts an empty `open=`.
 Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
 It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
+The answer also names the version of the menu, a hash of the console document without the owner names of unavailable pages.
+An open console with another version loads again at its address, so the open page and its place stay.
+It waits while a page in a frame, or a frame in that page, holds typed words, an open dialog or a send without a result.
+It loads one time for each new version.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
@@ -1345,7 +1351,7 @@ This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
 A Scheduled item gets no request: its instruction is its title.
 Changing the producer keeps **None** selected.
-The browser keeps the assignee choice in the submitted draft for recovery and Retry.
+The browser keeps the assignee choice in the submitted draft for each repeated Send.
 **Undo** restores the assignee choice.
 **Send** closes the New item dialog at once.
 The user can work on the page while the **Undo** toast shows.
@@ -1354,12 +1360,19 @@ If the reply includes a List number, the same toast shows the number and any own
 The receipt starts a new fade at full opacity. Each line adds three seconds to the fade.
 The server sends the notice even if it cannot read the receipt.
 **Undo** reopens the dialog with the same type, recipient, words, images and page capture.
-A failed send reopens the draft and shows the error.
+A Send that the server does not confirm goes again by itself with the same draft ID. The server saves one item for each draft ID.
+The first wait is 1 s. Each next wait is twice as long, up to `new_item.max_resend_wait_seconds` in `config/review_links.conf`.
+The page also sends again at once when the network returns or when the user returns to the page.
+The window opens again with the words after the first failure. It shows **Sending…** and no error.
+**Close** hides the window, and the page continues to send. **Cancel** ends the sends and clears the draft.
+After a reload, the page sends each stored draft again without the window.
+Only the first Send of a draft offers **Undo**, unless the reply to that Send was lost.
+A refusal of the fields opens the window with its reason, and the user can edit the draft.
+A screenshot that expired opens the window with the choice to take a new one or to send without it.
 When New item opens with a submitted draft, it checks the filing receipt for that request ID.
 The check only reads the receipt.
 If a receipt exists, the dialog clears the submitted draft and opens with empty words.
-If the check cannot confirm filing, the dialog keeps the submitted fields and offers **Retry** and **Cancel**.
-**Retry** sends the original request again.
+If the check cannot confirm filing, the dialog keeps the submitted fields and sends the original request again by itself.
 **Cancel** clears the submitted draft from the browser.
 Review refreshes when Send succeeds and opens the new item if it matches the current filters.
 Review tells you when the current filters hide the new item.
@@ -1787,10 +1800,19 @@ A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
+The first alert requires a continuous fault for `fault_bug.after_minutes` minutes.
+If the usage service is busy, refuses the read, or the read fails, the watch also requires a later failed attempt.
+A read in progress keeps the hold but does not confirm another failure.
+The watch sends the first alert on the first pass that meets both conditions.
+Other faults and usage failures without an attempt time require only the hold.
+If the fault clears before the first alert, the watch sends no message.
 The **Moves** card appears above Accounts during a move and after it ends.
-The card stays for `accounts_moves_shown_after_end_minutes` after the batch ends. Older records use the last result time. A value of 0 shows only running moves.
-The newest move shows its target, origin, cause and start time. An ended move shows **Ended** and its end time.
-While the card is visible, each older ended move has one line with its target, cause, end time and counts.
+The card shows running moves first, then finished moves in order from newest to oldest.
+Each running move lists the waiting, stopping and starting sessions by name below its bar.
+Each finished move shows its end time and a countdown in minutes and seconds.
+The browser removes each move `accounts_moves_shown_after_end_minutes` after its end and removes the empty card.
+The default is 1 minute. A value of 0 shows only running moves.
+For older records, the page uses the last result time.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
 An **Active faults** button with the Lucide `bug` icon follows Moves.
@@ -1854,9 +1876,31 @@ A malformed retry or any other response shows `The retry did not start. Try agai
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
-The first request waits for a render in a child process (`accounts_page.py`).
+The first request waits for a child process to render the page.
+The live server prepares one child at startup and loads one replacement after each render.
+The server owns the child across cache replacements.
+The private probe measured 58 MiB of resident memory (RSS) and 44 MiB of proportional memory (PSS) for one idle child.
+One program load used 0.47 seconds of CPU time.
+Test servers and the List fixture start a child on demand.
+
+The child has three states.
+
+1. **Loading.** The child imports the code for `accounts_page.py`. A request can use the child during this step.
+2. **Ready.** The child signals readiness and waits for one request. It then reads the current data, writes one page and exits.
+3. **Gone.** The request starts a new child on demand.
+
+The child compares the modification times and sizes of its loaded source files before it reads the page data.
+A changed or unreadable file makes the server use a fresh child within the same deadline.
+The render time excludes the work that the child completed before the request.
+The child exits without a page if its input pipe closes before a request.
+A server restart closes the pipes and the new server reaps the previous children.
+The server kills and reaps a child that exceeds the deadline.
+The child reads status in a separate process so its stderr capture cannot include the server's request log.
+A temporary file stores the prepared child's diagnostics.
+If the child exits before it signals readiness, the server starts a fresh child within the same deadline.
+
 The server records the data revision before it starts each render.
-The revision is the usage store file metadata plus the name, change time and size of each move progress record.
+The revision includes metadata for the usage store, the model registry and each move progress record.
 File absence is a revision.
 A request returns the kept page at once if its revision matches the data and its age is at most `page_refresh_seconds`.
 It starts a background render if no render is in progress.
@@ -1868,7 +1912,6 @@ The server reads `page_refresh_seconds` from `config/review_links.conf` when it 
 If the server cannot read this setting, it returns the last good page with a read error.
 It returns 503 if it has no good page.
 Only requests start renders.
-The child keeps the status read's stderr capture away from the server's request log.
 `accounts_page_seconds` in `config/review_links.conf` limits each render.
 A failed or late first render gives 503 with **The Accounts page is not available.**
 A failed render keeps the last good page and writes one line to stderr.
@@ -2213,6 +2256,14 @@ A read gets the kept page while these inputs stay the same.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
+A page load does not wait for a render that only brings news from the files.
+- It gets the kept page at once and wakes the worker, which renders the new version.
+- The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
+- After a save, an answer or an Undo from a browser, a load waits for a page whose render started after that save ended.
+  An item that the user answered does not come back in an old page.
+- The first load after a server start has no kept page, so it waits for the render.
+- A link to one item gets the old page only if that page shows the item.
+A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.
 The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
@@ -2250,7 +2301,7 @@ For a new draft, select a producer in **To**.
 For a Review kind, **Send** files and delivers the Review item to the selected recipient.
 The List assigns numbers when its own record writer creates an item.
 The browser stores the recipient selection with the draft ID and restores both after a reload.
-Retry uses the submitted fields when the browser saved them.
+A repeated Send uses the submitted fields when the browser saved them.
 The receipt check also applies when the browser stored only a draft ID and recipient from an earlier version.
 If that check cannot confirm filing, enter the original fields and select **Send**, or select **Cancel** to clear the draft.
 Each Review draft ID can file one Review item and one linked List row.
@@ -2700,8 +2751,13 @@ On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
 **Tell <producer>** is the filled button and **Ask question** is second; the other buttons are quiet.
 The parking note stands next to **Unpark** and **Park**.
-In the Studio, write `Run this command:` in its own Next step paragraph.
-Leave a blank line and put one command in the final paragraph.
+In Studio, put one command in backticks after `Run this command:` on the same line in Next step.
+You can also use `run this command:` in a sentence.
+Studio keeps the label above the command and shows the remaining text below it.
+Studio omits a period that ends the sentence directly after the closing backtick.
+
+Alternatively, put `Run this command:` in its own paragraph.
+Leave a blank line and put the command in the final paragraph.
 Use one code fence to include blank lines in the command.
 The command appears once with its Copy button, in the same place as the next step.
 The button copies the command text with LF line endings.
@@ -3280,10 +3336,16 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
-- Tell hides the submitted words in the table. The priority button stays available until Undo starts.
-- Ask, follow-up, Not fixed, Works, Unpause and conversion to a work item hide the item.
+- Tell, Ask and a follow-up hide the submitted words and show Answering at once.
+  The item stays in its place under each filter until the save result arrives. The priority button stays available.
+  Undo or a refused send restores the previous state and the words (List 5921).
+- Words for an item in Needs me hide the item.
+- Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
+- Works, Unpause and conversion to a work item hide the item.
 - Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
-- A verdict, a check request, a question or feedback hides the linked change.
+- A verdict or a check request on a linked change shows its result and the closed count at once. The change stays in its place.
+  Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
+- A question or feedback on a linked change also leaves the change in its place.
 - An answer, a question or Later hides the Studio question.
 - Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
 - Retry hides the failure message while Studio reads the List or the linked Review records.
@@ -3294,6 +3356,17 @@ After a linked change or Studio question saves, the old controls stay inactive u
 If a title save fails after you close the row, the editor shows your draft and the error when you reopen it.
 
 The server still controls the Undo period. A second press during the same save sends no duplicate request.
+
+#### Named answers in Needs me
+
+See the-list.md, Commands and callers, for the choice command and the Needs me sentence rule.
+The wide row and the open card show the same buttons.
+The Then line tells nate what happens next.
+A refresh keeps a draft and shows the current choices and approvals.
+A failed save returns focus to the button that nate pressed.
+The item keeps a refusal until the next press or until the row disappears.
+A repeated press shows the saved answer and retries delivery only for recipients who still need it.
+The server refuses a different answer. Withdraw the old choice before you ask a new question.
 
 #### Asks for nate's Go
 
@@ -4987,7 +5060,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A background worker then repairs the List index. The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -5059,6 +5132,10 @@ A pending answer gives the next read a new request timeout, because the server i
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 Nothing is saved and nothing is sent before the time ends.
 When `undo_seconds` is zero, the server handles the send at once.
+In a List stop (`docs/as-built/list-stop.md`), the server also saves a List POST that has no Undo hold, with no Undo time.
+It answers 202 with the hold ID and the reason "The server saved your action. It applies when the List is released."
+Each held request stays pending until the release, also after a server restart, and then applies one time.
+A page read that stops at the 300 s limit does not cancel the request. The New item command reads until the result is final.
 New item shows the receipt after the save even when Undo is off.
 The receipt preserves line breaks and fades for three seconds per line.
 A successful Scheduled send keeps the dialog closed and refreshes the List.
@@ -5106,7 +5183,7 @@ The toast stays clear for the first half of the time and then fades out. The bar
 Mockups, Review, and List usually hide the item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row hides when the Tell Undo toast appears.
+A Studio row stays in its place during the Tell Undo time.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
@@ -5244,8 +5321,11 @@ If the server cannot write the result after a replay, the page reads that result
 After a restart, that page reads "may have left".
 If the server cannot write the undone mark, the Undo answers 503 and the send still leaves.
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
-A New item that waited through a restart gets the stale token answer. The Studio shows it.
-Other pages load a new token and send again, with a new Undo time.
+The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
+The token stays the same after a restart, so an open page can save and a held New item can leave.
+If the file is not valid, the server makes a new token. The journal shows the fault, but not the token.
+A page with an old token then gets the stale token answer.
+The New item window loads the new token and sends again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.

@@ -240,11 +240,11 @@ window.fetch = async (url, options) => {
 (async () => {
   const failures = [], check = (passed, label) => { if (!passed) failures.push(label); };
   const showReport = async name => { reportName = name; await pageRefresh.refresh(true); };
-  const state = () => document.querySelector("#drives .root-state").textContent;
+  const state = () => document.querySelector("#drives > .card:first-child .root-state")?.textContent;
   const cells = path => [...document.querySelector(`td[title="${path}"]`).parentElement.cells].map(cell => cell.textContent.trim());
   try {
     await showReport("first-walk");
-    check(state() === "walking" && cells("/build").slice(1, 3).join("|") === "not measured yet|",
+    check(state() === "Folder sizes are being measured now." && cells("/build").slice(1, 3).join("|") === "not measured yet|",
           "The first walk shows an unread root.");
     check(document.querySelector(".free").textContent.includes("390 GiB free"), "Capacity comes from disks.json.");
     await showReport("ready");
@@ -265,27 +265,43 @@ window.fetch = async (url, options) => {
     slider.dispatchEvent(new Event("input"));
     check(cells("/build/awaiting").slice(1, 3).join("|") === "not measured yet|", "An unread folder has no age.");
     check(cells("/build/empty").slice(1, 3).join("|") === "0 MiB|2 minutes ago", "A measured zero has an age.");
+    // A narrow card hides the entire column. Measure both fills in a wide card.
+    const card = slider.closest(".card");
+    card.style.width = "60rem";
+    const shareWidth = path => document.querySelector(`td[title="${path}"]`).parentElement
+      .querySelector(".seg")?.getBoundingClientRect().width ?? 0;
+    check(shareWidth("/build/empty") === 0 && shareWidth("/build/cargo") > 0,
+          "Only a folder with a positive size has a fill.");
+    const small = document.createElement("div");
+    small.style.width = "40px";
+    small.innerHTML = walk({depth: 1, parentStart: 195, parentSize: 5, start: 195, size: 5}, 200);
+    card.append(small);
+    const [outline, fill] = [".span", ".seg"].map(part => small.querySelector(part).getBoundingClientRect());
+    check(Math.min(fill.right, outline.right - 1) - Math.max(fill.left, outline.left + 1) >= 1
+          && outline.right <= small.getBoundingClientRect().right, "A small folder at the end of the bar keeps a visible fill.");
+    small.remove();
+    card.style.removeProperty("width");
     check(cells("/build/removed")[1] === "1.0 GiB", "The old folder is present.");
     await showReport("heartbeat");
     check(button.disabled && measuring.request.pending.size === 2, "A new report time does not complete either walk.");
     await showReport("rewalk");
-    check(state() === "walking" && button.disabled && cells("/build/cargo").join("|") === original.join("|"),
+    check(state() === "Folder sizes are being measured now." && button.disabled && cells("/build/cargo").join("|") === original.join("|"),
           "Walking keeps the last size and age.");
     check(!document.querySelector('td[title="/build/new"]'), "A new partial sample does not add a row.");
     check(!measuring.request.pending.has("/archive") && measuring.request.pending.has("/build"),
           "A new attempt ID completes the failed root while the other root walks.");
     await showReport("completed");
-    check(state() === "ready" && !button.disabled && cells("/build/cargo")[1] === "265 GiB", "A later walk finishes the request.");
+    check(state() === undefined && !button.disabled && cells("/build/cargo")[1] === "265 GiB", "A later walk finishes the request.");
     check(button.textContent.trim() === "Measure now" && getComputedStyle(button.querySelector("svg")).animationName === "none",
           "The button stops when the walk ends.");
     check(!document.querySelector('td[title="/build/removed"]'), "A folder absent from the report loses its row.");
     check([...document.querySelectorAll(".root-state")].some(node =>
-          node.textContent === "error · The filesystem does not support file handles."), "The bad root shows its cause.");
+          node.textContent === "Folder sizes are not available on this drive. Cause: The filesystem does not support file handles."), "The bad root shows its cause.");
     check(cells("/session/report")[1] === "25 GiB", "An independent session root shows its size.");
     document.querySelector('tr[data-path="/build/cargo"]').click();
     check(cells("/build/cargo/target")[0] === "target", "A tracked child remains under its tracked parent.");
     await showReport("additive-fields");
-    check(state() === "ready" && cells("/build")[1] === "600 GiB", "Additive fields leave the reported root size intact.");
+    check(state() === undefined && cells("/build")[1] === "600 GiB", "Additive fields leave the reported root size intact.");
   } catch (error) {
     failures.push(String(error));
   }
@@ -326,6 +342,43 @@ window.fetch = async (url, options) => {
                                   "1 minute ago", "2 hours ago", "Cleanup starts below 300 GiB free (20%).",
                                   "The cleanup floor is unknown."])
 
+    def test_drive_state_explains_whether_sizes_are_available(self) -> None:
+        unavailable = "Folder sizes are not available on this drive."
+        older = "The last measure failed. The sizes below are from an earlier measure."
+        unread: dict[str, object] = {"/build": {"bytes": 0, "measured_at": None}}
+        measured: dict[str, object] = {**unread, "/build/empty": {"bytes": 0, "measured_at": NOW}}
+        cases: tuple[tuple[str, dict[str, object], str | None, str | None], ...] = (
+            ("ready", measured, None, None),
+            ("walking", unread, None, "Folder sizes are being measured now."),
+            ("error", {}, None, unavailable),
+            ("error", unread, "Lost <file> & path...\nDetails", unavailable + " Cause: Lost <file> & path."),
+            ("error", measured, None, older),
+            ("error", measured, "Access denied", older + " Cause: Access denied."),
+        )
+        rendered = cast(list[str], self.run_drive("""
+            result = input.cases.map(([state, folders, error]) => headHtml({
+                mount: "/build", state, error, tree: sampleTree({path: "/build", folders})
+            }));
+        """, extra={"cases": cases}))
+        for (state, folders, cause, expected), markup in zip(cases, rendered, strict=True):
+            with self.subTest(state=state, folders=folders, cause=cause):
+                card = ElementTree.fromstring(f"<section>{markup}</section>")
+                self.assertEqual(card.findtext("p[@class='root-state']"), expected)
+
+    def test_the_drive_bar_leaves_only_free_space_empty_and_meets_the_cleanup_mark(self) -> None:
+        rendered = cast(list[str], self.run_drive("""
+            result = [300, 200].map(free => headHtml({
+                mount: "/", total: 1000 * GIB, used: (950 - free) * GIB, free: free * GIB, floor: 200 * GIB
+            }));
+        """))
+        for markup, expected in zip(rendered, (70, 80), strict=True):
+            card = ElementTree.fromstring(f"<section>{markup}</section>")
+            fill = card.findall(".//div[@class='used']")[0].attrib["style"]
+            mark = card.findall(".//div[@class='floor']")[0].attrib["style"]
+            self.assertEqual(fill, f"width:{expected}.00%")
+            if expected == 80:
+                self.assertEqual(fill.removeprefix("width:"), mark.removeprefix("left:"))
+
     def test_the_slider_runs_on_a_log_scale_from_the_least_value_to_the_largest_top_folder(self) -> None:
         result = self.run_page("""(() => {
             const range = sliderRange(data.tree, data.settings);
@@ -364,25 +417,56 @@ window.fetch = async (url, options) => {
 
     def test_the_fault_shows_immediately_and_only_configured_hosts_keep_sizes(self) -> None:
         self.assert_status_scenario(r"""
-let fault=true, available=false, free=41;
+let state='fault', available=false, free=41;
 const saved={version:2,updated_at:now/1000,roots:[{path:'/',folders:{'/':{bytes:20,measured_at:1}}}]};
 function render(){}
 const fetch=async(url)=>url===DATA_FILE ? jsonReply({drives:[{mount:'/',free}]})
- : available ? jsonReply(saved) : jsonReply({size_report_fault:fault,last_report:saved},404);
+ : available ? jsonReply(saved) : jsonReply({size_report_state:state,last_report:saved},404);
 START
 (async()=>{
  await pageRefresh.refresh();
  if(parts.word.textContent!=='Live') throw new Error(`Expected Live, got ${parts.word.textContent}.`);
  if(repair.hidden || data.drives[0].tree.size!==20 || data.drives[0].free!==41)
   throw new Error('The fault shows with the last sizes and the current capacity.');
+ if(!notice.hidden) throw new Error('The fault hides the service notice.');
  available=true;
  await pageRefresh.refresh();
  if(!repair.hidden) throw new Error('The fault clears when the report arrives.');
  available=false;
- fault=false;
+ state='no_setting';
  await pageRefresh.refresh();
  if(!repair.hidden || !measureButton.hidden || data.drives[0].tree || data.drives[0].free!==41)
   throw new Error('A host without a report path shows only capacity.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_the_service_notice_replaces_a_walk_with_the_last_complete_sizes(self) -> None:
+        self.assert_status_scenario(r"""
+const report=(state,bytes)=>({version:2,updated_at:now/1000,roots:[
+ {path:'/',state,folders:{'/':{bytes,measured_at:1}}}
+]});
+const saved=report('ready',20);
+let live=report('walking',7), posts=0;
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) posts++;
+ if(url===DATA_FILE) return jsonReply({drives:[{mount:'/',free:41}]});
+ return live ? jsonReply(live) : jsonReply({size_report_state:'not_on_yet',last_report:saved},404);
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ if(data.drives[0].state!=='walking') throw new Error('The page shows the active walk.');
+ live=null;
+ setMeasuring({});
+ await pageRefresh.refresh();
+ if(notice.hidden || !repair.hidden || !measureButton.hidden || measuring || posts || data.drives[0].tree.size!==20)
+  throw new Error('The service notice keeps the sizes and stops the measure.');
+ if(data.drives[0].state!=='ready') throw new Error('The saved sizes replace the active walk.');
+ live=saved;
+ await pageRefresh.refresh();
+ if(!notice.hidden || measureButton.hidden) throw new Error('A report restores the button and hides the notice.');
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
@@ -692,7 +776,8 @@ const measureButton={disabled:false,setAttribute(key,value){this[key]=value;},qu
 }};
 const measureIssue={hidden:true,textContent:''};
 const repair={hidden:true};
-const elements={'measure-now':measureButton,'measure-failure':measureIssue,'disks-repair':repair};
+const notice={hidden:true};
+const elements={'measure-now':measureButton,'measure-failure':measureIssue,'disks-repair':repair,'disks-not-on':notice};
 document.getElementById=key=>elements[key] || {textContent:JSON.stringify(settingsText)};
 const localStorage={getItem:()=>null};
 const jsonReply=(value,status=200)=>new Response(JSON.stringify(value),{status});

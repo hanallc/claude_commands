@@ -31,6 +31,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_box, 
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.test_aws_trial import unpack_boot_script as unpack_boot_script
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.build_queue import queue_view
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_stat import process_fields
@@ -747,6 +748,7 @@ curl() {
             gate_source.archive(repo, root, (candidate, main))
             archive = root / gate_source.SOURCE_ARCHIVE
             links = {'commit': candidate, 'tree': gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'),
+                     'origin': 'https://example.invalid/team/project.git',
                      'source_sha256': gate_source.archive_sha256(archive)}
             request: dict[str, object] = {'origin_main': main,
                 'origin_main_tree': gate_source.git(repo, 'rev-parse', main + '^{tree}')}
@@ -767,6 +769,36 @@ curl() {
                 input=f'{previous}\n{historical_blob}\n', text=True, capture_output=True, check=True)
             self.assertEqual(lookup.stdout.splitlines(), [f'{previous} missing', f'{historical_blob} missing'])
             self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
+
+            paired = root / 'paired'
+            paired.mkdir()
+            paired_request: dict[str, object] = {
+                **request, 'task': 'paired',
+                'base': {'commit': main, 'tree': request['origin_main_tree']},
+                'changed': {'commit': candidate, 'tree': links['tree']},
+            }
+            changed = gate_box.restore_current_files(paired, links, paired_request, get)
+            # Load the queue reader without starting the Mac process scan.
+            reader: dict[str, object] = {}
+            script = queue_view.mac_build_script().partition('\n')[2]
+            exec(script.partition('print(json.dumps(read_reading()))')[0], reader)
+            repository_name = cast(Callable[[str], str], reader['repository_name'])
+            for worktree in (checkout, paired / 'base', changed):
+                with self.subTest(checkout=worktree.name, reader='queue'):
+                    self.assertEqual(repository_name(str(worktree)), 'project')
+                with self.subTest(checkout=worktree.name, reader='git'):
+                    self.assertEqual(gate_source.git(worktree, 'remote', 'get-url', 'origin'), links['origin'])
+
+            relative = root / 'relative'
+            relative.mkdir()
+            origin = '--cache/project.git'
+            local = gate_box.restore_current_files(relative, {**links, 'origin': origin}, request, get)
+            self.assertEqual(gate_source.git(local, 'remote', 'get-url', 'origin'), origin)
+
+            missing = root / 'missing'
+            missing.mkdir()
+            with self.assertRaises(gate_box.GuestSourceRejected):
+                _ = gate_box.restore_current_files(missing, {k: v for k, v in links.items() if k != 'origin'}, request, get)
 
             for field, diagnostic in (('source_sha256', 'source checksum'),
                                       ('tree', 'commit or tree'), ('origin_main_tree', 'commit or tree')):
@@ -1292,7 +1324,15 @@ esac
                 boot_script = root / 'boot.sh'
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
-                _ = environment.pop('PYTHONPATH', None)
+                # The guest selects the candidate checkout after the clone. Load only the guard before that step.
+                startup = root / 'startup'
+                startup.mkdir()
+                guard = ROOT / 'scripts/lib/python_startup/message_guard_test_support.py'
+                _ = (startup / 'sitecustomize.py').write_text(
+                    'import runpy\ntry:\n'
+                    + f'    runpy.run_path({str(guard)!r})["install"]()\n'
+                    + 'except Exception as error:\n    raise SystemExit(str(error)) from error\n')
+                environment['PYTHONPATH'] = str(startup)
                 # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
                 # The bash folder holds few tools, so the loop runs with few links.
                 bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent

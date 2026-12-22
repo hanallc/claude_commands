@@ -11,10 +11,12 @@ The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/n
 
 If you filed an item in error and it is still New, run `~/.claude/scripts/lib/py ~/.claude/scripts/production/investigation.py remove --owner <recipient staff ID> --id I<n>`.
 
-The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
-Keep the same type, assignee, and session for the edit.
-The fixed text rules apply on each call. The command keeps the requester's words. It uses the first line as the title for the model and includes that line once.
-A Bug, Enhancement or Feature skips the text check and the title limit. The requester's words are its description.
+The command keeps nate's words as the description. It skips the title limit and the text check for his words.
+This applies to `--for-nate`, a call without a session, and words that the session identifies as nate's.
+A Bug, Enhancement or Feature skips both checks for every caller.
+For other types, the command checks the session's own words. The default title limit is 200 characters.
+The model can refuse one draft per item. The same refusal includes any title or fixed text findings.
+Keep the same type, assignee and session for the edit.
 Use `enhancement` to change an existing thing. Use `feature` for a new thing.
 The command still checks the type, assignee, and required words.
 
@@ -22,12 +24,12 @@ If Send loses its reply, reopen New item in the same tab. Select Retry to recove
 
 ## Title
 
-A Bug, Enhancement or Feature has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
-For a Bug or Enhancement, the producer then writes a short summary title that starts with "Fix:".
-For the other types, the producer then writes a short summary title in plain words.
-For the other types, a title states the work to do. Put results and details in the status.
-Use the first line for the title. The default limit is 200 characters.
-For a Scheduled item, use the instruction as the title.
+The List makes a title from the first line with words.
+The title limit is 100 characters for a Question and 120 for other types.
+If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
+If no word fits, the List cuts the first word. The limit includes the ellipsis.
+For a Scheduled item, the List uses the instruction and keeps the full instruction in the run.
+The producer writes a short summary title. A Bug or Enhancement title starts with "Fix:".
 
 ## Steps
 
@@ -54,7 +56,7 @@ For a Scheduled item, use the instruction as the title.
    `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/producer_map.py" set <assignee> <producer> --user-words "<nate's answer>"`
    Add `--unit-only` when nate says "<producer> for <unit> only". Send nate the "Saved:" line, then do step 3 again. On a nonzero exit, show nate the error line and stop.
 6. Exit 4: the output asks about the name. Nothing is filed. Send nate the output as is. On "yes", do step 3 again with the name that the output guessed. Else use the name he gives.
-7. On a model refusal, show nate the feedback. If he gives revised words, run the CLI with those words.
+7. If the model refuses your own words, revise them and repeat the command.
    On another exit 1 or 2, show nate the error and stop.
 8. If the result line says "this session", do the work now.
    Otherwise, return to the open point in plain words only if nate is present.

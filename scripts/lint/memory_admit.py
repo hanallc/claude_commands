@@ -37,7 +37,7 @@ from scripts.lint.build_shape import (BuildShape, recorded_build_shape)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, StepJob
 from scripts.build_targets import target_config
-from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, MacOnly, PinnedTarget
+from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET, LocalRequired, MacOnly, PinnedTarget
 from scripts.build_hold.override_guard import require_shared_state_write
 from scripts.lib import conf
 from scripts.lib.proc_text import read_proc_text as _read_proc_text
@@ -2409,6 +2409,12 @@ def can_use_natedev(row: Waiter) -> bool:
     return not isinstance(route, MacOnly) and (not isinstance(route, PinnedTarget) or route.target == "natedev")
 
 
+def natedev_only(row: Waiter) -> bool:
+    """The step can start only on natedev: its route is local or pins natedev."""
+    route = records.waiter_route(row)
+    return isinstance(route, LocalRequired) or isinstance(route, PinnedTarget) and route.target == "natedev"
+
+
 def gpu_claim_reserve(inputs: QueueInputs) -> int:
     """Count the part of each claim holder's grant that does not appear in measured use."""
     if not any("gpu_claim" in row.get("queue_waiter", {}) for row in inputs.reservations):
@@ -2425,9 +2431,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                    next_start: NextStartAt) -> list[WaiterAdmission]:
     """Admit local steps in order and name the first local step that waits."""
     if isinstance(room, MemoryRoom):
-        remaining, readable = room.signed_room, True
+        remaining, readable, swap_demand = room.signed_room, True, room.agent_swap_demand
     else:
-        remaining, readable = 0, False
+        remaining, readable, swap_demand = 0, False, 0
     available_for_floor = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
     if any("gpu_claim" in row for _, row in ordered):
         available_for_floor -= gpu_claim_reserve(inputs)
@@ -2571,7 +2577,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                      and isinstance(run_wait, records.RunLimitFree)
                      and isinstance(order_hold, NoOrderHold))
         decision = AdmissionDecision("admit" if can_start else "hold",
-            extra + kept + safety, kept, safety, used,
+            extra + kept + safety + swap_demand, kept, safety, used,
             NO_PRESSURE_HOLD if within else inputs.pressure,
             used + kept,
             room_passes, order_hold, 0.0 if reused else spacing,
@@ -2580,9 +2586,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
                         else placement.CargoFolderFree())
         # A row that waits for its own repository limit, or behind such a row, holds back no
-        # other repository, also when it is not ready or does not fit in memory. Its place as
-        # memory head starts only when its limit no longer holds it (rule 8).
-        held_by_run_limit = (not can_start and local and not folder_busy and isinstance(gpu_wait, GpuSlotFree) and (
+        # other repository, also when it is not ready, does not fit in memory, or waits for a GPU
+        # test slot. Its place as memory head starts only when its limit no longer holds it (rule 8).
+        held_by_run_limit = (not can_start and local and not folder_busy and (
             records.waiter_owner(order_hold.waiter) in run_limit_waiters
             if isinstance(order_hold, HeldBehindHead) else isinstance(run_wait, records.RunLimitWait)))
         run_limit_line: HeldByRunLimit | NotHeldByRunLimit = HeldByRunLimit() if held_by_run_limit else NotHeldByRunLimit()

@@ -39,9 +39,17 @@ RUN = "01a13f9c-0000-7000-8000-0000000000aa"
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 FAKE_BERTH = r'''#!__PYTHON__
 import json, os, sys
+call = {"argv": sys.argv[1:], "cwd": os.getcwd(), "session": os.environ.get("CARGO_BERTH_SESSION_ID")}
+if sys.argv[1] == "hook":
+    call["payload_session"] = json.loads(sys.stdin.read())["session_id"]
 with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
-                          "session": os.environ.get("CARGO_BERTH_SESSION_ID")}) + "\n")
+    log.write(json.dumps(call) + "\n")
+if sys.argv[1] == "hook":
+    # No hook answer file: the hook says nothing, as a silent or an older cargo-berth does.
+    if os.path.exists(os.environ["FAKE_BERTH_ANSWER"] + ".hook"):
+        with open(os.environ["FAKE_BERTH_ANSWER"] + ".hook") as source:
+            sys.stdout.write(source.read())
+    sys.exit(0)
 board = os.environ["FAKE_BERTH_ANSWER"] + ".board"
 with open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]) as source:
     answer = json.load(source)
@@ -524,40 +532,49 @@ class BerthHookTests(unittest.TestCase):
                    "tool_target_is_remote": remote}
         return BERTH.call(SHELL_HOOK, payload, self.environment, Path.cwd(), real=real)
 
-    def test_a_shell_command_that_changed_no_file_asks_no_berth(self) -> None:
-        result = self.shell_hook()
-        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual(self.berth_calls(), [])
-        self.assertEqual(self.state(), AWAITING)
+    def hook_answer(self, text: str, *, stop: bool) -> None:
+        """cargo-berth's PostToolUse hook answers with this notice and stop verdict."""
+        self.hook_reply({"continue": True, "systemMessage": text, "hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": text, "berth": {"stop": stop}}})
 
-    def test_a_shell_write_claims_its_changed_paths_once(self) -> None:
-        # List 2783: a Codex writer edited source through a python heredoc, and berth saw no path.
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
-        _ = (self.repo / "src" / "new.rs").write_text("fn c() {}\n")
+    def hook_reply(self, value: dict[str, object]) -> None:
+        _ = (self.root / "answer.json.hook").write_text(json.dumps(value))
+
+    def test_a_shell_command_that_berth_finds_unchanged_prints_nothing(self) -> None:
+        # List 5877: a read-only Codex command claims nothing; cargo-berth's fingerprint finds no change.
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
         result = self.shell_hook(cwd=self.repo / "src", real=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/new.rs", "--json"],
-                                               "cwd": str(self.repo),
-                                               "session": work_name.legacy_work_name(DIRECTOR, "15")}])
-        self.assertEqual(self.state()["kind"], "active")
-        again = self.shell_hook()
-        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
-        self.assertEqual(len(self.berth_calls()), 1)
-        (self.repo / "src" / "lib.rs").unlink()
-        deleted = self.shell_hook()
-        self.assertEqual((deleted.returncode, deleted.stdout), (0, ""), deleted.stderr)
-        self.assertEqual(len(self.berth_calls()), 1)
+        self.assertEqual(self.berth_calls(), [{"argv": ["hook", "post-tool-use"], "cwd": str(self.repo / "src"),
+                                               "session": work_name.legacy_work_name(DIRECTOR, "15"),
+                                               "payload_session": work_name.legacy_work_name(DIRECTOR, "15")}])
+        self.assertEqual(self.state(), AWAITING)
 
-    def test_a_shell_write_without_open_work_claims_under_a_saved_name(self) -> None:
-        self.recorder_phases()
-        directory = phase_reservation.phase_directory(self.session_dir, "15")
-        (directory / phase_reservation.STATE_FILE).unlink()
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+    def test_a_shell_write_berth_claims_reaches_the_worker_as_context(self) -> None:
+        line = f"cargo-berth reserved src/new.rs for this worktree (new reservation {RESERVATION})"
+        self.hook_answer(line, stop=False)
         result = self.shell_hook()
-        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assert_named_adhoc_claim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "systemMessage": line, "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}})
+        self.assertEqual([call["payload_session"] for call in self.berth_calls()], ["codex-thread-1"])
 
-    def test_a_shell_write_of_a_held_path_stops_the_worker_at_each_command(self) -> None:
+    def test_a_berth_stop_stops_the_worker_at_each_command(self) -> None:
+        self.hook_answer("INCURSION: reservation 01a1 entered src/lib.rs, held by 01a2; incident 7. STOP.", stop=True)
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+                self.assertIn("INCURSION: reservation 01a1 entered src/lib.rs", str(output["stopReason"]))
+                self.assertEqual(len(self.berth_calls()), attempt)
+
+    def test_an_answer_without_the_stop_field_keeps_the_earlier_refusal(self) -> None:
+        # List 5877: an older cargo-berth states no berth.stop, so the hook keeps its earlier check.
+        old = "cargo-berth drift notice"
+        self.hook_reply({"continue": True, "systemMessage": old,
+                         "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": old}})
         self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
         for attempt in (1, 2):
@@ -568,26 +585,49 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual((output["continue"], output["decision"]), (False, "block"))
                 self.assertIn("blocked_by_overlap: src/lib.rs is held by reservation 01a1 of run hana.",
                               str(output["stopReason"]))
-                self.assertEqual(len(self.berth_calls()), attempt)
+                self.assertEqual([call["argv"] for call in self.berth_calls()][-2:],
+                                 [["hook", "post-tool-use"], ["check", "src/lib.rs", "--json"]])
         self.assertEqual(self.state(), AWAITING)
 
-    def test_a_shell_write_meets_the_fail_open_answers_of_the_edit_hook(self) -> None:
+    def test_an_answer_with_the_stop_field_skips_the_earlier_check(self) -> None:
+        line = f"cargo-berth reserved src/lib.rs for this worktree (new reservation {RESERVATION})"
+        self.hook_answer(line, stop=False)
+        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
-        # The edit hook asks each time; the shell hook asks again only after an unread ledger.
-        for status, calls in (("ledger_unreadable", 2), ("ledger_unreadable", 4), ("unconfigured", 6), ("unconfigured", 7)):
-            with self.subTest(status=status, calls=calls):
-                self.answer(envelope(status, "fixture answer"))
-                edit = self.hook(patch_text("*** Update File: src/lib.rs"))
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["systemMessage"], line)
+        self.assertEqual([call["argv"] for call in self.berth_calls()], [["hook", "post-tool-use"]])
+
+    def test_a_worker_pane_without_a_director_session_reaches_berth(self) -> None:
+        # List 5877: the pane launch removes CLAUDE_CODE_SESSION_ID; a worker pane has only its work name.
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        work = work_name.legacy_work_name(DIRECTOR, "15")
+        self.environment["CARGO_BERTH_SESSION_ID"] = work
+        self.hook_answer("INCURSION: reservation 01a1 entered src/lib.rs, held by 01a2; incident 7. STOP.", stop=True)
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = cast(dict[str, object], json.loads(result.stdout))
+        self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+        self.assertEqual([call["payload_session"] for call in self.berth_calls()], [work])
+
+    def test_a_worker_pane_shell_write_that_berth_allows_is_not_stopped(self) -> None:
+        # List 2818: the real pane environment of a unit worker; no false stop on a clear change.
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+        self.environment["UNIT_RUN_DIR"] = str(self.session_dir)
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for answer in ("silent", "notice"):
+            with self.subTest(answer=answer):
+                if answer == "notice":
+                    self.hook_answer("cargo-berth reserved src/lib.rs for this worktree", stop=False)
                 result = self.shell_hook()
-                self.assertEqual((edit.stdout, result.returncode, result.stdout), ("", 0, ""), result.stderr)
-                self.assertEqual(len(self.berth_calls()), calls)
-        self.assertEqual(self.state(), AWAITING)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout)) if result.stdout else {}
+                self.assertNotIn("continue", output)
+                self.assertNotIn("decision", output)
 
-    def test_a_shell_command_outside_a_unit_a_repository_or_this_filesystem_asks_no_berth(self) -> None:
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
-        outside = self.root / "scratch"
-        outside.mkdir()
-        self.assertEqual(self.shell_hook(cwd=outside).stdout, "")
+    def test_a_shell_command_outside_a_unit_or_this_filesystem_asks_no_berth(self) -> None:
         self.assertEqual(self.shell_hook(remote=True).stdout, "")
         _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
         self.assertEqual(self.shell_hook().stdout, "")

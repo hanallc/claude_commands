@@ -83,6 +83,7 @@ from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
 from scripts.lib import berth_board, build_folders, copy_record, git_files, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
+from scripts.lib.process_failure import failure_detail
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import worker_lifecycle
@@ -1623,14 +1624,20 @@ def _active_state(phase: str, acquisition: Acquisition, *,
 
 
 def _berth(root: Path, *arguments: str, session_key: str = "") -> dict[str, object]:
-    """cargo-berth's JSON answer to the command; empty when it cannot run or answers no JSON."""
+    """Return the cargo-berth answer or the reason the command failed."""
     try:
         environment = {**os.environ, SESSION_ENVIRONMENT: session_key} if session_key else None
         result = subprocess.run(["cargo-berth", *arguments, "--json"], cwd=root, env=environment, capture_output=True, text=True,
                                 check=False, stdin=subprocess.DEVNULL, timeout=CHECK_TIMEOUT_SECONDS)
-        return _object(cast(object, json.loads(result.stdout)))
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return {}
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        return {"message": str(error)}
+    try:
+        answer = _object(cast(object, json.loads(result.stdout)))
+    except ValueError:
+        answer = {}
+    if not _string(answer.get("message")) and (result.returncode or not answer):
+        answer["message"] = failure_detail(result)
+    return answer
 
 
 def _reservation_board_data(root: Path, reservation_id: str) -> dict[str, object]:
@@ -3390,8 +3397,19 @@ def _adhoc_files_are_clean(root: Path, directory: Path) -> bool:
     return True
 
 
+def _require_adhoc_head(root: Path, checkpoint: str) -> None:
+    head = commit_id(root, "HEAD")
+    if head != checkpoint:
+        raise StateRefused(f"{root}: checkpoint {checkpoint} is not HEAD. Use --commit with HEAD {head}.")
+
+
 def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
     """Release the unit's ad hoc work at the checkpoint in this checkout, and remove its folder."""
+    def read_board(reservation: str) -> tuple[dict[str, object], str]:
+        answer = _berth(root, "board", "--reservation", reservation)
+        data = _object(_object(answer.get("payload")).get("data"))
+        return _object(data.get("lifecycle")), _string(answer.get("message"))
+
     phase = _adhoc_edit_phase(run, root)
     path = phase.directory / STATE_FILE
     if not phase.directory.is_dir():
@@ -3415,21 +3433,19 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
                 return ""
             state = _active_state(phase.phase, held)
             kind = ACTIVE
-        if kind in (ACTIVE, PENDING):
-            fields = _object(state.get("active_phase_reservation" if kind == ACTIVE else PENDING_FIELD))
-            reservation = _string(fields.get("reservation_id"))
-            # Berth can end the reservation first: the unit's phase release, or a reconciliation.
-            # Its session map then drops the key, so the record only needs to end.
-            if reservation and _string(_lifecycle(root, reservation).get("status")) in RELEASED_LIFECYCLES:
-                _forget_released_work_name(phase.directory)
-                _remove_released_edit(phase.directory)
-                return reservation
+        fields = _object(state.get("active_phase_reservation" if kind == ACTIVE else PENDING_FIELD))
+        reservation = _string(fields.get("reservation_id"))
+        if not reservation or kind not in (ACTIVE, PENDING):
+            raise StateRefused(f"{path}: the ad hoc reservation is unavailable")
+        board, detail = read_board(reservation)
+        # Berth removes the session mapping when it releases the reservation.
+        if board.get("status") in RELEASED_LIFECYCLES:
+            _forget_released_work_name(phase.directory)
+            _remove_released_edit(phase.directory)
+            return reservation
+        _require_adhoc_head(root, checkpoint)
         if kind == ACTIVE:
-            fields = _object(state.get("active_phase_reservation"))
             _validate_acquisition_fields(path, fields)
-            reservation = _string(fields["reservation_id"])
-            if commit_id(root, "HEAD") != checkpoint:
-                raise StateRefused(f"{root}: HEAD does not match checkpoint {checkpoint}")
             if session_reservation(root, key) != (reservation, fields["coordination_run_id"]):
                 raise StateRefused(f"{path}: the ad hoc reservation mapping changed")
             if not _adhoc_files_are_clean(root, phase.directory):
@@ -3439,22 +3455,29 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             _write_state(phase.directory, pending_state)
             state = pending_state
         pending_release = _pending_release_record(path, state)
-        if (not isinstance(pending_release, PendingPhaseRelease) or pending_release.ticket
-                or pending_release.checkpoint_commit != checkpoint):
+        if not isinstance(pending_release, PendingPhaseRelease) or pending_release.ticket:
             raise StateRefused(f"{path}: the pending release names different work")
-        reservation = pending_release.reservation_id
-        board = _lifecycle(root, reservation)
+        saved = pending_release.checkpoint_commit
+        if saved != checkpoint and not _is_ancestor(root, saved, checkpoint):
+            raise StateRefused(f"{path}: HEAD {checkpoint} does not contain the saved checkpoint {saved}")
+        if kind == ACTIVE and board.get("status") == ACTIVE:
+            # Berth can release the reservation while we write the pending record.
+            board, detail = read_board(reservation)
         if board.get("status") == ACTIVE:
-            fields = _object(state.get(PENDING_FIELD))
-            if (commit_id(root, "HEAD") != checkpoint
-                    or session_reservation(root, key) != (reservation, fields.get("coordination_run_id"))):
-                raise StateRefused(f"{path}: HEAD or the ad hoc reservation mapping changed")
+            if kind == ACTIVE:
+                _require_adhoc_head(root, checkpoint)
+            if session_reservation(root, key) != (reservation, fields.get("coordination_run_id")):
+                raise StateRefused(f"{path}: the ad hoc reservation mapping changed")
             if kind == PENDING and not _adhoc_files_are_clean(root, phase.directory):
                 return ""
-            _ = _berth(root, "release", reservation, session_key=key)
-            board = _lifecycle(root, reservation)
-        if board.get("status") not in CHECKPOINT_RECORDED or board.get("protected_tip") != checkpoint:
-            raise StateRefused(f"{path}: Berth did not confirm the release of {reservation} at {checkpoint}")
+            answer = _berth(root, "release", reservation, session_key=key)
+            board, detail = read_board(reservation)
+            release_message = _string(answer.get("message"))
+            if release_message:
+                detail = f"{release_message}. {detail}" if detail and not board else release_message
+        if board.get("status") not in RELEASED_LIFECYCLES and not _checkpoint_matches(root, board, saved, checkpoint):
+            raise StateRefused(f"{path}: Berth did not confirm the release of {reservation} at {checkpoint}: "
+                               + (detail or "no confirmation"))
         _forget_released_work_name(phase.directory)
         _remove_released_edit(phase.directory)
         return reservation
