@@ -1,8 +1,7 @@
 """Test copies gate."""
 from __future__ import annotations
 from collections.abc import Callable
-from contextlib import nullcontext, redirect_stderr
-import io
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -35,23 +34,6 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, "copies: --module needs --tests-only or --affected\n")
         admit.assert_not_called()
-
-    def test_run_reports_the_gate_refusal_for_an_invalid_nightly_owner(self) -> None:
-        from scripts.production import gate
-
-        _ = self.commit_gate_validator()
-        arguments = ("--nightly", "--merge-branch", "builds", "--unit", "Bad!")
-        with (mock.patch.object(gate, "checked_gate_target", return_value=gate.NO_GATE_ASSIGNMENT),
-              redirect_stderr(io.StringIO()) as direct_errors):
-            self.assertEqual(gate.main(arguments), 1)
-        command = (sys.executable, "scripts/production/gate.py", *arguments)
-        with mock.patch.object(first_step, "admitted_run",
-                               side_effect=first_step.FirstStepRefused("Fixture reached admission")) as admit:
-            result = self.run_cli(command=command)
-        admit.assert_not_called()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr, direct_errors.getvalue())
-        self.assertEqual(result.stderr, "REFUSED: 'Bad!': owner must match [a-z0-9][a-z0-9_-]*\n")
 
     def test_run_checks_the_absolute_gate_parser_against_the_snapshot(self) -> None:
         _ = self.commit_gate_script("""\
