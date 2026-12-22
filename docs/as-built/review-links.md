@@ -794,7 +794,7 @@ Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
 The status line names waiting rebuilds and counts other open actions under `For you:`.
-`assignment.py` reads both rows before it replaces itself with jq.
+`assignment.py` reads both for the shared rows of all sessions, which can be some seconds old (`docs/as-built/statusline.md`).
 The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
 The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
 `tailscale ip -4` returns the peer address.
