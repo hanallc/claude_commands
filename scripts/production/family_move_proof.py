@@ -700,7 +700,12 @@ def main() -> int:
             proposal_move_proof.after_release(plan, proof, post_form)
         elif family is Family.EFFICIENCY:
             from scripts.production import efficiency_move_proof
-            efficiency_move_proof.after_release(family_move.read_plan(family), proof, first, post_form)
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
+                def post_efficiency(fields: dict[str, str], headers: dict[str, str]) -> None:
+                    _ = request(server, review_page.PAGE_PATH, fields, headers)
+
+                efficiency_move_proof.after_release(family_move.read_plan(family), proof, first, post_efficiency,
+                                                    (BOX_ADDRESS, server.server_port))
     return 0 if proof.passed else 1
 
 

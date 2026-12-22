@@ -2887,6 +2887,8 @@ def ready_investigations(owner: staff.StaffId, *, sources: list[Path] | None = N
 
 def next_item_text(item: ReviewItem) -> str:
     """Keep the agent's reply argument on its own line, apart from the title nate reads."""
+    if isinstance(item.source, EfficiencySource) and new_records.list_path(item.source.path):
+        return f"{item.source.path.stem} {item.text}"
     if item.type == ReviewType.CHANGE:
         return change_review.with_reply_row(item.text, item.id)
     if isinstance(item.source, InvestigationSource):

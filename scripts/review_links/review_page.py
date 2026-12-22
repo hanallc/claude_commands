@@ -1688,7 +1688,7 @@ def prepare_review_questions(root: Path, *,
     change_folder = change_review.lists_directory()
     ranges = change_review.prepare_reviewed_ranges(
         source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
-    ledgers = tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
+    ledgers = () if candidates.moved() else tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
     indexes: dict[Path, review_items.PreparedEfficiencyLedger] = {}
     for path, _ in ledgers:
         sources.append(path)

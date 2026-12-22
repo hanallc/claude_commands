@@ -119,9 +119,13 @@ class Candidate(NamedTuple):
         return f"{self.scope}, {self.kind}" if self.kind else self.scope
 
     @property
+    def report_prefix(self) -> str:
+        return f"{self.area}: "
+
+    @property
     def head(self) -> str:
         """The start of this candidate's ledger line, which no other candidate shares."""
-        return f"- {self.night} {self.area}: {self.title}"
+        return f"- {self.night} {self.report_prefix}{self.title}"
 
     @property
     def annotations(self) -> str:
@@ -170,8 +174,8 @@ def _saved(keeper: staff.StaffId, item: list_records.ListItem, key: str) -> List
         kind = details["kind"]
         candidate = Candidate(details["night"], details["scope"], "" if kind == "proposal" else kind,
                               "", details["gain"], "", details["source_unit"])
-        head = f"- {candidate.night[:10]} {report.words}"
-        candidate = candidate._replace(title=head.removeprefix(candidate.head).removesuffix(candidate.annotations))
+        title = report.words.removeprefix(candidate.report_prefix).removesuffix(candidate.annotations)
+        candidate = candidate._replace(title=title)
     state = "done" if item.state is list_records.ItemState.CLOSED else details.get("deferred", "proposed")
     review = efficiency_reviews.item_review(item, key, details)
     candidate = candidate._replace(state=state, identity=item.id, waiting_why=review.waiting_why)
@@ -393,7 +397,7 @@ def record(report: Path) -> int:
     by = caller.id if caller is not None and caller.kind == "unit" else ""
     ledger = state_root() / "ledger.md"
     try:
-        known = active_lines(ledger)
+        known = read_lines(ledger)
         recorded = {saved.candidate.head for saved in list_candidates()}
         reviewed: list[tuple[Candidate, review.QuestionKey]] = []
         reasons: list[str] = []
@@ -418,7 +422,7 @@ def record(report: Path) -> int:
             if moved():
                 file_new = cast(Callable[[Path, Path, list[Candidate], staff.StaffSnapshot], list[str]],
                                 decision_items.file_new_efficiencies)
-                pending = [candidate for candidate, _ in reviewed if _recorded_index(candidate, known) is None]
+                pending = [candidate for candidate, _ in reviewed]
                 new = file_new(ledger, report, pending, members) if pending else []
             else:
                 for candidate, _ in reviewed:

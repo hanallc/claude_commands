@@ -83,6 +83,8 @@ def read(row: proposal_move.ProposalSource) -> Findings:
         source_report="", line=line)
     if candidate.state.startswith("deferred"):
         details["deferred"] = "deferred"
+    if "mark" in review:
+        details["review_mark"] = review["mark"]
     if reason := review.get("waiting_why"):
         details["waiting_why"] = reason
     messages: list[list_exchange.FiledExchange] = []

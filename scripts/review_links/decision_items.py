@@ -226,7 +226,7 @@ def file_new_efficiencies(ledger: Path, report: Path, pending: list[candidates.C
             details = new_records.EfficiencyDetails(night=candidate.night, scope=candidate.scope,
                 kind=candidate.kind or "proposal", gain=candidate.gain_text, source_unit=candidate.by,
                 source_report=str(report.resolve()))
-            words = review_items.split_efficiency_line(candidate.line)[0][13:]
+            words = candidate.report_prefix + candidate.title + candidate.annotations
             title = " ".join(words.split())
             path = file_new_decision(NewEfficiency(owner, title, words, details), members)
             known.add(candidate.head)

@@ -1,17 +1,21 @@
 """Exercise the nightly commands and the old Review form in a sealed List copy."""
 from __future__ import annotations
 
+import html
 import io
+import json
 from collections import Counter
 from collections.abc import Callable
 from contextlib import redirect_stdout
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlencode
 
 from scripts.list_stop.proof import Proof
 from scripts.nightly_review import candidates
 from scripts.production import efficiency_move, family_move, list_records, staff, the_list
 from scripts.production.list_records import ItemState
-from scripts.review_links import change_browser, change_page, efficiency_reviews, review_items, review_link, send_hold
+from scripts.review_links import change_browser, change_page, efficiency_reviews, list_page, review_items, review_link, send_hold
 
 
 def command(*arguments: str) -> str:
@@ -22,7 +26,7 @@ def command(*arguments: str) -> str:
 
 
 def after_release(plan: family_move.Plan, proof: Proof, first: str,
-                  post_form: Callable[[dict[str, str], dict[str, str]], None]) -> None:
+                  post_form: Callable[[dict[str, str], dict[str, str]], None], address: tuple[str, int]) -> None:
     keeper = plan.keeper
     ledger = efficiency_move.ledger()
     originals = {path: path.read_bytes() for path in (ledger, efficiency_reviews.path(ledger))}
@@ -44,6 +48,32 @@ def after_release(plan: family_move.Plan, proof: Proof, first: str,
         print(f"Review page cards: {sum(cards.values())} cards, {len(plan.moved())} moved lines, wrong counts: {wrong}")
         return not wrong and sum(cards.values()) == len(plan.moved())
 
+    def stored_cards() -> bool:
+        lines = originals[ledger].decode().splitlines()
+        faults: list[str] = []
+        for row in plan.records:
+            if row["item"] != family_move.STORED:
+                continue
+            key = row["key"]
+            line = lines[int(key.rpartition("/")[2])]
+            head = efficiency_reviews.split_efficiency_line(line)[0]
+            title = head.split(" ", 2)[-1]
+            path = list_page.STUDIO_CARD_PATH + "?" + urlencode({"stored-question": key})
+            connection = HTTPConnection(*address, timeout=120)
+            try:
+                connection.request("GET", path)
+                with connection.getresponse() as response:
+                    page = response.read().decode()
+                    if (response.status != 200 or json.dumps(title)[1:-1] not in html.unescape(page)
+                            or 'value="answer"' in page):
+                        faults.append(key)
+            finally:
+                connection.close()
+        if faults:
+            print(f"Invalid stored cards {faults}")
+        return not faults
+
+    check("each stored line opens without an answer button", stored_cards)
     check("each moved line is on the Review page one time", page_cards)
     check("next keeps the first candidate", same_first)
     report = ledger.parent / "2099-01-01" / "config.md"

@@ -107,10 +107,13 @@ class EfficiencyMoveTests(ListPageFixture):
         decline = "Decline: Keep the names."
         history = {"E1": {"log": review_events.rows((review_events.ReviewLog(NOW, "nate", reason),
                     review_events.ReviewLog(NOW, "filer", later),
-                    review_events.ReviewLog(NOW, "nate", f"moved to List item {waiting.number}"))), "waiting_why": REASON},
+                    review_events.ReviewLog(NOW, "nate", f"moved to List item {waiting.number}"))), "waiting_why": REASON,
+                    "mark": review_events.ReviewMark.WAITING.value},
                    "E2": {"log": [{"who": "nate", "words": decline}]}}
         _ = efficiency_reviews.path(self.ledger).write_text(json.dumps(history))
         original = self.original()
+        source_waiting = review_items.efficiency_item(self.ledger, 0, deferred, efficiency_reviews.decode(history["E1"]),
+                                                      OWNER.id, staff.snapshot(), user_zone())
         plan = self.approve_map()
         self.assertEqual({row["key"]: (row["group"], row["item"]) for row in plan.records}, {
             self.key(0): ("has an item", waiting.id), self.key(1): ("has an item", closed.id),
@@ -156,6 +159,9 @@ class EfficiencyMoveTests(ListPageFixture):
         event, = finished.filed_exchanges
         self.assertEqual((event.question, event.asker, event.asked_at),
                          (decline, list_exchange.Nate.USER, list_exchange.TimeNotRecorded.ABSENT))
+        self.assertEqual(cards[0].state, source_waiting.state)
+        self.assertTrue(decision_store.prepare_answer(cards[0], OWNER.id)("Use both builds."))
+        self.assertEqual(list_records.load(MORTY.id, saved.id).filed_exchanges[-1].question, "Answer: Use both builds.")
         self.assertEqual(self.original(), original)
 
     def test_changed_lines_and_history_stop_before_writes(self) -> None:
@@ -231,10 +237,59 @@ class EfficiencyMoveTests(ListPageFixture):
             self.assertEqual(candidates.main(list(arguments)), 0, errors.getvalue())
         return output.getvalue().strip()
 
+    def test_record_skips_repeated_and_overlapping_reports(self) -> None:
+        _ = self.ledger.write_text(STORED + "\n")
+        list_settings.write_routes(list_records.folder(MORTY.id), {FAMILY: list_settings.Route.MOVED})
+        save = decision_items.file_new_efficiencies
+
+        def overlap(ledger: Path, report: Path, pending: list[candidates.Candidate], members: staff.StaffSnapshot) -> list[str]:
+            # Both calls pass the first check before either call writes.
+            with patch.object(decision_items, "file_new_efficiencies", save):
+                self.assertIn(pending[0].title, self.command("record", str(report)))
+            return save(ledger, report, pending, members)
+
+        for night, title in (("2026-09-29", "Save tokens"), ("2026-09-29-evening", "Reduce waits"),
+                             ("2026-09-30", "Keep names — proposed by the team"), ("2026-11-11", "Earlier work")):
+            for concurrent in (False, True):
+                with self.subTest(night=night, overlap=concurrent):
+                    stored = title == "Earlier work"
+                    scope = "menu" if stored or not concurrent else "tools"
+                    report = self.root / night / f"{scope}.md"
+                    report.parent.mkdir(exist_ok=True)
+                    _ = report.write_text(f"# {title}\n**Target:** {scope}\n**Gain per week:** 8 min\n")
+                    before = self.items()
+                    with patch.object(decision_items, "file_new_efficiencies", overlap if concurrent else save):
+                        result = self.command("record", str(report))
+                    self.assertEqual(self.command("record", str(report)), "nothing new to record")
+                    if stored:
+                        self.assertEqual(result, "nothing new to record")
+                        self.assertEqual(self.items(), before)
+                    else:
+                        added, = [item for item in self.items() if item not in before]
+                        saved = candidates.efficiency_item(added.id)
+                        self.assertEqual(saved.candidate.head, f"- {night} {scope}: {title}")
+                        assert isinstance(added.report, ListReport)
+                        self.assertEqual(added.report.words, f"{scope}: {title} [gain/week: 8 min]")
+
+    def test_moved_page_reads_items_without_opening_the_ledger(self) -> None:
+        _ = self.sources([SHORT, LONG, STORED], 2)
+        _ = self.approve_map()
+        self.move()
+        with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+            snapshot = review_page.build_snapshot(self.root / "reviews")
+        self.assertNotIn(self.ledger, [call.args[0] for call in opened.call_args_list])
+        self.assertCountEqual([card.key for card in snapshot.records.values() if card.type == review_items.ReviewType.EFFICIENCY],
+                              [self.key(0), self.key(1)])
+        stored, = review_items.records_by_key(self.root / "reviews", self.key(2), snapshot.members)
+        self.assertEqual((stored.title, stored.state), ("menu: Earlier work", review_items.ReviewState.DONE))
+
     def test_writers_keep_the_ledger_and_reviews(self) -> None:
         lines = [SHORT, LONG, MISSING, "- 2026-11-12 tools: Fix warnings — proposed",
                  "- 2026-11-13 menu: Check sizes — proposed", "- 2026-11-13 tools: Remove waits — proposed", STORED]
         _ = self.add("Other work")
+        _ = self.ledger.write_text("\n".join(lines) + "\n")
+        _, entries = review_items.next_queue("efficiency", self.document, False, staff.snapshot())
+        self.assertCountEqual([entry.item for entry in entries], lines[:-1])
         items = self.sources(lines, 6)[1:]
         original = self.original()
         self.assertEqual(self.command("next"), LONG)
@@ -266,6 +321,8 @@ class EfficiencyMoveTests(ListPageFixture):
         match writer:
             case "next":
                 self.assertIn(SHORT, self.command("next"))
+                _, entries = review_items.next_queue("efficiency", self.document, False, staff.snapshot())
+                self.assertIn(f"{before.id} {SHORT}", [entry.item for entry in entries])
                 self.assertEqual(urgency.pinned(candidates.QUEUE), "- 2026-11-12 menu: Save tokens")
                 self.assertIn(SHORT, next_item.show("efficiency", urgency.URGENT, self.document))
             case "move-to-end":
