@@ -90,7 +90,7 @@ class CodexCliLauncherTests(NixFixture):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     home, *launched = self.launched.read_text().split("\0")[:-1]
                     self.assertEqual(home, str(self.workers))
-                    expected = ["-m", "gpt-test", "-c", 'model_reasoning_effort="high"',
+                    expected = ["--no-daemon", "-m", "gpt-test", "-c", 'model_reasoning_effort="high"',
                                 "-c", 'service_tier="default"']
                     if arguments:
                         expected.append("merge_branch feature")

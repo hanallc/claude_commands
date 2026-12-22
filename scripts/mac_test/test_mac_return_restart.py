@@ -114,13 +114,13 @@ fi
                     main_call = "status = mac_queue_worker.main("
                     self.assertIn(main_call, holder_source)
                     _ = holder.write_text(holder_source.replace(main_call, f'''
-from scripts.mac_test import offload
+from scripts.mac_test import offload_folder_record
 
 def lose_clearance(checkout):
     (fixture / "boot-uuid").write_text({self.second_boot!r} + "\\n")
     raise BlockingIOError(str(checkout) + ": the Mac restarted during folder clearance")
 
-offload.check_fixed_folder_clearance = lose_clearance
+offload_folder_record.check_fixed_folder_clearance = lose_clearance
 {main_call}''', 1))
                 self.sync_fixture()
 

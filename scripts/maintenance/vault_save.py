@@ -147,6 +147,42 @@ def add_paths(vault: Path, paths: list[str], *args: str, env: dict[str, str] | N
         with_paths(vault, batch, "add", *args, env=env)
 
 
+def mark_new(vault: Path, paths: list[str]) -> list[str]:
+    """Mark new files with intent to add. Return the marked ones; a file deleted since the selection is left out."""
+    marked: list[str] = []
+    for batch in path_batches(paths):
+        while batch:
+            try:
+                with_paths(vault, batch, "add", "--intent-to-add")
+            except SaveError:
+                present = [name for name in batch if text_path(vault, name, tracked=False)]
+                if len(present) == len(batch):
+                    raise
+                batch = present
+            else:
+                marked += batch
+                break
+    return marked
+
+
+def commit_batch(vault: Path, batch: list[str]) -> bool:
+    """Commit the paths. False when none of them differs from HEAD any more, which git commit refuses."""
+    try:
+        with_paths(vault, batch, "commit", "--only", "-m", SUBJECT)
+    except SaveError:
+        if set(batch) & set(git_paths(vault, "diff", "--name-only", "--no-renames", "-z", "HEAD")):
+            raise
+        return False
+    return True
+
+
+def clear_intent(vault: Path, names: set[str]) -> None:
+    """Remove the intent-to-add entries of these names; an entry with staged content stays."""
+    intent = set(staged_paths(vault, ignore_intent=False)) - set(staged_paths(vault))
+    for batch in path_batches(sorted(names & intent)):
+        with_paths(vault, batch, "reset", "-q")
+
+
 @dataclass(frozen=True)
 class Stop:
     """Changed text that a run leaves uncommitted, and why."""
@@ -242,12 +278,20 @@ def save(vault: Path) -> int:
         # List 2584: a staged path stays staged and stops only itself; the other changed text is saved.
         staged = set(staged_paths(vault))
         held = tuple(name for name in changed if name in staged)
-        paths = [name for name in changed if name not in staged] + new
-        if paths:
-            add_paths(vault, new, "--intent-to-add")
-            batches = path_batches(paths)
-            for batch in batches:
-                with_paths(vault, batch, "commit", "--only", "-m", SUBJECT)
+        base = checked(vault, "rev-parse", "HEAD").strip()
+        # List 5918: a file can be deleted at any time. A new file is marked in the index only until its commit.
+        unsaved = set(new)
+        commits = 0
+        try:
+            paths = [name for name in changed if name not in staged] + mark_new(vault, new)
+            for batch in path_batches(paths):
+                if commit_batch(vault, batch):
+                    commits += 1
+                    unsaved.difference_update(batch)
+        finally:
+            if unsaved:
+                clear_intent(vault, unsaved)
+        if commits:
             # List 2584: commit --only hashes each path twice, once for the real index and once for the commit.
             # A write between the two leaves the real index older than HEAD. None of these paths was staged before.
             committed = set(paths)
@@ -255,8 +299,9 @@ def save(vault: Path) -> int:
             for batch in path_batches(raced):
                 with_paths(vault, batch, "reset", "-q")
             head = checked(vault, "rev-parse", "HEAD").strip()
-            commits = "" if len(batches) == 1 else f" {len(batches)} commits ending at"
-            print(f"Saved {len(paths)} paths in{commits} {head}.")
+            saved = git_paths(vault, "diff", "--name-only", "--no-renames", "-z", base, head)
+            ending = "" if commits == 1 else f" {commits} commits ending at"
+            print(f"Saved {len(saved)} paths in{ending} {head}.")
         elif not held:
             print("The vault has no text changes.")
         if held:

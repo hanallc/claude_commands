@@ -1,6 +1,10 @@
 """Check test source for access to live machine state."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import ast
@@ -15,6 +19,8 @@ import posixpath
 import re
 import shlex
 from typing import final
+
+from scripts.lib.ast_walk import child_nodes, walk_nodes
 
 
 class Access(Enum):
@@ -836,7 +842,7 @@ class TestSource:
         if isinstance(node, ast.Attribute):
             calls = self.calls_in(node.value)
         else:
-            calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
+            calls = tuple(call for child in child_nodes(node) for call in self.calls_in(child))
         if isinstance(node, ast.Call):
             target = self.target(node.func)
             last = target.rpartition(".")[2]
@@ -1230,14 +1236,14 @@ class TestCaseScan:
             function = self.methods.get(name)
             if (function is not None and not node.args and not node.keywords
                     and isinstance(last := function.body[-1], ast.Return) and isinstance(last.value, ast.Dict)):
-                statements = tuple(ast.walk(function))
+                statements = walk_nodes(function)
                 returns = [item.value for item in statements if isinstance(item, ast.Return)]
                 if len(returns) == 1 and isinstance(mapping := returns[0], ast.Dict):
                     local_names = {item.id for item in statements
                                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)}
                     local_names.update(item.arg for item in statements if isinstance(item, ast.arg) and item.arg != "self")
                     values = [
-                        value if not any(isinstance(part, ast.Name) and part.id in local_names for part in ast.walk(value))
+                        value if not any(isinstance(part, ast.Name) and part.id in local_names for part in walk_nodes(value))
                         else ast.Constant(None)
                         for value in mapping.values
                     ]

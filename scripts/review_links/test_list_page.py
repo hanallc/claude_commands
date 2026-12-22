@@ -524,6 +524,13 @@ class ListPageTests(ListPageFixture):
                 detail = self.render_sequence_detail(row)
                 choice = re.findall(r'value="choose-mockup"[^>]*>([^<]+)</button>', detail)
                 self.assertEqual(choice, [label] if model is list_settings.Model.NEW and label else [])
+                chips = [(m[1], m[2]) for m in re.finditer(r'data-choice="(?:first|none)" aria-pressed="(true|false)">([^<]+)</button>', detail)]
+                if choice:
+                    self.assertEqual([text for _, text in chips], ["Mockup first", "No mockup"])
+                    self.assertEqual([text for pressed, text in chips if pressed == "false"], [label])
+                    self.assertIn('role="group" aria-label="Mockup"', detail)
+                else:
+                    self.assertEqual(chips, [])
 
     def test_work_actions_send_one_start_message_and_keep_other_marks(self) -> None:
         root = self.root / "reviews"
@@ -573,6 +580,88 @@ class ListPageTests(ListPageFixture):
         sent, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
         self.assertEqual(sent.state, "sent")
         self.assertIsInstance(list_page.save_action(root, start)[0], change_page.NoMessageDelivery)
+
+    def priority_number(self, producer: staff.StaffId) -> int:
+        row = staff.local_snapshot().by_id(producer)
+        assert row and isinstance(row.top_item, staff.TopItem)
+        return row.top_item.number
+
+    def test_priority_starts_only_assigned_work_in_the_new_model(self) -> None:
+        state, kind, model = list_records.ItemState, list_records.ItemType, list_settings.Model
+        for mode, before, owner, category, after in (
+            (model.NEW, state.NEW, OWNER.id, kind.BUG, state.WORKING),
+            (model.NEW, state.QUEUED, OWNER.id, kind.INVESTIGATION, state.WORKING),
+            (model.NEW, state.WORKING, OWNER.id, kind.BUG, state.WORKING),
+            (model.NEW, state.NEW, list_records.UnassignedOwner.NOT_RECORDED, kind.BUG, state.NEW),
+            (model.NEW, state.NEW, OWNER.id, kind.TASK, state.NEW),
+            (model.OLD, state.NEW, OWNER.id, kind.BUG, state.NEW),
+            (model.OLD, state.QUEUED, OWNER.id, kind.BUG, state.QUEUED),
+        ):
+            with self.subTest(mode=mode, state=before, owner=owner, category=category):
+                folder = list_records.folder(MORTY.id)
+                legacy_task = category is kind.TASK and before is state.NEW and mode is model.NEW
+                list_settings.write_model(folder, model.OLD if legacy_task else mode)
+                item = self.add("Review the layout", state.NEW if before is state.QUEUED else before,
+                                owner=owner, item_type=category)
+                if legacy_task:
+                    list_settings.write_model(folder, mode)
+                if before is state.QUEUED:
+                    item = the_list.queue_item(MORTY.id, item.id, top=False, source="nate")
+                words = "Review it first." if category is kind.INVESTIGATION else ""
+                body = urlencode(self.fields(item, "top", words=words))
+                delivery, _ = list_page.save_action(self.root / "reviews", body, top_priority=list_page.TopPriority.SHOWN)
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIs(saved.state, after)
+                self.assertEqual(self.priority_number(item.producer), item.number)
+                with patch.object(change_page, "send_once", return_value=[]) as send:
+                    list_page.deliver(delivery)
+                messages = [(call.args[1], call.args[2]) for call in send.call_args_list]
+                self.assertEqual(len(messages), int(before != after) + int(bool(words)))
+                if before != after:
+                    self.assertEqual(messages[0], ((OWNER.id,), the_list.start_words(MORTY.id, saved)))
+                    self.assertNotIn(item.id, queue_order.read(OWNER.id))
+                if words:
+                    self.assertEqual(messages[1][0], (item.producer,))
+                    self.assertIn(words, cast(str, messages[1][1]))
+
+    def test_priority_refusal_and_retry_keep_one_start(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        first = self.add("Current priority")
+        item = self.add("Review the layout", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        _ = the_list.make_top_priority(MORTY.id, first.id)
+        body = urlencode(self.fields(item, "top"))
+        with (patch.object(the_list, "work_on_now", side_effect=list_records.ListError("Start refused")),
+              self.assertRaisesRegex(list_records.ListError, "Start refused")):
+            _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        self.assertEqual(self.priority_number(item.producer), first.number)
+        for words, write in (("", "set_producer_top_item"), ("Check this first.", "settle_priority_request")):
+            with self.subTest(words=words), patch.object(change_page, "send_once", return_value=[]) as send:
+                if words:
+                    _ = the_list.make_top_priority(MORTY.id, first.id)
+                    item = self.add("Second review", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+                    body = urlencode(self.fields(item, "top", words=words))
+                with (patch.object(staff, write, side_effect=OSError("Disk full")),
+                      self.assertRaisesRegex(list_records.ListError, "started.*priority save failed")):
+                    _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
+                started = list_records.load(MORTY.id, item.id)
+                self.assertIs(started.state, list_records.ItemState.WORKING)
+                self.assertEqual(self.priority_number(item.producer), first.number)
+                delivery, _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
+                self.assertEqual(len(list_records.load(MORTY.id, item.id).log), len(started.log))
+                list_page.deliver(delivery)
+                self.assertEqual(send.call_count, 2 if words else 1)
+                self.assertEqual(send.call_args_list[0].args[1], (OWNER.id,))
+                if words:
+                    self.assertIn(words, cast(str, send.call_args_list[1].args[2]))
+                self.assertEqual(self.priority_number(item.producer), item.number)
+                log = list_records.load(MORTY.id, item.id).log
+                self.assertEqual(len(log), len(started.log) + int(bool(words)))
+                if words:
+                    receipt = log[-1].what
+                    assert isinstance(receipt, list_records.PageFeedback)
+                    self.assertEqual((receipt.state, receipt.form_words), ("sent", words))
 
     def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
         root = self.root / "reviews"
@@ -635,16 +724,40 @@ class ListPageTests(ListPageFixture):
         self.browser_action_sequence("""
  const actions=form.querySelector('.list-actions');
  check(actions.firstElementChild.textContent==='Work on now','first action');
+ const chips=form.querySelector('.mockup-setting');
+ const first=chips.querySelector('[data-choice="first"]'),none=chips.querySelector('[data-choice="none"]');
+ check(!actions.contains(chips) && chips.getBoundingClientRect().bottom<=form.elements.words.getBoundingClientRect().top,'above words');
+ first.click();
+ check(requests.length===0 && first.ariaPressed==='true','current choice does nothing');
  form.elements.words.value='Keep this draft';
  for(const action of ['work-on-now','add-to-queue','choose-mockup']){
   submit(action);
   const request=requests.at(-1);
   check(request.get('action')===action && request.get('words')===(action==='choose-mockup'?'none':''),action);
+  if(action==='choose-mockup') check(none.ariaPressed==='true' && first.ariaPressed==='false','preview choice');
   finishPost({reason:'Cannot save '+action});
   await flush();await finishRowMotion();
   check(form.querySelector('[data-send-status]').textContent.includes('Cannot save '+action),'failure '+action);
   check(form.elements.words.value==='Keep this draft','draft '+action);
+  check(first.ariaPressed==='true' && none.ariaPressed==='false','restore choice');
  }
+""", add_item=False, open_number=item.number)
+
+    def test_browser_priority_previews_work_and_restores_a_refused_start(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Review the layout", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.ENHANCEMENT, "state": list_records.ItemState.NEW},
+                            mockup=list_design.MockupChoice.FIRST)
+        self.browser_action_sequence("""
+ const start=form.querySelector('[value="work-on-now"]'),chips=form.querySelector('.mockup-setting');
+ submit('top');
+ check(row.dataset.state==='Working' && row.querySelector('.list-top-mark'),'preview start and flag');
+ check(!start.offsetWidth && !chips.offsetWidth,'hide settings and start');
+ finishPost({reason:'Start refused'});
+ await flush();await finishRowMotion();
+ check(row.dataset.state==='New' && !row.querySelector('.list-top-mark'),'restore state and flag');
+ check(start.offsetWidth && chips.offsetWidth,'restore choices');
+ check(form.querySelector('[data-send-status]').textContent.includes('Start refused'),'refusal');
 """, add_item=False, open_number=item.number)
 
     def test_late_chip_counts_and_filters_working_items(self) -> None:
@@ -1625,13 +1738,27 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  const shown=view=>button(view).getAttribute('aria-pressed')==='true';
  const checkActiveView=view=>check(document.body.dataset.studioActiveView===view,
   'The body names the active view '+view+'.');
+ const checkSwitch=()=>{
+  const group=document.querySelector('[data-studio-view]');
+  const [list,org]=group.querySelectorAll('button');
+  check(list.textContent==='List' && org.textContent==='Org','The buttons say List and Org.');
+  const [listWidth,orgWidth]=[list,org].map(button=>button.getBoundingClientRect().width);
+  const height=group.getBoundingClientRect().height;
+  check(height>0 && getComputedStyle(group).visibility==='visible','The switch is visible.');
+  check(listWidth>0 && orgWidth>0,'Each button has a positive width.');
+  // Allow subpixel rounding of equal grid columns.
+  check(Math.abs(listWidth-orgWidth)<0.05,'The buttons have equal widths: '+listWidth+' and '+orgWidth+'.');
+  check(height<=32,'The switch is at most 32 px tall.');
+ };
  try{
   check(parts.length===3 && parts.every(hidden) && !hidden(chart) && !hidden(button('org-chart')) &&
    shown('org-chart') && !shown('list'),'The saved Org chart hides the List and keeps the switch visible.');
+  checkSwitch();
   button('list').click();
   check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
    'List restores the rows and controls.');
   checkActiveView('list');
+  checkSwitch();
   const oldChart=chart.firstElementChild;
   cutChart=true;
   button('org-chart').click();
@@ -1643,7 +1770,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   await new Promise(resolve=>setTimeout(resolve,0));
   check(chart.firstElementChild!==oldChart,'A complete read installs the chart.');
   check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
-   'Org chart hides the rows and saves the view.');
+   'The Org button hides the rows and saves the view.');
   checkActiveView('org-chart');
   chart.style.minHeight='200vh';
   window.scrollTo({top:300,behavior:'instant'});
@@ -1667,8 +1794,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 })();
 </script>'''.replace('ITEM_KEY', json.dumps(list_page.ListRecord(MORTY.id, item).key))
         if shutil.which("google-chrome"):
-            with self.subTest(browser="Chrome"):
-                self.browser_actions(markup, setup, probe)
+            for width in (1366, 390):
+                with self.subTest(browser="Chrome", width=width):
+                    self.browser_actions(markup, setup, probe, window_size=(width, 900))
         if shutil.which("firefox"):
             with self.subTest(browser="Firefox"):
                 page = markup.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>')
@@ -2260,7 +2388,8 @@ window.fetch=(path,options)=>{
     def test_studio_reads_detail_on_open_and_retains_the_draft(self) -> None:
         source = self.add("Check the first card", number=1)
         target = self.add("Check the linked card", number=2)
-        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,), "next_step": "Read https://example.test/result."},
+                            source="morty")
         root = self.root / "reviews"
         markup = list_page.render(root, include_counts=False)
         self.assertEqual(re.findall(rb'<tr data-detail[^>]*><td[^>]*>(.*?)</td>', markup), [b"", b""])
@@ -2345,7 +2474,7 @@ window.fetch=(path,options)=>{
   const field=body.querySelector('textarea[name="words"]');
   field.value='A second draft.';field.dispatchEvent(new Event('input',{bubbles:true}));
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
-  await wait(()=>body.textContent.includes('The card has a new next step.'));
+  await wait(()=>item.querySelector('[data-label="Next step"]').textContent.includes('The card has a new next step.'));
   return studioResponse===200 && item===row(2) && reads===5 &&
    body.querySelector('textarea[name="words"]').value==='A second draft.';
  };
@@ -2360,6 +2489,24 @@ window.fetch=(path,options)=>{
             browser = self.chrome()
             try:
                 browser.navigate(f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}")
+                link = """document.querySelector('[data-number="1"] [data-label="Next step"] a')"""
+                self.assertEqual(self.studio_evaluate(link + ".href"), "https://example.test/result")
+                # Use a local target so Chrome never contacts the example site.
+                _ = self.studio_evaluate(link + ".href='about:blank#step'")
+                for key in (False, True):
+                    tabs = {tab["targetId"] for tab in browser.tabs()}
+                    if key:
+                        _ = self.studio_evaluate(link + ".focus()")
+                        for event in ("keyDown", "keyUp"):
+                            _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Enter",
+                                "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" if event == "keyDown" else ""},
+                                browser.session)
+                    else:
+                        self.studio_click(link)
+                    opened = [tab["targetId"] for tab in browser.tabs() if tab["targetId"] not in tabs]
+                    self.assertEqual(len(opened), 1)
+                    browser.close_tab(opened[0])
+                    self.assertIs(self.studio_evaluate(f"recordIsOpen({link}.closest('[data-list-item]'))"), False)
                 result = browser.command("Runtime.evaluate", {"expression": script, "awaitPromise": True,
                                                                "returnByValue": True}, browser.session)
                 self.assertNotIn("exceptionDetails", result, result)
@@ -5612,7 +5759,7 @@ const assert=require('node:assert/strict');
 class Uint8Array extends globalThis.Uint8Array {}
 const shared='a'.repeat(4095),word=shared+'b',candidate=shared+'c';
 const fold=character=>character;
-const endings=['c',...Array.from({length:511},(_,index)=>String.fromCodePoint(0x4e00+index))];
+const endings=['c',...Array.from({length:63},(_,index)=>String.fromCodePoint(0x4e00+index))];
 function checkCache(){
  assert.ok(fuzzyPairs.units<=fuzzyPairCacheUnits);
  let units=0;

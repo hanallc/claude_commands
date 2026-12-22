@@ -38,6 +38,7 @@ if __name__ == "__main__":
     # The CLI and its readers must use the same QuestionRecord class.
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination, list_records
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
@@ -3084,9 +3085,7 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
     """Review and file a question with its asker's fixed staff id; its parts keep their layout on the Questions page."""
     identities = identities if identities is not None else QuestionStaff.read()
     if isinstance(outgoing, QuestionFromReview):
-        limit = conf.read_or_repository("production").whole("question_title_max_chars")
-        title = text[:limit].rstrip()
-        return _ask_recipient(production, title, {**parts, "ask": title}, identities, outgoing)
+        return _ask_recipient(production, text, parts, identities, outgoing)
     if isinstance(outgoing, KeyedStaffQuestion):
         if not outgoing.request_key.strip():
             raise RegistrationFailure("ask", "the request key is empty")
@@ -4265,6 +4264,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
 ASK_DESCRIPTION = "File a question for the user. Write its parts as ~/.claude/docs/question_template.md says."
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)

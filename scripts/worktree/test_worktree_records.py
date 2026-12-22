@@ -45,6 +45,12 @@ class MainCheckoutPathTests(unittest.TestCase):
                          self.root / "rust/nixos.fixturehost")
         self.assertEqual(worktree_records.main_checkout_path("NixOS"), self.root / "rust/NixOS")
 
+    def test_main_checkout_uses_the_first_worktree_for_separate_git_storage(self) -> None:
+        storage = self.root / "storage"
+        _ = subprocess.run(["git", "init", "-q", "--separate-git-dir", str(storage), str(self.checkout)],
+                           check=True, capture_output=True)
+        self.assertEqual(worktree_records.main_checkout(self.checkout), storage)
+
     def test_the_word_finds_a_main_checkout_outside_rust(self) -> None:
         self.make_checkout()
         with mock.patch.object(conf, "local_host_key_name", return_value="fixturehost"):

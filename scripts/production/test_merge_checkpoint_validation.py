@@ -127,11 +127,12 @@ tested = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeou
         validation_push = merge_checkpoint.run_validation_push
 
         def move_gate_before_publish(command: list[str], checkout: Path, log: Path, environment: dict[str, str],
-                                     *, pass_fds: tuple[int, ...] = ()) -> str:
+                                     *, pass_fds: tuple[int, ...] = (),
+                                     wait: merge_checkpoint.ValidationWait = merge_checkpoint.wait_complete) -> str:
             if "--publish-only" in command:
                 self.assertEqual(checkout, self.gate_checkout)
                 _ = self.git("commit", "--allow-empty", "-m", "Operator commit during validation", cwd=checkout)
-            return validation_push(command, checkout, log, environment, pass_fds=pass_fds)
+            return validation_push(command, checkout, log, environment, pass_fds=pass_fds, wait=wait)
 
         with mock.patch.object(merge_checkpoint, "run_validation_push", side_effect=move_gate_before_publish):
             result = self.run_checkpoint(self.checkpoint())

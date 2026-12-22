@@ -2284,7 +2284,8 @@ class PlacementTests(unittest.TestCase):
 
             def observe(worker: service.HostEvidenceWorker, key: placement.HostEvidenceKey, subscription: object) -> bool:
                 # The loop can read the dispatch before the patch; count only this probe's reading (L2832).
-                started = time.monotonic()
+                # A probe that started before the restart reports to the event of its own server.
+                started, own_pending_read = time.monotonic(), pending_read
                 keep_running = run_probe(worker, key, subscription)
                 with worker.lock:
                     observed = worker.dispatch_observations.get(attempt)
@@ -2292,7 +2293,7 @@ class PlacementTests(unittest.TestCase):
                         if isinstance(observed.result, placement.DispatchPathSettled):
                             settled_read.set()
                         else:
-                            pending_read.set()
+                            own_pending_read.set()
                 return keep_running
 
             with (mock.patch.object(service, "scaler_provider", return_value=provider),
@@ -2306,8 +2307,8 @@ class PlacementTests(unittest.TestCase):
                 self.assertTrue(pending_read.wait(TEST_HANG_GUARD_SECS))
                 reconcile.assert_called_with(binding)
                 fixture.restart()
-                pending_read.clear()
                 reconcile.reset_mock()
+                pending_read = threading.Event()
                 key = publish_candidate(fixture, request).key
                 self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
                 self.assertEqual(fixture.server.current_assignments.get(request.episode), attempt)

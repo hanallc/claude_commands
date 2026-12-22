@@ -9,6 +9,7 @@ import os
 import shlex
 import shutil
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -28,6 +29,8 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 from scripts.agents import member_launch
 from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
+from scripts.lib import process_supervisor
+from scripts.lib.fork_command_test_support import shell_request
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -341,6 +344,56 @@ RECOVERY_STUB = STUB.replace(
 )
 
 
+# Start a new interpreter in the fixture environment. Only its children execute the registered scripts.
+HOOK_SERVER = """
+import os, runpy, socket, subprocess, sys, tempfile
+from pathlib import Path
+from scripts.lib.fork_command_test_support import serve_commands
+from scripts.lib.fork_test_support import forked_main
+
+if "DOCUMENT_JOB" in os.environ:
+    from scripts.astra import astra_work
+    from scripts.hooks import berth_edit_check, hook_dispatch
+elif "STAFF_FILE" in os.environ:
+    from scripts.agents import pane_record, worker_lifecycle
+    from scripts.hooks import conversation_pause, direct_run, staff_session_identity
+    from scripts.message import review_hold, sessions
+    from scripts.production import showrunners, staff
+else:
+    from scripts.hooks import checkpoint_gate, git_guard, transcript_guard
+
+
+def run(argv, folder, environment, timeout):
+    payload = argv.pop()
+    # Restore the launcher's environment after Python startup and remove the fixture interpreter.
+    for key in ("CLAUDE_PYTHON", "PYTHONPATH", "_", "SHLVL"):
+        if key in os.environ:
+            environment[key] = os.environ[key]
+        else:
+            environment.pop(key, None)
+
+    def main():
+        if not os.environ.get("PYTHONSAFEPATH"):
+            sys.path.insert(0, str(Path(argv[0]).resolve().parent))
+        with tempfile.TemporaryFile() as source:
+            source.write(payload.encode())
+            source.seek(0)
+            os.dup2(source.fileno(), 0)
+        sys.stdin = sys.__stdin__ = open(0, encoding="utf-8", closefd=False)
+        runpy.run_path(argv[0], run_name="__main__")
+
+    result = forked_main(main, argv, environment, folder, timeout=timeout)
+    # The reply separates its fields with NUL bytes.
+    if "\\0" in result.stdout + result.stderr:
+        return subprocess.CompletedProcess(argv, 125, "", "The hook output has a NUL byte.\\n")
+    return result
+
+
+with socket.socket(fileno=int(sys.argv[1])) as server:
+    serve_commands(server, run)
+"""
+
+
 class CodexHookInstallerTests(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
@@ -348,10 +401,14 @@ class CodexHookInstallerTests(unittest.TestCase):
     hooks_file: Path = Path()
     state_file: Path = Path()
     environment: dict[str, str] = {}
+    cold_commands: set[str] = set()
+    hook_servers: dict[frozenset[tuple[str, str]], tuple[Path, socket.socket]] = {}
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cold_commands = set()
+        self.hook_servers = {}
         self.home = self.root / "home"
         self.home.mkdir()
         self.codex_home = self.root / "codex-home"
@@ -564,13 +621,52 @@ class CodexHookInstallerTests(unittest.TestCase):
         document = cast(dict[str, object], json.loads(settings.read_text(encoding="utf-8")))
         return cast(dict[str, list[dict[str, object]]], document["hooks"])[event]
 
+    def hook_server(self, environment: dict[str, str]) -> tuple[Path, socket.socket]:
+        # Imports can retain the home, config and staff paths. Share them only within one environment.
+        key = frozenset(environment.items())
+        if key not in self.hook_servers:
+            server, client = socket.socketpair()
+            self.addCleanup(client.close)
+            with server:
+                launcher = INSTALLER.parents[1] / "lib/py"
+                _ = self.enterContext(process_supervisor.launch(
+                    [str(launcher), "-c", HOOK_SERVER, str(server.fileno())], cwd=self.root, env=environment,
+                    stdin=subprocess.DEVNULL, pass_fds=(server.fileno(),)))
+            fd = client.fileno()
+            interpreter = self.root / f"hook-python-{fd}"
+            _ = interpreter.write_text(f"""#!/bin/bash
+set -eu
+# Let the real interpreter answer the version check from lib/py.
+if [[ "$1" == -I ]]; then exec {shlex.quote(sys.executable)} "$@"; fi
+IFS= read -r -d '' payload || :
+set -- "$@" "$payload"
+{shell_request(fd)}""")
+            interpreter.chmod(0o700)
+            self.hook_servers[key] = interpreter, client
+        return self.hook_servers[key]
+
     def replay_hook(self, command: str, payload: Mapping[str, object], *,
                     environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["sh", "-c", command], cwd=self.root, capture_output=True, text=True,
-                              env={**self.environment, "PATH": os.environ["PATH"],
-                                   "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
-                                   "XDG_STATE_HOME": str(self.root / "state"), **(environment or {})},
-                              input=json.dumps(dict(payload)), timeout=TEST_HANG_GUARD_SECS, check=False)
+        env = {**self.environment, "PATH": os.environ["PATH"],
+               "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
+               "XDG_STATE_HOME": str(self.root / "state"), **(environment or {})}
+        descriptors: tuple[int, ...] = ()
+        if command in self.cold_commands and "/lib/py" in command:
+            interpreter, client = self.hook_server(env)
+            env["CLAUDE_PYTHON"] = str(interpreter)
+            descriptors = (client.fileno(),)
+        try:
+            result = subprocess.run(["sh", "-c", command], cwd=self.root, capture_output=True, text=True,
+                                    env=env, pass_fds=descriptors, input=json.dumps(dict(payload)),
+                                    timeout=TEST_HANG_GUARD_SECS, check=False)
+        except subprocess.TimeoutExpired:
+            # A late reply must not answer the next request.
+            for _, server in self.hook_servers.values():
+                server.close()
+            self.hook_servers.clear()
+            raise
+        self.cold_commands.add(command)
+        return result
 
     @process_boundary
     def test_private_installer_refuses_live_account_homes(self) -> None:

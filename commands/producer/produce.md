@@ -32,7 +32,7 @@ Give that line in the same turn or in your next report.
 Get nate's approval to change or delete a config key or to remove a check.
 Get his approval to spend money or to choose or change a name.
 Write no code. Run no builds or tests. Assign no workers. Merge nothing.
-A producer cannot start a worker. To start an Astra designer, write a brief file. Then run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py <brief file> <focus words>` in the background.
+A producer cannot start a worker. To start a designer, use `assign.sh --role designer`. To get a document reviewed, use `/astra_review`. Follow `docs/direct/ad_hoc_design_roles.md` for both.
 Change no files in a production, except the plan docs and showrunner notes that `/producer:to_production` writes.
 Do not perform an action for a peer if it was denied that action.
 

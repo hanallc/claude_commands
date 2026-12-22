@@ -16,7 +16,7 @@ from typing import TextIO, cast, override
 from unittest.mock import patch
 from uuid import UUID
 
-from scripts.lib import build_folders, file_lock, session_folder
+from scripts.lib import build_folders, file_lock, folder_publication, session_folder
 from scripts.lib.session_folder import Member
 from scripts.message import session_records
 from scripts.production import staff
@@ -170,6 +170,35 @@ class SessionFolderTests(unittest.TestCase):
                     self.assertEqual(len(diagnostic.getvalue().splitlines()), 0 if case == "no root" else 1)
                     if case == "root locked":
                         self.assertIn("timed out waiting for the session root lock", diagnostic.getvalue())
+
+    def test_a_held_name_is_told_only_when_the_launch_fails(self) -> None:
+        self.root.mkdir()
+        held = folder_publication.PublicationNameHeld(folder_publication.PublicationKey(self.root, (session_folder.HOLDS,)))
+        environment = {session_folder.ROOT_ENV: str(self.root), "KEEP": "yes"}
+        launch = session_folder.claude_launch([])
+        for cause, fails, told in ((held, False, ""), (held, True, f"session folder: {held}\n"),
+                                   (OSError("no space"), False, "session folder: no space\n")):
+            with (self.subTest(cause=cause, fails=fails), redirect_stderr(StringIO()) as errors,
+                  patch.object(session_folder, "hold_folder_publication", side_effect=cause) as publication):
+                try:
+                    with session_folder.prepare_launch(launch, environment, self.root) as prepared:
+                        self.assertEqual(prepared, environment)
+                        if fails:
+                            raise FileNotFoundError("claude")
+                except FileNotFoundError:
+                    self.assertTrue(fails)
+                publication.assert_called_once()
+                self.assertEqual(errors.getvalue(), told)
+
+    def test_a_worker_start_does_not_tell_a_held_name(self) -> None:
+        self.root.mkdir()
+        held = folder_publication.PublicationNameHeld(folder_publication.PublicationKey(self.root, (session_folder.HOLDS,)))
+        for cause, told in ((held, ""), (OSError("no space"), "session folder: no space\n")):
+            with (self.subTest(cause=cause), redirect_stderr(StringIO()) as errors,
+                  patch.object(session_folder, "hold_folder_publication", side_effect=cause) as publication):
+                session_folder.PendingWorkerFolder(self.root / "worker", "launch").publish("m1", "session")
+                publication.assert_called_once()
+                self.assertEqual(errors.getvalue(), told)
 
     def test_claude_holds_its_folder_across_exec_until_exit(self) -> None:
         self.root.mkdir()

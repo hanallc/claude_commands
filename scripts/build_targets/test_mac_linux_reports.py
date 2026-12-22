@@ -599,6 +599,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                         f'#!/bin/sh\necho >> {shlex.quote(str(marker))}\n'
                         + 'echo "A dbus-run-session line must stay outside the JSON result."\n'
                         + '[ "$1" = -- ] && shift\nexec "$@"\n')
+        del os.environ['FIXTURE_FORK_RUN_COPY']
         result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
         self.assertTrue(result.passed)

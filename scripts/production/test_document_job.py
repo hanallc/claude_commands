@@ -6,6 +6,7 @@ import os
 import subprocess
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
@@ -306,6 +307,39 @@ class DocumentJobCleanupTests(StaffTestCase):
             result = worker_panes.start_or_resume(parent.id, staff.WorkerName.parse(name), "review")
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
             "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
+
+    def test_only_a_codex_designer_brief_names_the_plan_write_tools(self) -> None:
+        runner = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        producer = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-producer")
+        cases: tuple[tuple[staff.StaffRow, staff.NativeFamily, staff.DocumentJobRole, bool, bool], ...] = (
+            (producer, "codex", "designer", True, True),
+            (producer, "codex", "reviewer", True, True),
+            (runner, "codex", "designer", True, False),
+            (runner, "codex", "reviewer", False, False),
+            (runner, "claude", "designer", False, False))
+        for parent, family, role, named, messages in cases:
+            with self.subTest(parent=parent.kind, family=family, role=role):
+                brief = astra_work.DocumentBrief(parent.id, f"tools-{family}-{role}", role, "", str(self.root.resolve()),
+                                                "Write the plan.", (), (str(self.root.resolve() / "plan.md"),))
+                folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
+                profile = astra_work.JobProfile(family, "fixture-model", "medium", "", f"{family}1")
+                with (patch.object(document_job, "document_job_profile", return_value=profile),
+                      patch.object(document_job, "start_document_job") as start):
+                    _ = document_job.open_document_job(folder, brief, parent)
+                start.assert_called_once_with(folder, parent)
+                sentence = ("Edit them with the plan_write tools write_plan and edit_plan. "
+                            + "These tools work in the read-only sandbox.")
+                text = (folder / "brief.md").read_text(encoding="utf-8")
+                self.assertEqual(sentence in text, named)
+                self.assertEqual("Send staff messages with the plan_write tool send_message." in text, messages)
+                if messages:
+                    self.assertIn("If a question blocks the work, send it and end the turn without the DONE line.", text)
+                    self.assertIn("The answer arrives as a user message.", text)
+                    self.assertIn("If a reminder arrives before the answer, end the turn without the DONE line again.", text)
+                    self.assertIn("Use the DONE line only when the work is complete.", text)
+                    if role == "reviewer":
+                        self.assertIn("This job asks for a high end review. Edit only the named plan paths.", text)
+                        self.assertNotIn("Use read-only access", text)
 
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
@@ -802,7 +836,7 @@ print(json.dumps(servers))
         ):
             with patch.object(subprocess, "run", side_effect=[result]) as run:
                 with self.assertRaises(ValueError) as caught:
-                    document_job.restrict_servers(self.root, self.root, [], plan_write.SERVER_NAME)
+                    document_job.restrict_servers(self.root, self.root, [], {plan_write.SERVER_NAME})
                 self.assertEqual(str(caught.exception), f"{failure} {cause}")
                 self.assertEqual(run.call_args.kwargs["timeout"], 7)
 
@@ -815,10 +849,16 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
         codex.chmod(0o700)
         arguments = ["-c", plan_write.codex_config(self.root)]
         with self.assertRaises(ValueError) as caught:
-            document_job.restrict_servers(self.root, self.root, arguments, plan_write.SERVER_NAME)
+            document_job.restrict_servers(self.root, self.root, arguments, {plan_write.SERVER_NAME})
         self.assertEqual(str(caught.exception), "The Codex account must enable only the plan_write server. "
                          + "Still on: other.tools. Remove them from the account config.toml.")
         self.assertEqual(arguments[-2:], ["-c", 'mcp_servers."other.tools".enabled=false'])
+
+    def test_producer_review_refuses_a_third_enabled_server(self) -> None:
+        enabled = ["host_diagnostics", "plan_write", "extra"]
+        with (patch.object(document_job, "_enabled_servers", return_value=enabled),
+              self.assertRaisesRegex(ValueError, "Still on: extra")):
+            document_job.restrict_servers(self.root, self.root, [], {"host_diagnostics", "plan_write"})
 
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
@@ -843,7 +883,7 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
         pane: pane_reader.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
                                     "session_id": ""}
         clients: list[herdr.ForegroundLaunch] = []
-        verify_policy = document_job.verify_document_job_policy
+        verify = document_job.verify_document_job_policy
         self.install_codex_servers()
 
         def account(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
@@ -859,6 +899,9 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
             current = astra_work.read_document_job(folder)
             self.assertIsInstance(current.launch, astra_work.JobLaunchUnproved)
             self.assertEqual(destination.label, current.name)
+            self.assertTrue(destination.label.endswith("-" + current.brief.role))
+            verify_policy = partial(verify, caller_kind=caller.kind)
+            dual = current.brief.caller == producer.id and current.brief.role == "reviewer"
             native = fixture_runtime_id(current.name)
             pane.update({"session_id": native, "label": current.name})
             agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
@@ -884,12 +927,22 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                     name, setting = plan_write.SERVER_NAME, plan_write.codex_config(folder)
                 else:
                     name, setting = host_diagnostics.SERVER_NAME, host_diagnostics.codex_config()
-                expected = [setting, "mcp_servers.fixture-tools.enabled=false", "mcp_servers.fixture-search.enabled=false"]
+                settings = [setting, plan_write.codex_config(folder)] if dual else [setting]
+                expected = [*settings, "mcp_servers.fixture-tools.enabled=false", "mcp_servers.fixture-search.enabled=false"]
                 self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], expected)
                 for entry in expected:
                     self.assertEqual(options[options.index(entry) - 1], "-c")
                 verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
                               [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
+                servers = f"{name}, {plan_write.SERVER_NAME} servers" if dual else f"{name} server"
+                refusal = f"The {current.brief.role} requires only the {servers} for this job."
+                if dual:
+                    writer = plan_write.codex_config(folder)
+                    for invalid in (options + ["-c", writer], options + ["-c", "mcp_servers.plan_write.enabled=false"],
+                                    [arg for arg in options if arg != writer]):
+                        with self.assertRaises(ValueError) as caught:
+                            verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
+                        self.assertEqual(str(caught.exception), refusal)
                 index = options.index(setting)
                 without_approval = setting.replace(',default_tools_approval_mode="approve"', "")
                 for invalid in (options[:index - 1] + options[index + 1:],
@@ -903,8 +956,7 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                                 [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
                     with self.assertRaises(ValueError) as caught:
                         verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
-                    self.assertEqual(str(caught.exception),
-                                     f"The {current.brief.role} requires only the {name} server for this job.")
+                    self.assertEqual(str(caught.exception), refusal)
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)
@@ -973,7 +1025,7 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
               patch.object(member_launch, "document_job_account", side_effect=account),
               patch.object(accounts, "configured_launch_account", side_effect=selected_account),
               patch.object(codex_hooks, "document_job_hooks", side_effect=job_hooks),
-              patch.object(document_job, "verify_document_job_policy", wraps=verify_policy) as policy,
+              patch.object(document_job, "verify_document_job_policy", wraps=verify) as policy,
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),
               patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
@@ -981,6 +1033,21 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
               patch.object(pane_reader.HerdrReader, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "foreground_launch", side_effect=foreground),
               patch.object(herdr.Herdr, "prompt", side_effect=native_prompt)):
+            with self.subTest(plan="absent"), patch.object(document_job, "start_document_job"):
+                path = str(checkout / "design.md")
+                revision = astra_work.job_revision(checkout, path)
+                self.assertEqual(revision.digest, "absent")
+                brief = astra_work.DocumentBrief(producer.id, "new-plan", "designer", "layout #1", str(checkout),
+                                                "Write the design.", (revision,), (path,))
+                folder = astra_work.job_folder(astra_work.document_job_id(producer.id, brief.request_id))
+                _ = document_job.open_document_job(folder, brief, producer)
+                job = astra_work.read_document_job(folder)
+                self.assertEqual(job.profile.family, "codex")
+                _, options = document_job.document_job_launch_options(job, folder, caller_kind=producer.kind)
+                self.assertFalse((folder / "documents.md").exists())
+                self.assertNotIn("Use the named documents supplied with this prompt.", (folder / "brief.md").read_text())
+                self.assertFalse(any("model_instructions_file" in option for option in options))
+
             for caller in (producer, showrunner, director):
                 for role, default_family, named_family in (("designer", "claude", "codex"), ("reviewer", "codex", "claude")):
                     for profile, family in (("", default_family), ("layout #1", named_family), ("other", default_family)):
@@ -989,12 +1056,19 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                             args = ["--role", role, "--request-id", request, "--prompt", str(source), "--cwd", str(checkout),
                                     "--document", plan.name, "--prior-finding", "F001", "--ruling", "Use the run revision.",
                                     "--nate-decision", "Keep ordinary reviews."]
-                            if role == "designer":
+                            writable = role == "designer" or (caller == producer and not profile)
+                            if writable:
                                 args.extend(("--paths", str(paths)))
                             if profile:
                                 args.extend(("--profile-name", profile))
                             environment = {**os.environ, "HERDR_PANE_ID": "w1:p0", "CLAUDE_CODE_SESSION_ID": "",
                                            "CODEX_THREAD_ID": caller.current_session}
+                            if role == "reviewer" and (caller != producer or family == "claude"):
+                                count = len(launches)
+                                refused = invoke_cli(assign, assign.main, [*args, "--paths", str(paths)], environment, checkout)
+                                self.assertEqual(refused.returncode, 2)
+                                self.assertIn("Claude" if caller == producer else "read-only", refused.stderr)
+                                self.assertEqual(len(launches), count)
                             result = invoke_cli(assign, assign.main, args, environment, checkout)
                             self.assertEqual(result.returncode, 0, result.stderr)
                             job = astra_work.read_document_job(launches[-1])
@@ -1004,7 +1078,7 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                             self.assertEqual(job.brief.prior_findings, ("F001",))
                             self.assertEqual(job.brief.rulings, ("Use the run revision.",))
                             self.assertEqual(job.brief.nate_decisions, ("Keep ordinary reviews.",))
-                            self.assertEqual(job.brief.plan_paths, (str(plan),) if role == "designer" else ())
+                            self.assertEqual(job.brief.plan_paths, (str(plan),) if writable else ())
                             self.assertIn(job.id, result.stdout)
                             count = len(launches)
                             retry = invoke_cli(assign, assign.main, args, environment, checkout)

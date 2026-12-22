@@ -438,6 +438,17 @@ def _apply(row: staff.StaffRow, pane: unit_lookup.LabeledSession, target: models
     return SessionResult(SessionState.CONFIRMED)
 
 
+def _apply_if_live(row: staff.StaffRow, pane: unit_lookup.LabeledSession, target: models_registry.LaunchSettings,
+                   checks: ScreenChecks) -> SessionResult:
+    """Report a session as absent when its pane closed after the first observation."""
+    result = _apply(row, pane, target, checks)
+    if result.state is SessionState.FAILED:
+        current = _observe([row])[row.id]
+        if isinstance(current, SessionResult) and current.state is SessionState.ABSENT:
+            return current
+    return result
+
+
 def _checks(settings: conf.ConfigRead) -> ScreenChecks:
     return ScreenChecks(settings.number("screen_wait_seconds"), settings.number("pane_timeout_seconds"))
 
@@ -504,9 +515,7 @@ def on_remote(arguments: list[str]) -> int:
         if prove and target is not None:
             results[row.id] = _prove_profile_pane(row, owner, target)
         elif isinstance(owner, unit_lookup.LabeledSession):
-            results[row.id] = SessionResult(SessionState.PANE) if target is None else _apply(row, owner, target, checks)
-        elif target is not None and owner.state == SessionState.ABSENT:
-            results[row.id] = SessionResult(SessionState.FAILED, "the pane stopped before the update")
+            results[row.id] = SessionResult(SessionState.PANE) if target is None else _apply_if_live(row, owner, target, checks)
         else:
             results[row.id] = owner
         results[row.id] = _with_move_cause(row, results[row.id])
@@ -537,7 +546,7 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
             if there.state == SessionState.PANE:
                 result = SessionResult(SessionState.FAILED, "both hosts report a pane for the conversation")
             else:
-                result = _apply(row, here, target, checks)
+                result = _apply_if_live(row, here, target, checks)
         elif there.state == SessionState.PANE:
             remote_rows.append(row)
             continue
@@ -550,7 +559,7 @@ def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchS
         results[row.id] = _with_move_cause(row, result)
     applied = _peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
                             (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
-                             SessionState.NO_PANE, SessionState.MOVING), limit={"kind": "while link alive"})
+                             SessionState.ABSENT, SessionState.NO_PANE, SessionState.MOVING), limit={"kind": "while link alive"})
     results.update((row.id, _with_move_cause(row, applied[row.id])) for row in remote_rows)
     return results
 

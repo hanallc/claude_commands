@@ -1031,25 +1031,34 @@ def validate_phase_task(match: re.Match[str]) -> None:
         raise ScratchError(f"{match[0]!r}: phase {phase!r} is not in registered plan {plan}; {hint}")
 
 
+def task_slug(task: str, word: str) -> str:
+    match = checked_task(task)
+    validate_phase_task(match)
+    if word and not WORD.fullmatch(word):
+        raise ScratchError(f"{word!r}: a name is letters, digits, - and _")
+    # The record keeps an until: task's time, so its folder name holds only the word.
+    return "" if match["kind"] == "until" else f"{match['kind']}-{match['name'].replace('/', '-')}"
+
+
+def task_spec(parent: Path, slug: str, word: str, settings: conf.ConfigRead, *,
+              prefix: str = "", owner: str = "") -> BuildFolderSpec:
+    suffix = random_suffix(settings)
+    purpose = "-".join(part for part in (slug, word) if part) or "scratch"
+    return BuildFolderSpec(kind="scratch", parent=parent, suffix_length=len(suffix),
+                           purpose=prefix + purpose, suffix=suffix, owner=owner)
+
+
 def target(task: str, word: str, *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Path:
     """The new folder's path for the task; never one that exists."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    match = checked_task(task)
-    validate_phase_task(match)
-    if word and not WORD.fullmatch(word):
-        raise ScratchError(f"{word!r}: a name is letters, digits, - and _")
-    # The record keeps an until: task's time, so its folder name holds only the word.
-    slug = "" if match["kind"] == "until" else f"{match['kind']}-{match['name'].replace('/', '-')}"
+    slug = task_slug(task, word)
     folder = session_folder.caller_folder()
     if folder is not None:
         return free_name(folder, word or slug or "scratch")
-    suffix = random_suffix(scratch_settings)
-    purpose = "-".join(part for part in (slug, word) if part) or "scratch"
-    return build_folder_path(BuildFolderSpec(kind="scratch", parent=copy_record.root(), suffix_length=len(suffix),
-                                            purpose=purpose, suffix=suffix))
+    return build_folder_path(task_spec(copy_record.root(), slug, word, scratch_settings))
 
 
 def free_name(folder: Path, name: str) -> Path:
@@ -1334,7 +1343,16 @@ def is_throwaway(path: Path, *, intent: RemovalIntentAccess = RemovalIntentAcces
     return isinstance(record, copy_record.Registered) and record.fields.get("throwaway") is True
 
 
-def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> bool:
+def pending_build_clone(path: Path) -> bool:
+    """Check the external task record after a removal moves the clone."""
+    pending = checked_removal(path)
+    return (isinstance(pending, copy_record.Registered)
+            and pending.fields.get("removal_version") == REMOVAL_VERSION
+            and copy_record.is_build_clone(path, removal=pending))
+
+
+def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, *,
+                         recover_removal: bool = False) -> bool:
     """Keep managed build and source paths outside legacy scratch removal."""
     try:
         locations = (path.parent.resolve() / path.name, path.resolve())
@@ -1350,8 +1368,11 @@ def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseCon
         if location.is_relative_to(build):
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)
-                    or location.is_relative_to(build / "session")):
-                return True
+                    or location.is_relative_to(build / "session") or copy_record.is_build_clone(location)):
+                if not recover_removal or location.parent != build:
+                    return True
+                if not pending_build_clone(location):
+                    return True
         if location.is_relative_to(workspace):
             parts = location.relative_to(workspace).parts
             if len(parts) < 2 or copy_record.copy_folder(workspace.joinpath(*parts[:2])) is None:
@@ -1933,7 +1954,7 @@ def folders(*, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfi
     candidates.update(dict.fromkeys(sorted(listed)))
     candidates.update(dict.fromkeys((*copy_paths(), *pending_copy_paths(copy_record.copies_root()))))
     candidates.update(dict.fromkeys(Path(path) for path, held in holds(scratch_settings=scratch_settings).items()
-                                    if held["task"].startswith("gate:worker-")))
+                                    if held["task"].startswith("gate:worker-") or copy_record.is_build_clone(Path(path))))
     found: list[Folder] = []
     for path in candidates:
         record = task_of(path, scratch_settings=scratch_settings) if not path.is_symlink() else copy_record.NotRegistered()
@@ -2892,7 +2913,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 or isinstance(request, (SelectedCopyRemoval, ExpiredFolderRemoval))):
             return KeptFolder(path, "the numbered copy owner handles removal")
         return remove_numbered_folder(numbered, dry_run=dry_run)
-    if removal_parent is None and protected_build_path(path):
+    if removal_parent is None and protected_build_path(path, recover_removal=True):
         return KeptFolder(path, "the build folder owner handles removal")
     scope = BusyMarkScope()
     lock = (judgment_lock(path, scope=scope) if dry_run else
@@ -2940,6 +2961,8 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
             if checked_source is not None and directory_source and parent is not None and held is not None:
                 held.source = descendants.enter_context(parent.open_child(path.name, checked_source))
                 _ = descendants.callback(setattr, held, "source", None)
+            if removal_parent is None and protected_build_path(path, recover_removal=True):
+                return KeptFolder(path, "the build folder owner handles removal")
             if isinstance(request, FinishAbsentRemoval) and present:
                 return KeptFolder(path, "source exists again")
             pending = pending_removal(path, scratch_settings=scratch_settings)

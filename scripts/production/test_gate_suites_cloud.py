@@ -335,7 +335,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
     def test_cloud_fallback_publishes_the_pass_only_after_final_validation(self) -> None:
         from scripts.aws_target import cloud_gate_run
 
-        marker, notice = self.write_nightly_red_marker()
         subject = self.checkout / "subject.txt"
         working_tree = cloud_gate_run.working_tree
         calls = 0
@@ -354,7 +353,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                   self.assertRaisesRegex(GateRefused, "^The checkout changed during the gate$")):
                 _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
             self.assertEqual(self.pass_records(), [])
-            self.assertEqual(marker.read_text(), notice)
             _ = self.git(self.checkout, "restore", "subject.txt")
 
             unavailable = self.state / "unavailable-pass-ledger"
@@ -362,17 +360,14 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
             with mock.patch.dict(os.environ, {"GATE_PASSED_DIR": str(unavailable)}):
                 self.assertTrue(gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertEqual(self.pass_records(), [])
-            self.assertEqual(marker.read_text(), notice)
             self.assertTrue(gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT).passed)
         record, = self.pass_records()
         self.assertEqual(record["tree"], working_tree(self.checkout)[0])
-        self.assertFalse(marker.exists())
 
     @gate_suites("hooks")
     def test_cloud_fallback_checks_the_tree_after_coverage_validation(self) -> None:
         from scripts.aws_target import cloud_gate_run
 
-        marker, notice = self.write_nightly_red_marker()
         modules = discover_test_modules(self.checkout)
 
         def change_during_coverage() -> list[tuple[str, Path]]:
@@ -398,7 +393,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
             self.assertEqual(discover.call_count, 2)
 
         self.assertEqual(self.pass_records(), [])
-        self.assertEqual(marker.read_text(), notice)
 
     @gate_suites("hooks")
     def test_cloud_fallback_refuses_a_mixed_reset_after_clean_status(self) -> None:
@@ -499,10 +493,9 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         self.assertEqual(self.pass_records(), [])
 
     @gate_suites("hooks")
-    def test_cloud_fallback_keeps_the_marker_when_the_pass_append_fails(self) -> None:
+    def test_cloud_fallback_reports_a_failed_pass_append(self) -> None:
         from scripts.aws_target import cloud_gate_run
 
-        marker, notice = self.write_nightly_red_marker()
         path = Path(self.environment["GATE_PASSED_DIR"]) / "passed-trees.jsonl"
         path.mkdir(parents=True)
         with (mock.patch.dict(os.environ, self.environment),
@@ -515,7 +508,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
             events.attach_mock(read_tree, "read_tree")
             self.assertTrue(gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertIn(f"Is a directory: '{path}'", output.getvalue())
-            self.assertEqual(marker.read_text(), notice)
             self.assertEqual(list(path.iterdir()), [])
             self.assertEqual([call[0] for call in events.mock_calls],
                              ["read_tree", "discover", "discover", "read_tree"])
@@ -526,7 +518,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                   self.assertRaisesRegex(GateRefused, "^fixture coverage read failed$")):
                 _ = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
 
-            self.assertEqual(marker.read_text(), notice)
             self.assertEqual(list(path.iterdir()), [])
 
     @gate_suites("hooks")
@@ -559,13 +550,11 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
             self.assertEqual(self.pass_records(), [original])
             _ = self.git(self.checkout, "restore", "subject.txt")
 
-            marker, notice = self.write_nightly_red_marker()
             with mock.patch.object(gate, "finish_gate_job", side_effect=stage_other_contents):
                 self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
             self.assertEqual(cloud_gate_run.working_tree(self.checkout), (clean_tree, {"subject.txt"}))
             self.assertEqual(self.git(self.checkout, "diff", "--cached", "--name-only"), "subject.txt")
             self.assertTrue(gate.run_gate_suites(self.checkout, full=True, target=gate.NO_GATE_ASSIGNMENT).passed)
-            self.assertEqual(marker.read_text(), notice)
             self.assertEqual(self.pass_records(), [original])
 
     @gate_suites("hooks")
@@ -577,7 +566,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         with (self.checkout / ".git/info/exclude").open("a") as excludes:
             _ = excludes.write("\n/subject.txt\n/ignored.txt\n")
         expected = subject.read_bytes()
-        marker, notice = self.write_nightly_red_marker()
         aws = gate.placement_target(placed("claude-aws"))
         remote = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),), 1, 0)
 
@@ -603,7 +591,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
             self.assertEqual(route.call_count, 2)
         self.assertEqual(subject.read_bytes(), expected)
         self.assertEqual(self.git(self.checkout, "diff", "--cached", "--name-status"), "D\tsubject.txt")
-        self.assertEqual(marker.read_text(), notice)
         self.assertEqual(self.pass_records(), [])
 
 

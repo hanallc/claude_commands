@@ -3378,6 +3378,21 @@ class TurnEndTests(unittest.TestCase):
         assert isinstance(finished, progress_history.HookCompletion)
         self.assertTrue(finished.finished)
 
+        with self.subTest(end_worker=True):
+            name = "end-on-close"
+            result = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), "impl", self.case.prompt,
+                session_dir=self.case.run_dir, slot=name, phase="8", kind="impl", launcher_command=["assign.sh"],
+                reply=self.case.reply, completion_actions=pass_recorder.CompletionActions(end_worker=True))
+            self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
+            self.case.agent.notice_failures = 1
+            with self.assertRaisesRegex(ValueError, "director message failed"):
+                _ = self.case.finish(name)
+            with (patch.object(self.case.fixture.world, "close_terminal_pane", return_value=False),
+                  redirect_stderr(io.StringIO())):
+                self.assertIs(worker.restore(self.case.fixture.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(self.case.agent.notices[-1].count("pane close is incomplete"), 1)
+            self.assertIs(worker.restore(self.case.fixture.parent.id), worker.ExitCode.OK)
+
         for failure in ("pane close", "state write"):
             with self.subTest(retry="finish-pass after recorder cancellation", failure=failure):
                 name = "retry-cancel-" + failure.replace(" ", "-")

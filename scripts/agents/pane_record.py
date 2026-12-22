@@ -66,7 +66,7 @@ ANCESTOR_LIMIT = 16
 PROC = Path(os.environ.get("HERDR_PROC", "/proc"))
 
 
-def _codex_profile_arguments(arguments: Sequence[str]) -> tuple[str, str]:
+def codex_profile_arguments(arguments: Sequence[str]) -> tuple[str, str]:
     model, effort = "", ""
     remaining = iter(arguments)
     for argument in remaining:
@@ -97,7 +97,7 @@ def verify_native_profile(settings: models_registry.LaunchSettings, arguments: S
         raise ValueError("the native process uses another account home")
     expected_model = settings.model
     if settings.kind == "codex":
-        model, effort = _codex_profile_arguments(arguments)
+        model, effort = codex_profile_arguments(arguments)
     else:
         flags = parse_claude_flags(arguments)
         model, effort = flags.value(frozenset({"--model"})), flags.value(frozenset({"--effort"}))

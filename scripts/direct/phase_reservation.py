@@ -30,7 +30,8 @@ same checkpoint commit and leaves `reservation_released`. A style ticket's check
 releases the reservation from that worktree and clears the record. Released phases take no part in edit
 attribution or lost-record repair while their plan review finishes. A recorder-open phase with no
 state file and no berth mapping of its own was never enrolled, as FinalGate's `final` phase, and is
-no lost record. The hook opens ad hoc work for edits in a folder with no open work. It reads the recorder's
+no lost record. The hook opens ad hoc work for edits in a folder with no open work.
+The release of that work removes its folder. The hook reads the recorder's
 state in process. `progress_history.py finish-phase` clears an inactive state when the
 phase completes. `start-phase` restores a finished phase's enrolled state from the kept board answer and removes the release marker.
 It removes the worktree override and baselines before the next claim.
@@ -73,13 +74,14 @@ from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 from stat import S_ISDIR
-from typing import Literal, NamedTuple, TypedDict, cast, overload
+from tempfile import TemporaryDirectory
+from typing import Literal, NamedTuple, TextIO, TypedDict, cast, overload
 from uuid import UUID, uuid4
 
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
-from scripts.lib import berth_board, build_folders, copy_record, git_files, unit_runs
+from scripts.lib import berth_board, build_folders, copy_record, git_files, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -1278,10 +1280,33 @@ def _recorded(state: dict[str, object]) -> str:
 @contextmanager
 def phase_lock(phase_dir: Path) -> Generator[None]:
     """Hold the phase's one lock across a read of its state or baseline and the write that follows."""
-    phase_dir.mkdir(parents=True, exist_ok=True)
-    with (phase_dir / (BASELINE_FILE + ".lock")).open("a") as lock:
-        worker_lifecycle.acquire_flock(lock)
+    with _open_phase_lock(phase_dir):
         yield
+
+
+def _open_phase_lock(phase_dir: Path) -> TextIO:
+    """Lock the phase folder. The release of an edit claim can remove the folder during the wait, so lock its new one."""
+    path = phase_dir / (BASELINE_FILE + ".lock")
+    while True:
+        phase_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(FileNotFoundError):
+            lock = path.open("a")
+            try:
+                worker_lifecycle.acquire_flock(lock)
+                if os.path.samestat(os.fstat(lock.fileno()), path.stat()):
+                    return lock
+            except BaseException:
+                lock.close()
+                raise
+            lock.close()
+
+
+def _remove_released_edit(directory: Path) -> None:
+    """Remove the folder of a released edit claim under its lock. One rename takes it away from the next claim."""
+    temporary = run_directory(directory) / session_folder.TEMP
+    temporary.mkdir(mode=0o700, exist_ok=True)
+    with TemporaryDirectory(dir=temporary, ignore_cleanup_errors=True) as released:
+        _ = directory.rename(Path(released) / directory.name)
 
 
 def _write_state(phase_dir: Path, state: dict[str, object]) -> None:
@@ -1542,6 +1567,10 @@ def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *
             raise StateRefused(f"the phase is {kind}; commit its checkpoint and confirm the release first")
         if location != phase_dir:
             _adopt_session_level_files(location)
+        if phase_name(phase_dir).startswith(EDIT_WORK_PREFIX):
+            _forget_released_work_name(phase_dir)
+            _remove_released_edit(phase_dir)
+            return True
         if released:
             # Publish proof before unlinking the state, so a concurrent edit never sees a lost record.
             write_text_atomic(phase_dir / RELEASED_FILE, released + "\n")
@@ -2391,6 +2420,10 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
                 raise StateRefused(f"{directory}: Berth did not confirm the release of {reservation}: {detail}")
         if location != directory:
             _adopt_session_level_files(location)
+        if phase_name(directory).startswith(EDIT_WORK_PREFIX):
+            _forget_released_work_name(directory, owner)
+            _remove_released_edit(directory)
+            return reservation
         write_text_atomic(release_marker, pending.checkpoint_commit + "\n")
         _forget_released_work_name(directory, owner)
         (directory / STATE_FILE).unlink()
@@ -3358,9 +3391,7 @@ def _adhoc_files_are_clean(root: Path, directory: Path) -> bool:
 
 
 def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
-    """Release the unit's ad hoc work at the checkpoint in this checkout."""
-    from scripts.berth import work_name
-
+    """Release the unit's ad hoc work at the checkpoint in this checkout, and remove its folder."""
     phase = _adhoc_edit_phase(run, root)
     path = phase.directory / STATE_FILE
     if not phase.directory.is_dir():
@@ -3380,8 +3411,7 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
                 if session_reservation(root, key) is not None:
                     raise StateRefused(f"{path}: cannot confirm the ad hoc reservation")
                 _forget_released_work_name(phase.directory)
-                (phase.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
-                path.unlink()
+                _remove_released_edit(phase.directory)
                 return ""
             state = _active_state(phase.phase, held)
             kind = ACTIVE
@@ -3391,9 +3421,8 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             # Berth can end the reservation first: the unit's phase release, or a reconciliation.
             # Its session map then drops the key, so the record only needs to end.
             if reservation and _string(_lifecycle(root, reservation).get("status")) in RELEASED_LIFECYCLES:
-                write_text_atomic(phase.directory / RELEASED_FILE, checkpoint + "\n")
                 _forget_released_work_name(phase.directory)
-                path.unlink()
+                _remove_released_edit(phase.directory)
                 return reservation
         if kind == ACTIVE:
             fields = _object(state.get("active_phase_reservation"))
@@ -3426,9 +3455,8 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             board = _lifecycle(root, reservation)
         if board.get("status") not in CHECKPOINT_RECORDED or board.get("protected_tip") != checkpoint:
             raise StateRefused(f"{path}: Berth did not confirm the release of {reservation} at {checkpoint}")
-        write_text_atomic(phase.directory / RELEASED_FILE, checkpoint + "\n")
         _forget_released_work_name(phase.directory)
-        path.unlink()
+        _remove_released_edit(phase.directory)
         return reservation
 
 

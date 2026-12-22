@@ -357,6 +357,8 @@ class OrgChartTests(ListPageFixture):
             stream = io.BufferedReader(raw, buffer_size=buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE)
             return stream if mode == "rb" else io.TextIOWrapper(stream, encoding=encoding, errors=errors, newline=newline)
 
+        # Repair the index now, because the server has no background repair here.
+        _ = the_list.refresh_list_projections()
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(studio_cache.StudioPageCache, "start"),

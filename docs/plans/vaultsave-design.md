@@ -11,6 +11,8 @@ Pass `core.fsync=committed` per Git command during the first save and scheduled 
 1. List changed and deleted tracked paths against `HEAD` and untracked paths from `git ls-files --others --exclude-standard`.
 2. Apply the text rule below at every depth. Keep paths separate with NUL delimiters and use literal Git pathspecs.
 3. Mark eligible new paths with intent to add. Commit the selected paths with `git commit --only`.
+   A new file can be deleted during the save. The save leaves it out, saves the other paths and removes its own intent-to-add entry.
+   A failed commit also removes the entries that the save made. The save does not change entries from other sessions.
    Each Git call that names paths takes at most `PATH_BATCH` (100) of them, so a large save makes one commit per batch.
    A clean filter starts one process per path. One call for all paths can pass the `vault_git_seconds` limit.
 4. Log the result, the file count, and the commit hash when there is one.
@@ -130,6 +132,10 @@ Use temporary fixture repositories and a local bare remote for all tests.
 | `test_vault_save_preserves_staged_changes` | A staged user change stays staged; the other text is saved and the run exits 1. |
 | `test_an_index_entry_older_than_head_fails_the_first_run_and_the_other_text_is_saved` | An index entry older than HEAD fails the first run. |
 | `test_a_write_during_the_commit_leaves_no_index_entry_older_than_head` | A write during the commit leaves no staged entry. |
+| `test_a_new_file_deleted_before_the_commit_leaves_no_index_entry` | The run ends clean, and the entries of other sessions stay. |
+| `test_a_new_file_deleted_before_the_commit_does_not_stop_the_other_text` | The other files are saved, in one commit and in many. |
+| `test_a_new_file_deleted_before_the_add_does_not_stop_the_other_text` | A deletion before the mark does not stop the save. |
+| `test_a_failed_commit_leaves_no_intent_entry_and_the_next_run_saves` | A failed commit leaves the new file untracked. The next run saves it. |
 | `test_a_stop_on_two_runs_in_a_row_alerts_the_duty_holder_once` | The second stopped run alerts the duty holder once; a full save clears the stop. |
 | `test_hanadocs_push_retries` | A rejected push leaves a reviewed commit. A retry publishes the same commit. |
 | `test_vault_save_checks_first_push` | The scan covers outgoing history. A changed file, mode, filter, or manifest hash blocks the first push. |

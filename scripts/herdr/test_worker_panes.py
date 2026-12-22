@@ -5274,6 +5274,8 @@ worker.{row.id}=320000
         self.assertIsInstance(found[absent.id], worker_panes.UncertainWorker)
 
     def test_starting_pane_keeps_worker_absence_unproved_without_a_warning(self) -> None:
+        from scripts.production import worker
+
         row = self.worker(family="codex")
         pane = "w1:p9"
         self.world.add(row, pane, live=False, family="codex", label="starting")
@@ -5290,13 +5292,31 @@ worker.{row.id}=320000
                 row, f"{pane}: Codex has no current session identity; absence is unproved"))
             self.assertEqual(errors.getvalue(), "")
 
+            with redirect_stderr(io.StringIO()) as direct:
+                self.assertEqual(worker.restore(self.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(len(direct.getvalue().splitlines()), 1)
+            self.assertIn("Codex has no current session identity", direct.getvalue())
+
             self.world.add(self.parent, "w1:p8", live=False, label="unreadable")
             self.world.unknown["w1:p8"] = "process permission denied"
             self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+            incomplete = self.observation(row)
+            assert isinstance(incomplete, worker_panes.UncertainWorker)
+            self.assertFalse(detached_runs.retry_pane_change(incomplete.reason, time.monotonic()))
             self.assertIn("pane evidence is unknown: process permission denied", errors.getvalue())
             self.assertIn("pane evidence is incomplete; absence is unproved", errors.getvalue())
 
-        self.world.remove_pane("w1:p8")
+            self.world.remove_pane("w1:p8")
+            self.world.record(row, pane, family="codex")
+            starting = self.observation(row)
+            assert isinstance(starting, worker_panes.ProcessUnknownWorker)
+            self.assertTrue(detached_runs.retry_pane_change(starting.reason, time.monotonic()))
+            self.world.unknown[pane] = "process permission denied"
+            with redirect_stderr(io.StringIO()) as unreadable:
+                self.assertEqual(worker.restore(self.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(unreadable.getvalue().count("process permission denied"), 1)
+            del self.world.unknown[pane]
+
         self.world.processes[pid] = process
         with redirect_stderr(io.StringIO()) as errors:
             self.assertIsInstance(self.observation(row), worker_panes.OpenWorker)

@@ -325,8 +325,8 @@ under that directory. This avoids half-applied durable-state writes.
   `sitecustomize.py` refuses a second direct test in the same command or session.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Put saved run output (traces, captures, logs) in `${PHASE_DIR}/bulk/`.
-  Keep the output under a few GB. The sweep lists it when the phase ends.
-  To keep the output, write a reason in `bulk/KEEP`.
+  Keep the output under a few GB. The sweep lists the whole work folder some days after its work ends.
+  To keep the whole folder, write a reason in `bulk/KEEP`.
   Keep prompts, replies and small notes beside `bulk/`. Use the run's `tmp/` for TMPDIR.
   Build trial merges in your own worktree as usual.
   Ask natedev for room before a run that

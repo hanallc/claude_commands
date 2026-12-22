@@ -10,7 +10,7 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-phase-data, ended-work-folder, finished-worktree, old-unit, retired-unit-run or session.
+Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -3932,13 +3932,16 @@ def mac_build_outputs(mirror: Path) -> list[MacBuildOutput]:
 
 def mac_mirror_output(checkout: Path, mirror: Path) -> tuple[MacBuildOutput, ...]:
     target = checkout / "target"
-    if (removal_guard.is_real_directory(checkout) and build_folders.has_mac_mirror_mark(checkout)
+    if (not copy_record.in_build_clone(checkout) and removal_guard.is_real_directory(checkout)
+            and build_folders.has_mac_mirror_mark(checkout)
             and removal_guard.is_real_directory(target)):
         return (MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror),)
     return ()
 
 
 def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput]:
+    if copy_record.is_build_clone(repo):
+        return []
     # A legacy target can sit directly under ~/build.
     if (repo / RUSTC_INFO).is_file() and not (repo / RUSTC_INFO).is_symlink():
         return [MacBuildOutput(repo, repo.name, MacOutputLocation.BUILD, build)]
@@ -5385,6 +5388,7 @@ def _hold_floor_pass(floor: int, dry_run: bool, *,
             print(f"lint sweep: filesystem {filesystem.key} at {filesystem.probe_path}")
         if isinstance(policy, MacFloor):
             targets = [target for target in targets if policy.allows(target)]
+        targets = [target for target in targets if not copy_record.in_build_clone(Path(target))]
         target_search = SearchedFloorTargets(targets)
         owners = TargetOwnerIndex(targets, identify_holders=isinstance(policy, NatedevFloor) and not dry_run)
         hold_targets = (build_hold_targets(targets, known_trees, lint_settings=lint_settings, proc=PROC_DIR)
@@ -5894,7 +5898,6 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
 
     kinds = removal_approval.RemovalKind
     return {kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
-            kinds.ENDED_PHASE_DATA: tmp_sweep.ENDED_PHASE_DATA_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
@@ -5931,8 +5934,6 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     if row.tool is removal_guard.Tool.TEMPORARY:
         if row.reason == tmp_sweep.RETIRED_RUN_REASON:
             return kinds.RETIRED_UNIT_RUN
-        if row.reason == tmp_sweep.ENDED_PHASE_DATA_REASON:
-            return kinds.ENDED_PHASE_DATA
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
         return kinds.SCRATCH
@@ -5954,7 +5955,7 @@ FULL_SWEEP_REPORT = "newest-full-sweep"
 # The tmp sweep publishes its own list.
 TEMPORARY_KINDS = frozenset({
     removal_approval.RemovalKind.SCRATCH, removal_approval.RemovalKind.DATACLASS_CODE,
-    removal_approval.RemovalKind.ENDED_PHASE_DATA, removal_approval.RemovalKind.ENDED_WORK_FOLDER,
+    removal_approval.RemovalKind.ENDED_WORK_FOLDER,
     removal_approval.RemovalKind.RETIRED_UNIT_RUN,
 })
 
@@ -6530,6 +6531,14 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         remove_copies=remove_copies)
                 if has_root
                 else finished_output.FinishedBuildFolders())
+    # A clone can have the same layout as a repository with a worktree named target/debug.
+    if isinstance(plan, removal_guard.RemovalList):
+        for path in tuple(plan.rows):
+            if copy_record.in_build_clone(path):
+                del plan.rows[path]
+    finished = replace(finished,
+                       worktree_outputs=tuple(path for path in finished.worktree_outputs if not copy_record.in_build_clone(path)),
+                       numbered_copies=tuple(item for item in finished.numbered_copies if not copy_record.in_build_clone(item.path)))
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
     from scripts.lint import session_sweep
@@ -6539,7 +6548,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     fixed = finished_output.fixed_build_folders(root) if has_root else ()
     if isinstance(scope, finished_output.RepositorySweep):
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
-    outputs = tuple(dict.fromkeys((*finished.kept_outputs, *fixed)))
+    outputs = tuple(path for path in dict.fromkeys((*finished.kept_outputs, *fixed)) if not copy_record.in_build_clone(path))
     removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
     steps.mark("judge")
     status = 0
@@ -6996,6 +7005,7 @@ def _sweep_workspace(roots: list[str], budget_config: conf.ConfigRead, dry_run: 
     """Sweep the resolved output roots to their budget."""
     from scripts.lint import tmp_sweep
 
+    roots = [root for root in roots if not copy_record.in_build_clone(Path(root))]
     if not roots:
         print("lint sweep: no target directory to sweep")
         return tmp_sweep.SkippedSweepAssessment()

@@ -1324,6 +1324,13 @@ class RosterTests(unittest.TestCase):
         self.assertGreater(sum(entry.role == "worker" for entry in entries.values()), 1)
         self.assertEqual(read.call_count, 0)
 
+    def test_roster_reads_the_supplied_run_once_across_parents(self) -> None:
+        self.assertGreater(len(session_staff.pane_parents(staff.snapshot())), 1)
+        with (mock.patch.dict(os.environ, {"UNIT_RUN_DIR": str(self.director_run)}),
+              mock.patch.object(worker_panes, "run_state", wraps=worker_panes.run_state) as read):
+            _ = self._entries()
+        self.assertEqual(read.call_args_list.count(mock.call(self.director_run)), 1)
+
     def test_each_roster_shares_run_scans_across_worker_parents(self) -> None:
         self.assertGreater(len(session_staff.pane_parents(staff.snapshot())), 1)
         with mock.patch.object(unit_runs, "held_by_session", wraps=unit_runs.held_by_session) as scan:
@@ -2552,6 +2559,39 @@ class RosterTests(unittest.TestCase):
             _ = (notes / f"{tool}{number}.md").write_text(f"---\nlogin: {login}\n---\n")
             _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
         return home
+
+    def test_roster_reads_each_codex_home_once_for_many_workers(self) -> None:
+        homes = (self.account_note(1), self.account_note(2))
+        for number, home in enumerate(homes, 1):
+            self._publish_workers(self.director_run / unit_runs.STATE_FILE, {
+                f"worker-{number}-{index}": {"status": "running", "role": "impl"} for index in range(5)
+            }, codex_home=home)
+        # Legacy staff discovery reads the default home before the roster assigns accounts.
+        membership = staff.initial_snapshot()
+        _ = membership.backends
+        with (mock.patch.object(codex_daemon, "loaded_sessions", return_value=self._daemon_sessions()),
+              mock.patch.object(agent_accounts, "codex_account", wraps=agent_accounts.codex_account) as read):
+            result = roster.roster(os.environ, roster.ThisMachine(), membership=membership)
+        self.assertEqual(result.problems, [])
+        entries = {entry.name: entry for entry in result.entries}
+        for number, home in enumerate(homes, 1):
+            with self.subTest(home=home):
+                for index in range(5):
+                    self.assertEqual(entries[f"worker-{number}-{index}"].account, roster.AccountLabel(f"codex{number}"))
+                self.assertEqual(read.call_args_list.count(mock.call(home)), 1)
+
+    def test_roster_reads_each_claude_directory_once_and_sees_a_new_login(self) -> None:
+        directory = self.account_note(3, tool="claude")
+        other = self.account_note(4, tool="claude")
+        with (mock.patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
+              mock.patch.object(account, "claude_account", wraps=account.claude_account) as read):
+            before = self._entries()
+            _ = (directory / ".claude.json").write_bytes((other / ".claude.json").read_bytes())
+            after = self._entries()
+        for name in ("alpha", "session:abd1a227-f410-5c76-bc96-a0c77c0f3ef0"):
+            self.assertEqual(before[name].account, roster.AccountLabel("claude3"))
+            self.assertEqual(after[name].account, roster.AccountLabel("claude4"))
+        self.assertEqual(read.call_args_list.count(mock.call(directory)), 2)
 
     def test_roster_keeps_one_home_identity_per_pass_and_refreshes_after_cutover(self) -> None:
         _ = self.account_note(2, tool="claude")

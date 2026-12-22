@@ -5503,7 +5503,7 @@ class CostLedger:
         from scripts.lib import user_zone
         from scripts.production import duty_alert
 
-        if not isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn):
+        if not isinstance(aws_switch('claude-aws', 'hana-gpu', 'cargo-aws'), AwsOn):
             return False
         if isinstance(key_refusal.read(self.directory), key_refusal.KeyRefused):
             return False

@@ -150,8 +150,7 @@ def studio_review_href(match: item_links.ItemUrlMatch) -> str:
     return studio_link(match).href
 
 
-def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True,
-                   review_labels: bool = False) -> str:
+def item_text_html(text: str, *, paragraphs: bool = False, review_labels: bool = False) -> str:
     """Escape the text and render web links and picture links."""
     render: Callable[[str], str] = html.escape
     if paragraphs:
@@ -165,7 +164,7 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
     marker = "\0"
     while marker in text:
         marker += "\0"
-    for match in item_url_matches(text) if link_urls else ():
+    for match in item_url_matches(text):
         token = f"{marker}url{len(links)}{marker}"
         target = studio_link(match)
         label = "Review item" if review_labels and target.review_key else match.text
@@ -360,16 +359,16 @@ def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
                    counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
                    open_followup: bool, parked: bool, matches_tags: bool, late: bool = False) -> bool:
-    chips = (chip,)
+    question = has_question_to_me(entry, parked=parked, chip=chip, open_ask=open_ask)
     membership = conversation_membership(entry.item)
-    if membership is None and agent_question and entry.item.state is not list_records.ItemState.CLOSED:
-        if open_ask and chip is ListChip.NEEDS_ME:
-            chips = (chip, ListChip.QUESTION)
-        elif chip is ListChip.ANSWERED and (open_ask or not parked):
-            chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
+    chips = (chip,)
+    if question and membership is None and agent_question and chip is ListChip.ANSWERED and (open_ask or not parked):
+        chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
+    elif question and chip is ListChip.NEEDS_ME and open_ask and agent_question:
+        chips += (ListChip.QUESTION,)
     if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
-    if ListChip.QUESTION not in chips and has_work_question(entry):
+    if question and ListChip.QUESTION not in chips:
         chips += (ListChip.QUESTION,)
     if late:
         chips += (ListChip.LATE,)
@@ -399,6 +398,17 @@ def new_model(keeper: staff.StaffId) -> bool:
 
 def has_work_question(entry: ListRecord) -> bool:
     return bool(list_questions.open_questions(entry.item)) and new_model(entry.keeper)
+
+
+def has_question_to_me(entry: ListRecord, *, parked: bool, chip: ListChip, open_ask: bool) -> bool:
+    """Use the row chip after item_reply accounts for unread replies."""
+    if entry.item.state is list_records.ItemState.CLOSED:
+        return False
+    if chip is ListChip.QUESTION or has_work_question(entry):
+        return True
+    if conversation_membership(entry.item) is not None or not the_list.has_open_question_to_nate(entry.item):
+        return False
+    return (chip is ListChip.NEEDS_ME and open_ask) or (chip is ListChip.ANSWERED and (open_ask or not parked))
 
 
 def chip_word(chip: ListChip, definition: workflow.Definition) -> str:
@@ -1548,12 +1558,22 @@ def work_buttons(entry: ListRecord) -> str:
         buttons = '<button name="action" value="work-on-now">Work on now</button>'
         if item.state is list_records.ItemState.NEW:
             buttons += '<button name="action" value="add-to-queue">Add to queue</button>'
-    if item.state is list_records.ItemState.NEW:
-        if isinstance(item.design, (list_records.DesignNeeded, list_records.DesignStarted)):
-            buttons += '<button name="action" value="choose-mockup" data-choice="none">No mockup</button>'
-        elif isinstance(item.design, list_records.DesignSkipped):
-            buttons += '<button name="action" value="choose-mockup" data-choice="first">Mockup first</button>'
     return buttons
+
+
+def mockup_setting(entry: ListRecord) -> str:
+    item = entry.item
+    if (item.state is not list_records.ItemState.NEW
+            or not isinstance(item.design, (list_records.DesignNeeded, list_records.DesignStarted, list_records.DesignSkipped))
+            or not the_list.allows_work_buttons(entry.keeper, item)):
+        return ""
+    selected = "none" if isinstance(item.design, list_records.DesignSkipped) else "first"
+    chips = ""
+    for choice, label in (("first", "Mockup first"), ("none", "No mockup")):
+        action = 'type="button"' if choice == selected else 'name="action" value="choose-mockup"'
+        pressed = str(choice == selected).lower()
+        chips += f'<button {action} data-choice="{choice}" aria-pressed="{pressed}">{label}</button>'
+    return record_table.labelled_chip_row("Mockup", chips, chip_classes="mockup-setting")
 
 
 def unpause_button(item: list_records.ListItem) -> str:
@@ -1653,7 +1673,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     read_receiver = f' data-read-receiver="{html.escape(recipient_name, quote=True)}"' if question else ''
     bug_verdicts = ' data-bug-verdicts' if bug else ''
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
-    return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden + '<div class="list-composer">'
+    return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden
+            + mockup_setting(entry) + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
             + '<div class="list-composer-bar"><div class="list-actions">' + work_buttons(entry)
@@ -2208,22 +2229,26 @@ NEXT_STEP_FENCE = re.compile(
 )
 
 
+def next_step_in_panel(item: list_records.ListItem) -> bool:
+    return item.state is list_records.ItemState.CLOSED or awaits_check(item)
+
+
 class ListProgress(NamedTuple):
     latest_status: str
     status_time: list_records.Timestamp
     next_step: str
     repair_producer_html: str
-    show_next_step: bool
 
-    def next_step_html(self, *, link_urls: bool = False) -> str:
+    def next_step_cell(self, item: list_records.ListItem) -> str:
+        return "—" if next_step_in_panel(item) else self.next_step_html()
+
+    def next_step_html(self) -> str:
         if self.repair_producer_html:
             return '<p>' + self.repair_producer_html + ' repairs it again</p>'
-        if not self.show_next_step:
-            return ""
         original = self.next_step or "Not recorded"
         label = NEXT_STEP_COMMAND_LABEL
         if label not in original:
-            return item_text_html(original, paragraphs=True, link_urls=link_urls)
+            return item_text_html(original, paragraphs=True)
         text = original.replace("\r\n", "\n").replace("\r", "\n")
         fences = list(NEXT_STEP_FENCE.finditer(text))
         paragraphs: list[str] = []
@@ -2243,17 +2268,16 @@ class ListProgress(NamedTuple):
             elif (block := page_frame.CODE_BLOCK.fullmatch(command)) and block[2] is not None:
                 command = block[2]
             if command.strip():
-                prose = item_text_html(text[:start], paragraphs=True, link_urls=link_urls)
+                prose = item_text_html(text[:start], paragraphs=True)
                 code = page_frame.copy_code_block(command)
                 return prose + '<div class="list-command">' + code + '</div>'
-        return item_text_html(original, paragraphs=True, link_urls=link_urls)
+        return item_text_html(original, paragraphs=True)
 
 
 def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, schedule: DisplayedSchedule) -> ListProgress:
     latest_status, status_time = item.latest_status, item.latest_status_time
     _, next_step = displayed_work(item, schedule)
     repair_producer_html = ""
-    show_next_step = bool(next_step) or not the_list.closed_import(item)
     if isinstance(item.report, list_records.ListReport):
         use_repair_status = True
         use_repair_step = item.state is list_records.ItemState.WORKING and not next_step
@@ -2273,10 +2297,7 @@ def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, sc
                 use_repair_step = use_repair_step and "state" not in event.fields and "next_step" not in event.fields
             if not (use_repair_status or use_repair_step):
                 break
-        if item.state is list_records.ItemState.DELIVERED and not awaits_check(item) and item.next_step != the_list.NOTHING_OPEN:
-            next_step = ""
-            show_next_step = False
-    return ListProgress(latest_status, status_time, next_step, repair_producer_html, show_next_step)
+    return ListProgress(latest_status, status_time, next_step, repair_producer_html)
 
 
 class ItemLinkSource(NamedTuple):
@@ -3253,10 +3274,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
         + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
-        + (progress.next_step_html(link_urls=True) if field == "next_step" else field_html(field, value, today, names))
+        + (progress.next_step_html() if field == "next_step" else field_html(field, value, today, names))
         + '</section>'
         for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
-        if (field != "next_step" or progress.show_next_step) and (value or not (question or the_list.closed_import(item))))
+        if (field != "next_step" or next_step_in_panel(item))
+        and (value or not (question or the_list.closed_import(item))))
     # Item 1029: the question card shows the question, so the description does not repeat it.
     if repeats_question(the_list.item_description(item), asked) and any(
             exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
@@ -3580,11 +3602,12 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
                           mark: TopPriorityMark, menu: str, change_read: str = '') -> str:
     top = top_button(mark)
     work = work_buttons(entry)
+    setting = mockup_setting(entry)
     unpause = unpause_button(entry.item)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, list_records.ListReport) else ''
     close = (CLOSE_ITEM_BUTTON if entry.item.state is not list_records.ItemState.CLOSED
              and the_list.is_refusal_question(entry.item) else '')
-    if not work and not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
+    if not work and not setting and not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
         return ""
     parked = '' if parking_label else ' hidden'
     unpark = parked if entry.item.state != list_records.ItemState.CLOSED else ' hidden'
@@ -3595,7 +3618,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + work + close + read + top + unpause + menu
+            + setting + '<div class="list-actions">' + work + close + read + top + unpause + menu
             + '<div class="list-parking-actions">'
             + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
             + repair + '<span role="status" data-send-status hidden></span></form>')
@@ -3971,12 +3994,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     unread_at = list_records.time_value(facts["unread_at"])
     unread = isinstance(unread_at, datetime)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
-    progress = ListProgress("", list_records.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "", True)
+    progress = ListProgress("", list_records.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "")
     if facts["repair_step"]:
         producer_html = names.html(item.producer, producer)
         progress = progress._replace(next_step=producer + " repairs it again", repair_producer_html=producer_html)
-    if isinstance(item.report, list_records.ListReport) and item.state is list_records.ItemState.DELIVERED and not awaits_check(item):
-        progress = progress._replace(next_step="", show_next_step=False)
     scheduled = not isinstance(schedule, list_records.NoSchedule)
     eta, _ = displayed_work(item, schedule)
     due = the_list.eta_due(eta)
@@ -4091,7 +4112,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta_cell,
-             title + row_tags(tag.text for tag in item.tags), state, "—" if item.state == list_records.ItemState.CLOSED else progress.next_step_html())
+             title + row_tags(tag.text for tag in item.tags), state, progress.next_step_cell(item))
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in detail_keys if key in reviews))
     prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
@@ -4172,6 +4193,11 @@ class PriorityWordsDelivery:
     words: ListFeedbackDelivery
     send_pending: bool
     outcome: Literal["saved", "unknown"]
+
+
+@dataclass(frozen=True)
+class PriorityWithStart(PriorityWordsDelivery):
+    start_notice: ListFeedbackDelivery
 
 
 class RefusedPriorityWords(Enum):
@@ -4417,7 +4443,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     if report:
         saved["state_time_html"] = report_state_time(item, local_today)
     if report or include_detail:
-        saved["next_step_html"] = progress.next_step_html()
+        saved["next_step_html"] = progress.next_step_cell(item)
         saved["next_step_sort"] = progress.next_step.casefold()
     read_closed = read_closed_detail and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
@@ -4442,8 +4468,11 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
         secret = form_secret(reading.root)
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
+        linked_items = ""
+        if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
+            linked_items = sequence_html(entry, ListLinks.loaded(owner).group(item, local_today), members, secret)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, replies, parking_label=parked_until,
+                       visibility, replies, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
                        routing=the_list.ListQuestionRouting(members), root=reading.root,
                        changes_html=changes_html, change_keys=changes.keys, definition=definition)
@@ -4993,6 +5022,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
+    if action == "top" and shown is not None and the_list.has_priority_start(list_records.load(keeper, identity), request):
+        shown = None
     changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
     if not include_detail or action == "delete-picture":
         return delivery, None
@@ -5107,14 +5138,29 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         notice = the_list.PageItemNotice(request, f"Studio: nate unparked item {item.number}.", "unpark", words)
         changed = the_list.unpark(keeper, identity, source=list_records.PAGE_SOURCE, notice=notice, action_words=words).item
     elif action == "top":
-        if not words:
-            _ = the_list.make_top_priority(keeper, identity, page_request=request)
-            return change_page.NoMessageDelivery()
-        saved = the_list.save_priority_words(keeper, identity, request, words)
+        start_key = the_list.priority_start_key(request)
+        starts = (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+                  and not isinstance(item.owner, list_records.UnassignedOwner) and the_list.allows_work_buttons(keeper, item))
+        retry = the_list.has_priority_start(item, request)
+        notice = (start(ListActionRequest(keeper, identity, start_key), work_on_now=True)
+                  if starts or retry else change_page.NoMessageDelivery())
+        try:
+            if not words:
+                _ = the_list.make_top_priority(keeper, identity, page_request=request)
+                return notice
+            saved = the_list.save_priority_words(keeper, identity, request, words)
+        except (ValueError, OSError) as error:
+            if not (starts or retry):
+                raise
+            deliver(notice)
+            raise list_records.ListError(f"{identity} started. The top priority save failed. {error}") from error
         if saved.notice.can_deliver():
             outcome = "saved" if isinstance(saved.notice.priority, list_records.PriorityWordsRequest) else "unknown"
-            return PriorityWordsDelivery(ListFeedbackDelivery(keeper, identity, saved.notice.request),
-                                         saved.new_request, outcome)
+            delivery = ListFeedbackDelivery(keeper, identity, saved.notice.request)
+            if isinstance(notice, ListFeedbackDelivery):
+                return PriorityWithStart(delivery, saved.new_request, outcome, notice)
+            return PriorityWordsDelivery(delivery, saved.new_request, outcome)
+        deliver(notice)
         return RefusedPriorityWords.NOT_SAVED
     elif action == "tell" and words and len(words) <= 10000:
         saved = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
@@ -5186,6 +5232,8 @@ def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
 def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
     if isinstance(submission, RefusedPriorityWords):
         return change_page.DeliveryUnconfirmed()
+    if isinstance(submission, PriorityWithStart):
+        _ = deliver_with_outcome(submission.start_notice)
     if isinstance(submission, PriorityWordsDelivery):
         if submission.send_pending:
             return deliver_with_outcome(submission.words)
@@ -5793,9 +5841,10 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                   *, definition: workflow.Definition = workflow.FIXED) -> str:
     item = entry.item
     eta = item_eta_text(item, today)
+    progress = item_progress(item, names, schedule_display(item))
     return top_band(f"staff:{item.producer}", '<div class="list-top-what">'
                     + titled_item_link(entry)
-                    + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
+                    + '<div class="list-top-next">' + progress.next_step_cell(item)
                     + '</div></div>'
                     + '<div class="list-top-meta">'
                     + item_state_badges(item, question_late=the_list.question_late(item, entry.keeper), definition=definition)
@@ -6456,11 +6505,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    script, version = SCRIPT, SCRIPT_VERSION
+    work = model is list_settings.Model.NEW
+    script, version = (WORK_SCRIPT, WORK_VERSION) if work else (SCRIPT, SCRIPT_VERSION)
     if definition != workflow.FIXED:
-        script = list_script(definition)
-        version = page_version.script_version(*VERSION_PARTS[:-1], script)
-    content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
+        script = list_script(definition, work=work)
+        version = list_script_version(script, work=work)
+    content = (STYLE + studio_page.STYLE + (MOCKUP_STYLE if work else "") + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
                + (f' data-delivery-seen-token="{html.escape(request_token, quote=True)}"' if request_token else '')
@@ -6738,7 +6788,6 @@ background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 font-weight:700}
 .list-item-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
 .list-item-fields section{grid-column:span 2}
-.list-item-fields .list-field-eta{grid-column:auto}
 @media(min-width:961px) and (max-height:650px){
  .list-item-fields :is(.list-field-next_step,.list-field-done_when){grid-column:auto}
  .list-item-fields h3{margin-top:8px}
@@ -7132,6 +7181,17 @@ content:attr(data-label) ': ';color:var(--ink-3)}
 .list-table .list-row td[data-label="Producer"]::before{color:var(--producer-label-color,var(--ink-3))}
 }
 </style>'''
+
+MOCKUP_STYLE = """<style>
+[data-feedback-form] .record-filter-row:has(.mockup-setting):not([hidden]){display:flex;align-items:center;gap:14px;margin:0 0 14px}
+[data-feedback-form] .record-filter-row:has(.mockup-setting)>span{text-transform:uppercase;font-size:11px}
+[data-feedback-form] .mockup-setting{gap:8px}
+[data-feedback-form] .mockup-setting button{font:inherit;font-size:14px;min-height:32px;padding:4px 14px;
+border-radius:999px;border:1px solid var(--line);color:var(--ink-2);background:transparent}
+[data-feedback-form] .mockup-setting button[aria-pressed=true]{background:var(--filter-selected-bg);
+border-color:var(--filter-selected-bg);color:var(--filter-selected-ink)}
+</style>"""
+
 
 TAG_SCRIPT = r"""
 const undoNotices=document.querySelector('#list-tag-notices');
@@ -7587,6 +7647,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
 }
 async function readTagResult(response){
  const result=await response.json();
+ if(response.status===202 && result.reason) return {held:result.reason};
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
@@ -7603,6 +7664,10 @@ async function saveListTag(key,edit,draft,undo){
   request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   result=await readTagResult(await fetch(location.pathname,{method:'POST',body,signal:listRequestSignal()}));
+  if(result.held){
+   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
+   return true;
+  }
   saved=true;
  }catch(error){
   let message=error.message;
@@ -7639,7 +7704,11 @@ async function saveListTag(key,edit,draft,undo){
 
 
 
-def list_script(definition: workflow.Definition) -> str:
+class WorkPreview(str):
+    """Include this script section only on the new page. Keep the old page bytes unchanged."""
+
+
+def list_script_parts(definition: workflow.Definition) -> tuple[str, ...]:
     # Keep the search keys and the saved values in the browser. Translate only the text of a pill.
     labels = {member.value: definition.word(member)
               for member in (*list_records.ItemState, *list_records.ItemMark, list_records.ItemType.QUESTION)
@@ -7651,8 +7720,11 @@ def list_script(definition: workflow.Definition) -> str:
         words = json.dumps(labels).replace("<", r"\u003c")
         return f"{words}[{expression}] ?? {expression}"
 
-    delivered = definition.word(list_records.ItemState.DELIVERED)
-    retry_label = json.dumps(delivered)[1:-1].replace("'", r"\u0027").replace("<", r"\u003c")
+    def quoted_text(member: workflow.Member) -> str:
+        return json.dumps(definition.word(member))[1:-1].replace("'", r"\u0027").replace("<", r"\u003c")
+
+    retry_label = quoted_text(list_records.ItemState.DELIVERED)
+    working_label = quoted_text(list_records.ItemState.WORKING)
     # Type labels in the HTML also need a new script version when an open tab refreshes.
     types = {kind.name: definition.word(kind) for kind in list_records.ItemType if definition.word(kind) != kind.value}
     stamp = ""
@@ -8214,7 +8286,8 @@ function syncPriorityRows(rows,topNumber){
    if(flag){
     flag.classList.add('list-top-mark');
     row.querySelector('[data-label="Item"] > :is([data-title-controls],strong)')?.before(flag);
-   }
+''', WorkPreview(r'''    row.querySelector('[data-label="Item"] > .list-type')?.before(flag);
+'''), r'''   }
   }
   syncPriorityButton(row,recordDetails(row)?.querySelector('[data-feedback-form]'));
  }
@@ -8222,7 +8295,16 @@ function syncPriorityRows(rows,topNumber){
 function beginPrioritySave(item,action){
  const {producer,number}=item.dataset;
  const previous=priorityBand(producer),oldNumber=priorityBandNumber(previous);
- const preview=action==='top' ? previewPriorityBand(item) : null;
+''', WorkPreview(r'''
+ const detail=recordDetails(item);
+ const starts=action==='top' && detail?.querySelector('[value="work-on-now"]');
+ const state=item.dataset.state,marks=item.dataset.marks;
+ const controls=starts ? detail.querySelectorAll('[value="work-on-now"],[value="add-to-queue"],[value="unpause"],.record-filter-row:has(.mockup-setting)') : [];
+ if(starts){
+  showListState(item,'Working',JSON.stringify(itemMarks(item.dataset).filter(mark=>mark!=='Paused')));
+  for(const control of controls) control.hidden=true;
+ }
+'''), r''' const preview=action==='top' ? previewPriorityBand(item) : null;
  const rows=priorityRows(producer,[number,oldNumber]);
  rows.add(item);
  const syncRows=()=>syncPriorityRows(rows,priorityBandNumber(priorityBand(producer)));
@@ -8230,7 +8312,8 @@ function beginPrioritySave(item,action){
  showPriorityBand(producer,preview);
  syncRows();
  return {
-  confirm(result){
+''', WorkPreview(r'''  starts, started:false,
+'''), r'''  confirm(result){
    if(action!=='top' || priorityBand(producer)!==preview || closedKeys.has(item.dataset.key) ||
       typeof result.top_band_html!=='string') return;
    const band=new DOMParser().parseFromString(result.top_band_html,'text/html').querySelector('[data-top-band]');
@@ -8244,7 +8327,12 @@ function beginPrioritySave(item,action){
    }
   },
   finish(saved){
-   prioritySaves.delete(producer);
+''', WorkPreview(r'''
+   if(starts && !saved && !this.started){
+    showListState(item,state,marks);
+    for(const control of controls) control.hidden=false;
+   }
+'''), r'''   prioritySaves.delete(producer);
    if(!saved && priorityBand(producer)===(preview ?? null)){
     const closed=[...rows].some(row=>row.dataset.number===oldNumber && closedKeys.has(row.dataset.key));
     if(!closed) showPriorityBand(producer,previous);
@@ -10501,7 +10589,10 @@ function bindFeedbackForm(form,view=tableView){
     syncConfirmed(metadataOnly);
     showListState(item,confirmed.state,confirmed.marks);
    };
-   const startSubmission=()=>{
+''', WorkPreview(r'''
+   const chips=action==='choose-mockup' ? form.querySelectorAll('.mockup-setting button') : [];
+   for(const chip of chips) chip.setAttribute('aria-pressed',String(chip===submitter));
+'''), r'''   const startSubmission=()=>{
     setCardSubmitting(form,true,recordDetails(item));
     if(closesItem) closingListForms.add(form);
     else if(changesPriority) priority=beginPrioritySave(item,action);
@@ -10871,7 +10962,18 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-    const wasHidden=item.hidden;
+''', WorkPreview(r'''
+    if(action==='top' && priority?.starts){
+     const current=await readSavedItem();
+     if(!latestRequest()) return;
+     stale=!currentRequest();
+     if(current?.item_state==='Working'){
+      priority.started=true;
+      applySavedState(current,{metadataOnly:true});
+      error.message='The item is ''' + working_label + r'''. The top priority save failed.';
+     }
+    }
+'''), r'''    const wasHidden=item.hidden;
     let current;
     if((!refused || retried) && (parkingReceipt || action==='remove')){
      current=await readSavedItem();
@@ -10950,7 +11052,9 @@ function bindFeedbackForm(form,view=tableView){
     view.preserveRecordRowTop(()=>{
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
-     priority?.finish(saved);
+''', WorkPreview(r'''
+     if(!saved) for(const chip of chips) chip.setAttribute('aria-pressed',String(chip!==submitter));
+'''), r'''     priority?.finish(saved);
      if(!clearsAwaitingSnapshot.has(key)){
       const closed=closedKeys.has(key) && item.dataset.replyChip!=='answered';
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
@@ -13043,7 +13147,10 @@ function openStoredQuestion(key){
  const query=new URLSearchParams({'stored-question':key});
  openReviewFrame(studioCardPath+'?'+query,'Question',{key,restore:()=>content.querySelector('#list-search')?.focus({preventScroll:true})});
 }
+// The Go entry of an old console tab opens this place (List 5904).
+const goPlace=/#go-requests$/,needsMePlace='#show=needs-me';
 function expandStudioNumber(){
+ if(goPlace.test(location.hash)) history.replaceState(null,'',needsMePlace);
  const number=/^#L([1-9][0-9]*)$/.exec(location.hash)?.[1];
  if(!number) return;
  const keys=new Set([...pendingStudioRows.keys(),...closedKeys,
@@ -13091,7 +13198,7 @@ addEventListener('popstate',event=>{
 });
 addEventListener('hashchange',event=>{expandStudioNumber();tableView.restorePlace(event);});
 window.consoleNavigate=place=>{
- const target=new URL(place,location.href);
+ const target=new URL(place.replace(goPlace,needsMePlace),location.href);
  const params=recordPlaceParams({},target);
  const question=params.get('stored-question');
  if(question){
@@ -13148,6 +13255,16 @@ loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
 
 
-SCRIPT = list_script(workflow.FIXED)
+def list_script(definition: workflow.Definition, *, work: bool) -> str:
+    return "".join(part for part in list_script_parts(definition) if work or not isinstance(part, WorkPreview))
+
+
+def list_script_version(script: str, *, work: bool) -> str:
+    return page_version.script_version(*VERSION_PARTS[:-1], *((MOCKUP_STYLE,) if work else ()), script)
+
+
+SCRIPT = list_script(workflow.FIXED, work=False)
+WORK_SCRIPT = list_script(workflow.FIXED, work=True)
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
+WORK_VERSION = list_script_version(WORK_SCRIPT, work=True)

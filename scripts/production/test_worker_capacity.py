@@ -425,6 +425,14 @@ class WorkerCapacityTests(StaffTestCase):
                         if not killed_pane_recovers:
                             self.sent.clear()
                         selected_observation.return_value = stopped
+                    if change == "unknown pane in another tab":
+                        # List 2953, Dec 16: an unread pane of another session is not tied to the worker.
+                        self.assertEqual(worker_capacity.main(["stop"]), 0)
+                        with quota_alert.state_file() as state:
+                            self.assertTrue(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
+                        self.cancel.assert_not_called()
+                        self.assertEqual(self.sent, [stop_notice])
+                        continue
                     if inventory_case:
                         self.assertEqual(worker_capacity.main(["stop"]), 1)
                         self.assertEqual(worker_capacity.main(["stop"]), 1)
@@ -432,15 +440,10 @@ class WorkerCapacityTests(StaffTestCase):
                             self.assertIsNone(state.get("weekly_zero_stop_cleanups", {})[token].get("completed"))
                         self.cancel.assert_not_called()
                         self.close.assert_not_called()
-                        self.assertEqual(len(self.sent), 3)
-                        self.assertEqual(self.sent[0], stop_notice)
-                        self.assertEqual(self.sent[1][:2], (str(self.parent.id), worker_capacity.SENDER))
-                        self.assertIn("pane unknown", self.sent[1][2])
-                        self.assertIn("absence is unproved", self.sent[2][2])
-                        # List 2953: an unread pane is named apart from the worker; it is not called the worker's process.
-                        self.assertNotIn("unknown process evidence", self.sent[1][2])
-                        self.assertIn("implementer: not proved stopped: pane unknown is unread (pane evidence is incomplete; "
-                                      + "absence is unproved); it is not proved to hold this worker", self.sent[2][2])
+                        # List 2953: an unread pane in the director's tab keeps the stop unproved, and no alert names it.
+                        self.assertEqual(self.sent, [stop_notice, (self.faults_to, worker_capacity.SENDER, "\n".join([
+                            FAULT_HEADING, "capacity-unit: implementer: not proved stopped: "
+                            + "pane evidence is incomplete; absence is unproved"]))])
                         continue
                     if change == "new process in killed session":
                         self.assertEqual(worker_capacity.main(["stop"]), 1)
