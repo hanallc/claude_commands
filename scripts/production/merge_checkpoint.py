@@ -639,7 +639,9 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         raise Refusal(refusal)
     git_dir, top = Path(directory), Path(toplevel)
     owner = git_dir / worktrees.CHECKPOINT_GATE_OWNER
-    registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
+    listing = worktree_records.read_worktree_list(
+        source, lambda: local_git(source, "worktree", "list", "--porcelain", "-z"))
+    registered = good(listing, "gate checkout").split("\0")
     if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
             or owner.is_symlink()):
         raise Refusal(refusal)
