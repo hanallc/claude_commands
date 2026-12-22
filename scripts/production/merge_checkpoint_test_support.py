@@ -196,12 +196,19 @@ def verify_status(args):
         return 1
     key = "_".join(args).replace("/", "_")
     if args[:1] == ["test"]:
-        package_key = "test-" + args[1] if len(args) > 1 else "test"
-        package_marker = state / ("fail-once-" + package_key)
-        if package_marker.exists():
-            package_marker.unlink()
-            return 1
-        if (state / ("fail-always-" + package_key)).exists():
+        packages = args[1].split(",") if len(args) > 1 else []
+        failed = False
+        for index, package in enumerate(packages, 1):
+            package_marker = state / ("fail-once-test-" + package)
+            if package_marker.exists():
+                package_marker.unlink()
+            elif not (state / ("fail-always-test-" + package)).exists():
+                continue
+            if len(packages) == 1:
+                return 1
+            failed = True
+            print(f"  FAIL [ 1.000s] ({index}/{len(packages)}) {package} fixture_test")
+        if failed:
             return 1
         key = "test"
     marker = state / ("fail-once-" + key)
