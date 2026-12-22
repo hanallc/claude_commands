@@ -2054,33 +2054,47 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
     return "".join(lines)
 
 
-def _move_counts(move: moves.MoveProgress) -> Counter[str]:
-    counts: Counter[str] = Counter()
+_MOVING_STAGES = ("waiting", "stopping", "starting")
+_MOVE_COUNT_ORDER = (*_MOVING_STAGES, "running", "elsewhere", "failed", "not moved")
+
+
+def _member_stage(state: moves.MoveMemberState, destination: moves.MoveDestination, active: bool) -> str:
+    match state:
+        case moves.MemberMoved(target=target) | moves.MemberAlreadyOnTarget(target=target):
+            return "elsewhere" if isinstance(target, str) and isinstance(destination, str) and target != destination else "running"
+        case moves.MemberRetainedOnAccount():
+            return "elsewhere"
+        case moves.MemberMoving(stopped=True):
+            return "starting"
+        case moves.MemberMoving():
+            return "stopping"
+        case moves.MoveQueued() | moves.MemberWaiting():
+            return "waiting"
+        case moves.MemberMoveFailed():
+            return "failed" if state.stopped and not active else "not moved"
+
+
+def _move_counts(move: moves.MoveProgress, *, show_names: bool = False) -> tuple[Counter[str], dict[str, list[str]]]:
     active = move.active
+    names: dict[str, list[str]] = {stage: [] for stage in _MOVING_STAGES} if active and show_names else {}
+    counts: Counter[str] = Counter()
     for row in move.members:
         if row.kind is moves.MoveMemberKind.REQUEST:
             continue
-        state = row.state
-        match state:
-            case moves.MemberMoved(target=target) | moves.MemberAlreadyOnTarget(target=target):
-                stage = "elsewhere" if isinstance(target, str) and isinstance(move.target, str) and target != move.target else "running"
-                counts[stage] += 1
-            case moves.MemberRetainedOnAccount():
-                counts["elsewhere"] += 1
-            case moves.MemberMoving(stopped=True):
-                counts["starting"] += 1
-            case moves.MemberMoving():
-                counts["stopping"] += 1
-            case moves.MoveQueued() | moves.MemberWaiting():
-                counts["waiting"] += 1
-            case moves.MemberMoveFailed(stopped=True) if not active:
-                counts["failed"] += 1
-            case moves.MemberMoveFailed():
-                counts["not moved"] += 1
-    return counts
+        stage = _member_stage(row.state, move.target, active)
+        counts[stage] += 1
+        if stage in names:
+            names[stage].append(row.member.name.rsplit("/", 1)[-1])
+    return counts, names
 
 
-_MOVE_COUNT_ORDER = ("waiting", "stopping", "starting", "running", "elsewhere", "failed", "not moved")
+def _move_names(names: dict[str, list[str]]) -> str:
+    lines: list[str] = []
+    for stage, members in names.items():
+        if members:
+            items = "".join(f'<span class="mv-name">{html.escape(name)}</span>' for name in sorted(members, key=str.casefold))
+            lines.append(f'<p class="mv-names"><span data-move-stage="{stage}">{stage}</span>{items}</p>')
+    return "".join(lines)
 
 
 def _move_count_text(counts: Counter[str]) -> str:
@@ -2264,12 +2278,6 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
         elif isinstance(state, moves.MemberMoving) and now is not None and (now - state.started).total_seconds() > usual:
             extra = (now - state.started).total_seconds() - usual
             text = f"takes {_move_duration(extra)} longer than usual."
-        elif (row.waited_for or row.retry_batch) and isinstance(state, (moves.MemberMoving, moves.MoveQueued)):
-            target = state.target if isinstance(state, moves.MemberMoving) else move.target
-            if isinstance(state, moves.MemberMoving) and not state.stopped:
-                text = "stops."
-            else:
-                text = f"starts on {html.escape(target)}." if isinstance(target, str) else "starts."
         elif (row.waited_for or row.retry_batch) and isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)):
             text = "moved."
         else:
@@ -2279,8 +2287,9 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
 
 
 def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]],
-                  history: Sequence[moves.MoveProgress] = (), now: datetime | None = None) -> str:
-    counts = _move_counts(move)
+                  history: Sequence[moves.MoveProgress] = (), now: datetime | None = None, *,
+                  countdown: str = "") -> str:
+    counts, names = _move_counts(move, show_names=True)
     usual = 0.0
     time_left = ""
     if now is not None and move.active:
@@ -2300,9 +2309,10 @@ def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[
             group = html.escape(move.group, quote=True)
             action = f'<button type="button" class="mv-action mv-stop" data-stop-move="{group}">Stop move</button>'
     estimate = f'<small>{time_left}</small>' if time_left else ""
-    status = f'<p class="mv-status"><strong>{_move_stage(move, zone)}</strong>{_move_count_text(counts)}{estimate}{action}</p>'
+    status = f'<p class="mv-status"><strong>{_move_stage(move, zone)}</strong>{_move_count_text(counts)}{estimate}{action}{countdown}</p>'
     stopped = _stopped_move_card(move, move.stopped) if move.stopped is not None else ""
-    return head + status + _move_bar(counts) + _move_member_lines(move, usual, now) + _move_attention(move, zone, retryable) + stopped
+    return (head + status + _move_bar(counts) + _move_names(names) + _move_member_lines(move, usual, now)
+            + _move_attention(move, zone, retryable) + stopped)
 
 
 def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
@@ -2311,7 +2321,7 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
     earlier_rows: list[str] = []
     for move in history:
         batch = html.escape(move.batch_id, quote=True)
-        counts = _move_counts(move)
+        counts, _ = _move_counts(move)
         result = _move_count_text(counts)
         active = move.active
         if active:
@@ -2363,20 +2373,27 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
                 retryable: Collection[tuple[str, str]] = (), *,
                 shown_after_end: timedelta | Literal["configured"] = "configured",
                 saved: Sequence[moves.MoveProgress] | None = None) -> str:
-    """Show running moves or the most recent result until it expires."""
+    """Show each move until its own countdown ends."""
     samples = history if saved is None else saved
     history = move_cards(history)
-    visible = [move for move in history if move.active]
-    if not visible:
-        if shown_after_end == "configured":
-            shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
-        if not history or shown_after_end <= timedelta() or now - _move_ended_at(history[0]) >= shown_after_end:
-            return ""
-        visible.append(history[0])
-    current: list[str] = []
-    for move in visible:
-        active = " data-move-active" if move.active else ""
-        current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, samples, now) + "</div>")
+    if shown_after_end == "configured":
+        shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
+    running = sorted((move for move in history if move.active), key=lambda move: move.started, reverse=True)
+    current = ['<div class="mv-current" data-move-active>' + _move_current(move, zone, retryable, samples, now)
+               + "</div>" for move in running]
+    if shown_after_end > timedelta():
+        finished = sorted((move for move in history if not move.active), key=_move_ended_at, reverse=True)
+        for move in finished:
+            expires = _move_ended_at(move) + shown_after_end
+            seconds = ceil((expires - now).total_seconds())
+            if seconds <= 0:
+                break
+            countdown = (f'<small class="mv-away" aria-live="off" data-move-expires="{expires.timestamp()}">'
+                         + f'goes away in <b>{seconds // 60}:{seconds % 60:02d}</b></small>')
+            current.append('<div class="mv-current">' + _move_current(move, zone, retryable, samples, now,
+                                                                        countdown=countdown) + "</div>")
+    if not current:
+        return ""
     return ('<section class="card mv-card" aria-label="Moves">'
             + '<header class="lg-heading"><h2>Moves</h2><button type="button" class="console-close"'
             + ' data-close-move-progress aria-label="Close" title="Close">×</button></header>'
@@ -2708,6 +2725,11 @@ section.mv-card{width:100%;box-sizing:border-box}
 .mv-status small{font-size:inherit;color:var(--ink-2);border-inline-start:1px solid var(--line);padding:0 11px}
 .mv-count{display:inline-block;border-inline-start:1px solid var(--line);padding:0 11px;color:var(--ink-2)}
 .mv-status .mv-stop{margin-left:auto}
+.mv-status .mv-away{margin-left:auto;border:0;padding-right:0}
+.mv-away b{display:inline-block;min-width:3.2ch;text-align:right;color:var(--ink);font-variant-numeric:tabular-nums}
+.mv-names{display:flex;flex-wrap:wrap;gap:4px 18px;margin:0 0 10px;padding-left:92px;position:relative;font-size:.93rem;line-height:1.5}
+.mv-names>span:first-child{position:absolute;left:0;color:var(--stage-color)}
+.mv-name{overflow-wrap:anywhere}
 .mv-bar{display:flex;gap:2px;height:7px;margin:0 0 14px;border-radius:5px;overflow:hidden}
 .mv-card [data-move-stage]{--stage-color:var(--ink-2)}
 .mv-card [data-move-stage="starting"]{--stage-color:light-dark(#245fa7,#79acf4)}
@@ -3556,13 +3578,34 @@ function keepMoveDetails(fresh,old=view){
 }
 const closedMoves=new Set();
 const movesButton='[data-page-action="accounts-moves"]';
+let moveTimer;
+function countDownMoves(card){
+ clearTimeout(moveTimer);
+ if(!card) return;
+ const now=Date.now();
+ let next=Infinity;
+ for(const clock of card.querySelectorAll('[data-move-expires]')){
+  const row=clock.closest('.mv-current');
+  const left=Number(clock.dataset.moveExpires)*1000-now;
+  if(left<=0){row.remove();continue;}
+  if(row.hidden) continue;
+  const seconds=Math.ceil(left/1000);
+  const digits=clock.querySelector('b');
+  const text=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+  if(digits.textContent!==text) digits.textContent=text;
+  next=Math.min(next,left-(seconds-1)*1000);
+ }
+ if(!card.querySelector('.mv-current')) card.remove();
+ else card.hidden=!card.querySelector('.mv-current:not([hidden])');
+ if(Number.isFinite(next)) moveTimer=setTimeout(()=>countDownMoves(card),Math.ceil(next));
+}
 function placeMoveProgress(){
  const card=view.querySelector('.mv-card');
  const entries=[...(card?.querySelectorAll('[data-move-batch]') ?? [])];
  const batches=new Set(entries.map(entry=>entry.dataset.moveBatch));
  for(const batch of closedMoves) if(!batches.has(batch)) closedMoves.delete(batch);
  for(const entry of entries) entry.parentElement.hidden=closedMoves.has(entry.dataset.moveBatch);
- if(card) card.hidden=entries.every(entry=>entry.parentElement.hidden);
+ countDownMoves(card);
  const running=card?.querySelectorAll('[data-move-active]').length ?? 0;
  const label=running ? 'Moves: '+running+' running' : 'Moves';
  for(const button of document.querySelectorAll(movesButton)){

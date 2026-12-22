@@ -1605,8 +1605,11 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
-The Moves card on the Accounts page shows all running moves and hides earlier results.
-When no move runs, the card shows only the most recent move until the card expires.
+The Moves card on the Accounts page shows running moves first, then finished moves.
+Each group shows the newest move first.
+Below each progress bar, the card lists session names in alphabetical order under **waiting**, **stopping** and **starting**.
+The card omits empty lists and requests.
+A name leaves the list when the session runs on the destination account.
 The Moves dialog keeps the earlier results.
 
 The card and the dialog show one entry per selection ID.
@@ -1658,7 +1661,10 @@ For a role swap, the wait record closes when the quota wait ends.
 **Close** hides the card in the open page. **Show** opens the card for that move again.
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
-The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
+Each finished move stays for `accounts_moves_shown_after_end_minutes` after its own end.
+The default is 1 minute. A value of 0 shows only running moves.
+The browser updates **goes away in** each second without a server request.
+At zero, the browser removes the entry and removes the card if no entries remain.
 
 ### Profile pilot
 

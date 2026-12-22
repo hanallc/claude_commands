@@ -1788,9 +1788,12 @@ The page has no Problems part. **Steps for you**, after the Accounts table, list
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
 The **Moves** card appears above Accounts during a move and after it ends.
-The card stays for `accounts_moves_shown_after_end_minutes` after the batch ends. Older records use the last result time. A value of 0 shows only running moves.
-The newest move shows its target, origin, cause and start time. An ended move shows **Ended** and its end time.
-While the card is visible, each older ended move has one line with its target, cause, end time and counts.
+The card shows running moves first, then finished moves in order from newest to oldest.
+Each running move lists the waiting, stopping and starting sessions by name below its bar.
+Each finished move shows its end time and a countdown in minutes and seconds.
+The browser removes each move `accounts_moves_shown_after_end_minutes` after its end and removes the empty card.
+The default is 1 minute. A value of 0 shows only running moves.
+For older records, the page uses the last result time.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
 An **Active faults** button with the Lucide `bug` icon follows Moves.
