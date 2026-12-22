@@ -714,6 +714,7 @@ class ProducerListRead:
 
 
 class ItemChanges(ItemFieldChanges, total=False):
+    part_of: int | list_records.NoPlan
     eta: Eta
     state: ItemState
     tags: tuple[Tag, ...]
@@ -2999,6 +3000,22 @@ def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepSt
         changed = step_events.record(item, event, source=source, moment=now())
         if changed is not item:
             _save(store, changed)
+        return changed
+
+
+@admitted
+def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_records.PlanApproved) -> ListItem:
+    """Record the approval once. Keep the Plan state and unread mark."""
+    store = item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, identity)
+        for entry in reversed(item.log):
+            if isinstance(entry.what, list_records.PlanApproved):
+                if entry.what == event:
+                    return item
+                break
+        changed = replace(item, log=(*item.log, ItemChange(now(), event, PAGE_SOURCE)))
+        _save(store, changed)
         return changed
 
 
@@ -9927,9 +9944,10 @@ def has_priority_start(item: ListItem, request: str) -> bool:
     return isinstance(action_words_notice(item, priority_start_key(request)), PageFeedback)
 
 
-def work_on_now(keeper: staff.StaffId, identity: str, request: str) -> ListItem:
+def work_on_now(keeper: staff.StaffId, identity: str, request: str, *,
+                check: Callable[[ListItem], None] = lambda _: None) -> ListItem:
     page = PageRequest(request_id(request), "work-on-now", "Work on now")
-    return start_item(keeper, identity, {}, source=PAGE_SOURCE, page=page)
+    return start_item(keeper, identity, {}, source=PAGE_SOURCE, page=page, check=check)
 
 
 def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
@@ -10036,11 +10054,13 @@ def _start_item(keeper: staff.StaffId, item: ListItem, fields: ItemChanges, mome
 
 
 def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
-               page: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
-    """Start a New or Queued item: it goes to Working, with its ETA and work group."""
+               page: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
+               check: Callable[[ListItem], None] = lambda _: None) -> ListItem:
+    """Check the item under the write lock before the start changes its state, ETA or work group."""
     fields: ItemChanges = {}
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        check(item)
         _open(item)
         if isinstance(page, PageRequest):
             _require_work_buttons(keeper, item)
