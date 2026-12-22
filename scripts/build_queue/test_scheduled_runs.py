@@ -146,6 +146,18 @@ class ScheduledRunsTests(unittest.TestCase):
             "GATE_STATE_DIR": str(self.state), "USER_ZONE": "America/New_York",
         })))
 
+    def test_only_user_systemctl_gets_a_missing_runtime_directory(self) -> None:
+        with mock.patch.dict(os.environ), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run:
+            _ = os.environ.pop("XDG_RUNTIME_DIR", None)
+            _ = scheduled_runs.command("systemctl", "--user", "list-timers")
+            self.assertEqual(run.call_args.kwargs["env"]["XDG_RUNTIME_DIR"], f"/run/user/{os.getuid()}")
+            self.assertNotIn("XDG_RUNTIME_DIR", os.environ)
+            _ = scheduled_runs.command("systemctl", "list-timers")
+            self.assertNotIn("XDG_RUNTIME_DIR", cast(dict[str, str], run.call_args.kwargs["env"]))
+            os.environ["XDG_RUNTIME_DIR"] = "/fixture/runtime"
+            _ = scheduled_runs.command("systemctl", "--user", "list-paths")
+            self.assertEqual(run.call_args.kwargs["env"]["XDG_RUNTIME_DIR"], "/fixture/runtime")
+
     def test_refresh_keeps_one_row_per_timer_and_marks_finished_runs_in_the_seven_day_window(self) -> None:
         timers = TimerFixture()
         for service, invocation, age, failed in (
