@@ -538,9 +538,13 @@ class ListPageTests(ListPageFixture):
             (model.OLD, state.QUEUED, OWNER.id, kind.BUG, state.QUEUED),
         ):
             with self.subTest(mode=mode, state=before, owner=owner, category=category):
-                list_settings.write_model(list_records.folder(MORTY.id), mode)
+                folder = list_records.folder(MORTY.id)
+                legacy_task = category is kind.TASK and before is state.NEW and mode is model.NEW
+                list_settings.write_model(folder, model.OLD if legacy_task else mode)
                 item = self.add("Review the layout", state.NEW if before is state.QUEUED else before,
                                 owner=owner, item_type=category)
+                if legacy_task:
+                    list_settings.write_model(folder, mode)
                 if before is state.QUEUED:
                     item = the_list.queue_item(MORTY.id, item.id, top=False, source="nate")
                 words = "Review it first." if category is kind.INVESTIGATION else ""
