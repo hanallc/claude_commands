@@ -3031,6 +3031,8 @@ print(detached_runs.prune_finished(path.parent))
         # Bind the parent so that the test can detect removal of the outside folder itself.
         command = [bwrap, "--ro-bind", "/", "/", "--bind", str(external), str(external),
                    "--bind", str(self.session), str(self.session)]
+        if report := os.environ.get("DEVTOOLS_TEST_MESSAGE_REPORT"):
+            command.extend(["--bind", report, report])
         for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
             if log := os.environ.get(name):
                 folder = str(Path(log).absolute().parent)

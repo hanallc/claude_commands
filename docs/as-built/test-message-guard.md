@@ -28,9 +28,10 @@ The staff and send fixtures also check release and failed notice paths against t
 The runner creates a private report before it loads test modules.
 The launcher registers a pending record for each guarded Python command.
 The child opens the ledger before it runs the command.
-A fork shares the open descriptor. A replacement interpreter takes the same ticket.
+A fork shares the open descriptor and the failure flag. A replacement interpreter gets a new ticket.
 A child records each refusal before it raises an error.
-Only a child with no guard failure can record completion at exit.
+Each child records readiness and holds a shared lock until it exits.
+The runner records completion only after it obtains the exclusive lock and checks the shared failure flag.
 The owner rejects missing, invalid, failed or incomplete records.
 Test cleanup checks the report even if the child caught the error.
 The suite checks the report again after the final class and module cleanup.

@@ -1,13 +1,14 @@
 """Resolve the production message paths before a test changes its home."""
-from pathlib import Path
-from typing import NamedTuple
+import os
 
 
-class MessagePaths(NamedTuple):
-    state: Path
-    pause_holds: Path
+class MessagePaths:
+    def __init__(self, home: str, xdg_state: str) -> None:
+        default = os.path.join(home, ".local", "state")
+        self.state: str = os.path.join(xdg_state or default, "message")
+        self.review: str = os.path.join(default, "adhoc_review")
+        self.pause_holds: str = pause_directory(self.review)
 
 
-def message_paths(home: Path, xdg_state: str) -> MessagePaths:
-    default = home / ".local/state"
-    return MessagePaths(Path(xdg_state or default) / "message", default / "adhoc_review/.pause-holds")
+def pause_directory(review: str) -> str:
+    return os.path.join(review, ".pause-holds")
