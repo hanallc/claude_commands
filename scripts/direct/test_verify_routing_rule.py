@@ -314,12 +314,14 @@ raise SystemExit(75)
             + 'PLACEMENT_ASSIGNMENT_FILE="$TEST_DIRECT_ASSIGNMENT"\n'
             + 'CMD=check MAC_VERB=check\n'
             + 'STEP_ASSIGNED_PLATFORM=linux LIVE_BUILD_TARGETS_SCRIPT="$MAC_RUNNER"\n'
-            + 'try_mac_test "$MAC_TEST_CONFIG" || true\n',
+            + 'try_mac_test "$MAC_TEST_CONFIG" || true\n'
+            + 'printf "refusal=%s\\n" "$LAST_TARGET_REASON"\n',
             extra={"PATH": f"{self.environment['PATH']}:{tools}",
                    "MAC_TEST_CONFIG": str(settings), "TEST_DIRECT_ASSIGNMENT": str(assigned),
                    "STEP_ASSIGNED_TARGET": target, "TEST_STEP_STATES": str(states),
                    "TEST_RUNNER_MAC": mode, "TEST_RUNNER_REASON": reason})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"refusal={reason or 'runner'}\n", result.stdout)
         return states.read_text().splitlines()
 
     def test_a_declined_ssh_step_names_its_target_in_each_wait_state(self) -> None:
