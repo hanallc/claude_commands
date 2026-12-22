@@ -363,6 +363,31 @@ class RollForwardTests(unittest.TestCase):
         self.assertEqual(self.files(), {"a.rs": "fixed a.rs\n", "c.rs": "fixed c.rs\n", "src/b.rs": "fixed src/b.rs\n"})
         self.assertFalse(self.record().exists())
 
+    def test_recovery_keeps_newer_files_and_legacy_destinations(self) -> None:
+        original = self.files()
+        for case, summary in (
+            ("src/b.rs", "2 file(s) written, 1 removed; kept 1 newer file: src/b.rs"),
+            ("gone.rs", "3 file(s) written, 0 removed; kept 1 newer file: gone.rs"),
+            ("legacy", "1 file(s) written, 0 removed; kept 3 newer files: src/b.rs, c.rs, gone.rs"),
+        ):
+            with self.subTest(case=case):
+                for name, content in original.items():
+                    _ = (self.worktree / name).write_text(content)
+                self.stop_return("renames")
+                if case == "legacy":
+                    record = fix_return.read_record(self.record())
+                    fix_return.write_record(self.record(), fix_return.FixRecord(
+                        state="commit", renames=record["renames"], removals=record["removals"]))
+                    expected = {**original, "a.rs": "fixed a.rs\n"}
+                else:
+                    _ = (self.worktree / case).write_text("user edit\n")
+                    expected = {"a.rs": "fixed a.rs\n", "src/b.rs": "fixed src/b.rs\n", "c.rs": "fixed c.rs\n"}
+                    expected[case] = "user edit\n"
+                output = self.next_verify_start()
+                self.assertEqual(self.files(), expected)
+                self.assertFalse(self.record().exists())
+                self.assertIn("finished a stopped Mac fix: " + summary, output)
+
     def test_stopped_write_reports_only_completed_changes_and_recovers(self) -> None:
         original = self.files()
         fixed = {"a.rs": "fixed a.rs\n", "src/b.rs": "fixed src/b.rs\n", "c.rs": "fixed c.rs\n"}
@@ -410,7 +435,7 @@ class RollForwardTests(unittest.TestCase):
                 detail = f"stopped after it changed {progress}. Cause: {reason}. The next verify.sh run completes the write"
                 self.assertEqual(local.getvalue(), f"verify.sh: the lint fix pass {detail}.\n")
                 self.assertEqual(mac.getvalue(),
-                                 f"mac_test: the Mac fix pass passed, but the write {detail}; natedev repairs the tree\n")
+                                 f"mac_test: the Mac fix pass passed, but the write stopped after it changed {progress}. Cause: {reason}.\n")
                 self.assertEqual(result, fix_return.FixStopped(reason, changed, removed, total))
                 self.assertIn("finished a stopped Mac fix", self.next_verify_start())
                 self.assertEqual(self.files(), {k: fixed[k] if k in changes.changed else v
