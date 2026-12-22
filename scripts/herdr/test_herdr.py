@@ -1382,6 +1382,41 @@ class CodexAnomalyNameTests(StaffTestCase):
             with self.subTest(arguments=arguments):
                 self.assertEqual(herdr.codex_managed_daemon(arguments), expected)
 
+    def test_unknown_process_must_still_exist_at_the_end_of_the_scan(self) -> None:
+        root = self.root / "unknown"
+        stat = root / "42/stat"
+        stat.parent.mkdir(parents=True)
+        scan = pane_reader.CodexProcessScan(root, [], [], [(42, "Codex thread unknown")])
+        read = Path.read_text
+
+        def read_then_exit(path: Path) -> str:
+            text = read(path)
+            if path == stat and stage == "after":
+                path.unlink()
+            return text
+
+        for stage in ("before", "after", "missing leader"):
+            if stage != "before":
+                _ = stat.write_text("42 (codex) S 1 42 41 1 42")
+            with (self.subTest(stage=stage), patch.object(pane_reader, "_PLATFORM", "linux"),
+                  patch.object(pane_reader, "codex_process_scan", return_value=scan),
+                  patch.object(Path, "read_text", read_then_exit),
+                  patch.object(herdr, "_process_display_name", return_value="worker")):
+                result = herdr.read_conversation("thread", "codex")
+                if stage == "missing leader":
+                    self.assertIsInstance(result, herdr.UnknownConversation)
+                else:
+                    self.assertIsInstance(result, herdr.StoppedConversation)
+
+        for error in (pane_reader.DarwinProcessGone("exited"), PermissionError()):
+            with (self.subTest(error=error), patch.object(pane_reader, "_PLATFORM", "darwin"),
+                  patch.object(pane_reader, "codex_process_scan", return_value=scan),
+                  patch.object(pane_reader, "run_program", side_effect=OSError()),
+                  patch.object(pane_reader, "darwin_process_identity", side_effect=error),
+                  patch.object(herdr, "_process_display_name", return_value="worker")):
+                expected = herdr.StoppedConversation if isinstance(error, pane_reader.DarwinProcessGone) else herdr.UnknownConversation
+                self.assertIsInstance(herdr.read_conversation("thread", "codex"), expected)
+
     def test_pane_reports_prove_threads_and_quiet_clients_report_unknown(self) -> None:
         proc = self.root / "proc"
         process = proc / "42"
@@ -1402,6 +1437,7 @@ class CodexAnomalyNameTests(StaffTestCase):
             (proc / str(pid) / "fd").mkdir(parents=True)
             _ = (proc / str(pid) / "cmdline").write_bytes("\0".join(argv).encode())
             _ = (proc / str(pid) / "environ").write_bytes(b"")
+            _ = (proc / str(pid) / "stat").write_text("unreadable")
         with (patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
               patch.object(pane_reader, "_PLATFORM", "linux"),
               patch.object(sessions, "process_start", return_value="fixture-start"),
@@ -1418,7 +1454,7 @@ class CodexAnomalyNameTests(StaffTestCase):
             foreground_test_support.write_argv(proc, 43, ["codex"])
             self.assertEqual(herdr.running_codex_threads(thread_host=herdr.codex_managed_daemon), {live})
             reports.clear()
-            (proc / "43/stat").unlink()
+            _ = (proc / "43/stat").write_text("unreadable")
             self.assertEqual(herdr.running_codex_threads(thread_host=herdr.codex_managed_daemon), set())
             self.assertEqual(len(output.getvalue().splitlines()), 14)
             self.assertTrue(all("Codex thread unknown" in line for line in output.getvalue().splitlines()))
@@ -1430,6 +1466,7 @@ class CodexAnomalyNameTests(StaffTestCase):
         (process / "fd").mkdir(parents=True)
         _ = (process / "cmdline").write_bytes(b"codex\0--no-daemon\0")
         _ = (process / "environ").write_bytes(b"")
+        _ = (process / "stat").write_text("unreadable")
         records: list[sessions.SessionRecord] = [{
             "pid": pid + 1, "sessionId": fixture_runtime_id("unrelated-registry-process"),
             "name": "unrelated", "messagingSocketPath": "", "updatedAt": 1, "tmux": "", "formerNames": [],

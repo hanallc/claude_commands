@@ -717,7 +717,7 @@ class CodexSnapshotTests(RestartTestCase):
         proc = self.root / "codex-proc"
         environment = {**os.environ, "HERDR_PROC": str(proc)}
         fake_unit_host.process(environment, 998091, 998080, ["codex"], {"HERDR_PANE_ID": "w1:p1"})
-        (proc / "998091/stat").unlink()
+        _ = (proc / "998091/stat").write_text("unreadable")
         panes: list[dict[str, object]] = [
             {"pane_id": "w1:p1", "tab_id": "w1:t1", "agent": "codex", "label": "TEST-worker"}]
 

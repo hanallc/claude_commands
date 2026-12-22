@@ -29,6 +29,9 @@ The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
 A Codex stop requires the client process to exit and a fresh conversation read to return `StoppedConversation`.
+At the end of the scan, Codex excludes unknown processes only when the system confirms their exit.
+Linux checks the process's own `stat` file. macOS checks the process identity.
+A missing session leader or an unreadable process keeps the conversation unknown.
 A process with `--no-daemon` gets one read without a wait.
 A daemon client gets a read window from the first signal.
 The window includes `stop_grace_seconds`, `kill_grace_seconds` and the 60 s Codex default for `thread_unload_delay_secs`.
