@@ -13,13 +13,16 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 3. When cargo-berth sets `berth.stop` (an incursion into a path of another unit, for example), the hook
    stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
    context, and the turn continues.
-4. When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read. It gives the new changed paths to the
+4. When cargo-berth exits 0 and has nothing to report, the hook claims nothing for a read. An older cargo-berth prints
+   nothing. A newer one answers `berth.stop` false with no message. The hook gives the new changed paths to the
    earlier check, which keeps each refusal that needs no claim (a path in no files list, a lost record, a bound role).
    It reads the board, which claims no path. Two kinds of path go to `cargo-berth check`: a path that a reservation
    of another worktree blocks, whose refusal stops the worker's turn, and a path that this worktree released
    and then wrote again, which the check claims. A released path with no later write is not claimed.
    The release can be a plain, a kept (`--keep-work`) or an abandoned one. For the last two, a cargo-berth that
    does not state the release time states the last claim, so a write between that claim and the release also counts.
+   The list `berth.foreign_held_files` of a newer cargo-berth names the blocked paths in place of the board. An answer
+   without this list did not check them, so the board names them.
    With no readable board, the hook gives all new changed paths to the earlier check, as in step 5.
    When a claim of this step needs an order with another holder, the hook records no claim and no order. It does not stop
    the worker. It gives a notice that names the paths and the holders, and the director decides. The next shell command
@@ -227,11 +230,12 @@ def _legacy_stop(reason: str) -> Answer:
     return _stop_answer(text)
 
 
-def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPaths | None:
+def _paths_to_check(root: str, paths: list[str], rewritten: set[str], held: frozenset[str] | None) -> BoardPaths | None:
     """Read the board, which claims no path, and find the paths that cargo-berth must check.
 
     `asked` has the paths that a reservation of another worktree blocks, and the paths that this worktree
-    released and then wrote again. `rewritten` has the paths whose content changed after this hook recorded them
+    released and then wrote again. `held` has the blocked paths that cargo-berth stated; with None, the board
+    gives them. `rewritten` has the paths whose content changed after this hook recorded them
     as released. For any other path, a change time after the release shows the write.
     `released` has the state of each released path with no known later write. `unknown` has each released path
     whose change time is not readable. None without a board.
@@ -252,7 +256,7 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
     released: dict[str, Released] = {}
     unknown: set[str] = set()
     for path in paths:
-        if any(entry.blocks_foreign(path) for entry in foreign):
+        if path in held if held is not None else any(entry.blocks_foreign(path) for entry in foreign):
             asked.append(path)
             continue
         holders = [entry for entry in own if entry.covers(path)]
@@ -270,12 +274,13 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
     return asked, released, unknown
 
 
-def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) -> Answer | None:
+def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
+                  held: frozenset[str] | None = None) -> Answer | None:
     """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
 
     `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
     `_paths_to_check` go to cargo-berth, and every path gets the other refusals. With `silent`, a claim that
-    needs an order with another holder records nothing and gives a notice.
+    needs an order with another holder records nothing and gives a notice. `held` is for `_paths_to_check`.
     """
     import json
     from pathlib import Path
@@ -300,7 +305,7 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) 
     def absolute(paths: list[str]) -> list[str]:
         return [str(Path(root) / path) for path in paths]
 
-    found = _paths_to_check(root, new, recorded.keys() - checked.keys()) if silent else None
+    found = _paths_to_check(root, new, recorded.keys() - checked.keys(), held) if silent else None
     asked, released, unknown = found or (None, dict[str, "Released"](), set[str]())
     answer = berth_edit_check.check_edit(fields, root, absolute(new),
                                          asked=None if asked is None else absolute(asked), may_order=not silent)
@@ -333,7 +338,7 @@ def _run_berth_hook(payload: dict[str, object], cwd: str) -> CompletedProcess[st
 
 
 def _found_no_change(result: CompletedProcess[str] | None) -> bool:
-    """Tell if cargo-berth ended well and said nothing, its answer for a command that changed no file."""
+    """Tell if cargo-berth ended well and said nothing, the answer of an older one with nothing to report."""
     return result is not None and result.returncode == 0 and not result.stdout.strip()
 
 
@@ -351,16 +356,31 @@ def _berth_answer(result: CompletedProcess[str] | None) -> Answer | None:
     return cast("Answer", answer) if isinstance(answer, dict) else None
 
 
-def _stated_stop(answer: Answer | None) -> bool | None:
-    """Read `hookSpecificOutput.berth.stop`; None when the answer does not state it (an older cargo-berth)."""
+def _verdict(answer: Answer | None) -> dict[str, object]:
+    """Read `hookSpecificOutput.berth`; empty when the answer does not have it."""
     from typing import cast
 
     detail_value = answer.get("hookSpecificOutput") if answer is not None else None
     detail = cast(dict[str, object], detail_value) if isinstance(detail_value, dict) else {}
     verdict_value = detail.get("berth")
-    verdict = cast(dict[str, object], verdict_value) if isinstance(verdict_value, dict) else {}
-    stop = verdict.get("stop")
+    return cast(dict[str, object], verdict_value) if isinstance(verdict_value, dict) else {}
+
+
+def _stated_stop(answer: Answer | None) -> bool | None:
+    """Read `berth.stop`; None when the answer does not state it (an older cargo-berth)."""
+    stop = _verdict(answer).get("stop")
     return stop if isinstance(stop, bool) else None
+
+
+def _foreign_held(answer: Answer) -> frozenset[str] | None:
+    """Read `berth.foreign_held_files`; None when cargo-berth did not check the files."""
+    from typing import cast
+
+    paths = _verdict(answer).get("foreign_held_files")
+    if not isinstance(paths, list):
+        return None
+    held = frozenset(path for path in cast(list[object], paths) if isinstance(path, str))
+    return held if len(held) == len(cast(list[object], paths)) else None
 
 
 def _response(answer: Answer, stop: bool) -> Answer | None:
@@ -391,7 +411,10 @@ def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
     answer = _berth_answer(result)
     stop = _stated_stop(answer)
     if answer is not None and stop is not None:
-        return _response(answer, stop)
+        response = _response(answer, stop)
+        if response is None and not stop:
+            return _legacy_check(fields, cwd, silent=True, held=_foreign_held(answer))
+        return response
     return _legacy_check(fields, cwd)
 
 

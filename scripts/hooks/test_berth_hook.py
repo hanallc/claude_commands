@@ -831,6 +831,47 @@ class BerthHookTests(unittest.TestCase):
                                  [["hook", "post-tool-use"], ["board", "--json"], ["check", "src/module/new.rs", "--json"]])
         self.assertEqual(self.state(), AWAITING)
 
+    def quiet_answer(self, held: list[str] | None) -> None:
+        """A newer cargo-berth has nothing to report; None is an answer that did not check the files."""
+        verdict: dict[str, object] = {"stop": False} if held is None else {"stop": False, "foreign_held_files": held}
+        self.hook_reply({"continue": True, "hookSpecificOutput": {"hookEventName": "PostToolUse", "berth": verdict}})
+
+    def test_a_quiet_answer_names_the_files_of_other_units(self) -> None:
+        # List 5974: the stated list decides. Without the list, the board decides.
+        new = "src/module/new.rs"
+        self.answer(envelope("blocked_by_overlap", f"{new} is held by reservation product-1"))
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / new).write_text("fn b() {}\n")
+        blocked, free = board_envelope(), self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")
+        for held, board, stops in (([new], free, True), ([], blocked, False), (None, blocked, True), (None, free, False)):
+            with self.subTest(held=held, stops=stops):
+                self.quiet_answer(held)
+                _ = (self.root / "answer.json.board").write_text(json.dumps(board))
+                before = len(self.berth_calls())
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual('"decision": "block"' in result.stdout, stops, result.stdout)
+                self.assertEqual([call["argv"] for call in self.berth_calls()][before:],
+                                 [["hook", "post-tool-use"], ["board", "--json"], *([["check", new, "--json"]] if stops else [])])
+                self.assertEqual(self.state(), AWAITING)
+                self.forget_checked_files()
+
+    def test_a_quiet_answer_keeps_the_other_checks_of_a_silent_one(self) -> None:
+        self.quiet_answer([])
+        lib = self.repo / "src" / "lib.rs"
+        _ = lib.write_text("fn b() {}\n")
+        self.assert_silent_success_claims_nothing(self.released_now(), write=False)
+        _ = lib.write_text("fn c() {}\n")
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+        self.forget_checked_files()
+        _ = self.state(AWAITING)
+        self.open_second_phase()
+        _ = (self.repo / "src" / "unlisted.rs").write_text("fn b() {}\n")
+        before = len(self.berth_calls())
+        self.assertIn("src/unlisted.rs is in no single open phase's files list", self.shell_hook().stdout)
+        self.assertNotIn("check", [cast(list[str], call["argv"])[0] for call in self.berth_calls()[before:]])
+
     def assert_silent_stop(self, reason: str) -> None:
         """Each silent command stops the turn with this reason, and no call can claim a path."""
         for attempt in (1, 2):
