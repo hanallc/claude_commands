@@ -1418,7 +1418,11 @@ The worker check uses the same function as the Codex row check.
 `agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its current Herdr pane.
 The command reads the active staff row by ID and requires a restart reason.
 It checks that the pane's foreground process belongs to the row's current conversation.
-It checks that the agent is idle before it stops the process.
+The command shares pane replies until it sends the stop signal.
+A full shell scan uses the Herdr socket and reads each missing reply through the command line.
+The command reads the source pane again for each idle check.
+It checks the process, conversation, idle state, and empty composer again before the signal.
+After the signal, it reads fresh pane data.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.

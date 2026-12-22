@@ -2850,6 +2850,10 @@ def _restart_one(reference: str, why: str) -> str:
         if record.rows_by_id.get(member) != row:
             raise OSError("The staff row changed before restart")
         identity = str(row.current_session)
+        # Share pane replies until the signal. Process checks always read current state.
+        observations = locks.enter_context(ExitStack())
+        observations.enter_context(herdr.process_action())
+        observations.enter_context(herdr.observation_snapshot())
         live = herdr.read_conversation(identity)
         if isinstance(live, herdr.UnknownConversation):
             raise OSError(live.reason)
@@ -2870,7 +2874,7 @@ def _restart_one(reference: str, why: str) -> str:
             daemon_client=isinstance(foreground.process.identity, codex_daemon.DaemonThread))
         locks.enter_context(operation_deadline.within(base + budget))
         source = herdr.IdleRestartSource(client, place.pane, terminal, identity, live.kind, pid,
-                                         foreground.process.started)
+                                         foreground.process.started, observations.close)
         source.check_idle()
         destination = herdr.ScopedRestartPane.for_agent(place.pane, terminal, identity, why)
         opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt | PausedRestartNotice = NO_RESTART_MESSAGE

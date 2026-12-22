@@ -7439,6 +7439,40 @@ class HerdrTests(unittest.TestCase):
         pane_lists = [command for command in self.commands() if command[2:4] == ["pane", "list"]]
         self.assertEqual(pane_lists, [["--session", "default", "pane", "list"]])
 
+    def test_timed_conversation_batches_shells_but_one_pane_stays_local(self) -> None:
+        panes = [{"pane_id": pane, "workspace_id": "w1"} for pane in ("first", "second")]
+        self.configure_herdr(["pane", "list"], json.dumps({"result": {"panes": panes}}))
+        first = ["pane", "process-info", "--pane", "first"]
+        self.configure_herdr(first, json.dumps({"result": {"process_info": {"shell_pid": 11}}}))
+        scan = pane_reader.CodexProcessScan(self.proc, [(33, ["codex"])], [], [])
+
+        def placement() -> pane_reader.HerdrProcessPlacements:
+            shells = pane_reader.LivePanePlaces("fixture").shells()
+            return pane_reader.HerdrProcessPlacements({33: shells[11]})
+
+        for fallback in (False, True):
+            self.log.unlink(missing_ok=True)
+            with (self.subTest(fallback=fallback), operation_deadline.within(time.monotonic() + 30),
+                  patch.object(pane_reader, "codex_process_scan", return_value=scan),
+                  patch.object(codex_daemon, "read_daemons", return_value=[]),
+                  patch.object(pane_reader, "process_environment", return_value={}),
+                  patch.object(pane_reader, "herdr_places", side_effect=placement),
+                  patch.object(pane_reader, "codex_pane_process", return_value=pane_reader.NativeAgentProcess(
+                      pane_reader.PaneSessionReport("thread"), "start", {})),
+                  patch.object(pane_reader.HerdrReader, "socket_request", side_effect=[
+                      OSError() if fallback else {"process_info": {"shell_pid": 11}},
+                      {"process_info": {"shell_pid": 22}}]) as request):
+                self.assertEqual(herdr.read_conversation("thread", "codex"), herdr.LiveConversation("codex", (33,)))
+                self.assertEqual(request.call_args_list, [call("pane.process_info", pane_id=pane["pane_id"]) for pane in panes])
+                commands = [["--session", "fixture", "pane", "list"]]
+                if fallback:
+                    commands.append(["--session", "fixture", *first])
+                self.assertEqual(self.commands(), commands)
+                with herdr.observation_snapshot():
+                    _ = self.herdr.result(*first)
+                self.assertEqual(self.commands(), [*commands, ["--session", "fixture", *first]])
+                self.assertEqual(request.call_count, 2)
+
     def test_report_batches_shell_pids_for_several_panes(self) -> None:
         panes: list[dict[str, object]] = [{"pane_id": f"w1:p{n}", "terminal_id": f"terminal-{n}",
                                           "workspace_id": "w1"} for n in range(3)]

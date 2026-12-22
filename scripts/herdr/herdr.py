@@ -6113,6 +6113,7 @@ class IdleRestartSource:
     kind: Literal["claude", "codex"]
     pid: int
     started: str
+    end_observations: Callable[[], None]
 
     def check_idle(self) -> None:
         """Read the composer and current state on the selected terminal."""
