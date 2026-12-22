@@ -2322,7 +2322,16 @@ class SendTests(SendFixture):
             send.enqueue(send.Message("staff:director", "fixture", "Result", body,
                                       "kept-handoff:kept-attempt:second"), "busy", send.now(),
                          recipient=send.StableRecipient("staff:director"), kept_after_busy=True)
-            self.assertTrue(send.request_result_delivery(director))
+            os.mkfifo(folder / "wake")
+            reader = os.open(folder / "wake", os.O_RDONLY | os.O_NONBLOCK)
+            launching = os.open(folder, os.O_RDONLY)
+            try:
+                fcntl.flock(launching, fcntl.LOCK_EX)
+                self.assertTrue(send.request_result_delivery(director))
+                self.assertEqual(os.read(reader, 1), b"x")
+            finally:
+                os.close(launching)
+                os.close(reader)
             _ = send.take_kept_request(director)
             review_hold.clear_kept_mark(director)
             self.assertEqual(send.release_entry(["check-reply-timers"]), 0)

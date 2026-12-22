@@ -4337,6 +4337,30 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertIn(action, detached_runs.prune_finished(path.parent))
                 self.assertFalse(path.exists())
 
+    def test_notifier_finds_worker_results_without_wake_records(self) -> None:
+        inbox = self.fixture.root / "restart"
+        inbox.mkdir()
+        with (patch.object(review_hold, "release_inbox", return_value=inbox),
+              patch.object(review_hold, "start_kept_delivery", self.real_start),
+              (inbox / "owner").open("a") as owner):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            for name in ("active", "parked", "stopped"):
+                row = self.fixture.worker(name, family="codex")
+                send.queue_run_result(row.id, name, "Detached run: " + name, after_stop=name == "stopped")
+                if name == "parked":
+                    path = send.queue_path(send.staff_queue_key(row.id))
+                    entry, = send.read_queue(path)
+                    _ = entry.pop("kept_after_busy", None)
+                    send._rewrite_queue(path, [send._new_queue_row(entry)])
+                review_hold.clear_kept_mark(row.id)
+            self.assertEqual(send.release_entry(["check-reply-timers"]), 0)
+            _ = send.drain_release_requests(inbox, retries={})
+            with self.subTest(name="active"):
+                self.assertEqual([body for target, body in self.inputs], ["Detached run: active"])
+            for name in ("parked", "stopped"):
+                with self.subTest(name=name):
+                    self.assertTrue(any("Detached run: " + name in body for target, body in self.notices))
+
     def test_a_successful_second_result_does_not_delay_the_first(self) -> None:
         row = self.fixture.worker("pair", family="codex")
         retries: dict[staff.StaffId, float] = {}
@@ -4433,6 +4457,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
                             send.resume_run_results(row.id)
                         self.assertIn("wake failed; result remains queued", diagnostic.getvalue())
                 self.assertIn(f"{path.stem}: result queued but wake failed", errors.getvalue())
+            with ((inbox / "owner").open("a") as owner,
+                  patch.object(review_hold, "release_inbox", return_value=inbox),
+                  patch.object(review_hold, "start_kept_delivery", self.real_start),
+                  patch.object(send, "now", return_value=send.now() + timedelta(seconds=241))):
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                self.assertEqual(send.release_entry(["check-reply-timers"]), 0)
+                _ = send.drain_release_requests(inbox, retries={})
+                self.assertEqual([target for target, body in self.inputs], [row.id])
             return
         if case in ("launch", "restored-launch", "retry-launch"):
             inbox = self.fixture.root / case

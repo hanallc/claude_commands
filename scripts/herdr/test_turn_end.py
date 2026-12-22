@@ -729,6 +729,7 @@ class TurnEndTests(unittest.TestCase):
                         self.assertTrue(free)
                 queued, = send.read_queue(queue)
                 self.assertIn("The final type check passed.", queued["text"])
+                self.assertFalse(queued.get("resume_failure"))
                 self.assertNotIn(pane, world.locations)
                 self.assertEqual(len(world.launches), launches)
                 self.assertTrue(send.take_kept_request(row.id), attempt)
