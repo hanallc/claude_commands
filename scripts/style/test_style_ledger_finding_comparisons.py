@@ -1,12 +1,12 @@
 """Compare finding decisions and saved rows on copies of the same ledger."""
 
+import sqlite3
 from collections.abc import Callable
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from unittest import mock
 
 from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_config, style_next_adapter, style_plan, style_reader
-import sqlite3
 
 from scripts.style import style_ledger as ledger
 from scripts.style.ledger_test_support import LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, ticket_owner_id
@@ -251,6 +251,23 @@ class FindingComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("follow",), exercise, proves=("follow", "decide-follow-effects"))
 
+    def test_active_follow(self) -> None:
+        seed = self.ledger()
+        base = self.commit_tip(seed, {PARENT_FILE: PARENT})
+        seed.set_tip(base, "main")
+        rule, (identity,) = self.judge_parent(seed, ((2, "old: u32,"),))
+        seed.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [PARENT_FILE],
+                        [rule], proposal=str(self.root / "decision.md"), finding_ids=(identity,))
+        seed.ticket_assign("1", "main")
+        _ = self.commit_tip(seed, {PARENT_FILE: "// New line.\n" + PARENT})
+
+        def exercise(copy: ledger.Ledger) -> object:
+            before = copy.open_ticket_reservation(copy.ticket_get("1"))
+            moved = self.follow_approved(copy, [identity])
+            return before, moved, copy.open_ticket_reservation(copy.ticket_get("1"))
+
+        self.compare_ticket_writers(seed, ("follow", "reservation"), exercise, proves=("decide-follow-reservations",))
+
     def test_marks(self) -> None:
         seed, _, _, ids, _ = self.checkpointed_decision_ticket()
         _ = seed.ticket_merge("1")
@@ -306,24 +323,79 @@ class FindingComparisons(LedgerTestCase):
                     _ = style_reader.TicketWriter(db)
                 facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
 
-                def scan(paths: tuple[str, ...]) -> object:
+                def scan(paths: tuple[str, ...], *, cached: bool = False) -> object:
                     cells = refill_cells.JudgmentCells(facts, "synced")
                     answers = tuple(cells.result(
-                        "rule", path, lambda _: path, lambda _: True, lambda: ("open", ""),
+                        "rule", path, lambda _: path, lambda _: True, lambda: self.fail("Expected a saved cell") if cached else ("open", ""),
                         lambda: refill_cells.CellDependencies(()), crate="alpha", family="names", tier="C")
                                     for path in paths)
                     cells.finish(("rule",), None)
                     return answers
 
                 first = scan(self.sources[:2])
-                second = scan(self.sources[:2])
+                second = scan(self.sources[:2], cached=True)
                 with db:
                     _ = db.execute("BEGIN IMMEDIATE")
-                    last = scan(self.sources[:1])
+                    last = scan(self.sources[:1], cached=True)
                 return first, second, last, facts.source_versions()
 
         self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=(
             "lookup-cells", "lookup-cell", "save-cell", "save-domain", "lookup-versions"))
+
+    def test_history_refusal(self) -> None:
+        rule = self.rule("history")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+
+        def exercise(copy: ledger.Ledger) -> object:
+            with closing(sqlite3.connect(copy.database)) as db:
+                with db:
+                    _ = db.execute("DELETE FROM refill_cells")
+                    _ = db.execute("DELETE FROM refill_cell_ancestors")
+                    _ = db.execute("""
+                        CREATE TRIGGER refuse_second BEFORE INSERT ON refill_cells
+                        WHEN EXISTS (SELECT 1 FROM refill_cells)
+                        BEGIN SELECT RAISE(ABORT, 'second history cell'); END
+                    """)
+                before = self.ledger_contents(copy)
+                with self.assertRaisesRegex(sqlite3.Error, "second history cell") as error:
+                    with copy.selection_write(), copy.selection_effect():
+                        _ = tuple(copy.cells(rule))
+                self.assertEqual(self.ledger_contents(copy), before)
+                return str(error.exception)
+
+        self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=("save-history",))
+
+    def test_saved_inputs(self) -> None:
+        def exercise(copy: ledger.Ledger) -> object:
+            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+            with closing(sqlite3.connect(copy.database)) as db:
+                if rust:
+                    _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+                with db:
+                    _ = db.execute("UPDATE refill_tables SET version=version+1")
+
+                def read() -> object:
+                    return (facts.fact("blob", "source_text"), facts.input_fact("scope", ("blob",), 1),
+                            tuple(db.execute("SELECT * FROM refill_tables ORDER BY source_table")))
+
+                before = read()
+                with facts.publication():
+                    facts.store_fact("blob", "source_text", "", "first")
+                    facts.store_input("scope", ("blob",), 1, "first")
+                    facts.observe_sources()
+                first = read()
+                with facts.publication():
+                    facts.store_fact("blob", "source_text", "", "second")
+                    facts.store_input("scope", ("blob",), 1, "second")
+                    facts.observe_sources()
+                self.assertNotEqual(before, first)
+                self.assertEqual(first, read())
+                return before, first
+
+        self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=(
+            "save-fact", "save-input", "save-versions", "lookup-fact", "lookup-input"))
 
     def test_locked(self) -> None:
         rule = self.rule("locked")
@@ -500,10 +572,12 @@ class FindingComparisons(LedgerTestCase):
         def read(copy: ledger.Ledger) -> object:
             cache = ledger.GitReadCache(self.repo)
             held = copy.newest_held_judgment(rule, finding.path)
-            return tuple(copy.decline_outcome(held, finding.path, definition, cache.tip(tip), [finding], False)
-                         for tip in (comment, code))
+            assert isinstance(held, ledger.NewestHeldJudgment)
+            missing = replace(held, inputs=replace(held.inputs, commit="f" * 40))
+            return tuple(copy.decline_outcome(judgment, finding.path, definition, cache.tip(tip), [finding], False)
+                         for judgment, tip in ((held, comment), (held, code), (missing, code)))
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-rule-changes", "decide-rule-code"))
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-rule-changes", "decide-rule-code", "decide-rule-missing"))
 
     def test_membership(self) -> None:
         rule = self.rule("membership", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
