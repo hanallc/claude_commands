@@ -2679,8 +2679,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = hold("three")
             with self.assertRaisesRegex(style_ledger.LedgerError, "positive line"):
                 _ = copy.hold(rule, self.sources[0], 0, "site", "rename", "old", "new", blob, "1")
-            with self.assertRaisesRegex(style_ledger.LedgerError, "whole before span"):
-                _ = hold("old\nmore")
+            for after in ("old\nmore", "more\r\nold\u2028end", "old\x1cmore"):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "whole before span"):
+                    _ = hold(after)
 
         self.compare_ticket_writers(ledger, ("hold",) * 4, exercise)
 

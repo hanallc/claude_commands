@@ -8194,6 +8194,29 @@ class Ledger:
 
         rule_blob = check_pin(rule_blob)
         path = self._path(path)
+        if self._ticket_writer is not None:
+            writer = self._ticket_writer
+            reach = definition.reach.crate_dir.as_posix() if isinstance(definition.reach, MemberReach) else "."
+            request = {"rule": rule, "path": path, "line": line, "text": text, "blob": rule_blob,
+                       "change": (kind, before, after)}
+            keys = _decision(writer, "finding-site", request, reach)
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                _ = check_pin(rule_blob)
+                while True:
+                    ids = tuple(_finding_id(fields) for fields in cast(list[tuple[str | int, ...]], keys))
+                    plan = json_object(_decision(writer, "finding-hold", ids, request, ticket))
+                    if "keys" not in plan:
+                        break
+                    keys = plan["keys"]
+                self._apply_rust_ticket("hold", {**plan, "revision": self.revision(), "ticket": ticket,
+                                                 "path": path, "line": line, "text": text, "recorded_at": _now()})
+                identity = style_reader.json_text(plan["identity"])
+                finding = self._held(identity)
+                if self._fold_test_file_findings(finding):
+                    return self._held(identity)
+                return finding
+
         if isinstance(definition.reach, MemberReach) and not _under(path, definition.reach.crate_dir.as_posix()):
             raise LedgerError(f"{rule}: {path} is outside rule reach")
         if kind not in ("rename", "type", "restructure") or line < 1:
@@ -8225,14 +8248,7 @@ class Ledger:
 
             def write_hold(identity: str, *, new: bool = False) -> HeldFinding:
                 now = _now()
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    self._apply_rust_ticket("hold", {
-                        "identity": identity, "revision": self.revision(), "ticket": ticket, "anchor": anchor,
-                        "path": path, "line": line, "text": text, "recorded_at": now,
-                        "change": {"new": {"rule": rule, "rule_blob": rule_blob, "kind": kind,
-                                           "before": before, "after": after}} if new else "take_over",
-                    })
-                elif new:
+                if new:
                     _ = self._connection.execute(
                         "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
                         + "proposal,created_at,updated_at,anchor_commit) VALUES (?,?,?,?,?,?,?,?,?,?,'unfiled','',?,?,?)",
@@ -8253,15 +8269,6 @@ class Ledger:
                         (ticket, now, identity, ticket),
                     )
                 return held_site(identity)
-
-            if self._ticket_writer is not None:
-                while True:
-                    action, identity = cast(tuple[str, str], _decision(
-                        self._ticket_writer, "finding-hold", finding_ids, *site, change))
-                    if action != "replacement":
-                        return write_hold(identity, new=action == "new")
-                    finding_ids = (_finding_id((*site, *change, identity)),
-                                   _finding_id((*site, *change, identity, "replacement")))
 
             while True:
                 rows = cast(list[tuple[str, str, str, str, int]], self._connection.execute(
@@ -8326,9 +8333,15 @@ class Ledger:
                  + "LEFT JOIN tickets t ON t.id=h.ticket " + where + " ORDER BY " + order_by)
         return tuple(cast(list[HeldFindingRow], self._connection.execute(query, parameters).fetchall()))
 
+    @cached_property
+    def _finding_reader(self) -> style_reader.TicketWriter | None:
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return self._ticket_writer or style_reader.TicketWriter(self._connection)
+        return None
+
     def _held(self, finding_id: str) -> HeldFinding:
-        if self._ticket_writer is not None:
-            rows = tuple(cast(list[HeldFindingRow], _decision(self._ticket_writer, "finding-row", finding_id)))
+        if self._finding_reader is not None:
+            rows = tuple(cast(list[HeldFindingRow], _decision(self._finding_reader, "finding-row", finding_id)))
         else:
             rows = self._held_rows("WHERE h.finding_id=?", (finding_id,))
         if not rows:
@@ -8345,6 +8358,12 @@ class Ledger:
                 state = Waived()
             case "built":
                 state = Built(Path(row[11]))
+            case "withdrawn" if self._finding_reader is not None:
+                reason = _decision(self._finding_reader, "finding-withdrawal", row[30], row[31], row[15], row[20], row[11])
+                state = Withdrawn(Path(row[11]) if row[11] else NoDecision(),
+                                  RuleBodyChanged(row[23]) if reason == "body" else FoldUndone(row[31]) if reason == "unfolded" else
+                                  DuplicateOf(row[15]) if reason == "duplicate" else DeclarationGone(row[20]) if reason == "gone"
+                                  else ExceptionVerdict(row[13]) if reason == "exception" else JudgedAgain(row[13]))
             case "withdrawn":
                 state = Withdrawn(Path(row[11]) if row[11] else NoDecision(),
                                   RuleBodyChanged(row[23]) if row[30] else FoldUndone(row[31]) if row[31] else
