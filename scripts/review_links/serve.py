@@ -5818,8 +5818,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             settings = conf.read("disks")
             report = server.disks_report.read(settings)
             if isinstance(report, report_health.UnavailableSizeReport):
-                saved = server.disks_samples.last_complete(settings) if report.fault else None
-                self.json_response(report.status, {"reason": report.reason, "size_report_fault": report.fault,
+                saved = None if report.state == "no_setting" else server.disks_samples.last_complete(settings)
+                self.json_response(report.status, {"reason": report.reason, "size_report_state": report.state,
                                                    "last_report": saved if isinstance(saved, dict) else None})
                 return
         except (OSError, ValueError) as error:
