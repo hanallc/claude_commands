@@ -242,6 +242,24 @@ class ReturnFixTests(unittest.TestCase):
         self.assertFalse((self.worktree / "c.rs").exists())
         self.assertEqual((self.worktree / "b.rs").read_text(), "fn b() {}\n")
 
+    def test_withheld_symlink_removal_allows_the_held_fix(self) -> None:
+        self.board = berth_board.Board((
+            reservation("own-1", self.worktree, "mine", "file:a.rs"),
+            reservation("other-2", self.root / "other", "theirs", "file:b.rs"),
+        ))
+        link = self.worktree / "b.rs"
+        link.unlink()
+        link.symlink_to("d.rs")
+        sent = offload.read_tree_key(self.worktree)
+        _ = (self.mirror / "a.rs").write_text("pub(crate) fn a() {}\n")
+        (self.mirror / "b.rs").unlink()
+        result = self.return_fix(sent)
+        assert isinstance(result, fix_return.FixApplied), result
+        self.assertEqual((result.changed, result.removed), (("a.rs",), ()))
+        self.assertEqual([(item.path, item.holder) for item in result.withheld], [("b.rs", "other-2 (theirs)")])
+        self.assertEqual((self.worktree / "a.rs").read_text(), "pub(crate) fn a() {}\n")
+        self.assertEqual(link.readlink(), Path("d.rs"))
+
     def test_unchanged_mirror_writes_nothing(self) -> None:
         result = self.return_fix(offload.read_tree_key(self.worktree))
         self.assertEqual(result, fix_return.FixNone())

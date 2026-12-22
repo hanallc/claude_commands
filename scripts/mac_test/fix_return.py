@@ -495,6 +495,10 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
 
     board_reader defaults to read_board, looked up at each call.
     """
+    board = (board_reader or read_board)(repo_root)
+    if isinstance(board, berth_board.BoardUnavailable):
+        return FixFailed(f"cargo-berth board: {board.reason}")
+    changes, withheld = hold_filter(repo_root, changes, board)
     try:
         digests = {name: destination_digest(worktree_path(repo_root, name))
                    for name in (*changes.changed, *changes.removed)}
@@ -502,10 +506,6 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
         return FixFailed(str(error))
     if not worktree_unchanged():
         return FixRefused("the worktree changed after the copy")
-    board = (board_reader or read_board)(repo_root)
-    if isinstance(board, berth_board.BoardUnavailable):
-        return FixFailed(f"cargo-berth board: {board.reason}")
-    changes, withheld = hold_filter(repo_root, changes, board)
     withheld = tuple(Withheld(item.path, item.holder, withheld_fix(repo_root, staging, item.path))
                      for item in withheld)
     if not changes.changed and not changes.removed:
