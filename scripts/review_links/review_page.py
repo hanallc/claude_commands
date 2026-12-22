@@ -2073,23 +2073,25 @@ class ReviewSnapshotCache:
         _ = self.get()
         fields = review_fields(body)
         saved, file_answer, selected = self._save_record(fields, status, request, reserve_response_delivery)
-        # The other saves do not wait for the List filing.
-        filed = file_answer()
-        if isinstance(filed, ReviewRecordNotPublished):
-            return saved
-        with self._save_lock:
-            try:
-                members = staff.snapshot()
-                sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
-                item = review_items.read_current(self.root, filed, members, sources=sources)
-                version = self.publish_item(self.get(), fields['row'][0], item, members, stamps=sources.before_read,
-                                            selected=selected).version
-                return replace(saved, version=version, item=item)
-            except Exception as error:
-                logging.getLogger(__name__).warning('Review filed %s. Publication will retry: %s', filed.key, error)
+        try:
+            # The other saves do not wait for the List filing.
+            filed = file_answer()
+            if isinstance(filed, ReviewRecordNotPublished):
                 return saved
-            finally:
-                self.invalidate()
+            with self._save_lock:
+                try:
+                    members = staff.snapshot()
+                    sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+                    item = review_items.read_current(self.root, filed, members, sources=sources)
+                    version = self.publish_item(self.get(), fields['row'][0], item, members, stamps=sources.before_read,
+                                                selected=selected).version
+                    return replace(saved, version=version, item=item)
+                except Exception as error:
+                    logging.getLogger(__name__).warning('Review filed %s. Publication will retry: %s', filed.key, error)
+                    return saved
+        finally:
+            # A save that files nothing, or whose filing fails, can also change the page.
+            self.invalidate()
 
     def _save_record(self, fields: dict[str, list[str]], status: change_page.DeliveryStatus, request: str,
                      reserve_response_delivery: ReserveResponseDelivery

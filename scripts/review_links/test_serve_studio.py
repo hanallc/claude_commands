@@ -4526,6 +4526,34 @@ return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribut
         self.assertEqual(locked, [False])
         self.assertIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
 
+    def test_each_save_asks_for_a_new_page_build(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        removed = body.replace(urlencode({"row": key}), urlencode({"row": key.replace(".md", "-removed.md")}))
+        self.assertNotEqual(removed, body)
+        steps: list[str] = []
+
+        def file_nothing() -> review_items.ReviewItem | review_page.ReviewRecordNotPublished:
+            steps.append("file")
+            return review_page.ReviewRecordNotPublished()
+
+        def fail_to_file() -> review_items.ReviewItem | review_page.ReviewRecordNotPublished:
+            steps.append("file")
+            raise OSError("The List is offline.")
+
+        # A delivery retry can succeed after its row went away.
+        for request, file_answer in ((removed, file_nothing), (body, fail_to_file)):
+            action = review_page.ReviewActionSave(change_page.NoMessageDelivery(), "answer sent", words_saved=True,
+                                                  file_answer=file_answer)
+            with (self.subTest(file_answer.__name__), patch.object(review_page, "submit_snapshot", return_value=action),
+                  patch.object(cache, "invalidate", side_effect=lambda: steps.append("build"))):
+                with suppress(OSError):
+                    _ = cache.save(request, case.status)
+                self.assertEqual(steps[-2:], ["file", "build"])
+
     def test_the_next_try_files_an_answer_that_the_list_missed(self) -> None:
         case = self.review_fixture()
         key = case.question()

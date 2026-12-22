@@ -3484,23 +3484,35 @@ class ListSummary:
 _PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
 
 
-# The text hash of each whole row. It has one small entry for each List row, and the List keeps its rows,
-# so it needs no size limit.
-_whole_rows: dict[Path, int] = {}
+# The header that this module writes: one JSON string on each line. The match costs far less than a decode.
+_WRITTEN_HEADER = re.compile(
+    r'---\n(?:[a-z_]+: "(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"\n)++---\n\n')
+_LINK_FIELDS = ("reviews", "filed_exchanges", "later_reports")
 
 
-def _links_are_whole(store: record_store.NumberedRecords, path: Path, saved: bytes) -> bool:
-    """Check the header and the link fields of a row. Keep the result until the text changes."""
-    text = hash(saved)
-    if _whole_rows.get(path) == text:
-        return True
+def _links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
+    """Check the header and the link fields of a row. Decode the full header only when it is not as written here."""
     try:
-        fields = store.parse_text(path.stem, saved.decode()).fields
-        for name in ("reviews", "filed_exchanges", "later_reports"):
-            _ = cast(object, json.loads(fields.get(name) or "[]"))
+        text = saved.decode()
+        written = _WRITTEN_HEADER.match(text)
+        links: list[str] = []
+        if written is not None and f'\nid: "{identity}"\n' in written[0]:
+            header = written[0]
+            for name in _LINK_FIELDS:
+                _, found, rest = header.partition(f"\n{name}: ")
+                value = rest.partition("\n")[0]
+                if f"\n{name}: " in rest:
+                    return False
+                # Most rows have no link of this kind.
+                if found and value != '"[]"':
+                    links.append(cast(str, json.loads(value)))
+        else:
+            fields = store.parse_text(identity, text).fields
+            links.extend(fields.get(name, "") for name in _LINK_FIELDS)
+        for value in links:
+            _ = cast(object, json.loads(value or "[]"))
     except (ValueError, ListError, RecursionError):
         return False
-    _whole_rows[path] = text
     return True
 
 
@@ -3554,7 +3566,7 @@ def scan_list_records(*, require_root: bool = False,
                     # The read below reports a row that this read cannot open.
                     with suppress(OSError):
                         saved = row.read_bytes()
-                        if not any(key in saved for key in wanted) and _links_are_whole(store, row, saved):
+                        if not any(key in saved for key in wanted) and _links_are_whole(store, stem, saved):
                             continue
                 try:
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None

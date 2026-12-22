@@ -5456,6 +5456,31 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with self.assertRaisesRegex(list_records.IncompleteListScan, "missing frontmatter"):
             _ = list_records.scan_list_records(naming=("investigation/runner/I1",))
 
+    def test_a_scan_for_a_key_decodes_no_header_of_a_whole_row(self) -> None:
+        item = self.add('Say "yes" \\ then 日本')
+        _ = the_list.link(MORTY.id, item.id, ("runner/C1",), source="test")
+        with patch.object(record_store.NumberedRecords, "parse_text", side_effect=AssertionError("a full decode")):
+            self.assertEqual(list_records.scan_list_records(naming=("investigation/runner/I1",)), ())
+
+    def test_a_scan_for_a_key_refuses_each_kind_of_damaged_header(self) -> None:
+        item = self.add()
+        _ = the_list.link(MORTY.id, item.id, ("runner/C1",), source="test")
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        whole = path.read_text(encoding="utf-8")
+        reviews = next(line for line in whole.splitlines() if line.startswith("reviews: "))
+        for name, damaged in (
+                ("links that end early", whole.replace(reviews, 'reviews: "[\\"runner/C1"')),
+                ("a value that ends early", whole.replace(reviews, reviews[:-1])),
+                ("an unknown escape", whole.replace(reviews, 'reviews: "\\x"')),
+                ("a field two times", whole.replace(reviews, f"{reviews}\n{reviews}")),
+                ("the number of another row", whole.replace(f'id: "{item.id}"', 'id: "L999"')),
+                ("no end of the header", whole.replace("\n---\n", "\n"))):
+            with self.subTest(name):
+                self.assertNotEqual(damaged, whole)
+                _ = path.write_text(damaged, encoding="utf-8")
+                with self.assertRaises(list_records.IncompleteListScan):
+                    _ = list_records.scan_list_records(naming=("investigation/runner/I1",))
+
     def test_a_scan_for_a_key_with_an_escaped_character_reads_every_row(self) -> None:
         key = 'runner "quoted"/C1'
         item = self.add()
