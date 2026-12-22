@@ -163,6 +163,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The uploader and cost calculation use the same fixed 128 MiB part size.",
     ),
     InternalLiteral(
+        "scripts/aws_target/cargo_box.py", "MAX_LOG_RECORD",
+        "The logger omits longer records to limit memory use for each record.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/gate_fork_server.py", "REQUEST_LIMIT_BYTES",
         "Bound the size of one fork request from a waiter.",
     ),
