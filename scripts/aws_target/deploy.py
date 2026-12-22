@@ -2100,7 +2100,7 @@ class Deployment:
             return 'use the packed files.'
         return 'clone the repository.'
 
-    def report_gate_source(self) -> None:
+    def report_gate_source(self, *, passed: bool) -> None:
         if not self.initial_gate_source:
             return
         try:
@@ -2108,8 +2108,11 @@ class Deployment:
         except (OSError, ValueError):
             print('aws_deploy: cannot read the final gate source.', file=sys.stderr)
             return
-        change = 'still' if current == self.initial_gate_source else 'now'
-        print(f'Gates {change} {current}', flush=True)
+        if current == self.initial_gate_source:
+            result = 'passed' if passed else 'failed'
+            print(f'Gates still {current.removesuffix(".")}: the deploy {result}.', flush=True)
+        else:
+            print(f'Gates now {current}', flush=True)
 
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Deploy the gate resources and report CPU image coverage."""
@@ -2878,6 +2881,7 @@ def _deployment(args: DeploymentArguments) -> Deployment:
 
 def _gate_command(args: DeploymentArguments) -> int:
     deploy: Deployment | None = None
+    code = 1
     try:
         deploy = _deployment(args)
         os.environ['AWS_SHARED_CREDENTIALS_FILE'] = str(admin_secrets.credentials_file())
@@ -2901,7 +2905,7 @@ def _gate_command(args: DeploymentArguments) -> int:
         code = 1
     finally:
         if deploy and not args.trial_instance_types_only:
-            deploy.report_gate_source()
+            deploy.report_gate_source(passed=code == 0)
     if code == 0:
         print('Deploy passed.', flush=True)
         return 0

@@ -1934,17 +1934,17 @@ Deploy passed.
         clone = 'Gates clone the repository.'
         with self.subTest('pack stays'):
             cloud_gate.save(path, pack)
-            check(self.gate_command(subject, 0), packed, 'Gates still use the packed files.')
+            check(self.gate_command(subject, 0), packed, 'Gates still use the packed files: the deploy passed.')
         with self.subTest('setup fails'), mock.patch.object(subject, '_probe_gate_gpu', return_value=False):
             cloud_gate.save(path, pack)
             check(self.gate_command(subject, 1), packed, 'Gates now clone the repository.')
         with self.subTest('clone stays'), mock.patch.object(subject, '_probe_gate_gpu', return_value=False):
             path.unlink(missing_ok=True)
-            check(self.gate_command(subject, 1), clone, 'Gates still clone the repository.')
+            check(self.gate_command(subject, 1), clone, 'Gates still clone the repository: the deploy failed.')
         with self.subTest('refusal'), mock.patch.object(gate_source, 'prepare_tools',
                                                        side_effect=gate_source.GateToolsUnavailable('fixture')):
             cloud_gate.save(path, pack)
-            check(self.gate_command(subject, 1), packed, 'Gates still use the packed files.')
+            check(self.gate_command(subject, 1), packed, 'Gates still use the packed files: the deploy failed.')
         for error, code in ((RuntimeError('fixture'), 1), (KeyboardInterrupt(), 130)):
             with self.subTest(error=error), mock.patch.object(subject, '_fill_prices', side_effect=error):
                 cloud_gate.save(path, pack)
@@ -4488,7 +4488,7 @@ Deploy passed.
             f'CPU gate image: {east}: available',
             f'CPU gate image: {west}: none (no registration: run the image step)',
             'CPU gate images: 1 of 2 regions',
-            'Gates still clone the repository.',
+            'Gates still clone the repository: the deploy failed.',
         ])
         self.assertNotIn('cloud-gate: the stacks and images are ready', output.getvalue())
         self.assertNotIn('kept:', output.getvalue())

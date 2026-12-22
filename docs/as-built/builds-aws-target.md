@@ -1032,6 +1032,8 @@ Gate deployment verifies the pinned Linux tool paths in the Nix binary cache.
 It prints Nix diagnostics on stderr only when the Nix command fails.
 After the administrator enters the passphrase, `deploy.py up` shows which source new gates use.
 Before the final verdict, it reads the record again and shows whether the source changed.
+If the source stays the same, the line gives the reason by saying whether the deploy passed or failed.
+The trial-only form of `up` omits both source lines.
 A refusal before the first save leaves the previous `gate-deployment.json` unchanged.
 The deployment omits `source_tool_paths` from each save before the Spot price read and setup checks.
 After the price read, the deployment saves the verified paths once if the setup checks pass and no gate failure occurred.
