@@ -80,25 +80,31 @@ The Claude project and session temp folders that the live director uses keep the
 The next resume moves its conversation to the new checkout's project folder.
 The idle shell of the director's saved pane does not delay the move.
 Before the move, the pending rename record saves whether the director runs.
-If the director still runs after the move, the command prints this line.
+If the director runs, the command prints this line as soon as the folder moves, before the branch push.
 
 ```text
 <name>: the folder moved while its session runs; run agents restart --only <staff id>
 ```
 
-A retry uses the saved state and the current session state to print the line.
+If the push fails, the caller still sees the restart line.
+A retry of an unfinished rename can print the line again.
+An incomplete or unreadable session list does not cancel the saved restart request.
+The retry cancels the request only if it proves that the director stopped or started again in the new folder.
 A completed rename prints no restart line on a retry.
 If both paths have real project or temp folders, a unit rename keeps both folders in place.
-After the move attempt, the command sends the director and each worker one message with the new director name.
-If the folder moved while the director ran, the message gives both paths.
-It says the old path is gone and the director session needs one restart.
+If the move fails or the command defers it before the folder moves, each member gets the new name.
+The name message tells each member to continue the current work.
+When the folder moves with a live director, the director and each worker get one move message.
+They get it even if they already received the name message.
+The move message gives the new name and both paths.
 Use the new path for each command and each file.
-If the command defers or refuses a move before the checkout moves, the message tells each recipient to continue the current work.
-If a retry defers after the checkout moves, each pending recipient gets the saved move message.
+Do not create the old folder again.
+The agent that ran the rename restarts the director once.
+The director must not restart its own session.
 The command uses the shared send path and stable staff IDs.
 The sender is `agents rename`.
-A separate notice file keeps a delivery key and pending recipient IDs.
-The notice file keeps the same move message for each retry.
+The name and move messages use different delivery keys.
+The notice file keeps the move message, its key, and the pending recipient IDs for each retry.
 A second name change prepares all members again with a new delivery key.
 Each member receives the final name, including members that received an earlier name.
 The command removes this file when no message or folder move remains.

@@ -5508,11 +5508,6 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
             print(f"anomaly: display: {error}", file=sys.stderr)
             changed = True
 
-        def notify_after_move() -> bool:
-            if (saved_move := unit_move.pending_rename(row.id)) is not None:
-                _ = unit_move.record_live_move(row, saved_move)
-            return rename_notify_unit(row)
-
         try:
             if pending is None and isinstance(request.move, UnitBranchMove):
                 if not isinstance(row.worktree, staff.WorktreeUnfilled):
@@ -5521,12 +5516,12 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
                 changed = unit_move.continue_rename(row, pending) or changed
         except Exception:
             try:
-                _ = notify_after_move()
+                _ = rename_notify_unit(row)
             except Exception as error:
                 detail = " ".join(str(error).splitlines())
                 print(f"anomaly: rename notice: {detail}", file=sys.stderr)
             raise
-        changed = notify_after_move() or changed
+        changed = rename_notify_unit(row) or changed
         notice = rename_notice_path(row.id)
         if notice.exists() and unit_move.pending_rename(row.id) is None:
             fields = unit_move.json_object(read_json(notice))
