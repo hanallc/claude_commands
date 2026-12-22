@@ -53,6 +53,7 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               inline_modules, module_name)
 from scripts.style import _rule_request, rules, style_config, style_finding
 from scripts.style import style_ledger
+from scripts.style.style_ledger import _check_publication_source, _publication_command, _published_checkpoint
 from scripts.style import style_reader
 from scripts.style import style_next_adapter, style_stage_times
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
@@ -1377,7 +1378,7 @@ def approved_ticket(
 
 def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: str, *, session_dir: str = "") -> None:
     """Allow paths outside the findings of an approved proposal ticket, and print the ticket's widened paths."""
-    with style_ledger.open_ledger(repo) as ledger:
+    with _publication_command(repo) as ledger:
 
         def allowed() -> frozenset[str]:
             origin = ledger.ticket_origin(ticket_id)
@@ -1551,7 +1552,7 @@ def ticket_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str) -> Ge
 
 def verify_ticket(repo: Path, ticket_id: str) -> int:
     """Run the existing verification stages against the selected source view."""
-    with style_ledger.open_ledger(repo) as ledger, ticket_source(ledger, repo, ticket_id) as view:
+    with _publication_command(repo) as ledger, ticket_source(ledger, repo, ticket_id) as view:
         return verify_source(ledger, repo, ticket_id, view)
 
 
@@ -1742,13 +1743,13 @@ def checkpoint_source(ledger: style_ledger.Ledger, repo: Path, ticket: style_led
 def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str, message: str) -> str:
     """Publish the gated candidate and release its reservation before another publication."""
     repo = repo.resolve()
-    with style_ledger.open_ledger(repo) as ledger:
+    with _publication_command(repo) as ledger:
         with publication_lock(repo):
             _ = recover_publication(repo, ledger)
             ticket = ledger.ticket_get(ticket_id)
             ledger.check_blocked_needs(ticket)
             checked_plan = ledger.open_ticket_reservation(ticket)
-            if ticket["state"] == "checkpointed":
+            if _published_checkpoint(ledger, ticket):
                 return ticket["checkpoint"]
             ledger.check_ticket_pipeline(ticket_id)
             isolated = isolated_ticket_source(ledger, ticket)
@@ -1770,11 +1771,17 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
         with publication_lock(repo):
             _ = recover_publication(repo, ledger)
             current = ticket_snapshot(ledger, ticket, repo) if isolated else style_footprint.worktree_commit(repo)
-            if (git(repo, "rev-parse", "HEAD").strip() != parent
-                    or git(repo, "rev-parse", current + "^{tree}").strip()
-                    != git(repo, "rev-parse", snapshot + "^{tree}").strip()):
-                raise style_ledger.LedgerError("ticket source changed during verification; repeat checkpoint")
-            tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
+            head = git(repo, "rev-parse", "HEAD").strip()
+            if style_config.ticket_source() is style_config.ReaderSource.RUST:
+                _check_publication_source(ledger, parent, head)
+                actual_tree = git(repo, "rev-parse", current + "^{tree}").strip()
+                tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
+                _check_publication_source(ledger, tree, actual_tree)
+            else:
+                if (head != parent or git(repo, "rev-parse", current + "^{tree}").strip()
+                        != git(repo, "rev-parse", snapshot + "^{tree}").strip()):
+                    raise style_ledger.LedgerError("ticket source changed during verification; repeat checkpoint")
+                tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
             made = subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", parent],
                                   input=message, text=True, capture_output=True, check=False)
             if made.returncode:
@@ -1848,7 +1855,7 @@ def approved_documentation_sites(ledger: style_ledger.Ledger, ticket_id: str,
 def gate(repo: Path, ticket_id: str) -> int:
     """Run the existing gate against the selected source view."""
     try:
-        with style_ledger.open_ledger(repo) as ledger:
+        with _publication_command(repo) as ledger:
             ledger.check_ticket_pipeline(ticket_id)
             with ticket_source(ledger, repo, ticket_id) as view:
                 return gate_source(ledger, view.repo, ticket_id, git(repo, "rev-parse", view.commit + "^").strip() if view.isolated else "")

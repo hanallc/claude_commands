@@ -3474,6 +3474,28 @@ def _requirements(writer: style_reader.TicketWriter) -> tuple[Path, dict[str, ob
                     "minimum": list(map(int, minimum.split("."))), "build": build}
 
 
+@contextmanager
+def _publication_command(repo: Path) -> Generator[Ledger]:
+    """Share the checked reader across the command and its ledger transactions."""
+    with open_ledger(repo) as ledger:
+        if style_config.ticket_source() is style_config.ReaderSource.PYTHON or ledger._ticket_writer is None:
+            yield ledger
+            return
+        with _reader_prerequisite(), _rule_request.session(_requirements(ledger._ticket_writer)):
+            yield ledger
+
+
+def _published_checkpoint(ledger: Ledger, ticket: TicketRecord) -> bool:
+    if ledger._ticket_writer is None:
+        return ticket["state"] == "checkpointed"
+    return bool(_decision(ledger._ticket_writer, "checkpoint", {"published": ticket["state"]}))
+
+
+def _check_publication_source(ledger: Ledger, expected: str, current: str) -> None:
+    assert ledger._ticket_writer is not None
+    _ = _decision(ledger._ticket_writer, "checkpoint", {"source": [expected, current]})
+
+
 def _decision(writer: style_reader.TicketWriter, action: str, *inputs: object) -> object:
     row = cast(tuple[str], writer.connection.execute(
         "SELECT style_ticket_write(?,?)", ("decide-" + action, json.dumps(inputs))).fetchone())

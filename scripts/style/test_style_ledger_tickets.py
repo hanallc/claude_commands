@@ -3527,6 +3527,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 copy.ticket_checkpoint("1", checkpoint, str(self.root), "8")
             copy.finish_publication(publication)
             copy.finish_publication(publication)
+            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
+                self.assertEqual(style_plan.publish_checkpoint(self.repo, "1", self.root, "7", "Repeat"), checkpoint)
             self.assertEqual({row.commit for row in copy.latest_ticket_judgments("1")}, {checkpoint})
 
         actions = ("prepare-publication", "checkpoint", "finish-publication", "finish-publication")
