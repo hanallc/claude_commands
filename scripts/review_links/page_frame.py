@@ -1012,7 +1012,8 @@ border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:co
 [data-send-pending],[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
-.page-status>span:not(:first-child):not(.page-status-announcement)::before{content:'·';margin:0 10px;color:var(--ink-3)}
+.page-status>span:not(.page-status-announcement):has(~span:not([hidden],.page-status-announcement))::after{
+ content:'·';margin:0 12px 0 6px;color:var(--ink-3);font-weight:400}
 .page-status svg{display:block;width:16px;height:16px;flex:none}
 .page-status-state{font-weight:600;color:var(--room)}
 .page-status[data-state=Reading] .page-status-state{color:var(--accent)}
@@ -2115,9 +2116,9 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoPressed}={}){
+function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
  let held=false,motion,preview;
- function setHeld(value,undoEnded=false){
+ function setHeld(value){
   preview?.removeAttribute('data-send-pending');
   preview=null;
   if(held===value) return false;
@@ -2129,7 +2130,7 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoP
   }
   card.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
-  changed?.(held,undoEnded);
+  changed?.(held);
   return true;
  }
  return {
@@ -2144,15 +2145,11 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoP
     if(!setHeld(false)) return;
     const rollback=undoPressed?.();
     return ()=>{
-     if(releaseAtUndoEnd) changed?.(false,true);
-     else{
-      rollback?.();
-      setHeld(true);
-     }
+     rollback?.();
+     setHeld(true);
     };
    }
-   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-    releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined);
+   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id);
   },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),

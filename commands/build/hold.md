@@ -10,7 +10,6 @@ Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance bloc
 Take a hold only when Nate requests it.
 Quote Nate's words in the reason for `--for`.
 The hold command does not verify those words.
-Only `/build:mac block` verifies the words for a Mac maintenance block.
 
 ## Clear existing work
 
@@ -96,8 +95,7 @@ The existing Bash guard uses the same hold and caller check.
 Eligible `verify.sh` test steps can use the Mac while natedev remains held.
 
 Inspect any path named by `state unreadable`.
-Repeat the clear command for the target to repair your holder record.
-Use `release <target>` to remove the record.
+Use `release <target>` to remove your holder record.
 `/build:hold release` sets a damaged release record aside.
 For a damaged Mac claim, check its holder and running job before repairing the file.
 Use `/build:mac block` or `/build:mac unblock` for a Mac block.

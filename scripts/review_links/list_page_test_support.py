@@ -509,14 +509,15 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
-                                *, conditional: bool, seen: str) -> None:
+            def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
+                                request_started: float, *, conditional: bool, seen: str) -> None:
+                page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, request_started, conditional=conditional, seen=seen)
+                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -1600,6 +1601,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = browser.command("Emulation.setEmulatedMedia",
             {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}, browser.session)
         browser.navigate(origin + studio_page.PAGE_PATH + fragment)
+        # A page load can show a kept page first. Wait for the current version.
+        loaded = browser.command("Runtime.evaluate", {"expression": """(async()=>{
+ while(document.querySelector('[data-studio-old]')) await new Promise(resolve=>setTimeout(resolve,25));
+})()""", "awaitPromise": True, "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", loaded, loaded)
 
     def studio_review_check(self, steps: str) -> None:
         browser = self.chrome()
@@ -1682,9 +1688,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         loads = "const linkedChangeLoads=new WeakMap();"
         loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
         change_key = "const key=card.dataset.studioChange;"
-        saving = "    card.dataset.changeSaving='true';"
+        saving = "    pendingChangeVerdicts.set(key,action);"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
-        finish = "    quick.forEach(control=>control.disabled=false);\n    refreshAfterListSave(refresh);"
+        finish = "     form.syncSendLabels?.();\n    }\n    refreshAfterListSave(refresh);"
         refresh_ready = "restorePictureDeletes();"
         for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
             self.assertIn(original, list_page.SCRIPT)
@@ -1704,7 +1710,8 @@ document.addEventListener('click',()=>delete window.fixturePendingChange,true);
     if(action) fixtureUnconfirmedVerdict={key,action,view};
     showNotice(reason);
    },undone:showNotice,""", 1)
-                  .replace(finish, r"""    quick.forEach(control=>control.disabled=false);
+                  .replace(finish, r"""     form.syncSendLabels?.();
+    }
     const refreshed=refreshAfterListSave(refresh);
     const finishChange=()=>{
      if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
@@ -1785,12 +1792,14 @@ window.fixtureRefreshList=async()=>{
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
- const ready=(condition,label,pending=window.fixturePendingChange)=>{
-  if(condition()) return Promise.resolve();
-  const complete=pending ? new Promise(resolve=>{
-   pending.addEventListener('fixture-change-finished',()=>resolve('The change finished without '+label+'.'),{once:true});
-  }) : new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
-  return until(condition,complete);
+ const ready=async(condition,label,pending=window.fixturePendingChange)=>{
+  // A verdict shows at the press, so a wait for the saved result starts after the change finishes.
+  if(pending){
+   await new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
+   if(!condition()) throw new Error('The change finished without '+label+'.');
+  }
+  if(condition()) return;
+  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000)));
  };
  const press=(number,action,text)=>{
   const control=button(number,action);
@@ -2368,7 +2377,7 @@ window.fixtureRefreshList=async()=>{
         _ = self.enterContext(patch.object(the_list, "now", return_value=NOW))
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
         _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
-        _ = self.enterContext(patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS))
+        _ = self.enterContext(patch.object(the_list, "_list_producer_check_wait_seconds", return_value=TEST_HANG_GUARD_SECS))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
         # The tests of the Closed rows run with the Settings switch on; StudioClosedSwitchTests turn it off.
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))
@@ -2818,7 +2827,8 @@ window.fixtureRefreshList=async()=>{
  };
  repairButton().click();
 """)
-                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().hasAttribute('data-send-held')")
+                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().dataset.state==='Working' && "
+                                 + "!repairRow().hasAttribute('data-send-held')")
                 _ = self.studio_evaluate("document.querySelector('[data-send-undo] button').click()")
                 self.studio_wait("document.querySelector('[data-send-undo]').textContent.includes('Checking the result')")
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))

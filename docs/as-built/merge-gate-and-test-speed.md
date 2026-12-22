@@ -716,8 +716,11 @@ A refusal prints `REFUSED: <reason>` to stderr and exits 1.
 - The checkout is on the wrong branch.
 - The pre-merge tip has changes beyond `origin/<merge branch>` other than local production doc commits.
   `check_local_doc_commits` accepts single-parent commits whose subject starts with `production(`.
-  `add_unit.commit_paths` makes these commits for `add_unit` and `promote_showrunner`.
-  The gate prints each commit, keeps it on rollback, and pushes it with the merge.
+  `add_unit.commit_paths` records unit briefs, changes from briefs to plans, and completed demotions.
+  On a separate merge branch, the gate prints each local commit and pushes it with the merge.
+  The gate keeps these commits if it reverses the merge.
+  On `main`, the command builds the commit on `origin/main` and pushes it under the main push lock.
+  The live checkout advances to the published commit after the push.
   Fetches use explicit `+refs/heads/X:refs/remotes/origin/X` refspecs.
 - The checkpoint is outside the history of `origin/<unit branch>`.
 - The previous checkpoint is outside the history of the checkpoint.
@@ -1489,7 +1492,8 @@ A test that needs confirmation uses the same tree.
 When main moves, the group first runs `git merge-tree` for each pending row on the new base.
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
-Then the planner checks the new main.
+When no run was red and all pending rows were green together, they run whole once on the new main. They split only after a red run.
+Otherwise the planner checks the new main.
 The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 

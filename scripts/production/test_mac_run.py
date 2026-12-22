@@ -411,6 +411,8 @@ class MacRunTests(unittest.TestCase):
         }
 
         _ = self.environment.pop("CLAUDE_PYTHON", None)
+        # The fixture children do not hold the lease descriptors of the caller.
+        _ = self.environment.pop("COPIES_COMMAND_LEASE_FDS", None)
         _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
 
     def write_production_config(self, **overrides: str) -> None:
@@ -428,11 +430,8 @@ class MacRunTests(unittest.TestCase):
         return call_main(mac_test.main, [MAC_TEST, *arguments], env=self.environment, cwd=self.root)
 
     def started_state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        from scripts.build_hold.build_hold_test_support import FIXTURE_HOLD_CLI, hold_cli_arguments
-
         return subprocess.run(
-            [str(SCRIPT.parents[1] / "lib/py"), "-c", FIXTURE_HOLD_CLI, str(MAC_TEST),
-             *hold_cli_arguments(list(arguments))],
+            [str(SCRIPT.parents[1] / "lib/py"), str(MAC_TEST), *arguments],
             cwd=self.root,
             env=self.environment,
             capture_output=True,

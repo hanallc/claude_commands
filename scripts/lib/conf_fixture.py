@@ -211,7 +211,6 @@ TEST_CONFIG_DEFAULTS = {
         "prefixes.targeted-test=targeted-test-\n"
         "prefixes.merge-gate=merge-gate-\n"
         "prefixes.suite-module={owner}-\n"
-        "prefixes.merge-gate-nightly=merge-gate-nightly-\n"
         "prefixes.promotion-index=promotion-index-\n"
         "prefixes.fast-track-index=fast-track-index-\n"
         "prefixes.fast-track-check=fast-track-check-\n"

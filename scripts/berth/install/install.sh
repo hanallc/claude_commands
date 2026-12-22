@@ -50,6 +50,7 @@ fi
 
 installed=0
 binary_publication_state=Untouched
+check_directory=
 rollback_installation() {
     if [[ $installed -eq 0 && $binary_publication_state == ReplacementStarted ]]; then
         if [[ $binary_existed -eq 1 && -f $staging_directory/previous-cargo-berth ]]; then
@@ -58,7 +59,7 @@ rollback_installation() {
             rm -f -- "$binary_path"
         fi
     fi
-    rm -rf -- "$staging_directory"
+    rm -rf -- "$staging_directory" ${check_directory:+"$check_directory"}
 }
 trap rollback_installation EXIT HUP INT TERM
 
@@ -119,8 +120,14 @@ checkout_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -
     printf 'cargo-berth install failed during %s: checkout folder is inaccessible\n' "$step" >&2
     exit 1
 }
+# A detached run and an agent session put TMPDIR in a session folder, and a direct test refuses such a folder.
+# So the check gets its own folder in /tmp, as in a normal shell.
+check_directory=$(mktemp -d /tmp/cargo-berth-check.XXXXXX) || {
+    printf 'cargo-berth install failed during %s: cannot create the test folder\n' "$step" >&2
+    exit 1
+}
 printf 'Checking the installed hooks\n'
-if ! (cd -- "$checkout_directory" && ./scripts/lib/py -m unittest scripts.berth.tests.check_installed_hooks); then
+if ! (cd -- "$checkout_directory" && TMPDIR=$check_directory ./scripts/lib/py -m unittest scripts.berth.tests.check_installed_hooks); then
     printf 'cargo-berth install failed during %s: the new engine stays installed\n' "$step" >&2
     exit 1
 fi

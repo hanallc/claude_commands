@@ -47,6 +47,7 @@
 set -euo pipefail
 LAUNCHER_COMMAND=(bash "${BASH_SOURCE[0]}" "$@")
 UNIT_ENV_SHIM="${BASH_SOURCE[0]%/*}/../lib/unit_env.sh"
+# shellcheck source=../lib/unit_env.sh
 [[ ! -r "$UNIT_ENV_SHIM" ]] || source "$UNIT_ENV_SHIM"
 
 "${BASH_SOURCE[0]%/*}/../lib/py" "${BASH_SOURCE[0]%/*}/assign_gate.py"
@@ -270,8 +271,9 @@ if RESOLVED_MODEL="$(_agents_model_slug claude "${AGENT_MODEL}")"; then
   AGENT_MODEL="${RESOLVED_MODEL}"
 fi
 
+RECORDED_ROLE="$(_agents_display_task "$TASK")"
 printf 'task=%s\nfamily=%s\nagent=%s\neffort=%s\n' \
-  "${TASK}" "${AGENT_FAMILY}" "${AGENT_MODEL}" "${AGENT_EFFORT}" > "${AGENT_FILE}"
+  "${RECORDED_ROLE}" "${AGENT_FAMILY}" "${AGENT_MODEL}" "${AGENT_EFFORT}" > "${AGENT_FILE}"
 
 board_post register \
   "${LENS} review up (${AGENT_FAMILY}/${AGENT_MODEL}:${AGENT_EFFORT:-unset}); role=review; status in review_status${SUFFIX}"
@@ -287,7 +289,7 @@ record_pass_start() {
     --pass-kind review \
     --prompt-file "${PROMPT_FILE}" \
     --activity "${PASS_ACTIVITY}" \
-    --called-task "${TASK}" \
+    --called-task "${RECORDED_ROLE}" \
     --called-family "${AGENT_FAMILY}" \
     --called-model "${AGENT_MODEL}" \
     --called-effort "${AGENT_EFFORT:-unset}" \

@@ -374,7 +374,10 @@ The job reads each interval and time limit from `config/agent_notes.conf` on eve
 The other parts continue when one part runs slowly or fails.
 The quota check reads the notes after the notes process exits.
 The vault commit runs after the writers exit.
-A rerun skips completed parts until their next interval and retries failed parts.
+The job retries failed parts and normally waits for each successful part's next interval.
+Each 30-second check reads the saved weekly windows in `usage.json`.
+A weekly reset makes the notes and quota parts due once each.
+If the job cannot read the file, it uses the normal intervals.
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
@@ -393,6 +396,9 @@ The quota part uses the full age limit.
 The timer reads live usage on every pass if the notes limit is zero or less.
 The setting `usage.fast_read_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
 
+A weekly reset after the last reading requires fresh usage even for an inactive account above the low threshold.
+The reset ends the normal wait after a completed Claude read.
+The timer keeps the delay after HTTP 429 and protects reads in progress.
 The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
 For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.
 Claude moves use the weekly quota for all models or Fable, as the entry specifies.
@@ -941,9 +947,11 @@ The quota pass and the refusal watcher on natedev check local Claude accounts.
 The Mac usage refresher starts the same renewal process.
 One lock permits one probe at a time on each machine.
 Each caller reads saved usage and attempts after it takes the lock.
-They start a quiet probe for a missing or expired login token at most once an hour per account.
+They normally wait an hour between quiet probes for a missing or expired login token on each account.
+A weekly reset after the last attempt permits one early probe.
+A stale login leaves the last weekly reset time in `usage.json`.
 The probe has a 120 s limit.
-A successful probe reads usage again.
+After a successful probe, the same pass reads and saves usage.
 On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
 The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
 Test roles and dry runs skip probes.
@@ -1058,7 +1066,7 @@ A member still on its old account shows as `moving`.
 
 ## Low-quota alerts
 
-When an in-use Claude account reaches 2% weekly and a group on it has no account move entry, the phone receives one reminder per episode: set up what happens next with natedev. Only entries targeting another account cover a group, and only while its replay history is readable. If entries cover every group on it, nothing is sent. Failed phone delivery retries; successful delivery never repeats until recovery or reset opens a new episode. Claude sends no session quota alert, restoration notice or instruction to stop starting work. `/quota_ack` is removed; `/quota_refresh` still refreshes readings. Codex also gets one phone reminder per low episode above 0% and at or below 2% when no workers entry targets another account. At 0%, the default move is handled in the same pass and no reminder is sent. A reminder already delivered stays delivered across zero and subsequent readings until that weekly reset. An unreadable move journal makes coverage empty. Codex sends one relay to the unit director whose worker stopped for quota. The relay says that the pass stays open, names the outcome when it is known, and tells the director not to rerun the assign command. An unknown director receives none. Waiting follows keep their continuation and receive no message. Zero, forecast, five-hour warnings and other refusal details are logged without session delivery. Phone pushes and the natedev prompt notice remain.
+When an in-use Claude account reaches 2% weekly and a group on it has no account move entry, the phone receives one reminder per episode: set up what happens next with natedev. Only entries targeting another account cover a group, and only while its replay history is readable. If entries cover every group on it, nothing is sent. Failed phone delivery retries; successful delivery never repeats until recovery or reset opens a new episode. Claude sends no session quota alert, restoration notice or instruction to stop starting work. `/quota_ack` is removed; `/quota_refresh` still refreshes readings. Codex also gets one phone reminder per low episode above 0% and at or below 2% when no workers entry targets another account. At 0%, the default move is handled in the same pass and no reminder is sent. A reminder already delivered stays delivered across zero and subsequent readings until that weekly reset. An unreadable move journal makes coverage empty. Codex sends one relay to the unit director whose worker stopped for quota, even if the phone alert fails. The relay says that the pass stays open, names the outcome when it is known, and tells the director not to rerun the assign command. An unknown director receives none. Waiting follows keep their continuation and receive no message. Zero, forecast, five-hour warnings and other refusal details are logged without session delivery. Phone pushes and the natedev prompt notice remain.
 
 Readings and refusals rank move destinations; they never replace a configured launch account. A launch with no configured group refuses without writing the group file.
 

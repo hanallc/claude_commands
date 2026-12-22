@@ -33,7 +33,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 from scripts.build_hold.build_hold_test_support import (
     IsolatedBuildHoldTest as IsolatedBuildHoldTest,
-    FUTURE_RELEASE_ETA, HoldEventRecord, SCRIPT, fixture_hold_main, fixture_hold_words,
+    FUTURE_RELEASE_ETA, HoldEventRecord, SCRIPT, fixture_hold_words,
     invoke_hold, recorded_hold_events, write_holder,
 )
 from scripts.direct import step_record
@@ -461,7 +461,7 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
                     arguments = [action, target]
                     if action != "release":
                         arguments.extend(["--for", "private test"])
-                    self.assertEqual(fixture_hold_main(arguments), 2)
+                    self.assertEqual(build_hold.main(arguments), 2)
                     self.assertEqual(output.getvalue(), f"build_hold: unknown hold target {target}; valid targets: mac, mac-linux, natedev\n")
                     self.assertFalse((self.scratch / "holders").exists())
                     self.assertFalse((self.scratch / "release").exists())
@@ -481,7 +481,7 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
             for action in ("clear", "drain", "release"):
                 arguments = [action] if action == "release" else [action, "--for", "private test"]
                 with self.subTest(action=action), redirect_stdout(io.StringIO()) as output:
-                    self.assertEqual(fixture_hold_main(arguments), 2)
+                    self.assertEqual(build_hold.main(arguments), 2)
                     self.assertEqual(output.getvalue(), "build_hold: unknown hold target all; valid targets: natedev\n")
             self.assertEqual(target_config.configured_hold_target("natedev").name, "natedev")
 
@@ -493,7 +493,7 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
                     arguments.extend(["--for", "private test"])
                 with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as result:
-                        _ = fixture_hold_main(arguments)
+                        _ = build_hold.main(arguments)
                     self.assertEqual(result.exception.code, 2)
 
 
@@ -1112,7 +1112,7 @@ class CommandTests(PrivateReleaseBroadcastTest):
                             time.tzset()
                             with mock.patch.object(build_hold, "datetime", FixedDatetime), \
                                  redirect_stdout(output), redirect_stderr(errors):
-                                result = fixture_hold_main([action, "--holder", "slot", "--for", "the test",
+                                result = build_hold.main([action, "--holder", "slot", "--for", "the test",
                                                           "--release-eta", eta, "--zone", "America/Los_Angeles"])
                     finally:
                         time.tzset()
@@ -3105,10 +3105,10 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         output = io.StringIO()
         with redirect_stdout(output):
             for pid in (10, 20):
-                self.assertEqual(fixture_hold_main(["clear", "--holder", "holder", "--for", "app test",
+                self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "app test",
                                                  *FUTURE_RELEASE_ETA,
                                                  "--proc-root", str(self.proc), "--keep", str(pid)]), 0)
-            self.assertEqual(fixture_hold_main(["clear", "--holder", "holder", "--for", "app test",
+            self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "app test",
                                              *FUTURE_RELEASE_ETA,
                                              "--proc-root", str(self.proc), "--keep", "999"]), 1)
         holder, = build_hold.home_holds(self.holders).in_force
@@ -3146,7 +3146,7 @@ with mock.patch("sys.exit", side_effect=exit_code):
                 _ = output.write(result.stdout)
             else:
                 with redirect_stdout(output):
-                    self.assertEqual(fixture_hold_main(args), 0)
+                    self.assertEqual(build_hold.main(args), 0)
             self.assertIn("other_session: other, pid 10: cargo test", output.getvalue())
             if action == "audit":
                 self.assertNotIn("unowned", output.getvalue())
@@ -3162,7 +3162,7 @@ with mock.patch("sys.exit", side_effect=exit_code):
                       *FUTURE_RELEASE_ETA], ["status"]):
             output = io.StringIO()
             with redirect_stdout(output):
-                self.assertEqual(fixture_hold_main([*args, "--proc-root", str(missing_proc)]), 0)
+                self.assertEqual(build_hold.main([*args, "--proc-root", str(missing_proc)]), 0)
             self.assertIn("Build audit unavailable:", output.getvalue())
             self.assertTrue((self.holders / "holder").is_file())
 

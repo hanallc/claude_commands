@@ -578,9 +578,10 @@ class MergeGroupRecordTests(unittest.TestCase):
             _ = failed.resume_plan(_NEW_MAIN, _NEW_TIP, scope)
             write.assert_called_once()
         saved = load(record.group_id)
-        main = bisect.Run(bisect.Purpose.MAIN, _NEW_MAIN, ())
-        self.assertEqual(saved.progress, Gating(f"{saved.group_id}/s2", main))
-        self.assertEqual(self._action(saved), main)
+        # The group was green, so it runs whole again on the new tip (List 5961).
+        whole = bisect.Run(bisect.Purpose.BISECT, _NEW_TIP, (_A.commit,))
+        self.assertEqual(saved.progress, Gating(f"{saved.group_id}/s2", whole))
+        self.assertEqual(self._action(saved), whole)
         self.assertEqual((saved.pinned.main_commit, saved.base_commit, saved.scope), (_NEW_MAIN, _NEW_TIP, scope))
         self.assertEqual(saved.tip, "")
         self.assertIsNone(saved.hold)
