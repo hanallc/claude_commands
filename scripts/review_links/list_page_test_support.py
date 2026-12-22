@@ -190,7 +190,7 @@ async function checkReviewCardConflict(card,layout,check,advance){
  const submit=()=>form().requestSubmit(form().querySelector('[value="works"]'));
  const revision=form().elements.revision.value,original=form();
  const nextBody='The source changed while the card was open.';
- const reason='Open the change on its List item.';
+ const reason='Open the change on its List item. '.repeat(20).trim();
  let posts=0,status;
  win.fetch=async(url,options)=>{
   if(options?.method!=='POST' || url!==win.location.pathname) return request.call(win,url,options);
@@ -202,7 +202,8 @@ async function checkReviewCardConflict(card,layout,check,advance){
   body.set('studio_item','');
   const response=await request.call(win,url,{...options,body});
   status=response.status;
-  return response;
+  if(status!==409) return response;
+  return win.Response.json({...await response.json(),reason},{status,headers:response.headers});
  };
  try{
   const before=await reviewCardPosition(card);
@@ -737,7 +738,7 @@ class ListPageFixture(unittest.TestCase):
             @override
             def json_response(self, status: int, fields: Mapping[str, object], *,
                               hold: send_hold.HoldHeader | None = None,
-                              hold_outcome: Literal["undone", "missing"] | None = None) -> None:
+                              hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
                 if self.command == "POST" and self.path == review_page.NEW_ITEM_PATH and "id" in fields:
                     saved.append((status, fields))
                     if lose_reply and len(saved) <= 2 and status == 200:
@@ -3140,6 +3141,7 @@ function studioFixtureMarkup(node){
  return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
 }
 window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
+ if(String(path).endsWith('/confirm')) return Response.json({});
  if(options.method!=='POST'){
   const query=new URL(path,location.href).searchParams;
   if(query.has('closed-rows')){
@@ -3182,7 +3184,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
    reject(new Error('Fixture lost response'));
    top.addEventListener('console-save-failed',()=>queueMicrotask(()=>dispatchEvent(new Event('online'))),{once:true});
   };
-  failPostBody=()=>resolve({headers:new Headers(),ok:true,status:200,json:async()=>{throw new Error('The response is unreadable.');}});
+  failPostBody=()=>resolve(new Response('{',{status:200}));
   finishPost=result=>resolve(Response.json({unread:'true',...result},{status:result.status ?? (result.reason ? 400 : 200)}));
  });
 });
@@ -3201,10 +3203,17 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
  };
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]').click();
  const flush=()=>new Promise(resolve=>setTimeout(resolve,0));
+ const waitForAction=async ready=>{
+  const deadline=performance.now()+8000;
+  while(!ready()){
+   if(performance.now()>=deadline) throw new Error('The List action did not finish.');
+   await flush();
+  }
+ };
  const loseParkPost=async()=>{
   const count=requests.length;
   losePost();
-  while(requests.length===count) await flush();
+  await waitForAction(()=>requests.length!==count);
  };
  const listSnapshot=()=>{
   const page=document.documentElement.cloneNode(true);
@@ -3276,7 +3285,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
 
     def check_priority_words_in_browser(self, mode: Literal[
             "lost", "new", "early", "refused", "sync", "in-transit", "reload",
-            "invalid-response", "prepare-failure", "retry-first"]) -> None:
+            "invalid-response", "prepare-failure", "interrupted", "retry-first"]) -> None:
         item = self.add("Keep the original priority request", number=1)
         second = self.add("Set a different priority", number=2)
         root = self.root / "reviews"
@@ -3298,7 +3307,9 @@ function until(condition,message,handled){
   const observer=new MutationObserver(check);
   const watch=()=>observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
   let deadline;
+  const limit=setTimeout(()=>{finish();reject(new Error(message));},20000);
   function finish(){
+   clearTimeout(limit);
    observer.disconnect();
    progress.removeEventListener('change',check);
    clearTimeout(deadline);
@@ -3351,7 +3362,7 @@ function until(condition,message,handled){
    const url=new URL(path,win.location.href),data=new URLSearchParams(options.body);
    if(url.pathname===missingConfirmation) return Response.json({hold_state:'missing'},{status:404});
    if(data.get('action')==='top'){
-    if(mode==='prepare-failure'){
+    if((mode==='prepare-failure' || mode==='interrupted') && (!firstTop || data.get('request')===firstTop.get('request'))){
      const hold=new Headers(options.headers).get('X-Undo-Request');
      if(!topRequests.length) firstHold=hold;
      else if(!firstHold || hold!==firstHold || data.toString()!==firstTop.toString())
@@ -3384,7 +3395,14 @@ function until(condition,message,handled){
     topStatus=response.status;
     if(mode==='lost') firstDeliveryToken=(await response.json()).delivery;
     reportProgress();
-    if(mode==='prepare-failure' && response.status===503) preparationFailed=true;
+    if((mode==='prepare-failure' || mode==='interrupted') && response.status===503){
+     preparationFailed=true;
+     throw new Error('The preparation reply was lost.');
+    }
+    if(mode==='interrupted' && response.status===409){
+     if((await response.json()).priority_outcome!=='not_saved') errors.push('The interrupted priority was not refused.');
+     return new Response('{',{status:409});
+    }
     if(mode==='lost' || (mode==='refused' && response.status===409)) throw new Error('The action response was lost.');
     return response;
    }
@@ -3399,17 +3417,21 @@ function until(condition,message,handled){
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
       words_receipt:true,words_delivery:'delivered'});
     }
-    if((mode==='lost' || mode==='early' || beforePost) && !lostStatus){
+    if((mode==='lost' || mode==='early' || mode==='interrupted' || beforePost) && !lostStatus){
      if(url.searchParams.get('request')!==topRequests[0]) throw new Error('Status changed the request.');
      if(beforePost){
       const response=await fetch(path,options);
       if((await response.json()).priority_outcome!=='unknown') throw new Error('Early status settled the request.');
      }
+     if(mode==='interrupted'){
+      const status=await fetch(path,options);
+      if((await status.json()).priority_outcome!=='not_saved') errors.push('The status lost the refusal.');
+     }
      lostStatus=true;
      reportProgress();
      throw new Error('The first status response was lost.');
     }
-    if(['refused','new','prepare-failure','retry-first'].includes(mode)){
+    if(['refused','new','prepare-failure','interrupted','retry-first'].includes(mode)){
      const response=await fetch(path,options);
      const result=await response.clone().json();
      if(result.priority_outcome==='not_saved') checkedRefusal=true;
@@ -3490,6 +3512,17 @@ function until(condition,message,handled){
     await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && form() && !retry(),
      'Retry did not reach the final result.',retryHandled);
    }
+  }else if(mode==='interrupted'){
+   await until(()=>lostStatus && retryReady(),'The interrupted priority did not offer Retry words.',statusHandled);
+   if(!preparationFailed || topStatus!==409 || topRequests.length<2 || topRequests.some(id=>id!==topRequests[0]))
+    throw new Error('The automatic retry did not settle the interrupted request.');
+   const retryHandled=pressRetry();
+   await until(()=>retries.at(-1)?.result==='not_saved' && !retry() && notice()==='The priority request did not apply.',
+    'Retry did not confirm the interrupted priority refusal.',retryHandled);
+   pressTop();
+   await until(()=>topStatus===200 && delivered.has(topRequests.at(-1)) && !retry(),
+    'A new priority request did not finish.');
+   if(topRequests.at(-1)===topRequests[0]) throw new Error('A new press reused the refused request.');
   }else if(mode==='prepare-failure'){
    await until(()=>delivered.has(topRequests[0]) && form() && !form().querySelector('[value="top"]') && !retry(),
     'The automatic priority save did not finish.',statusHandled);
@@ -3611,9 +3644,12 @@ async function applyActionWords(""", 1)
 
         def save_list(store: object, current: list_records.ListItem, **options: object) -> None:
             nonlocal prepare_failed
-            if mode == "prepare-failure" and not prepare_failed and the_list.feedback_requests(current):
+            if mode in ("prepare-failure", "interrupted") and not prepare_failed and the_list.feedback_requests(current):
                 prepare_failed = True
-                raise OSError("The List write did not start.")
+                if mode == "prepare-failure":
+                    raise OSError("The List write did not start.")
+                write_list(store, current, **options)
+                raise OSError("The connection failed after the words were saved.")
             write_list(store, current, **options)
 
         def sync_words(folder: Path) -> None:
@@ -3680,7 +3716,7 @@ async function applyActionWords(""", 1)
               patch.object(atomic_file, "sync_folder", side_effect=sync_words),
               patch.object(the_list, "sync_folder", side_effect=sync_words),
               patch.object(change_page, "send_to_staff",
-                           side_effect=[None] if mode in ("early", "refused", "sync", "prepare-failure", "retry-first")
+                           side_effect=[None] if mode in ("early", "refused", "sync", "prepare-failure", "interrupted", "retry-first")
                            else [OSError("offline"), None]) as send,
               patch.object(change_page, "alert_delivery_failures", return_value=False),
               patch.object(staff, "settle_priority_request", side_effect=save_priority),
@@ -3706,7 +3742,7 @@ async function applyActionWords(""", 1)
         elif mode == "refused":
             expected.append(item.number)
         self.assertEqual(writes, expected)
-        self.assertEqual(send.call_count, 1 if mode in ("early", "refused", "sync", "prepare-failure", "retry-first") else 2)
+        self.assertEqual(send.call_count, 1 if mode in ("early", "refused", "sync", "prepare-failure", "interrupted", "retry-first") else 2)
         if mode == "prepare-failure":
             self.assertTrue(prepare_failed)
             saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()

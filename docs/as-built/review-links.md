@@ -209,7 +209,7 @@ Works closes the item after the Undo timer expires.
 Not fixed sends a notice to the owner and producer through the same Undo control.
 The notice includes any words the user enters.
 An empty or blank box sends the notice with no words.
-The box accepts up to 10,000 characters.
+The box keeps all the words within the request byte limit.
 Both verdicts clear the repair instructions from Next step.
 A saved Not fixed verdict puts the item under All and Working while the owner and producer receive the notice.
 The row stays off all chips during Undo. When Undo ends, including when the server rejects Undo, the row returns as Working before the server reply.
@@ -3533,8 +3533,7 @@ The Studio sends the server request token with the save.
 The Studio treats an invalid seen record as empty, and the first read does not replace it.
 Reloading or refreshing the Studio keeps the mark off until another delivery appears.
 The Studio keeps saved acknowledgments when a List record cannot load.
-If a save fails, the Studio shows a retry message whenever the failed delivery shows the mark.
-If the save succeeds after a timeout, the next refresh clears the mark and the retry message.
+The browser retries the Delivered acknowledgment automatically. The next refresh clears the mark after the save.
 The Filter line follows the Producer picture tabs.
 The Owner and Tag filters share the same picker as the item tags.
 Click or tab to a filter to open its menu.
@@ -5170,7 +5169,7 @@ The following actions wait so the user can undo them.
 
 The browser marks the send with `X-Undo-Hold: 1` and sets `X-Undo-Request` to a new request ID.
 If the browser loses the response, a retry of the same action uses the same request ID.
-The browser allows POST retries for two minutes after the first POST. After two minutes, it shows a failure.
+The browser retries without a time limit.
 The server uses this ID for the hold. A repeated POST returns the same hold and the remaining Undo time.
 The server saves the body, with the Content-Type, Origin, Host and Accept headers, in `<root>/.review-link-holds/<id>.json`.
 Only the owner can read the folder and its files. The server answers 202 with `X-Send-Hold: held`.
@@ -5179,9 +5178,9 @@ The server allows a one-second grace period for late Undo requests.
 After a visible Undo window, the browser waits for the remaining grace period before it reads the result.
 The page sets the countdown start time to the time it shows the toast. A busy page could otherwise start the countdown at an older frame time, so the countdown ends before its Undo time.
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
-The result reads and retry delays share the request timeout from the page or dialog settings.
+Each read has its own timeout.
 A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
-A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
+A pending answer starts another read.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 The server stores the request immediately. It waits for the Undo time to end before it applies the action.
 When `undo_seconds` is zero, the server stores the request and applies it immediately.
@@ -5329,7 +5328,7 @@ Confirmed Undo keeps the draft.
 The New item dialog and the linked Review card reopen with the draft.
 You can open a new draft or another linked card while a send waits.
 The List keeps a separate recovery slot for each unresolved draft in the browser tab.
-An unreadable save response keeps the draft and shows that the save is unconfirmed.
+If the browser cannot read the reply, it keeps the draft and retries without a warning.
 If a confirmed save has unavailable detail, the List shows the refresh error.
 A successful List refresh clears the error.
 A change browser answer goes back in the list with an **Open it** button.
@@ -5339,7 +5338,7 @@ Unpark keeps a linked row visible during Undo and preserves its link.
 Undo returns to a skipped question if the user stays at the next question.
 The page tracks the request from the first POST until the server confirms the result or Undo.
 The action POST uses `keepalive` for bodies of 64 KiB or less. Larger bodies use a regular POST.
-If the keepalive POST rejects before a response, the page retries once without `keepalive` and uses the same request ID.
+After a failed `keepalive` POST, the page retries without `keepalive` with the same request ID.
 When the console page or the card frame closes, the page removes the toast and posts `/send-hold/<id>/send`.
 The server sends the request at once. If the release arrives first, the server records it until the POST arrives.
 A failed Undo leaves release on close active.
@@ -5355,14 +5354,21 @@ The toast still reads the result and shows any delivery failure.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
 It then gives the saved response, so each page shows its normal result.
-Before the first POST, the browser writes a separate entry for each press in localStorage.
+The outbox stores each request in localStorage under `console-save:<id>` before the first POST.
+All callers with the same ID share the entry and the promise of its reply.
+The outbox sends requests in each slot in order, including after a reload.
+With `replace:true`, a new request replaces an unsent request in the same slot.
+The page uses `onStored` to check storage before it clears the words.
 The entry contains the request ID, path, query, headers, body, item, button and first press time.
 The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 The browser removes the entry after confirmation or Undo.
-When storage fails, the page sends at once and keeps the request in memory.
+When storage fails, the page sends at once and keeps the words in the box until the final reply.
+A 202 or a server error keeps the entry. Only a marked result ends a result read.
+The page receives the final reply while the outbox confirms it in the background.
+Confirmation ends on success or a 404 with a hold outcome.
 The outer window receives the first failure time and any `console_down` code in the `console-save-failed` event.
 
 Settings, Alerts and Accounts settings use zero delay. The time zone and Undo time keep their own Undo controls.
@@ -5399,8 +5405,12 @@ The server stores new requests during shutdown. The next process applies them.
 
 A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/confirm`.
 Confirmation removes the result from disk or memory and cancels any retry of the result write.
-A result read then returns 404. A repeated confirmation returns 200 without another change.
-The sweep removes unconfirmed results, confirmation marks and Undo marks after `save.result_keep_days` in `config/review_links.conf` (30 days).
+The server writes the browser delay once before it records confirmation.
+A repeated confirmation returns 200. A final read has `X-Send-Hold-Outcome: result`.
+After confirmation, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
+Another tab uses the stored reply or reports success without details. It does not send the action again.
+After `save.result_keep_days` (30 days), the sweep replaces an unread result with a confirmation mark.
+The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
 
 ### Pictures after the words
 
@@ -5751,17 +5761,19 @@ The check sends no message.
 | Mockups, `check` | The answer store uses the draft key and round or the retry key. | Check for missing recipients and confirmations. |
 | Mockups, `question` | A linked List question uses the picture key and a hash of `question_request`. Otherwise, match the words of an unanswered question. | Check the question delivery. |
 | For you, `Clear` | An action stores its status. A rebuild stores the occurrence receipt. A refusal stores the closed episode. | None |
+| Review, save failure | The attempt stores the result. | Read the attempt before reporting a failure. |
+| Review, delivery retry | The attempt stores the delivery ID. | Check the original delivery before another send. |
 | Settings, theme | The theme file stores the choice. | None |
 | Settings, closed items | The Studio switch file stores the choice. | None |
-| Settings, Undo time | The time file stores seconds and the previous choice. | Return the remaining Undo time. |
-| Settings, time zone | The zone configuration stores the city. | Read the zone receipt for Undo. |
+| Settings, Undo time | The time file stores seconds and the previous choice. | Sync the folder and return the remaining Undo time. |
+| Settings, time zone | The zone configuration stores the city. | Check the Undo receipt and sync the folder. |
 | Alerts, switch | The alert configuration or its own setting stores the switch. | None |
 | Alerts, receiver | The staff record names the holder of the duty. | None |
 | Accounts, color | The statusline configuration stores the color by key. | None |
 | Accounts, credit use | The account configuration lists the accounts that can use credits. | None |
-| Accounts, max context | The model registry stores the window for the role. | None |
+| Accounts, max context | The model registry stores the window for the role. | Return any publication warning for that window. |
 | Accounts, clear quota | The quota file stores the account, level and reset time. | None |
-| Org chart, Pause | The staff records show the pause state of each member. | Finish an incomplete pause. |
+| Org chart, Pause | The staff records show the pause state of each member. | Check the workers and finish any missing stops. |
 | Org chart, Resume | The staff records show which members can run. | Finish an incomplete resume. |
 | Tune, `Settings` | The live setting stores the value. | None |
 | Tune, `Builds` | The live setting stores the value. | None |

@@ -923,20 +923,20 @@ class ListPageTests(ListPageFixture):
  edit(words,'Check the logs.');submit('tell');
  edit(words,'Check the logs again.');edit(words,'Check the logs.');
  words.focus();words.setSelectionRange(2,5);
- finishPost({item_state:'Working',unread:'false'});await flush();
+ finishPost({item_state:'Working',unread:'false'});await waitForAction(()=>!form.dataset.sending);
  check(words.value==='Check the logs.' && document.activeElement===words &&
   words.selectionStart===2 && words.selectionEnd===5,
   'A saved Tell keeps words edited during the save and keeps their selection.');
  submit('tell');close.click();open();
  const reopened=details().querySelector('[data-feedback-form]');
  edit(reopened.elements.words,'Keep these later words.');
- finishPost({item_state:'Closed',unread:'false'});await flush();
+ finishPost({item_state:'Closed',unread:'false'});await waitForAction(()=>!form.dataset.sending);
  check(document.querySelector('[data-record-inline-view]') && details().querySelector('[data-feedback-form]')===reopened &&
   reopened.elements.words.value==='Keep these later words.',
   'A response from before Close leaves the reopened item and its draft in place.');
  submit('tell',reopened);
  edit(reopened.elements.words,'Keep the words after Tell.');
- failPostBody();await flush();
+ failPostBody();await waitForAction(()=>!reopened.dataset.sending);
  const error=view.querySelector('[data-record-error]');
  check(!error.hidden && error.textContent==='Saved; the item could not refresh.' &&
   reopened.elements.words.value==='Keep the words after Tell.',

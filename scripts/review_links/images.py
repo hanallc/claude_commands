@@ -542,9 +542,9 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
                  question_receiver: page_frame.SendReceiver = page_frame.SendWithoutName.UNAVAILABLE,
                  routes: str = "", question: bool = True, owner_reference: str = "", question_round: str = "") -> str:
     closing_buttons = ''.join(
-        page_frame.send_button(label, receiver, f'type="submit" name="action" value="{action}"')
+        page_frame.send_button(label, receiver, f'type="submit" name="action" value="{action}"' + (' disabled' if action == "feedback" else ""))
         for action, label in (("approved", "Approved"), ("feedback", "Send Feedback")))
-    returning_buttons = (page_frame.send_button("Ask question", question_receiver, 'type="submit" name="action" value="question"')
+    returning_buttons = (page_frame.send_button("Ask question", question_receiver, 'type="submit" name="action" value="question" disabled')
                          if question else "")
     question_data = f' data-question-round="{question_round}"' if question_round and question_round != round_id else ""
     return (f'<form method="post" data-image-form{question_data} data-owner-reference="{html.escape(owner_reference, quote=True)}">'
@@ -2123,7 +2123,9 @@ function restoreForms(root, previous = []) {
 }
 function setPictureSubmitting(image, submitting) {
   for (const form of forms(list)) {
-    if (imageId(form) === image) setCardSubmitting(form, submitting);
+    if (imageId(form) !== image) continue;
+    setCardSubmitting(form, submitting);
+    if (!submitting) syncAnswerRoutes(form, pictureState(image).draft);
   }
 }
 function clearDraft(state, form) {
@@ -2133,9 +2135,11 @@ function clearDraft(state, form) {
   saveDrafts();
 }
 function syncAnswerRoutes(form, draft) {
+  const words = form.elements.feedback.value.trim();
+  for (const button of form.querySelectorAll('button[value="feedback"],button[value="question"]'))
+    button.disabled = Boolean(form.dataset.sending) || !words;
   const [current, ...saved] = form.querySelectorAll('[data-image-answer-route]');
   if (!current) return;
-  const words = form.elements.feedback.value.trim();
   let digest;
   for (const button of form.querySelectorAll('button[value="feedback"],button[value="approved"]')) {
     const round = (draft?.retryAction === button.value ? draft.retryRound : undefined)
@@ -2274,15 +2278,20 @@ async function submit(event) {
   const draftOnly = staying && submitted !== card;
   // The item leaves at the press and the save runs after it (docs/console_pages.md).
   const showSent = () => submitted?.removeAttribute('data-send-held');
-  if (draftOnly) {
-    submitted.setAttribute('data-send-held', '');
-    apply();
-  } else hold.hide();
+  const onStored = stored => {
+    if (!stored) return;
+    if (draftOnly) {
+      submitted.setAttribute('data-send-held', '');
+      apply();
+    } else hold.hide();
+  };
   let postFailed = false, retryable = true, checkingSend = true;
   let answerId;
   try {
     const response = await hold.post(location.pathname, {
-      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(),
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
+      itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
+      buttonName: (event.submitter.querySelector('span') ?? event.submitter).textContent.trim() || action,
       onRequestId: id => { if (!question) answerId = id; },
       filedReceipt: question ? undefined : feedbackReceipt,
     }, question ? sendReceiver(event.submitter) : undefined);

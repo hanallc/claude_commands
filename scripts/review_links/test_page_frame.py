@@ -303,8 +303,9 @@ class PageStatusTests(unittest.TestCase):
   }
   if(path.endsWith('/undo')) return Response.json({outcome:'undone'});
   if(path.startsWith(holdPath)){
-   return path.endsWith('bad') ? Response.json({send_failure:'The recipient is offline.'},{status:503})
-    : Response.json({outcome:'sent'});
+   const headers={'X-Send-Hold-Outcome':'result'};
+   return path.endsWith('bad') ? Response.json({send_failure:'The recipient is offline.'},{status:400,headers})
+    : Response.json({outcome:'sent'},{headers});
   }
   return realFetch(url);
  };

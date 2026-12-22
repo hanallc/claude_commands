@@ -308,14 +308,29 @@ class ListPageFirefoxTests(ListPageFixture):
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,form=frame.contentDocument.querySelector('[data-review-form]');
   const words='Keep the words until the outcome is known.';
-  view.fetch=(_url,options)=>{
-   const sent=new view.Headers(options?.headers).get('X-Review-Save-Attempt');
-   if(sent) attempt=sent;
-   return Promise.reject(new TypeError('Connection lost.'));
+  const attempts=[];
+  let connected=false;
+  view.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return view.Response.json({});
+   const headers=new view.Headers(options?.headers);
+   const sent=headers.get('X-Review-Save-Attempt');
+   if(!sent || url==='/console/review-save-failure') return window.fetch(url,options);
+   attempt ??=sent;
+   attempts.push(headers.get('X-Undo-Request'));
+   if(!connected) throw new TypeError('Connection lost.');
+   if(sent!==attempt) failures.push('The retry changed the attempt ID.');
+   return view.Response.json({});
   };
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>!frame.hasAttribute('data-saving') && dialog.open,'The unresolved card did not return.');
+  await until(()=>attempts.length,'The first save did not start.');
+  const pending=JSON.parse(localStorage.getItem('console-save:'+attempts[0]));
+  if(new URLSearchParams(pending?.body).get('feedback')!==words) failures.push('The outbox lost the words.');
+  connected=true;
+  window.dispatchEvent(new Event('online'));
+  view.dispatchEvent(new view.Event('online'));
+  await until(()=>attempts.length>1 && !frame.hasAttribute('data-saving') && dialog.open,'The unresolved card did not return.');
+  if(attempts.some(id=>id!==attempts[0])) failures.push('The retry changed the hold ID.');
   dialog.querySelector('[data-close]').click();
   const copy=()=>document.querySelector('[data-unsaved-review-key]');
   if(dialog.querySelector('iframe') || copy()?.querySelector('textarea').value!==words)
@@ -758,7 +773,7 @@ async function inspect(){
    }
    if(url===hold){
     sendReads++;
-    return cardWin.Response.json({reason:'The test save failed.'},{status:400});
+    return cardWin.Response.json({reason:'The test save failed.'},{status:400,headers:{'X-Send-Hold-Outcome':'result'}});
    }
    if(url===cardWin.location.pathname && options?.method==='POST' && ++reviewPosts<=2){
     return cardWin.Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});

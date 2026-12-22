@@ -509,10 +509,15 @@ class ListPageTests(ListPageFixture):
   check(!reply.getClientRects().length,'immediate response');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
-  await flush();await flush();
+  await waitForAction(()=>reply.getClientRects().length);
   check(reply.getClientRects().length && reply.querySelector('[role=alert]').textContent==='Cannot save '+action,'failure');
   check(field.value==='Use blue.','keep the words');
  }
+ Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
+ submit('answer-question',reply);
+ check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
+ finishPost({reason:'Storage unavailable.'});
+ await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
 """, add_item=False, open_number=item.number)
 
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:
@@ -3052,7 +3057,7 @@ addEventListener('load',async()=>{
         with self.studio_title_browser() as browser:
             _ = self.title_eval(browser, """
  const originalFetch=window.fetch;
- window.fetch=(url,options)=>['edit-title','edit-description'].includes(options?.body?.get?.('action'))
+ window.fetch=(url,options)=>['edit-title','edit-description'].includes(new URLSearchParams(options?.body).get('action'))
   ? Promise.resolve(Response.json({state:'saved',applied:false})) : originalFetch(url,options);
  titleRow(1).querySelector('.list-toggle').click();
  titleWait(()=>recordDetails(titleRow(1))?.querySelector('[data-description-editor]'));

@@ -23,7 +23,7 @@ from scripts.lib import conf
 from scripts.production import investigation, producer_map, record_store, staff, workflow
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
-from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
+from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete, write_workflow_fixture
 from scripts.review_links.test_review_submissions import EVIDENCE, OWNER, PNG, identify_fixture_image
 
 ENDPOINT = "/console/review/new-item"
@@ -1549,6 +1549,7 @@ const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
  path = String(path);
+ if (path.startsWith('/console/save-picture?') || path.endsWith('/confirm')) return Response.json({});
  if (path === held + '/undo') return Response.json({outcome:'undone'});
  if (path === held) {
   realSends++;
@@ -1556,7 +1557,8 @@ window.fetch = async (path, options = {}) => {
    filing.resolve();
    await confirmFiling.promise;
   }
-  return outcome === 'failure' ? Response.json({error:'The test send failed.'},{status:503}) : Response.json(saved);
+  if (outcome === 'failure' && realSends === 1) return Response.json({error:'The test send failed.'},{status:503});
+  return Response.json(saved,{headers:{'X-Send-Hold-Outcome':'result'}});
  }
  if (!path.startsWith('/console/review/new-item')) return fetchHTTP(path, options);
  if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[
@@ -1646,15 +1648,15 @@ const type = text => {
     confirmFiling.resolve();
    }
   }
-  if (undo || outcome === 'failure') {
-   if (undo) {
+  if (outcome === 'failure') {
+   await until(() => events.length === 2, 'The failed read did not go again by itself.');
+   check(!dialog.open && wire.length === 1 && realSends === 2 && !error.textContent,
+         'The page reads the same hold again without a second Send or Undo.');
+   return;
+  }
+  if (undo) {
     await until(() => dialog.open && !error.hidden && !send.disabled, 'The dialog did not reopen for editing.');
     check(error.textContent === 'Undone. Edit and send again.', 'The dialog shows the result above the draft.');
-   } else {
-    await until(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled,
-                'The dialog did not show again after the failed Send.');
-    check(error.hidden && words.readOnly, 'The failed Send shows no error and keeps the submitted words.');
-   }
    check(words.value === 'The first words.' && dialog.querySelector('[name="kind"]:checked')?.value === kind &&
          dialog.querySelector('[name="recipient_id"]:checked')?.value === 'chosen',
          'The dialog restores the type, recipient and words.');
@@ -1668,13 +1670,6 @@ const type = text => {
     launch.click();
     check(document.querySelector('dialog[open] textarea')?.value === 'Keep a separate second draft.',
           'Undo restores the first draft and keeps the second draft separate.');
-   }
-   if (outcome === 'failure') {
-    await until(() => events.length === 2, 'The failed Send did not go again by itself.');
-    check(!dialog.open && wire.length === 2 && wire[1][0].request_id === wire[0][0].request_id &&
-          wire[1][0].words === wire[0][0].words && wire[1][1] === null,
-          'The page sends the same draft again without a second Undo.');
-    return;
    }
    if (outcome !== 'undo-resend') return;
    type('The edited words.');
@@ -1971,10 +1966,15 @@ const failures = [], posts = [];
 const fetchHTTP = window.fetch;
 const prefix = 'console.list.pending-send.', probeKey = 'test-list-drafts';
 const earlier = JSON.parse(sessionStorage.getItem(probeKey) || 'null');
+const reads = [];
 const endpoint = '/console/review/new-item';
 const check = (ok, message) => { if (!ok) failures.push(message); };
 window.fetch = async (path, options) => {
- if (path.startsWith('/send-hold/')) return Response.json({id:'I1'});
+ if (path.startsWith('/send-hold/')) {
+  if (path.endsWith('/confirm') || path.endsWith('/send')) return Response.json({});
+  reads.push(path);
+  return Response.json({id:'I1'},{headers:{'X-Send-Hold-Outcome':'result'}});
+ }
  if (!path.startsWith(endpoint)) return fetchHTTP(path, options);
  if (!options?.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[
   {id:'owner',name:'sdlc',proposal:true}, {id:'other',name:'producer',proposal:true},
@@ -2023,6 +2023,12 @@ async function send(words = '', select = '') {
          sessionStorage.getItem(prefix + second.item.request_id) === 'owner',
          'Each send stores its own recovery slot.');
    if (!failures.length) {
+    const stored = Object.keys(localStorage).filter(k => k.startsWith('console-save:'))
+     .map(k => JSON.parse(localStorage.getItem(k)));
+    check(posts.every(item => stored.some(entry => entry.body === JSON.stringify(item) &&
+          entry.button === 'Send' && entry.item === item.words)),
+          'The outbox keeps both payloads, button names and item names.');
+    if (failures.length) throw new Error(failures[0]);
     sessionStorage.setItem(probeKey, JSON.stringify(posts));
     location.reload();
     return;
@@ -2030,20 +2036,12 @@ async function send(words = '', select = '') {
   } else {
    let created = 0;
    document.addEventListener('review-item-created', () => { created++; });
-   const pending = new Map(earlier.map(item => [item.request_id, item]));
-   const toasts = () => [...window.top.document.querySelectorAll('[data-send-undo]')]
-    .filter(toast => toast.querySelector('button') && toast.getAnimations().length);
-   await waitFor(() => posts.length === earlier.length && toasts().length === earlier.length);
-   check(!document.querySelector('dialog[open]'), 'The page load sends the drafts without the window.');
-   for (const item of posts) {
-    check(JSON.stringify(pending.get(item.request_id)) === JSON.stringify(item), 'The page load sends the original payload.');
-    pending.delete(item.request_id);
-   }
-   check(!pending.size, 'The page load sends both drafts.');
-   check(toasts().every(toast => toast.querySelector('span').textContent === 'Sending.'),
-         'A repeated Send that can recover a filing shows Sending.');
-   for (const toast of toasts()) toast.getAnimations()[0].finish();
    await waitFor(() => created === earlier.length);
+   check(!document.querySelector('dialog[open]'), 'The page restores the drafts without the window.');
+   check(!posts.length && !window.top.document.querySelector('[data-send-undo]'),
+         'The dialog joins the outbox without another submission or Undo.');
+   check(JSON.stringify(reads.sort()) === JSON.stringify(['/send-hold/'+'1'.repeat(24),'/send-hold/'+'2'.repeat(24)]),
+         'Each original hold has one result reader.');
    check(earlier.every(item => sessionStorage.getItem(prefix + item.request_id) === null),
          'Each save removes its own recovery slot.');
   }
@@ -2415,6 +2413,7 @@ class NewItemDialogTests(unittest.TestCase):
     def setUp(self) -> None:
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(configuration / "review_links.conf")
+        write_workflow_fixture(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
     def test_saved_item_and_image_limits_use_the_machine_key(self) -> None:
@@ -2570,7 +2569,9 @@ async function open() {
   }}));
   await open();
   const cancel = dialog.querySelector('[data-cancel]');
-  while (posts < 2) await new Promise(resolve => setTimeout(resolve, 20));
+  const end = performance.now()+8000;
+  while (posts < 2 && performance.now()<end) await new Promise(resolve => setTimeout(resolve, 20));
+  if (posts < 2) throw new Error('The send did not repeat.');
   if (lookups !== 1 || button.textContent !== 'Sending…' || !button.disabled || !dialog.open ||
       !words.readOnly || words.value !== 'Keep these words.')
    throw new Error('The unfiled draft must go again by itself with the submitted words.');
@@ -4168,7 +4169,9 @@ window.fetch = (path, options) => {
     def test_bug_and_enhancement_words_carry_the_mockup_choice(self) -> None:
         fields: dict[str, object] = {"request_id": "r6-" + "a" * 32, "recipient_id": OWNER, "words": "Fix the row.",
                                      "evidence": {"kind": "none"}, "images": []}
-        cases = (({"kind": "bug"}, "Fix the row.\n\n" + new_item_dialog.MOCKUP_FIRST),
+        long_words = "Long words. " * 4001
+        cases = (({"kind": "question", "words": long_words}, long_words),
+                 ({"kind": "bug"}, "Fix the row.\n\n" + new_item_dialog.MOCKUP_FIRST),
                  ({"kind": "enhancement", "mockup_first": False}, "Enhancement: Fix the row.\n\n" + new_item_dialog.NO_MOCKUP),
                  ({"kind": "question", "mockup_first": False}, "Fix the row."),
                  ({"kind": "task", "mockup_first": True}, "Fix the row."))

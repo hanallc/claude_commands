@@ -99,6 +99,7 @@ class PictureBatch(TypedDict):
 
 
 class ReleasedFile(TypedDict):
+    log_offset: NotRequired[int]
     pictures: NotRequired[PictureBatch]
     state: Literal["released"]
     status: int
@@ -167,7 +168,11 @@ class HeldResponse:
         if self.status != 202:
             return self.status >= 500
         try:
-            return cast(object, json.loads(self.body)) == {"outcome": "pending"}
+            reply = cast(object, json.loads(self.body))
+            if not isinstance(reply, dict):
+                return False
+            fields = cast(dict[str, object], reply)
+            return fields.get("outcome") in ("pending", "unknown") or fields.get("pending") is True
         except ValueError:
             return False
 
@@ -207,6 +212,7 @@ def replay_response(_hold_id: str, outcome: RecordedHoldReplay) -> HeldResponse:
 
 
 class HoldState(Enum):
+    CONFIRMED = "confirmed"
     PENDING = "pending"
     UNDONE = "undone"
     MISSING = "missing"
@@ -935,7 +941,7 @@ class Holds:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
         target = self._targets[hold_id]
-        released.update(item=target.item, action=target.action)
+        released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
         saved = self._active[hold_id]
         manifest = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
         if manifest and self._picture_receipt and 200 <= response.status < 300:
@@ -986,10 +992,11 @@ class Holds:
                                         "confirmed_at": time.time()}
             if "pictures" in saved:
                 confirmed["pictures"] = saved["pictures"]
-            self._write(hold_id, confirmed)
             if isinstance(browser, save_log.BrowserDelay):
                 target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
-                save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser)
+                save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser,
+                                offset=saved.get("log_offset", 0))
+            self._write(hold_id, confirmed)
             if hold_id in self._unwritten:
                 del self._unwritten[hold_id]
                 del self._failed[hold_id]
@@ -1029,7 +1036,9 @@ class Holds:
                 return HoldState.PENDING
             case "undone":
                 return HoldState.UNDONE
-            case "closing" | "joined" | "confirmed":
+            case "confirmed":
+                return HoldState.CONFIRMED
+            case "closing" | "joined":
                 return HoldState.MISSING
             case "released":
                 return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]),
@@ -1084,8 +1093,9 @@ class Holds:
                     continue
                 try:
                     saved = self._read_hold(path)
-                    if (saved is BadFile.UNREADABLE
-                            or saved["state"] == "released" and saved["released_at"] < oldest
+                    if saved is not BadFile.UNREADABLE and saved["state"] == "released" and saved["released_at"] < oldest:
+                        self.confirm(path.stem)
+                    elif (saved is BadFile.UNREADABLE
                             or saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
                             or saved["state"] == "undone" and saved["undone_at"] < oldest
                             or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])

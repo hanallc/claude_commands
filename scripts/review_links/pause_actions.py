@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import IO, Literal, Required, TypedDict, cast
 from uuid import uuid4
 
+from scripts.agents.remote import local_machine
 from scripts.agents.staff_record import valid_staff_id
+from scripts.herdr import worker_panes
+from scripts.production import staff
 from scripts.review_links import send_hold
 
 PATH = "/console/pause-actions.json"
@@ -37,6 +40,19 @@ class Request:
     def argv(self) -> list[str]:
         why = ["--why", "nate: pause from the org chart"] if self.verb == "pause" else []
         return [str(SCRIPTS / "lib/py"), str(SCRIPTS / "agents/shutdown.py"), self.verb, self.target, *why, "--progress"]
+
+
+def workers_stopped(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    children = record.children(row.id, "worker")
+    if not children:
+        return True
+    machine = staff.member_machine(row)
+    if machine and machine.split(".", 1)[0].casefold() != local_machine().split(".", 1)[0].casefold():
+        # Only the remote command can confirm the stops on that machine.
+        return False
+    stopped = {state.row.id for state in worker_panes.observe(row.id, record)
+               if isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker))}
+    return all(child.id in stopped for child in children)
 
 
 class PauseBusy(ValueError):
@@ -150,7 +166,7 @@ async function pauseAction(fields,receive=()=>{}){
   if(!response.ok) throw new Error(data.reason || 'The agents command failed.');
   return data;
  };
- const response=await heldFetch.setting(path,{method:'POST',headers:{'Content-Type':'application/json'},
+ const response=await heldFetch.setting(path,{slot:'pause/'+fields.target,method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify(fields),buttonName:fields.verb,itemName:fields.target,
   onPending:result=>{if(result.progress) receive(result);return false;}});
  const result=await read(response);

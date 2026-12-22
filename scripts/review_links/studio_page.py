@@ -347,7 +347,7 @@ const orgView=document.querySelector('[data-org-view]');
 if(orgSwitch && orgView){{
  let orgPerson='';
  try{{orgPerson=localStorage.getItem('studio-org-person') || '';}}catch(_){{}}
- let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='',orgPausing=0,chartFailure='',pauseTurn=Promise.resolve();
+ let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='',orgPausing=0,chartFailure='';
  const orgShown=()=>document.body.dataset.studioActiveView==='org-chart';
  const orgSeconds=()=>Number(content.dataset.refreshSeconds) || 30;
  function showStudioView(view){{
@@ -444,39 +444,53 @@ if(orgSwitch && orgView){{
   control.setAttribute('aria-checked',String(running));
   control.closest('[data-staff-id]').toggleAttribute('data-paused',!running);
  }}
- // A switch changes at the press. The server runs one command at a time, so the page sends them in order.
+ // The outbox stores each command at the press.
  // A failed command puts its switch back and shows the reason.
- function changePause(button){{
-  if(button.disabled || button.hasAttribute('data-pause-pending')) return;
+ const pauseChoices=new Map();
+ async function changePause(button){{
+  if(button.disabled) return;
+  const target=button.dataset.pauseMember;
   const active=button.getAttribute('aria-checked')==='true';
-  setRunning(button,!active);
-  button.setAttribute('data-pause-pending','');
+  const choice=pauseChoices.get(target) ?? {{running:active,press:0}};
+  pauseChoices.set(target,choice);
+  const press=++choice.press;
+  for(const control of orgView.querySelectorAll('[data-pause-member]')){{
+   if(control.dataset.pauseMember===target) setRunning(control,!active);
+  }}
   orgPausing++;chartFailure='';showChartError();
-  const job=pauseTurn.then(()=>runPause(button,active));
-  pauseTurn=job.catch(()=>{{}});
- }}
- async function runPause(button,active){{
   const verb=active?'pause':'resume', action=active?'Pausing':'Resuming';
   const progress=button.closest('.org-col').querySelector('[data-pause-progress]');
   const bar=progress.querySelector('progress'),status=progress.querySelector('[role=status]');
   const name=button.closest('[data-staff-id]').querySelector('.org-name').textContent;
   bar.removeAttribute('value');status.textContent=action+' '+name+"'s tree";progress.hidden=false;
   try{{
-   await pauseAction({{verb,target:button.dataset.pauseMember}},result=>{{
+   await pauseAction({{verb,target}},result=>{{
     for(const control of orgView.querySelectorAll('[data-pause-member]')){{
      const running=result.members?.[control.dataset.pauseMember];
-     if(typeof running!=='boolean' || (control!==button && control.hasAttribute('data-pause-pending'))) continue;
+     if(typeof running!=='boolean') continue;
+     const pending=pauseChoices.get(control.dataset.pauseMember);
+     if(pending){{
+      pending.running=running;
+      if(pending!==choice || press!==choice.press) continue;
+     }}
      setRunning(control,running);
     }}
-    if(!result.progress) return;
+    if(press!==choice.press || !result.progress) return;
     const {{name,done,total}}=result.progress;
     bar.max=Math.max(1,total);bar.value=done;
     status.textContent=action+' '+name+"'s tree: "+done+' of '+total;
    }});
-  }}catch(error){{setRunning(button,active);chartFailure=error.message;}}
-  finally{{
-   button.removeAttribute('data-pause-pending');
-   progress.hidden=true;orgPausing--;showChartError();
+   choice.running=!active;
+  }}catch(error){{
+   if(press===choice.press){{
+    for(const control of orgView.querySelectorAll('[data-pause-member]')){{
+     if(control.dataset.pauseMember===target) setRunning(control,choice.running);
+    }}
+    chartFailure=error.message;
+   }}
+  }}finally{{
+   if(press===choice.press){{pauseChoices.delete(target);progress.hidden=true;}}
+   orgPausing--;showChartError();
    if(!orgPausing) void loadOrgChart();
   }}
  }}
@@ -536,7 +550,7 @@ if(orgSwitch && orgView){{
  }});
  orgView.addEventListener('click',event=>{{
   const pause=event.target.closest('[data-pause-member]');
-  if(pause){{changePause(pause);return;}}
+  if(pause){{void changePause(pause);return;}}
   const person=event.target.closest('[data-org-person]');
   if(person){{void openOrgPerson(person.getAttribute('aria-expanded')==='true' ? '' : person.dataset.orgPerson);return;}}
   if(event.target.closest('[data-org-fold]')){{void openOrgPerson('');return;}}

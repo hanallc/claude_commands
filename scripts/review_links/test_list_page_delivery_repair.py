@@ -49,7 +49,8 @@ class ListPageDeliveryTests(ListPageFixture):
                 self.studio_wait(form)
                 self.assertIs(self.studio_evaluate(f'!{form}.querySelector(\'[value="works"]\').disabled'), True)
                 _ = self.studio_evaluate(f"""{form}.elements.words.value='Two choices are still missing.';
- {form}.elements.words.dispatchEvent(new Event('input'));""")
+ {form}.elements.words.dispatchEvent(new Event('input'));
+ void Object.defineProperty(window,'sessionStorage',{{get(){{throw new Error('Storage unavailable.');}}}});""")
                 self.studio_click(f'{form}.querySelector(\'[value="not works"]\')')
                 self.studio_wait(f'!{row}.getClientRects().length && document.querySelector("[data-send-undo] button")')
                 self.studio_wait('!document.querySelector("[data-send-undo] button")')
@@ -236,7 +237,7 @@ class ListPageDeliveryTests(ListPageFixture):
    return Response.json({outcome:undoOutcome});
   }
   if(String(path).startsWith('/send-hold/')){
-   if(undoOutcome==='undone') return Response.json(delivered);
+   if(undoOutcome==='undone') return Response.json(delivered,{headers:{'X-Send-Hold-Outcome':'result'}});
    return Response.json({reason:'The hold result is unavailable.'},
     {status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
   }
@@ -244,6 +245,12 @@ class ListPageDeliveryTests(ListPageFixture):
    const fields=new URLSearchParams(options.body);
    check(new Headers(options.headers).get('X-Undo-Hold')==='1',
     fields.get('action')+' uses the shared Undo flow.');
+   if(undoOutcome!=='undone' && requests.length){
+    check(fields.toString()===requests[0].toString(),'Recovery repeats the original request.');
+    check(undoPath==='/send-hold/'+new Headers(options.headers).get('X-Undo-Request')+'/undo',
+     'Recovery keeps the original hold.');
+    return Response.json({reason:'The hold result is unavailable.'});
+   }
    requests.push(fields);
    return Response.json({hold:new Headers(options.headers).get('X-Undo-Request'),seconds:30},
     {status:202,headers:{'X-Send-Hold':'held'}});
@@ -274,12 +281,11 @@ class ListPageDeliveryTests(ListPageFixture):
  }
  words.value=text;words.dispatchEvent(new Event('input'));
  const store=Storage.prototype.setItem;
- Storage.prototype.setItem=function(){throw new Error('Storage unavailable');};
- reject.click();
- Storage.prototype.setItem=store;
- check(!requests.length && form.querySelector('[data-send-status]').textContent.includes('cannot store Not fixed'),
-  'A storage failure shows before any request leaves.');
- submit('not works');
+ if(undoOutcome==='undone' && text.trim()) Storage.prototype.setItem=function(key,value){
+  if(this===sessionStorage) throw new Error('Storage unavailable.');
+  store.call(this,key,value);
+ };
+ try{submit('not works');}finally{Storage.prototype.setItem=store;}
  await until(toast,'The Undo toast did not show.');
  check(requests[0].get('words')===EXPECTED_WORDS,'Not fixed sends the verdict with or without words.');
  check(toast().textContent.includes('Sent to sdlc and dwight.'),'The toast names the owner and producer.');
@@ -300,7 +306,7 @@ class ListPageDeliveryTests(ListPageFixture):
    'Undo before acceptance removes the request from storage.');
   submit('works');
   await until(toast,'Works did not show the Undo toast.');
-  check(toast().textContent.includes('Saved.') && row.dataset.state==='Delivered',
+  check(toast().textContent.includes('Sending.') && row.dataset.state==='Delivered',
    'Works offers Undo before it changes the state.');
   toast().querySelector('button').click();
   await until(()=>row.getClientRects().length && words===document.activeElement,'Undo did not restore the repair.');

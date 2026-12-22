@@ -7630,8 +7630,10 @@ document.addEventListener('click',event=>{
 },true);
 function listTagEditor(item){return item?.querySelector('.list-row [data-tag-editor]');}
 function tagRequest(key,keeper,id){
- const form=recordDetails(rowIn(content,key))?.querySelector('[data-feedback-form]');
+ const row=rowIn(content,key);
+ const form=recordDetails(row)?.querySelector('[data-feedback-form]');
  if(form) return {request:form.elements.request.value,token:form.elements.token.value};
+ if(row?.dataset.titleRequest) return {request:row.dataset.titleRequest,token:row.dataset.titleToken};
  if(!tagRequests.has(key)){
   const query=new URLSearchParams({'tag-fields':id,keeper});
   tagRequests.set(key,fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()})
@@ -7766,20 +7768,19 @@ function freshListRequest(prefix){
 function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  const edit={action,words:tag,query};
  const draft=tagDrafts.get(key);
- const queue=tagSaves.get(key) ?? {tail:Promise.resolve(),edits:[]};
+ const queue=tagSaves.get(key) ?? {edits:[]};
  tagSaves.set(key,queue);
  queue.edits.push(edit);
  tagErrors.delete(key);
  startListSave();
  syncTagEditors(key);
- queue.tail=queue.tail.then(()=>saveListTag(key,edit,draft,undo)).finally(()=>{
-  queue.edits.shift();
+ return saveListTag(key,edit,draft,undo).finally(()=>{
+  queue.edits.splice(queue.edits.indexOf(edit),1);
   if(!queue.edits.length) tagSaves.delete(key);
   syncTagEditors(key);
   saving--;
   refreshAfterListSave(true);
  });
- return queue.tail;
 }
 function listItemName(key){
  return rowIn(content,key)?.querySelector('[data-label="Item"] strong')?.textContent.trim() || key;
@@ -7801,10 +7802,10 @@ async function saveListTag(key,edit,draft,undo){
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
-  request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
+  request=freshListRequest(signed.request);
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
-   itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}));
+   slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}));
   if(result.applied===false) return false;
   if(result.held){
    if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
@@ -8585,13 +8586,12 @@ const drafts=new Map();
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
- const storageError='The browser cannot store Not fixed. Check browser storage and try again.';
  let readable=true;
  function restore(key,serialized){
   if(serialized===null){records.delete(key);return;}
   const record=JSON.parse(serialized);
   if(typeof record?.payload?.body!=='string' || typeof record.payload.request!=='string' ||
-     !/^[a-f0-9]{24}$/.test(record.hold) || typeof record.draft?.words!=='string') throw new Error(storageError);
+     !/^[a-f0-9]{24}$/.test(record.hold) || typeof record.draft?.words!=='string') return;
   records.set(key,record);
   if(!drafts.has(key)) drafts.set(key,record.draft);
  }
@@ -8606,14 +8606,11 @@ const repairRequests=(()=>{
   recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.syncRepair?.();
  });
  function stored(key){
-  try{restore(key,sessionStorage.getItem(namespace+key));}catch{throw new Error(storageError);}
+  if(readable) try{restore(key,sessionStorage.getItem(namespace+key));}catch{readable=false;}
   return records.get(key);
  }
  function save(key,record){
-  try{
-   if(!readable) throw new Error(storageError);
-   sessionStorage.setItem(namespace+key,JSON.stringify(record));
-  }catch{throw new Error(storageError);}
+  if(readable) try{sessionStorage.setItem(namespace+key,JSON.stringify(record));}catch{readable=false;}
   records.set(key,record);
  }
  function rememberDraft(key,draft){
@@ -8628,7 +8625,7 @@ const repairRequests=(()=>{
  function complete(key,id,delivered){
   const record=stored(key);
   if(record?.payload.request!==id) return false;
-  try{sessionStorage.removeItem(namespace+key);}catch{throw new Error(storageError);}
+  try{sessionStorage.removeItem(namespace+key);}catch{readable=false;}
   records.delete(key);
   const draft=drafts.get(key);
   const clearDraft=delivered && draft?.stamp===record.payload.stamp && draft.words===record.payload.words;
@@ -8655,7 +8652,7 @@ const repairRequests=(()=>{
   save(key,{payload,hold:heldFetch.newId(),undoEndsRequest:true,accepted:false,draft:draftFields});
   return {payload,resume:false};
  }
- async function send(key,url,hold,resume){
+ async function send(key,url,hold,resume,onStored){
   const record=records.get(key),id=record.payload.request;
   if(active.has(key)) throw new Error('This Not fixed request is still sending.');
   active.add(key);
@@ -8719,7 +8716,7 @@ const repairRequests=(()=>{
     update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
-    itemName:listItemName(key),buttonName:'Not fixed',allowUndo:!accepted,onPending:pending},record.payload.receiver,holdId);
+    itemName:listItemName(key),buttonName:'Not fixed',allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -9057,9 +9054,8 @@ function bindLinkedChange(card,view){
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
-   sending:()=>{
-    pendingChangeVerdicts.set(key,action);
-    showAll();
+   sending:stored=>{
+    if(stored){pendingChangeVerdicts.set(key,action);showAll();}
     setChangeSaving(card,true);
     setCardSubmitting(form,true);
    },
@@ -9453,7 +9449,7 @@ function bindStudioQuestion(item,card,form,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
-   sending:()=>{setCardSubmitting(form,true);hold.preview();preview?.hide();},
+   sending:stored=>{setCardSubmitting(form,true);if(stored){hold.preview();preview?.hide();}},
    confirmedSave:result=>{
     saved=true;
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
@@ -10284,7 +10280,7 @@ function bindAgentReply(form,item,view){
   field.value=draft.words;
   notice.textContent=draft.error ?? '';
   notice.hidden=!draft.error;
-  form.hidden=Boolean(draft.sending);
+  form.hidden=Boolean(draft.sending && draft.stored);
  }
  sync();
  field.addEventListener('input',()=>{
@@ -10308,12 +10304,12 @@ function bindAgentReply(form,item,view){
   data.set('request',request);
   const pending={words:field.value,answer,request,token:data.get('token'),sending:true};
   agentDrafts.set(key,pending);
-  form.hidden=true;
   const requestState=view.startItemRequest(item.dataset.key);
   startListSave();
   let saved=false;
   try{
    const response=await heldFetch(actionPath,{method:'POST',body:data,allowUndo:false,
+    onStored:stored=>{pending.stored=stored;form.hidden=stored;},
     itemName:listItemName(item.dataset.key),buttonName:button.textContent.trim(),requestTimeoutSeconds:listRequestSeconds()});
    const result=await response.json();
    if(result.applied===false){pending.sending=false;form.hidden=false;return;}
@@ -10783,8 +10779,7 @@ function bindFeedbackForm(form,view=tableView){
    if(rejectsRepair){
     data.set('words',submittedWords);
     retainDraft();
-    try{repair=repairRequests.begin(key,data,receiver,drafts.get(key));}
-    catch(error){showActionFailure(notice,error.message);return;}
+    repair=repairRequests.begin(key,data,receiver,drafts.get(key));
    }
    if(!retry){
      if(!changesPriority && !rejectsRepair && (!preset || parkForDelivery)) unconfirmed.add(attempt);
@@ -10948,24 +10943,27 @@ function bindFeedbackForm(form,view=tableView){
      if(releasesLink) restoreLink=view.releaseLink(key);
     };
    }});
-   let questionIcon;
-   if(makesTask){
-    hold.preview(recordDetails(item));
-    const icon=item.querySelector('[data-label="Item"] [data-item-type]');
-    questionIcon=icon.outerHTML;
-    icon.outerHTML=''' + json.dumps(type_icon(list_records.ItemType.TASK, definition=definition)) + r''';
-    item.dataset.replyPill='';
-    item.dataset.unreadAnswer='false';
-    showListState(item,'Working');
-   }else if(rejectsRepair) showRepair();
-   else if(staysInPlace){
-    // Hide the submitted words but keep the priority action available.
-    hold.preview(words);
-    showAnswering();
-   }else if(action==='tell' && view===tableView) hold.preview(words);
-   else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
-      workAction || action==='unpause' || action==='works')) hold.preview();
-   const hidUnread=clearsUnread && wasVisible && item.hidden;
+   let questionIcon,hidUnread=false;
+   const previewSave=stored=>{
+    if(!stored) return;
+    if(makesTask){
+     hold.preview(recordDetails(item));
+     const icon=item.querySelector('[data-label="Item"] [data-item-type]');
+     questionIcon=icon.outerHTML;
+     icon.outerHTML=''' + json.dumps(type_icon(list_records.ItemType.TASK, definition=definition)) + r''';
+     item.dataset.replyPill='';
+     item.dataset.unreadAnswer='false';
+     showListState(item,'Working');
+    }else if(rejectsRepair) showRepair();
+    else if(staysInPlace){
+     // Hide the submitted words but keep the priority action available.
+     hold.preview(words);
+     showAnswering();
+    }else if(action==='tell' && view===tableView) hold.preview(words);
+    else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
+       workAction || action==='unpause' || action==='works')) hold.preview();
+    hidUnread=clearsUnread && wasVisible && item.hidden;
+   };
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
     const undoConfirms=heldSave && result.unpark_outcome==='cleared';
@@ -11045,7 +11043,7 @@ function bindFeedbackForm(form,view=tableView){
    };
    const post=async()=>{
     if(repair){
-     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume);
+     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
      if(outcome.error) throw new Error(outcome.error);
      repairDelivered=outcome.delivered;
@@ -11059,7 +11057,7 @@ function bindFeedbackForm(form,view=tableView){
     const options={method:'POST',body:data};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
-    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,
+    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.textContent.trim() || action,
      allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(!questionRead){

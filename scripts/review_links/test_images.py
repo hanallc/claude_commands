@@ -559,7 +559,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn("await motion.removeCard(card, apply);", source)
         self.assertIn("const undone = error instanceof SendUndone;", source)
         self.assertIn("showActionFailure(status, message);", source)
-        self.assertIn("saveTimeoutWords(error) || error.message", source)
+        self.assertIn("pageSaveLine(error)", source)
         self.assertIn("new FormData(form, event.submitter)", source)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -2167,8 +2167,16 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    bubbles:true, cancelable:true, submitter:button
  }));
  const first = form('FIRST'), second = form('SECOND');
+ const controls = ['feedback', 'question'].map(action => first.querySelector('button[value=' + action + ']'));
+ check(controls.every(button => button.disabled), 'Empty words disable both sends.');
+ first.elements.feedback.value = '   ';
+ first.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ check(controls.every(button => button.disabled), 'Spaces disable both sends.');
  first.elements.feedback.value = 'Keep the title.';
+ first.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ check(controls.every(button => !button.disabled), 'Words enable both sends.');
  second.elements.feedback.value = 'Use a darker border.';
+ second.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  window.fetch = (url, options) => {
    if (url !== location.pathname) return realFetch(url, options);
    if (options?.method !== 'POST') return Promise.resolve(new Response(FRESH));
@@ -2177,6 +2185,10 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  submit(first.querySelector('button[value=feedback]'));
  check([...first.querySelectorAll('button')].every(button => button.disabled), 'The picture controls are disabled.');
  submit(first.querySelector('button[value=approved]'));
+ const saved = Object.keys(localStorage).filter(key => key.startsWith('console-save:'))
+   .map(key => JSON.parse(localStorage[key]));
+ check(saved.some(entry => entry.item.includes('First picture') && entry.button === 'Send Feedback'),
+       'The save identifies the picture and the button.');
  check(posts.length === 1, 'The picture accepts one submit at a time.');
  submit(second.querySelector('button[value=feedback]'));
  check(posts.length === 2, 'Another picture can submit.');

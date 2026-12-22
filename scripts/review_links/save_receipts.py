@@ -61,8 +61,14 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     if route.path == pause_actions.PATH:
         return _pause(pause_actions.Request.read(cast(object, json.loads(body))))
     fields = dict(parse_qsl(body.decode(), keep_blank_values=True))
+    if route.path in serve.REVIEW_RECOVERY_PATHS:
+        return _review(root, fields.get("failure_attempt", ""), card=fields.get("row", ""),
+                       retry=route.path == review_page.DELIVERY_RETRY_PATH)
     if route.path == settings_page.PAGE_PATH:
-        return _preference(root, fields)
+        preference = _preference(root, fields)
+        if isinstance(preference, Done):
+            settings_page.sync_folder(root)
+        return preference
     if route.path == alerts_page.PAGE_PATH:
         return _alert(fields)
     if route.path == accounts_page.PAGE_PATH:
@@ -209,7 +215,7 @@ def _conversation(root: Path, key: str, attempt: str) -> Receipt:
     return NotDone()
 
 
-def _review(root: Path, attempt: str) -> Receipt:
+def _review(root: Path, attempt: str, *, card: str = "", retry: bool = False) -> Receipt:
     if not re.fullmatch("[0-9a-f]{32}", attempt):
         return NotDone()
     attempts = serve.ReviewSaveAttempts(root / serve.REVIEW_SAVE_ATTEMPTS_FOLDER)
@@ -218,8 +224,13 @@ def _review(root: Path, attempt: str) -> Receipt:
     if not isinstance(saved, (serve.ReservedResponseSave, serve.SavedReviewAttempt)):
         return NotDone()
     receipt = saved.confirmed_save() if isinstance(saved, serve.ReservedResponseSave) else saved
+    target = receipt.response_delivery
+    if isinstance(target, serve.ResponseFeedbackDeliveryTarget):
+        if card and target.card_key != card:
+            return NotDone()
+    elif retry:
+        return NotDone()
     if isinstance(receipt.delivery_outcome, (serve.ReviewDeliveryInProgress, serve.ReviewDeliveryFailure)):
-        target = receipt.response_delivery
         if isinstance(target, serve.ReviewDeliveryRetryAbsent) or not isinstance(receipt.delivery_id, str):
             return Partly("owner-message")
         status = change_page.DeliveryStatus(root)
@@ -589,10 +600,10 @@ def _preference(root: Path, fields: dict[str, str]) -> Receipt:
         return Done({"seconds": seconds, "previous": seconds, "remaining_seconds": 0, "hold": "", "processing_seconds": 0})
     if "zone" in fields and user_zone.configured_zone_name() == fields["zone"]:
         name = fields["zone"]
-        previous, hold, remaining, reason = name, "", 0.0, ""
         change = settings_page.ZONE_UNDO.read(root)
-        if isinstance(change, settings_page.UndoReceipt) and change.current == name and change.previous:
-            previous, hold, remaining, reason = change.previous, change.undo_id, change.remaining_seconds(), change.reason
+        if not isinstance(change, settings_page.UndoReceipt) or change.current != name or not change.previous:
+            return NotDone()
+        previous, hold, remaining, reason = change.previous, change.undo_id, change.remaining_seconds(), change.reason
         now = datetime.now(UTC)
         return Done({"zone": name, "label": settings_zone.clock_label(name, now), "previous": previous,
                      "previous_label": settings_zone.clock_label(previous, now), "hold": hold,
@@ -640,7 +651,7 @@ def _account(root: Path, fields: dict[str, str]) -> Receipt:
         windows = accounts_page.RoleContextWindows.from_registry(models_registry.RegistryReadSnapshot.read().text)
         window = windows.windows.get(role, 0)
         if fields["context_tokens"] == (str(window - accounts_page.CONTEXT_RESERVE) if window else autocompact.AUTO):
-            return Done({"state": "saved", "window": window, "notice": ""})
+            return Done({"state": "saved", "window": window, "notice": accounts_page.context_notice(role, window)})
     return NotDone()
 
 
@@ -657,5 +668,8 @@ def _pause(request: pause_actions.Request) -> Receipt:
     if not members or any(isinstance(row.resume_pending, staff.ResumePending) for row in rows):
         return NotDone()
     if any(running != (request.verb == "resume") for running in members.values()):
+        return NotDone()
+    if request.verb == "pause" and any(row.id in members and not pause_actions.workers_stopped(row, record)
+                                       for row in rows):
         return NotDone()
     return Done({"state": "done", "members": members})

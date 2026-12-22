@@ -1028,7 +1028,7 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     return NewItemRequest(
         read_request_id(data.get("request_id")), kind,
         staff.StaffId(_text(data.get("recipient_id"), "Recipient ID", 128)),
-        _text(data.get("words"), "Your words", limits.words_chars),
+        read_words(data.get("words"), "Your words"),
         evidence, images, page, page_state, page_recipient, notice, assignment, mockup_first)
 
 
@@ -1190,9 +1190,15 @@ def read_request_id(value: object) -> str:
 def read_words(value: object, label: str, maximum: int | None = None, *,
                kind: SubmissionKind | ListKind | None = None) -> str:
     """Check the user's words before adding the Enhancement or Feature prefix."""
-    if maximum is None:
-        maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
-    words = _text(value, label, maximum)
+    # Older callers pass the former character limit. Only the request byte limit applies.
+    del maximum
+    if not isinstance(value, str) or not value.strip():
+        raise SubmissionError(f"{label} must be text.")
+    try:
+        _ = value.encode("utf-8")
+    except UnicodeError as error:
+        raise SubmissionError(f"{label} must use valid Unicode.") from error
+    words = value
     reported = report_list_kind(kind)
     return f"{reported.capitalize()}: {words.lstrip()}" if reported is not None else words
 
@@ -2387,14 +2393,15 @@ function bindDraft(dialog, fresh = false) {
   return message;
  }
 
- async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId, allowUndo} = {}) {
+ async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId, allowUndo, buttonName} = {}) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
   const route = newItemEndpoint();
   // A preview has no words. Its refusal selects the page data fallback.
   if (payload.page_capture || payload.discard_capture) return responseData(await fetch(route, options), 'The screenshot is unavailable.');
   const response = await heldFetch(route, {...options, holdRequestId, allowUndo: hold && allowUndo !== false,
-   itemName: payload.words?.split(/\r?\n/, 1)[0] || document.title, buttonName: send.textContent.trim(),
+   onStored: stored => { if (stored && !resend.active && dialog.open) hideDialog(); },
+   itemName: payload.words?.split(/\r?\n/, 1)[0] || document.title, buttonName,
    filedReceipt: hold ? listFilingReceipt : undefined, requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver);
   return responseData(response, 'Could not send this item.');
  }
@@ -2838,7 +2845,7 @@ function bindDraft(dialog, fresh = false) {
   } catch (_) {
    // The live draft and the outbox still work without browser storage.
   }
-  clearEdit();
+  if (submittedDraft === draft) clearEdit();
  }
 
  async function persistSubmittedDraft(draft, id) {
@@ -2850,6 +2857,10 @@ function bindDraft(dialog, fresh = false) {
   } catch (failure) {
    if (failure?.name !== 'QuotaExceededError') throw failure;
    await draftTransaction('readwrite', store => store.put(draft, id));
+   if (submittedDraft !== draft) {
+    void draftTransaction('readwrite', store => store.delete(id)).catch(() => {});
+    return;
+   }
    pointer = id;
    sessionStorage.setItem(key, pointer);
   }
@@ -2861,11 +2872,14 @@ function bindDraft(dialog, fresh = false) {
 
  async function restoreSubmittedDraft(signal, unansweredOnly = false) {
   if (submittedDraft) return submittedDraft;
-  try { void sessionStorage.length; } catch (_) { return; }
-  const keys = draftId ? [submittedPrefix + draftId, submittedKey] :
-   [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
+  let keys;
+  try {
+   keys = draftId ? [submittedPrefix + draftId, submittedKey] :
+    [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
+  } catch (_) { return; }
   for (const key of keys) {
-   const stored = sessionStorage.getItem(key);
+   let stored;
+   try { stored = sessionStorage.getItem(key); } catch (_) { return; }
    if (!stored) continue;
    const saved = browserDraftId.test(stored)
     ? await draftTransaction('readonly', store => store.get(stored)) : JSON.parse(stored);
@@ -3152,6 +3166,7 @@ function bindDraft(dialog, fresh = false) {
    // Close only hides the window. Cancel ends the resends and removes the draft.
    if (!cancel || !resend.timer) {
     resend.canceled = cancel;
+    if (cancel && submittedDraft) saveOutbox.cancelRetry(submittedDraft.holdRequestId);
     return hideDialog();
    }
    endResend();
@@ -3399,7 +3414,7 @@ function bindDraft(dialog, fresh = false) {
  bindConsoleDialog(dialog, close);
  cancelButton.addEventListener('click', () => close({cancel: true}));
  done.addEventListener('click', () => close({acknowledged: true}));
- async function submissionPayload() {
+ function submissionPayload() {
   const pending = pendingPayload();
   if (pending) return pending;
   const type = form.elements.kind.value, recipient = recipientChips.querySelector('input:checked');
@@ -3441,18 +3456,27 @@ function bindDraft(dialog, fresh = false) {
 
  async function submitDraft() {
   const resending = resend.active;
+  const buttonName = resending ? 'Retry' : send.textContent.trim();
   const onList = isListPage();
   const hadEarlierSend = awaitingEarlierSend;
   let saved, savedLabel, usedPreview = false, posted = false, unanswered = false;
   setError('');
   setSending(true);
-  if (!resending) hideDialog();
   try {
+   const recoveryId = resending && submittedDraft?.holdRequestId;
+   if (recoveryId && saveOutbox.has(recoveryId)) {
+    const response = await heldFetch.resume(recoveryId);
+    const result = await responseData(response, 'Could not send this item.');
+    if (result.detail_unavailable) { finishDraft(); return; }
+    savedLabel = filingLabel(result, submittedDraft.payload.words);
+    saved = result;
+    return;
+   }
    if (resending && !token) {
     await renewOptions();
     if (!token) throw Object.assign(new Error(sendNotice.textContent), {sendDisabled: true});
    }
-   const item = await submissionPayload();
+   const item = submissionPayload();
    if (submittedDraft?.payload !== item) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
     const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
@@ -3464,7 +3488,7 @@ function bindDraft(dialog, fresh = false) {
      void draftTransaction('readwrite', store => store.put(nativeListEdit.files, key)).catch(() => {});
      draft.nativeListEdit = {...nativeListEdit, files: [], imageKey: key};
     }
-    await storeSubmittedDraft(draft);
+    void storeSubmittedDraft(draft);
    }
    awaitingEarlierSend = true;
    liveSends.add(item.request_id);
@@ -3477,9 +3501,10 @@ function bindDraft(dialog, fresh = false) {
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
+    submittedDraft.holdRequestId ??= heldFetch.newId();
     saveOutbox.stage(submittedDraft.holdRequestId, submittedDraft.pictures, images.map(image => image.file));
     return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
-                holdRequestId: submittedDraft?.holdRequestId, allowUndo: !submittedDraft?.undoEnded});
+                holdRequestId: submittedDraft.holdRequestId, buttonName, allowUndo: !submittedDraft.undoEnded});
    };
    let result;
    try {
@@ -3490,6 +3515,7 @@ function bindDraft(dialog, fresh = false) {
     if (!pendingPayload() && selectedRecipient !== item.recipient_id) throw failure;
     result = await sendItem();
    }
+   if (result.detail_unavailable) { finishDraft(); return; }
    const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[QPI][1-9][0-9]*$/;
    if (typeof result.id !== 'string' || !expectedId.test(result.id)) {
     throw new Error('The server did not return a saved item ID.');
@@ -3497,6 +3523,7 @@ function bindDraft(dialog, fresh = false) {
    savedLabel = filingLabel(result, item.words);
    saved = result;
   } catch (failure) {
+   if (resend.canceled) return;
    if (resending && failure?.filed) {
     saved = failure.filed;
     savedLabel = failure.filedLabel;
@@ -3580,7 +3607,10 @@ function bindDraft(dialog, fresh = false) {
     if (draftId) liveSends.delete(draftId);
     endResend();
     setSending(false);
-    if (saved) finishSend(saved, savedLabel, usedPreview, onList);
+    if (saved) {
+     if (dialog.open) hideDialog();
+     finishSend(saved, savedLabel, usedPreview, onList);
+    }
     else if (canceled) close({sent: true});
     else send.focus();
    }

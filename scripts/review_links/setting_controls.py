@@ -248,6 +248,8 @@ const pageSettingControls=(()=>{
    show:value=>slider.setLive(value,Number(value)===Number(chosen?.value) ? note : ''),
    send:async value=>{
     const {response,result}=await requestSettingSave({page:root.dataset.page,key:root.dataset.key,value:String(value)});
+    if(result.replaced) return result;
+    if(result.applied && result.live_value===undefined) return value;
     const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
     if(!response.ok || result.state!=='saved'){
      // A refusal can name the live value; the Now mark goes there.

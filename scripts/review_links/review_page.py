@@ -4255,7 +4255,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    try{
     const key=report.body.get('row');
     response=await heldFetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal(),
-     allowUndo:false,itemName:drafts.get(key)?.title || key,buttonName:drafts.get(key)?.retry?.label});
+     allowUndo:false,itemName:drafts.get(key)?.title || key,buttonName:drafts.get(key)?.retry?.label || report.body.get('outcome') || 'Retry'});
    }
    catch{return;}
    if(pending.get(attempt)!==report) return;
@@ -4699,8 +4699,7 @@ async function saveReviewAction(data,{
   const shownReceiver=later ? undefined : button && sendReceiver(button);
   if(shownReceiver!==undefined) data.set('receiver',shownReceiver ?? '');
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
-  sending?.();
-  const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
+  const options={onStored:sending,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
    itemName:draft?.title || recordFromDetail(form)?.querySelector('.review-title')?.title || key,
    buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds};
   response=await hold.post(url,options,saveAction ? null : shownReceiver ?? receiver);
@@ -5001,7 +5000,7 @@ function bindCard(row,zone,settings){
    form,hold,url:card.dataset.actionPath || location.pathname,
    saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
    receiver:sendActionReceiver(form,data,button),button,
-   sending:hideForSend,
+   sending:stored=>{if(stored) hideForSend();},
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
    saved:result=>finishSave(result.applied!==false && result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
    failed:report,
@@ -5609,7 +5608,7 @@ function bindForm(row){
    const handed=row.dataset.type==='change' && ['validate','question','feedback'].includes(outcome);
    const showDetail=['question','feedback'].includes(outcome) && row.dataset.type==='change';
    const held=!retrying && content.dataset.undoEnabled==='true' && ['later','validate'].includes(outcome);
-   const pending={saved:false,departing:true,held,toast:false,top:scrollY};
+   const pending={saved:false,departing:false,held,toast:false,top:scrollY};
    pendingSaves.set(key,pending);pageRefresh.abandon();drawSaveState(key);
    reviewDraftsChanged();
    const request=view.startItemRequest(key),session=view.openSession;
@@ -5664,6 +5663,7 @@ function bindForm(row){
    await saveReviewAction(data,{
    form,
    hold,
+   sending:stored=>{if(stored){pending.departing=true;view.applyAction();}},
    receiver:sendActionReceiver(form,data,button),button,
    confirmedSave:result=>{
     pending.saved=true;

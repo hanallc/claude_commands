@@ -1603,14 +1603,17 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_keeps_words_after_a_lost_mark_read_reply(self) -> None:
         self.check_not_saved_list(r"""
-  const fixtureFetch=window.fetch;
+  const fixtureFetch=window.fetch,attempts=[];
   window.fetch=async(url,options)=>{
    if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(url===reviewSaveFailurePath || options?.method!=='POST') return fixtureFetch(url,options);
+   attempts.push(new Headers(options.headers).get('X-Undo-Request'));
+   if(attempts.length===1) throw new TypeError('Connection lost.');
    return Response.json({});
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>filings.length===1 && entry(key),'The lost reply was not reported.');
+  check(attempts.length===2 && attempts[0] && attempts[0]===attempts[1],'The retry keeps the hold ID.');
   filings[0].respond(Response.json({outcome:'saved',words_saved:false}));
   await until(()=>!reviewSaveReports.active,'The outcome check did not finish.');
   check(entry(key)?.querySelector('textarea').value===words && form.elements.feedback.value===words,
