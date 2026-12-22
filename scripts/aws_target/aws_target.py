@@ -779,8 +779,8 @@ def read_snapshot_quota_requests(regions: tuple[str, ...], timeout: float,
             reading = quota_requests.QuotaRequestReadFailed(unavailable)
         return reading if monotonic() < deadline else missed_deadline
 
-    # Each worker runs one AWS program of about 60 MB, so four workers keep the hourly job under 500 MB (List 3008).
-    workers = ThreadPoolExecutor(max_workers=4)
+    # Each worker runs one AWS program of about 60 MB, so six workers keep the hourly job under 500 MB (List 3008).
+    workers = ThreadPoolExecutor(max_workers=6)
     try:
         try:
             _ = workers.submit(lambda: plan.credential).result(timeout=max(0, deadline - monotonic()))
