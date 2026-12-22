@@ -97,7 +97,7 @@ class PlacementConstraintBuilder(Protocol):
                  kind: placement.CommandKind,
                  command: tuple[str, ...], session: placement.SubmittingSession,
                  source_key: execution_identity.SourceIdentity, routing: target_config.Routing,
-                 selection: step_selection.TargetSelection, *, writes_tree: bool, merge_test: bool,
+                 selection: step_selection.TargetSelection, *, writes_tree: bool, merge_test: bool = False,
                  gpu_test_targets: tuple[str, ...] = ()) -> placement.PlacementConstraints: ...
 
 
