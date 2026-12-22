@@ -1612,6 +1612,7 @@ class ListPageTests(ListPageFixture):
         self.assertLess(text.index("Push the branch."), text.index("Merge needsme to main."))
         for words in ("Stops One test speed change.", "Waits ", "Waiting for your Go"):
             self.assertIn(words, text)
+        self.assertEqual(len(re.findall(r"\bWaits [0-9]+ (?:min|h|days)\b", text)), 2)
         self.assertEqual((text.count("Ask a question"), rows.count('data-go-box-form="no"')), (2, 2))
         self.assertIn('data-count="2"', rows)
         self.assertEqual(markup.count('data-ask="'), 1)

@@ -128,7 +128,15 @@ class ForYouPageTests(unittest.TestCase):
 
         markup = for_you_page.card(row)
 
-        self.assertIn('<pre><code>mv draft.md archive/</code></pre>', markup)
+        before = markup.index("The permission check refused this command.")
+        after = markup.index("The move needs approval.")
+        controls = markup.index('<div class="stop-controls">')
+        detail = markup.index('<details class="refusal-command"><summary>Refused command</summary>')
+        self.assertLess(before, after)
+        self.assertLess(after, markup.index('<h3>Answers</h3>'))
+        self.assertLess(markup.index("The draft stays in its current folder."), controls)
+        self.assertLess(controls, detail)
+        self.assertIn('<pre><code>mv draft.md archive/</code></pre>', markup[detail:markup.index("</details>", detail)])
         self.assertIn('<h3>Why the unit ran the command</h3>', markup)
         self.assertIn('<h3>Answers</h3>', markup)
         self.assertIn('<ul><li><strong>Approve the move</strong>. The draft moves to the archive.</li>'
@@ -205,10 +213,10 @@ class ForYouPageTests(unittest.TestCase):
         _ = write_config_fixture(settings / "user_zone.conf", "zone=America/New_York\n")
         valid = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
                                  "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
-        for key, created_at in (
-            ("action/bad", "invalid"),
-            ("question/bad", "2026-02-30T09:00"),
-            ("action/bad", "9999-12-31T23:59:59-23:59"),
+        for key, created_at, wait in (
+            ("action/bad", "invalid", "Not recorded"),
+            ("question/bad", "2026-02-30T09:00", "Not recorded"),
+            ("action/bad", "9999-12-31T23:59:59-23:59", '<span class="stop-waits">0 min</span>'),
         ):
             with self.subTest(key=key, created_at=created_at):
                 bad = replace(valid, key=key, title="Check the report", created_at=created_at)
@@ -218,8 +226,9 @@ class ForYouPageTests(unittest.TestCase):
                     markup = for_you_page.render().decode()
 
                 self.assertEqual(markup.count('class="stop-row"'), 2)
-                # The row with a request time comes first. The row with no time comes last.
+                # The earlier request precedes both future requests and requests without a time.
                 self.assertLess(markup.index("Confirm the layout"), markup.index("Check the report"))
+                self.assertIn(f"<dt>Waits</dt><dd>{wait}</dd>", markup[markup.index("Check the report"):])
                 self.assertIn('data-stop-at="1795050000.0"', markup)
 
     def test_word_row_shows_the_decision_and_only_the_words_to_type(self) -> None:
@@ -378,6 +387,10 @@ class ForYouStudioTests(ListPageFixture):
     def test_studio_total_counts_a_refusal_question_once(self) -> None:
         """The refusal question is a row that stops work now and a List row. The total counts it once."""
         unit, draft = self.refusal_draft()
+        draft = replace(draft, answers=(
+            replace(draft.answers[0], label="Move the file to the archive"),
+            replace(draft.answers[1], label="Keep the file in this folder"),
+        ))
         _ = update_registration.file_refusal_question(unit, NOW, draft)
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
@@ -393,6 +406,17 @@ class ForYouStudioTests(ListPageFixture):
                           + "if(text.endsWith(' · 0 wait for you') || performance.now()>end) done(text);"
                           + "else setTimeout(check,25);})();")
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": script}))
+            with browser.single_origin_page(url, 390, 1400, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
+                layout = browser.script("""
+const row = document.querySelector('[data-stops-now] [data-stop-refusal]');
+const answers = [...row.querySelectorAll('[data-refusal-answer]')];
+const [first, second] = answers.map(button => button.getBoundingClientRect());
+return [first.top === second.top, first.right <= second.left, row.scrollWidth <= row.clientWidth,
+        answers.every(button => button.scrollWidth <= button.clientWidth && button.clientWidth >= 120)];
+""", [])
+                self.assertEqual(layout, [True, True, True, True])
         self.assertTrue(str(result["value"]).endswith(" · 1 need you: 1 stop work now · 0 wait for you"), result["value"])
 
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:

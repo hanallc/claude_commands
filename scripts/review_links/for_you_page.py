@@ -48,7 +48,7 @@ def _item_targets(rows: tuple[ForYouRow, ...],
     """Read only the List items that the open actions name."""
     numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem) and row.question_target is None}
     numbers.update(number for row in rows if row.key.startswith("question/")
-                   for number in item_links.reference_numbers(_refusal_body(row.reason)))
+                   for number in item_links.reference_numbers(_refusal_body(row.reason).reason))
     identities = frozenset(f"L{number}" for number in numbers)
     if not identities:
         return item_links.NO_ITEM_TARGETS
@@ -81,22 +81,27 @@ def question_link(row: ForYouRow, *, label: str = '', control: str = '') -> str:
     return item_links.studio_dialog_link(href, label, style=style, review_overlay=True)
 
 
-def _refusal_body(text: str) -> str:
+class LegacyRefusal(NamedTuple):
+    reason: str
+    detail: str
+
+
+def _refusal_body(text: str) -> LegacyRefusal:
     """Render the stored command with the shared question renderer and code block."""
     def prose(part: str) -> str:
         return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
 
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     content: list[str] = []
-    # A card saved before the refusal card fields keeps its command in the same closed detail.
+    detail = ""
     if (refused := update_registration.refused_command_text(text, refusal=True)) is not None:
         if refused.before.strip():
             content.append(page_frame.render_code_blocks(refused.before, prose))
-        content.append(page_frame.refused_command_detail(refused.command, tool=refused.tool))
+        detail = page_frame.refused_command_detail(refused.command, tool=refused.tool)
         text = refused.after
     if text.strip():
         content.append(page_frame.render_code_blocks(text, prose))
-    return '<div class="for-you-question">' + "".join(content) + '</div>'
+    return LegacyRefusal('<div class="for-you-question">' + "".join(content) + '</div>', detail)
 
 
 class RefusalChoice(NamedTuple):
@@ -165,6 +170,14 @@ def waits_text(opened: datetime, today: datetime) -> str:
     return f"{hours} h" if hours < 48 else f"{hours // 24} days"
 
 
+def wait_value(moment: datetime | None, today: datetime) -> str:
+    """Show the request age or state that the record has no time."""
+    if moment is None:
+        return "Not recorded"
+    old = ' old-request' if today - moment >= for_you.OLD_REQUEST_AGE else ''
+    return f'<span class="stop-waits{old}">{waits_text(moment, today)}</span>'
+
+
 class StopKind(NamedTuple):
     """Name one kind of row that stops work, with the tone of its pill."""
 
@@ -207,18 +220,14 @@ def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_na
 
 
 def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
-             moment: datetime | None, today: datetime, stops: str, outcome_label: str, outcome: str) -> str:
-    """Place the question and controls beside the facts. The reason, controls, number and requester contain HTML."""
-    age = "Not recorded"
-    if moment is not None:
-        old = ' old-request' if today - moment >= for_you.OLD_REQUEST_AGE else ''
-        age = f'<span class="stop-waits{old}">{waits_text(moment, today)}</span>'
+             waits: str, stops: str, outcome_label: str, outcome: str) -> str:
+    """Place the question and controls beside the facts. The reason, controls, number, requester and waits contain HTML."""
     blocked = f'<dt>Stops</dt><dd>{html.escape(stops)}</dd>' if stops and stops != "Not recorded" else ''
     return ('<div class="stop-main"><div class="stop-heading">'
             + f'<h2>{html.escape(title)}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
             + reason + controls + '</div><dl class="stop-facts">'
             + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
-            + f'<dt>Waits</dt><dd>{age}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd></dl>')
+            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd></dl>')
 
 
 def _number(row: ForYouRow, targets: Mapping[int, item_links.ItemLinkTarget]) -> str:
@@ -297,13 +306,15 @@ def card(row: ForYouRow, *,
         effects = ''.join(f'<p>{choice.label}: {choice.effect}</p>' for choice in parts.choices)
         reason = f'<p>{parts.context}</p>{effects}'
         answers = ''.join(choice.control for choice in parts.choices)
-        controls = f'<div class="stop-controls">{answers}{tools}</div>{parts.detail}{status}'
+        group = f'<div class="stop-answers">{answers}</div>' if answers else ''
+        controls = f'<div class="stop-controls">{group}{tools}</div>{parts.detail}{status}'
     elif go_fields:
         reason = f'<p>{html.escape(row.reason)}</p>' if row.reason else ''
         controls = go_controls(row, go_fields)
     elif row.is_question_card:
-        reason = item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
-        controls = '<div class="stop-controls">' + (delivery_status or question_link(row)) + close + '</div>'
+        legacy = _refusal_body(row.reason)
+        reason = item_links.link_html(legacy.reason, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        controls = '<div class="stop-controls">' + (delivery_status or question_link(row)) + close + '</div>' + legacy.detail
     else:
         if (decision := row.decision) is not None:
             sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -329,7 +340,7 @@ def card(row: ForYouRow, *,
     if (question := row.question_target) is not None:
         style += f' data-list-key="{html.escape(f"{question.keeper}/L{question.number}", quote=True)}"'
     content = stop_row(title=row.title, kind=kind, reason=reason, controls=controls, number=_number(row, targets),
-                       requester=requester.fact, moment=moment, today=today, stops=row.waits,
+                       requester=requester.fact, waits=wait_value(moment, today), stops=row.waits,
                        outcome_label=outcome_label, outcome=outcome)
     revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
     attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
@@ -480,6 +491,10 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-chain{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
 .stop-controls{gap:8px 16px;margin-top:14px}
 .stop-controls form{margin:0}
+.stop-answers{display:flex;max-width:100%;min-width:0;gap:12px}
+.stop-answers button{min-width:0;overflow-wrap:anywhere}
+.stop-answers:has(:nth-child(3)){flex-wrap:wrap}
+.stop-answers:has(:nth-child(3)) button{flex:1 1 120px}
 .stop-controls button{min-height:44px;max-width:100%;margin:0;padding:7px 16px;white-space:normal;
  border:1px solid color-mix(in srgb,var(--ink) 45%,var(--card));border-radius:8px;
  background:transparent;color:var(--ink);font:inherit;cursor:pointer}
@@ -503,6 +518,8 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 @media(max-width:680px){
  .stop-row{grid-template-columns:minmax(0,1fr);gap:12px;padding:14px}
  .stop-controls{gap:4px 12px}
+ .stop-answers{width:100%}
+ .stop-answers button{flex:1 1 0}
  .stop-facts{row-gap:3px}
 }
 '''
