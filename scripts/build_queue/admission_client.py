@@ -2166,7 +2166,7 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
-            excluded = placement.all_targets_excluded(reply.eligibility)
+            excluded = placement.all_targets_excluded(reply.eligibility, name_full_cloud_slots=True)
             line = f"queue: {excluded.text()}" if excluded else ""
             if line and line != self.exclusion_line:
                 self.status(line)
