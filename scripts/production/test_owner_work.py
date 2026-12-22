@@ -43,9 +43,9 @@ class OwnerWorkTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(cast(object, json.loads(output)), {"owner": RUNNER.id, "items": [
             {"id": held.id, "title": held.title, "state": "Queued", "place": 1, "work_group": None,
-             "mark": "Paused", "top": False, "action": "nothing", "reasons": ["Paused"]},
+             "mark": "Paused", "top": False, "action": "nothing", "reasons": ["Paused"], "step": None},
             {"id": ready.id, "title": ready.title, "state": "Queued", "place": 2, "work_group": None,
-             "mark": None, "top": False, "action": "take", "reasons": []},
+             "mark": None, "top": False, "action": "take", "reasons": [], "step": None},
         ]})
         code, output, errors = self.fixture.command(*args)
         self.assertEqual((code, errors), (0, ""))
@@ -57,6 +57,16 @@ class OwnerWorkTests(unittest.TestCase):
             self.assertRegex(output, r"^not taken: Queued.*nothing.*Paused")
             self.assertEqual(self.fixture.command("take", ready.id), (0, f"{ready.id} Working\n", ""))
         self.assertEqual(queue_order.read(RUNNER.id), (held.id,))
+
+        code, output, errors = self.fixture.command(*args, "--json")
+        self.assertEqual((code, errors), (0, ""))
+        rows = cast(dict[str, list[dict[str, object]]], json.loads(output))["items"]
+        self.assertEqual([(row["id"], row["step"]) for row in rows], [(ready.id, "writing"), (held.id, None)])
+        code, output, errors = self.fixture.command(*args)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(output.splitlines(), [
+            f"Working\t\t{ready.id}\t\t\tFix the chart\tcontinue\t\twriting",
+            f"Queued\t1\t{held.id}\tPaused\t\tCheck the chart\tnothing\tPaused\t"])
 
     def test_two_takers_start_once(self) -> None:
         item = self.queued("Fix the chart")

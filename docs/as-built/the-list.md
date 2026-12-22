@@ -477,11 +477,17 @@ The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
 
+When `/unit:queue` creates an item, the unit requests the work.
+The title determines the type. A Proposal title gives an Enhancement because only nate can request a Proposal.
+For `--after`, the queue ignores work on main and items in Delivered or Closed.
+If all referenced items have finished, the queue adds no link, mark or next step.
+If the queue finds no item for unfinished work, it records the reference as words.
+
 `reserve_numbers` reserves consecutive List numbers without creating items.
 `add` accepts a `ReservedNumber` once. Unused numbers stay empty.
 `wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
 It rejects circles. A repeat adds no log entry.
-A Queued item with only After links stays Queued when the last linked item finishes.
+A Queued item with only After links stays Queued when the last linked item finishes. In the new model, a Task starts then.
 For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
 
 `end_queue_row` saves the Queue done entry and the item change together.
@@ -541,7 +547,9 @@ It keeps the report, proofs, text and log.
 A Task needs an owner. The List refuses New for a Task.
 A Task and a Scheduled item have no mockup or work buttons.
 
-- A Task starts in Working with No ETA yet if no open After item or start time delays it.
+- A unit queue adds a Task without dependencies at the end of the owner's queue.
+  The Task stays Queued until the owner reaches its row with `done`.
+- Outside a unit queue, a Task without open dependencies or a start time starts in Working with No ETA yet.
 - A Task with any open dependency enters the end of the owner's queue.
   The List refuses a start time with an open dependency.
 - When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
@@ -771,9 +779,11 @@ The function reads no file or clock and takes no lock.
 With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
 It supplies no style item numbers yet. The org chart keeps the old read.
 
-`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action` and `reasons`.
+`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action`, `reasons` and `step`.
 The action uses lower case and hyphens. The reasons give the text of each reason in order.
-Without `--json`, the last two columns show the action and reasons.
+The `step` field gives the current step or `null` when the item has no step.
+Without `--json`, the last three columns show the action, reasons and step.
+The last column stays empty when the item has no step.
 
 `the_list.py take <item>` reads the caller's work before it takes the List write lock.
 The take uses only records in the List folder of the keeper. Two names can refer to the same folder.

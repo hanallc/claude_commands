@@ -89,15 +89,27 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
     """Check the work queue and the records of the run."""
     from scripts.direct import pass_record, plan_history, progress_history, recorder_state
     from scripts.lint import ended_work
-    from scripts.production import unit_queue
+    from scripts.production import unit_queue, unit_queue_map
 
     errors: list[str] = []
-    queue = unit_queue.state_path(row.id)
-    try:
-        if unit_queue.read_items(row.id):
-            return UnitWorkFound(f"{queue}: queued work")
-    except (OSError, ValueError) as error:
-        errors.append(f"{queue}: {error}")
+    moved = unit_queue_map.moved(row.id)
+    if moved:
+        try:
+            from scripts.production import owner_work
+            from scripts.production.list_records import WorkStep
+            from scripts.production.work_read import WorkAction
+            for work in owner_work.read(row.id):
+                if work.action is not WorkAction.NOTHING and work.step not in (WorkStep.MERGING, WorkStep.PROVING):
+                    return UnitWorkFound(f"{work.item.id} {owner_work.action_text(work)}")
+        except Exception as error:
+            errors.append("List work: " + " ".join(str(error).splitlines()))
+    else:
+        queue = unit_queue.state_path(row.id)
+        try:
+            if unit_queue.read_items(row.id):
+                return UnitWorkFound(f"{queue}: queued work")
+        except (OSError, ValueError) as error:
+            errors.append(f"{queue}: {error}")
 
     path = session_dir / recorder_state.STATE_FILENAME
     try:
@@ -115,7 +127,7 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
         if not isinstance(raw_phases, list):
             errors.append(f"{path}: invalid open phases")
         plan = state.get("project_plan_doc") or state.get("plan_doc")
-        if isinstance(plan, str) and plan:
+        if not moved and isinstance(plan, str) and plan:
             working_dir = Path(pass_record.string(state.get("working_dir")))
             if not working_dir.is_absolute() and not Path(plan).expanduser().is_absolute():
                 raise ValueError("The plan has no recorded worktree.")
