@@ -700,7 +700,8 @@ The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
-An old `?page=for-you` link opens the Studio at `#show=needs-me`.
+A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
+An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.

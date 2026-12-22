@@ -950,6 +950,8 @@ def sample_counter_reading(row: dict[str, object], column: str) -> CounterReadin
         if metric.startswith("cpu_"):
             value = json_object(reading.get("cpu")).get(metric.removeprefix("cpu_"))
             return CounterReading(recorded_number(value), (boot, inode))
+        if metric.startswith("io_stall_"):
+            return CounterReading(recorded_number(reading.get(metric)), (boot, inode))
         filesystem = json_object(row.get("filesystem"))
         device = filesystem.get("device")
         traffic = json_object(reading.get("io")).get("devices")
@@ -995,7 +997,7 @@ def sample_counter_deltas(
 
     A daily total owns an interval by its end; an explicit usage window takes
     overlapping intervals for hourly splitting. Include the baseline before
-    the window. Slice IO selects the filesystem's own device, never its layers.
+    the window. Slice traffic uses only the filesystem's own device.
     """
     bounds = window if window is not None else UsageWindow(
         datetime.combine(date.fromisoformat(day), datetime.min.time(), user_zone()).astimezone(UTC),
@@ -1026,37 +1028,39 @@ def sample_counter_deltas(
 
 def cpu_disk_pressure_section(connection: sqlite3.Connection, day: str) -> list[str]:
     """CPU and IO stall shares and CPU tick shares for each sampled host."""
-    psi_columns = ("cpu_stall_some_us", "cpu_stall_full_us", "io_stall_some_us", "io_stall_full_us")
-    tick_columns = ("cpu_idle_ticks", "cpu_iowait_ticks")
-    intervals = sample_counter_deltas(connection, day, (*psi_columns, *tick_columns, "cpu_total_ticks"))
+    psi_columns = ("cpu_stall_some_us", "cpu_stall_full_us", "builds_io_stall_some_us", "builds_io_stall_full_us")
+    intervals = sample_counter_deltas(connection, day, (*psi_columns, "cpu_idle_ticks", "cpu_iowait_ticks", "cpu_total_ticks"))
     by_host: dict[str, list[SampleCounterInterval]] = {}
     for interval in intervals:
         if any(isinstance(delta, int) for delta in interval.deltas.values()):
             by_host.setdefault(interval.host, []).append(interval)
     section = ["### CPU and disk pressure", "",
-               "Source: 60 s machine samples (/proc/pressure/cpu, /proc/pressure/io, /proc/stat).", ""]
+               "Source: 60 s samples. CPU: the machine (/proc/pressure/cpu, /proc/stat). "
+               + "IO: io.pressure of builds.slice; disk waits outside builds.slice are not counted.", ""]
     for host, counted in by_host.items():
         shares: dict[str, str] = {}
-        for column in (*psi_columns, *tick_columns):
+        for column in psi_columns:
             numerator = denominator = 0.0
             for interval in counted:
                 delta = interval.deltas[column]
-                total = interval.deltas["cpu_total_ticks"]
-                if not isinstance(delta, int):
-                    continue
-                if column in psi_columns:
+                if isinstance(delta, int):
                     numerator += delta
                     denominator += interval.elapsed_s * 1_000_000
-                elif isinstance(total, int):
-                    numerator += delta
-                    denominator += total
             shares[column] = f"{100 * numerator / denominator:.1f}%" if denominator > 0 else "—"
+        idle_ticks = total_ticks = 0
+        for interval in counted:
+            idle = interval.deltas["cpu_idle_ticks"]
+            iowait = interval.deltas["cpu_iowait_ticks"]
+            total = interval.deltas["cpu_total_ticks"]
+            if isinstance(idle, int) and isinstance(iowait, int) and isinstance(total, int):
+                idle_ticks += idle + iowait
+                total_ticks += total
+        idle_share = f"{100 * idle_ticks / total_ticks:.1f}%" if total_ticks else "—"
         sampled_s = sum(interval.elapsed_s for interval in counted
                         if any(isinstance(interval.deltas[column], int) for column in psi_columns))
         section += [f"{host}: CPU some {shares['cpu_stall_some_us']}, full {shares['cpu_stall_full_us']}; "
-                    + f"IO some {shares['io_stall_some_us']}, full {shares['io_stall_full_us']}; "
-                    + f"CPU idle {shares['cpu_idle_ticks']}, iowait {shares['cpu_iowait_ticks']} "
-                    + f"(of {seconds(sampled_s)} sampled)", ""]
+                    + f"builds.slice IO some {shares['builds_io_stall_some_us']}, full {shares['builds_io_stall_full_us']}; "
+                    + f"CPU idle {idle_share} (of {seconds(sampled_s)} sampled)", ""]
     if not by_host:
         section += ["CPU and IO samples: none.", ""]
     return section

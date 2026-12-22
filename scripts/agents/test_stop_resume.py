@@ -11644,6 +11644,18 @@ class MoveNowTests(unittest.TestCase):
         self.assertEqual(events, [director.id, "wait"])
         self.assertEqual(saved_move_progress().moved_count, 0)
 
+    def test_compaction_during_submission_counts_the_copied_session(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="compaction")
+
+    def test_compaction_before_launch_does_not_count(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="old marker", detached=True)
+
+    def test_another_sessions_compaction_does_not_count(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="other marker", detached=True)
+
+    def test_an_unreadable_compaction_marker_does_not_count(self) -> None:
+        self._check_move_resend(moves.MoveResumeMessage.SENT, proof="unreadable marker", detached=True)
+
     def test_missing_answer_keeps_the_request_and_alerts(self) -> None:
         self._check_move_resend(moves.MoveResumeMessage.SENT, proof="no turn", detached=True)
 
@@ -11681,7 +11693,8 @@ class MoveNowTests(unittest.TestCase):
         folder = self.root / ".claude3"
         entry = pane_record.launch(tab.pane_id, identity, str(self.root), {"CLAUDE_CONFIG_DIR": str(folder)}, ["claude"])
         message = "Resume the last step."
-        destination = str(uuid4()) if proof == "copy" else identity
+        destination = str(uuid4()) if proof in ("copy", "compaction") else identity
+        timeout = proof in ("no turn", "errors", "old marker", "other marker", "unreadable marker")
         delay = {"copy": 2, "quick answer": 2, "slow answer": 30}.get(proof)
         path = folder / "projects" / "fixture" / f"{destination}.jsonl"
         live = sessions.LiveSessionProcess(900, "generation")
@@ -11716,7 +11729,24 @@ class MoveNowTests(unittest.TestCase):
 
             rows = record("assistant", -1, message={"model": "opus"})
             rows += record("user", 1, message={"content": "Another task" if proof == "other message" else message})
-            if proof == "errors":
+            marker = self.root / ".local/state/compaction" / f"{destination}.json"
+            if proof == "compaction":
+                hook = Path(__file__).resolve().parents[1] / "hooks/pre-compact-marker.py"
+                _ = write_config_fixture(self.root / "config/compaction_marker.conf", "retention_hours=24\n")
+                _ = subprocess.run([sys.executable, str(hook), "--family", "claude"],
+                    input=json.dumps({"session_id": destination, "hook_event_name": "PreCompact"}),
+                    text=True, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS,
+                    env={**os.environ, "HOME": str(self.root), "CONF_DIR": str(self.root / "config")})
+                self.assertTrue(marker.is_file())
+            elif proof.endswith(" marker"):
+                marker.parent.mkdir(parents=True)
+                if proof == "unreadable marker":
+                    marker.mkdir()
+                else:
+                    started = _since + timedelta(seconds=-1 if proof == "old marker" else 1)
+                    _ = marker.write_text(json.dumps({"session_id": str(uuid4()) if proof == "other marker" else destination,
+                        "family": "claude", "started_at": started.isoformat()}))
+            elif proof == "errors":
                 rows += record("assistant", 2, message={"model": "<synthetic>"})
                 rows += record("assistant", 3, message={"model": "opus"}, isApiErrorMessage=True)
                 rows += record("assistant", 4, message={"model": ""})
@@ -11744,14 +11774,14 @@ class MoveNowTests(unittest.TestCase):
                 return_value=account.ConfiguredClaudeFolder(folder)))
             _ = stack.enter_context(patch.object(accounts, "claude_config_label",
                                                  return_value="claude4" if proof == "wrong" else "claude3"))
-            if proof == "copy":
+            if destination != identity:
                 _ = stack.enter_context(patch.object(stop_resume, "_continue_account_copy", return_value=self.up(destination)))
             watch = stack.enter_context(patch.object(stop_resume, "_watch_resume"))
             push = stack.enter_context(patch.object(stop_resume, "_send_move_push", return_value=True))
             clock = ResumeClock()
             checks: list[float] = []
             ticks: list[float] = []
-            answered = stop_resume.MoveTurn.answered
+            check_turn = stop_resume.MoveTurn.answered_or_compacting
 
             def check_answer(turn: stop_resume.MoveTurn) -> bool:
                 checks.append(clock.elapsed)
@@ -11759,7 +11789,7 @@ class MoveNowTests(unittest.TestCase):
                     with path.open("a") as stream:
                         _ = stream.write(json.dumps({"type": "assistant", "message": {"model": "opus"},
                             "timestamp": (turn.cursor.since + timedelta(seconds=delay)).isoformat()}) + "\n")
-                return answered(turn)
+                return check_turn(turn)
 
             def advance(delay: float) -> None:
                 clock.elapsed += delay
@@ -11773,9 +11803,10 @@ class MoveNowTests(unittest.TestCase):
 
                 _ = stack.enter_context(patch.object(stop_resume, "_same_process", side_effect=same_process))
                 _ = stack.enter_context(patch.object(stop_resume, "_early_exit", return_value="Claude exited."))
-            _ = stack.enter_context(patch.object(stop_resume.MoveTurn, "answered", new=check_answer))
+            _ = stack.enter_context(patch.object(stop_resume.MoveTurn, "answered_or_compacting", new=check_answer))
             _ = stack.enter_context(patch.object(stop_resume, "monotonic", lambda: clock.elapsed))
-            _ = stack.enter_context(patch.object(time, "sleep", advance))
+            # The hook timeout in subprocess must use the real sleep.
+            _ = stack.enter_context(patch.object(stop_resume, "time", Mock(wraps=time, sleep=advance)))
             _ = stack.enter_context(patch.object(stop_resume, "wait_for_native_session", return_value=identity,
                                                  side_effect=OSError("gone") if proof == "gone" else None))
             relay = stack.enter_context(patch.object(stop_resume, "_deliver_move_prompt", return_value=expected))
@@ -11832,7 +11863,7 @@ class MoveNowTests(unittest.TestCase):
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture", cause="auto", request=request)
             else:
                 result, = stop_resume.move_sessions([identity], "claude3", why="fixture")
-        if proof in ("no turn", "errors", "exit"):
+        if timeout or proof == "exit":
             watch.assert_not_called()
         else:
             watch.assert_called_once()
@@ -11840,7 +11871,7 @@ class MoveNowTests(unittest.TestCase):
         if proof not in ("wrong", "gone", "unreadable"):
             self.assertEqual(checks[0], 0)
             self.assertTrue(all(b - a >= 1 for a, b in zip(checks, checks[1:])))
-            if proof in ("no turn", "errors"):
+            if timeout:
                 self.assertAlmostEqual(ticks[-1], conf.read("shutdown").number("opening_prompt_seconds"))
             elif proof == "exit":
                 self.assertGreaterEqual(ticks[-1], 12.5)
@@ -11852,7 +11883,7 @@ class MoveNowTests(unittest.TestCase):
         progress = saved_move_progress()
         member, = progress.members
         self.assertIs(member.resume_message, expected)
-        if proof in ("no turn", "errors", "exit"):
+        if timeout or proof == "exit":
             assert isinstance(result, stop_resume.ResumePending), result
             self.assertEqual(result.reason, "Claude exited." if proof == "exit" else "Claude did not answer the resume message.")
             self.assertEqual(progress.moved_count, 0)
@@ -11867,7 +11898,7 @@ class MoveNowTests(unittest.TestCase):
                 self.assertEqual(alert.values["title"], "Some sessions still need to move")
 
             check_alert(push.call_args.args)
-        elif proof in ("target", "other message") or delay is not None:
+        elif proof in ("target", "other message", "compaction") or delay is not None:
             self.assertEqual(result, self.up(destination))
             self.assertEqual(progress.moved_count, 1)
             assert isinstance(member.state, moves.MemberMoved)

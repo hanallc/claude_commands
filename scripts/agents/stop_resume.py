@@ -40,7 +40,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
-from scripts.hooks import staff_session_identity
+from scripts.hooks import compaction_marker, staff_session_identity
 from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
@@ -652,6 +652,8 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                 worktree=staff.PresentWorktree(machine, folder),
                 doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
                 producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
+            if row.home != home:
+                row = staff.set_home(row.id, home)
             if entry["pane_id"]:
                 expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
@@ -669,11 +671,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                             or not publication.get("producer_binding", False)
                             or publication.get("profile_revision", "") != expectation.revision):
                         raise ValueError("producer adoption needs pane publication; retain its native conversation")
-                    if row.home != home:
-                        row = staff.set_home(row.id, home)
                 client.remember_row_tab(str(row.id), entry["pane_id"])
-            else:
-                row = staff.set_home(row.id, home)
             _producer_admission_path(request.name).unlink(missing_ok=True)
             label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
             return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
@@ -1264,7 +1262,9 @@ class MoveTurn:
     live: sessions.LiveSessionProcess
     submitted_at: float
 
-    def answered(self) -> bool:
+    def answered_or_compacting(self) -> bool:
+        if compaction_marker.claude_compaction_started_after(self.cursor.transcript.session_id, self.cursor.since):
+            return True
         for _, row in self.cursor.read_turns():
             if row.get("type") != "assistant" or row.get("isApiErrorMessage") is True:
                 continue
@@ -4363,7 +4363,7 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
             if remaining <= 0:
                 return _NO_MOVE_ANSWER
             if now >= next_check:
-                if turn.answered():
+                if turn.answered_or_compacting():
                     return "" if monotonic() < deadline else _NO_MOVE_ANSWER
                 next_check = now + 1.0
             remaining = min(remaining, next_check - now)
