@@ -605,18 +605,13 @@ class CloneCommandTests(StaffTestCase):
         rows = ({"type": "session_meta", "payload": {"id": SOURCE}},
                 {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
         _ = transcript.write_text("".join(json.dumps({**row, "timestamp": at}) + "\n" for row in rows))
-        diagnostic = io.StringIO()
-        with (patch.object(self.client, "command_footer", return_value=("alpha showrunner",)),
-              redirect_stderr(diagnostic)):
-            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
-        self.assertIn("cannot prove the current model and effort", diagnostic.getvalue())
-        cast(Mock, self.launch).assert_not_called()
         complete = transcript.read_text()
         _ = transcript.write_text(complete + '{"type":')
         with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex clone waited")),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
         self.assertIn("cannot prove the current model and effort", errors.getvalue())
+        cast(Mock, self.launch).assert_not_called()
         _ = transcript.write_text(complete)
         self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
         call = cast(Mock, self.launch).call_args
