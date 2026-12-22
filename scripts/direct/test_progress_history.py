@@ -6730,6 +6730,22 @@ with patch.object(fcntl, "flock", admission):
             expected,
         )
 
+        trial = ("review-trial", "--session-dir", str(session_dir), "--started")
+        for offset, code, ux, minutes, check in (
+            (3_100, 4, 1, 51, 6), (3_101, 4, 1, 6, 6), (4_401, 4, 1, 0, 0), (5_401, 0, 0, 0, 0),
+        ):
+            with self.subTest(offset=offset):
+                start = datetime.fromtimestamp(base + offset, UTC).isoformat()
+                self.assertEqual(self.run_command(*trial, start, at=base + 5_700),
+                                 f"review trial: ux {ux} findings, code {code} findings, review-worker minutes {minutes}, "
+                                 + f"ux check minutes {check}, ux repair minutes 0")
+        for invalid in ("1970-01-01T19:10:00", "invalid", ""):
+            with self.subTest(invalid=invalid):
+                refusal = self.run_failing_command(*trial, invalid, at=base + 5_700)
+                self.assertNotEqual(refusal.returncode, 0)
+                self.assertEqual(len(refusal.stderr.splitlines()), 1)
+                self.assertIn("--started must be an ISO 8601 time with a zone", refusal.stderr)
+
     def test_review_trial_reports_the_parked_phase_findings_and_review_minutes(self) -> None:
         self.write_full_config()
         session = self.start_run("parked-review-trial", 71_000)
@@ -6776,9 +6792,12 @@ with patch.object(fcntl, "flock", admission):
         self.assertTrue(all(record["pass"] == 2 for record in records if record["kind"] == "closure"))
         self.assertTrue(all(cast(float, record["finished_at"]) >= cast(int, record["started_at"]) for record in records))
         self.assertIn("code 0 findings", self.run_command("review-trial", "--session-dir", str(session), at=71_300))
+        self.assertIn("1 completed review with 3 numbered points", self.last_recorder_stderr)
         _ = self.run_command("finish-phase", "--session-dir", str(session), "--status", "completed", at=71_310)
         _ = self.run_command("start-phase", "--session-dir", str(session), "--phase-id", "next", "--phase-title", "Next", at=71_320)
         self.assertIn("code 0 findings", self.run_command("review-trial", "--session-dir", str(session), at=71_330))
+
+        self.assertEqual(self.last_recorder_stderr, "")
 
     def test_review_trial_ignores_numbered_answers_in_a_passing_closure(self) -> None:
         self.write_full_config()
@@ -6802,6 +6821,32 @@ with patch.object(fcntl, "flock", admission):
         self.assertIn("code 1 findings", self.run_command(
             "review-trial", "--session-dir", str(session), at=71_600,
         ))
+
+        self.assertEqual(self.last_recorder_stderr, "")
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            for start in (71_525, 71_540):
+                progress_history.write_review_turn(
+                    session, metadata, reviewer="contract", thread_id="thread", lens="contract",
+                    pass_number=2, started_at=start, status="reviewed", raised=4, details={},
+                )
+        _ = (self.history_dir / "review_turns" / session.name / "partial.json").write_text("{")
+        trial = ("review-trial", "--session-dir", str(session), "--started")
+        for cutoff, count, points in ((71_530, 2, 7), (71_541, 0, 0)):
+            with self.subTest(cutoff=cutoff):
+                start_time = datetime.fromtimestamp(cutoff, UTC).isoformat()
+                self.assertIn("code 0 findings", self.run_command(*trial, start_time, at=71_600))
+                if count:
+                    self.assertEqual(len(self.last_recorder_stderr.splitlines()), 1)
+                    self.assertIn(f"{count} completed reviews with {points} numbered points", self.last_recorder_stderr)
+                    self.assertIn("findings.py open --phase 3 ...", self.last_recorder_stderr)
+                else:
+                    self.assertEqual(self.last_recorder_stderr, "")
+        ledger = session / "findings_state.json"
+        saved = cast(dict[str, dict[str, dict[str, object]]], json.loads(ledger.read_text()))
+        del saved["findings"]["F001"]["opened_at"]
+        _ = ledger.write_text(json.dumps(saved))
+        self.assertIn("code 1 findings", self.run_command(*trial, "1970-01-01T19:52:10Z", at=71_600))
+        self.assertEqual(self.last_recorder_stderr, "")
 
     def test_review_trial_counts_ledger_entries_without_opening_events(self) -> None:
         self.write_full_config()
@@ -7052,6 +7097,15 @@ with patch.object(fcntl, "flock", admission):
             + "ux check minutes 3, ux repair minutes 20",
         )
 
+        for offset, ux, repair_minutes in ((3_000, 1, 20), (3_001, 0, 0)):
+            with self.subTest(offset=offset):
+                start = datetime.fromtimestamp(base + offset, UTC).isoformat()
+                self.assertEqual(
+                    self.run_command("review-trial", "--session-dir", str(session_dir), "--started", start, at=base + 6_000),
+                    f"review trial: ux {ux} findings, code 0 findings, review-worker minutes 0, "
+                    + f"ux check minutes 0, ux repair minutes {repair_minutes}",
+                )
+
     def test_review_trial_counts_a_back_dated_subagent_review_as_review_worker_minutes(self) -> None:
         """A subagent review recorded after it returns adds its own minutes, and none to the ux check."""
         self.write_full_config()
@@ -7080,6 +7134,12 @@ with patch.object(fcntl, "flock", admission):
             "review trial: ux 0 findings, code 0 findings, review-worker minutes 20, "
             + "ux check minutes 0, ux repair minutes 0",
         )
+
+        for offset, minutes in ((100, 20), (101, 0)):
+            with self.subTest(offset=offset):
+                self.assertIn(f"review-worker minutes {minutes},", self.run_command(
+                    "review-trial", "--session-dir", str(session_dir), "--started", moment(offset), at=base + 2_100,
+                ))
 
     def test_a_back_dated_activity_time_out_of_bounds_is_refused(self) -> None:
         """Each refusal leaves the open activity active and records no finish."""
