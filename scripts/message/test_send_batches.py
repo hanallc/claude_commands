@@ -1252,8 +1252,13 @@ class SendTests(SendFixture):
         send.record_once(receipt)
         self.assertTrue(send.once_accepted(receipt))
         with mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO()):
-            _ = send.release_waiting_batches()
-            _ = send.release_waiting_batches()
+            # Run the real scan tasks in order so the fixture never races two sends to one socket.
+            for _scan in range(2):
+                groups: send.ReleaseGroups = {}
+                _ = send.release_waiting_batches(collect_into=groups)
+                for tasks in groups.values():
+                    for task in tasks:
+                        task()
         delivered = [item.text for item in self.relayed if item.to == f"uds:{self.root / 'replacement.sock'}"]
         for body in ("Old group.", "Old direct."):
             with self.subTest(body=body):
@@ -1263,8 +1268,11 @@ class SendTests(SendFixture):
         self.assertEqual(sum("Missing report." in text for text in notices), 1)
         alerts = [item.text for item in self.relayed if item.to == f"uds:{self.root / 'author.sock'}"]
         self.assertEqual(len(alerts), 3)
-        for row in send.read_queue(send.queue_for(missing.address)):
-            self.assertEqual(sum(row["kept_id"] in alert for alert in alerts), 1)
+        saved = send.read_queue(send.queue_for(missing.address))
+        self.assertEqual(len(saved), 3)
+        for row in saved:
+            self.assertIn("kept_id", row)
+            self.assertEqual(sum(row.get("kept_id", "") in alert for alert in alerts), 1)
         self.assertTrue(send.once_accepted(receipt))
 
     def test_staff_address_keeps_the_waiting_group_with_its_owner(self) -> None:
