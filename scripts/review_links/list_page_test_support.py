@@ -1602,6 +1602,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = browser.command("Emulation.setEmulatedMedia",
             {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}, browser.session)
         browser.navigate(origin + studio_page.PAGE_PATH + fragment)
+        # A page load can show a kept page first. Wait for the current version.
+        loaded = browser.command("Runtime.evaluate", {"expression": """(async()=>{
+ while(document.querySelector('[data-studio-old]')) await new Promise(resolve=>setTimeout(resolve,25));
+})()""", "awaitPromise": True, "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", loaded, loaded)
 
     def studio_review_check(self, steps: str) -> None:
         browser = self.chrome()

@@ -1538,21 +1538,23 @@ const open=async(show,key='',fresh='')=>{
   frame.onload=resolve;
   frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
  });
- if(key) await waitForDetail(row());
+ // A page load can show a kept page first. Wait for the current version.
+ while(frame.contentDocument.querySelector('[data-studio-old]')) await new Promise(resolve=>setTimeout(resolve,25));
+ if(key) await waitForDetail();
 };
 const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
 const recordDetails=item=>frame.contentWindow.recordDetails(item);
 const recordIsOpen=item=>frame.contentWindow.recordIsOpen(item);
-async function waitForDetail(item){
+async function waitForDetail(){
  const end=performance.now()+5000;
- while(!recordIsOpen(item) || !recordDetails(item)?.querySelector('[data-feedback-form]')){
+ while(!recordIsOpen(row()) || !recordDetails(row())?.querySelector('[data-feedback-form]')){
   if(performance.now()>end) throw new Error('The item did not load its feedback form.');
   await new Promise(resolve=>setTimeout(resolve,25));
  }
 }
 async function openDetail(item){
  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
- await waitForDetail(item);
+ await waitForDetail();
 }
 const hasDot=()=>row().dataset.unread==='true';
 const act=async (action,words='')=>{
