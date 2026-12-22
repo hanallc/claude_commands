@@ -62,7 +62,7 @@ class StylePlanTests(StylePlanFixture):
     def test_decision_refill_waits_on_a_decision_the_declaration_step_skipped_and_does_not_waive_its_finding(self) -> None:
         issue, finding, output = self.refill_after_declaration_move(
             {"crates/alpha/src/parent.rs": "pub struct Parent {\n    old: u32,\n}\n"}, generated_body=False)
-        self.assertIn(f"skipped {issue}: {issue}: missing generated decision body\n", output)
+        self.assertIn(f"skipped {issue}: missing generated decision body\n", output)
         self.assertIn(f"waiting {issue}: skipped by the declaration step\n", output)
         self.assertNotIn("waived", output)
         self.assertEqual([(held.path, held.line, held.state, held.follow) for held in self.ledger().proposal_findings(issue)],
