@@ -453,13 +453,41 @@ Without that record, the move fails and the pending move alert includes the memb
 A live process alone cannot clear this failure.
 The row records the opening message status separately from the move count.
 Member step times include the wait for the signal and claim locks.
-They also time source exit, prompt retirement, shell proof, command submission and native start.
+The batch records shared staff and label reads in `launch_names`.
+Each member records seconds in `step_times` for the steps that run, even if the start fails.
+Repeated preparation steps add their times.
+
+| Step | Interval |
+|---|---|
+| `admission_to_stop` | Batch admission until the stop thread starts work for this member |
+| `delivery_lock_wait` | Acquisition of the director message lock before the stop |
+| `exit_to_submit` | Confirmed exit until the client calls Herdr with `pane run` |
+| `director_release` | Release of pending director messages |
+| `progress_lock_wait`, `progress_file_lock_wait` | Acquisition of the batch lock and the file lock for the stop report |
+| `progress_publish` | Publication of the stop report, excluding both lock waits |
+| `resume_claim_lock_wait`, `resume_reserve` | Acquisition of the group claim lock and the work inside it |
+| `reboot_lock_wait`, `resume_row_lock_wait` | Acquisition of the Herdr reboot lock and the staff row lock |
+| `pane_read` | Check for a copied conversation and read the saved pane |
+| `pane_lock_wait` | Acquisition of the explicit pane lock for a resume in the same pane |
+| `pane_write` | Write the pane record before launch |
+| `registry_read` | Check live sessions and unit ownership before launch |
+| `conversation_place` | Find and place the conversation |
+| `launch_selection` | Read staff, models and account settings for the launch |
+| `retitle` | Change the pane and tab titles, including the Herdr layout lock |
+| `worker_recovery`, `opening_build` | Recover worker state and build the opening message |
+| `code_mode` | Select Code Mode and apply its settings |
+| `transcript_offsets` | Find the end of existing transcript turns |
+| `pane_restore` | Complete publication of the saved pane after launch |
+
+Pane reads, writes and restores include the locks that the shared publication functions take internally.
+The `exit_to_submit` interval includes shell proof and excludes command execution and work after launch.
+The member also records source exit, prompt retirement, shell proof, command submission and native start.
 The `native_proof` time measures the interval from command submission until the registry confirms the live process.
 The count time starts when the batch begins its member work.
 It ends when the member thread records the successful move.
 Discovery includes both membership reads when the watcher needs a fresh read.
 Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
-The member keeps the first result for each step when the batch checks the row again.
+The member keeps the first row, claim and source times when the batch checks the row again.
 The first signal time measures the stop attempt through successful SIGTERM.
 The confirmed exit time measures from SIGTERM until the stop confirms exit.
 A local scheduled group move also records the elapsed time from its trigger to each SIGTERM and confirmed exit.

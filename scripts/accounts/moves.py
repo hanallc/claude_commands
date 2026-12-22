@@ -1675,12 +1675,62 @@ class MoveStep(Enum):
     TRIGGER_TO_EXIT = "trigger_to_exit"
     SIGNAL_LOCK_WAIT = "signal_lock_wait"
     CLAIM_LOCK_WAIT = "claim_lock_wait"
+    ADMISSION_TO_STOP = "admission_to_stop"
+    DELIVERY_LOCK_WAIT = "delivery_lock_wait"
+    DIRECTOR_RELEASE = "director_release"
+    PROGRESS_LOCK_WAIT = "progress_lock_wait"
+    PROGRESS_FILE_LOCK_WAIT = "progress_file_lock_wait"
+    PROGRESS_PUBLISH = "progress_publish"
+    RESUME_CLAIM_LOCK_WAIT = "resume_claim_lock_wait"
+    RESUME_RESERVE = "resume_reserve"
+    REBOOT_LOCK_WAIT = "reboot_lock_wait"
+    RESUME_ROW_LOCK_WAIT = "resume_row_lock_wait"
+    PANE_READ = "pane_read"
+    PANE_LOCK_WAIT = "pane_lock_wait"
+    PANE_WRITE = "pane_write"
+    PANE_RESTORE = "pane_restore"
+    REGISTRY_READ = "registry_read"
+    CONVERSATION_PLACE = "conversation_place"
+    LAUNCH_SELECTION = "launch_selection"
+    RETITLE = "retitle"
+    OPENING_BUILD = "opening_build"
+    WORKER_RECOVERY = "worker_recovery"
+    CODE_MODE = "code_mode"
+    TRANSCRIPT_OFFSETS = "transcript_offsets"
+    EXIT_TO_SUBMIT = "exit_to_submit"
+    LAUNCH_NAMES = "launch_names"
     PROMPT_RETIRE = "prompt_retire"
     PANE_PROOF = "pane_proof"
     COMMAND_SUBMIT = "command_submit"
     NATIVE_START = "native_start"
     NATIVE_PROOF = "native_proof"
     COUNT = "count"
+
+
+class OutsideMemberMove(Enum):
+    INACTIVE = "no member timing"
+
+
+member_step_times: ContextVar[dict[MoveStep, float] | OutsideMemberMove] = ContextVar(
+    "member_step_times", default=OutsideMemberMove.INACTIVE)
+
+
+@contextmanager
+def time_step(step: MoveStep, *, exclude: tuple[MoveStep, ...] = ()) -> Generator[None]:
+    """Add each interval to the current member, including work that fails."""
+    times = member_step_times.get()
+    if isinstance(times, OutsideMemberMove):
+        yield
+        return
+    previous = sum(times.get(part, 0.0) for part in exclude) if exclude else 0.0
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed = time.monotonic() - began
+        if exclude:
+            elapsed -= sum(times.get(part, 0.0) for part in exclude) - previous
+        times[step] = times.get(step, 0.0) + max(0.0, elapsed)
 
 
 @dataclass(frozen=True)
@@ -2408,13 +2458,16 @@ def native_group_claim_lease(identity: str) -> AdmittedMoveClaimLease | NoAdmitt
 
 def reserve_group_resume(member: staff.StaffId, claim: MemberMoveClaim) -> MemberMoveClaim:
     """Fence the start against a hand move that took the group claim."""
-    with claim_lock():
-        claims = read_member_move_claims(member)
-        if claims.admitted != claim:
-            raise GroupAdmissionClosed("The group move no longer owns this request.")
-        updated = replace(claim, native_start=NativeMoveStart.RESERVED)
-        _write_member_move_claims(member, replace(claims, admitted=updated))
-        return updated
+    with ExitStack() as locks:
+        with time_step(MoveStep.RESUME_CLAIM_LOCK_WAIT):
+            locks.enter_context(claim_lock())
+        with time_step(MoveStep.RESUME_RESERVE):
+            claims = read_member_move_claims(member)
+            if claims.admitted != claim:
+                raise GroupAdmissionClosed("The group move no longer owns this request.")
+            updated = replace(claim, native_start=NativeMoveStart.RESERVED)
+            _write_member_move_claims(member, replace(claims, admitted=updated))
+            return updated
 
 
 def supersede_group_member_move(member: staff.StaffId, identity: str) -> MemberMoveRequest | NoPendingMemberMove:
@@ -2848,7 +2901,9 @@ def _write_move_progress(record: TrackedMove, path: Path) -> None:
 def write_move_progress(record: TrackedMove) -> None:
     path = _progress_path(record.progress.batch_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(path.parent / ".lock"):
+    with ExitStack() as locks:
+        with time_step(MoveStep.PROGRESS_FILE_LOCK_WAIT):
+            _ = locks.enter_context(file_lock.exclusive(path.parent / ".lock"))
         # The receiver can confirm delivery while the batch still writes other members.
         progress = record.progress
         if any(row.resume_command for row in progress.members) and path.exists():

@@ -901,6 +901,15 @@ class MoveRegistryTests(unittest.TestCase):
         member_times = {moves.MoveStep.ROW_LOCK: 0.015625, moves.MoveStep.CLAIM: 0.03125,
                         moves.MoveStep.SOURCE_READ: 0.0625, moves.MoveStep.FIRST_SIGNAL: 0.5,
                         moves.MoveStep.CONFIRMED_EXIT: 0.0}
+        timing = moves.member_step_times.set(member_times)
+        try:
+            with patch("time.monotonic", side_effect=[1.0, 1.25, 2.0, 2.5]):
+                for _ in range(2):
+                    with moves.time_step(moves.MoveStep.REGISTRY_READ):
+                        pass
+        finally:
+            moves.member_step_times.reset(timing)
+        member_times[moves.MoveStep.EXIT_TO_SUBMIT] = 3.25
         timed = replace(legacy, progress=replace(progress, step_times=batch_times,
                         members=(replace(row, step_times=member_times),)))
         moves.write_move_progress(timed)
@@ -909,7 +918,8 @@ class MoveRegistryTests(unittest.TestCase):
                                             "owner_lookup": 0.125})
         member_data, = cast(list[dict[str, object]], data["members"])
         self.assertEqual(member_data["step_times"], {"row_lock": 0.015625, "claim": 0.03125,
-            "source_read": 0.0625, "first_signal": 0.5, "confirmed_exit": 0.0})
+            "source_read": 0.0625, "first_signal": 0.5, "confirmed_exit": 0.0,
+            "registry_read": 0.75, "exit_to_submit": 3.25})
         self.assertEqual(moves.read_tracked_move(batch), timed)
 
     def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:
