@@ -45,8 +45,9 @@ A successful `add` clears all refusals of its draft.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
-The model sees the first line as a title once. The saved item keeps nate's words.
-`/new_item` gets the same rule for the title and the words. A title-limit refusal is the one refusal.
+The New item page and `/new_item` keep nate's words as the description. They skip the title limit and text review for his words.
+For a session's own words, `/new_item` skips both checks for a Bug, Enhancement or Feature.
+For other types, the model sees the title once. A refusal includes both the title limit and the model findings.
 A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
 The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
@@ -60,7 +61,10 @@ The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
 An After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
-The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+The List saves the owner message with the start and then sends it (Lists 1114 and 5881).
+The message names the completed items.
+A failed send keeps the item Working and the message pending.
+At server start, Studio retries each pending message with its original key to prevent duplicates.
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
 The scheduled run does the next step of the item, and the message names the start time.
 `the_list.save_start_delay` sets the delay.
@@ -189,10 +193,14 @@ After a title conflict, the next save uses the current title as its starting val
 A title states the work to do. A Bug title states the fix.
 An Enhancement title states the new ability. Put results and details in the status.
 The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
-New item checks the first line with words before it creates a Review record.
-A List item from Review uses at most 120 characters from that line.
-The New item message asks the producer to replace that title with a short summary title. A Scheduled item keeps its instruction.
-A Scheduled item uses the instruction as its title.
+New item makes the title from the first line with words.
+The page accepts up to 40,000 characters by default (`new_item.max_words_chars`).
+The title limit is 100 characters for a Question and 120 for other types.
+If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
+If no word fits, the List cuts the first word. The limit includes the ellipsis.
+The New item message asks the producer for a short summary title.
+A Scheduled item uses the same title rule for its instruction. Its description and run keep the full instruction.
+The start must be a valid future time. `--preview` checks the start and repeat without saving.
 
 | Type | Bad title | Good title |
 | --- | --- | --- |
@@ -322,6 +330,54 @@ Studio shows readable List rows when a record fails to load.
 The page names the unavailable source and offers **Retry**.
 A refresh clears a failed action notice when the saved row changes or leaves the List.
 
+## Words of the List
+
+`config/workflow.conf` defines the words for states, marks and types.
+No page or tool uses the reader yet.
+`scripts/production/workflow.py` uses the common config reader once per pass.
+For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
+If the live file is missing, the reader uses the repository file.
+If a word is missing or blank, the reader uses the repository word.
+It keeps the other live words.
+
+## List record format
+
+The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
+Menus, commands and title rules still offer the previous choices.
+Each record keeps the Unit field. The format release does not change the active model.
+
+The header omits empty fields.
+
+- `part_of` names another item by its positive number.
+- `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
+- `working_count` defaults to zero. `not_before` holds an ISO time.
+- `report` holds the first report. Each entry in `later_reports` uses the same format.
+- Each entry in `proofs` holds an ID, time, source, words and a link. The link can be empty.
+- `sections` lists the heading and character count of each extra section between Done when and Log.
+
+Added and Updated entries can record the parent, design, Working count and earliest start time.
+A removal uses JSON null except for `not_before`, which records the time.
+The log also accepts Step started, Not before passed, Queue done and Plan approved.
+Only a Working item has a current step. The first event with each event ID counts.
+The latest start time for the current Working count selects the step. The last entry wins a tie.
+The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
+The unit board supplies the display words. No List page uses this rule yet.
+
+A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
+The writer calculates section lengths, the scheduled check and question push fields again.
+Studio hides unknown log entries. A partial display record cannot replace the full record.
+
+The List folder can contain three settings files. Atomic writes keep unknown keys.
+No command changes these settings in this release.
+
+- `.model.json` selects old or new. The default is old.
+- `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
+- `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
+
+The queue map keeps rows in queue order.
+Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
+A moved row stays open until its item has a Queue done entry for that row ID.
+
 ## Work queue
 
 Each owner has one queue of List items (List 1103).
@@ -345,6 +401,14 @@ Any staff session can run the queue commands. The item log names the caller.
   The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
+
+### Readiness
+
+`scripts/production/readiness.py` checks a Queued item from its owner, marks, number and state.
+It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
+It returns `Ready` or `NotReady` with all reasons in order.
+It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
+It raises `ListError` for other states. No production code calls it yet.
 
 ### Marks
 

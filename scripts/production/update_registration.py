@@ -3085,9 +3085,7 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
     """Review and file a question with its asker's fixed staff id; its parts keep their layout on the Questions page."""
     identities = identities if identities is not None else QuestionStaff.read()
     if isinstance(outgoing, QuestionFromReview):
-        limit = conf.read_or_repository("production").whole("question_title_max_chars")
-        title = text[:limit].rstrip()
-        return _ask_recipient(production, title, {**parts, "ask": title}, identities, outgoing)
+        return _ask_recipient(production, text, parts, identities, outgoing)
     if isinstance(outgoing, KeyedStaffQuestion):
         if not outgoing.request_key.strip():
             raise RegistrationFailure("ask", "the request key is empty")

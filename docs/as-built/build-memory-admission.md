@@ -4,6 +4,11 @@
 
 Build admission keeps CI and session builds within available memory on natedev.
 The target is a normal working day without an earlyoom kill.
+
+The queue counts each Cargo grant or live claim once against the four slots in `lanes.cargo-aws.cargo-liner`.
+Only cargo-liner merge tests can use these slots. The switch `enabled.cargo-aws` defaults to off.
+A full lane, a Spot price above 0.157 USD per hour or a missing verdict lets the next target take the step.
+The queue retains each pending claim until the worker ends and the ledger confirms cleanup.
 On 2026-10-04, 58 earlyoom SIGTERMs failed build steps and CI jobs.
 Two admission systems previously could not see each other.
 CI ran outside steve in a slice whose limit counted page cache.
@@ -2809,7 +2814,9 @@ The build uses the build hold, cargo token, memory admission, and a call record 
 The build saves no pass record and does not use Mac offload.
 Use this command for smoke and shot helpers.
 
-A gate run is `test [<pkg>]` without `--filter` or `--test`; `--features` is allowed.
+A gate run uses `test [<pkg>[,<pkg>...]]` without `--filter` or `--test`. It accepts `--features`.
+For `test a,b`, Verify selects both packages with `-E '(package(=a) | package(=b))'`.
+The queue uses full test history for this selection. The display option `--show-progress none` adds no test name.
 A test without a package uses the workspace figure for memory admission and estimates.
 Gate runs and `final` read `cargo metadata --no-deps --format-version 1` once into `GATE_METADATA`.
 They run `UNTESTED_EXAMPLES_PY` before the cache lookup and any build.

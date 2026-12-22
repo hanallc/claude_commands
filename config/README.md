@@ -128,6 +128,11 @@ Each row states its reason and its lifetime. The test fails on a stale row.
 `scripts/production/fixture_conf_keys.py` lists the config key reads that a branch breaks.
 It refuses a branch that removes a key that the same source on main still reads.
 
+## workflow.conf
+
+`scripts/production/workflow.py` reads the shown words for List states, marks and types.
+No page or tool uses the reader yet.
+
 ## accounts.conf
 
 `trust.folders` lists the folders to trust in Claude homes.
@@ -579,6 +584,7 @@ Each machine entry gives its instance type, kind and vCPUs.
 Add `off` as the fourth word to exclude the type from new launches.
 The ledger still reads the kind and vCPUs of an off type.
 The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+The cargo-liner merge test uses enabled.cargo-aws, lanes.cargo-aws.cargo-liner, needs.cargo-aws.cargo-liner and cap.cargo-aws.cargo-liner.
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
@@ -592,6 +598,7 @@ It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
+The source pack upload uses the time left until the gate deadline, with `api_timeout_s` as the minimum.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and 8 more vCPUs.
 The gate records its own bid and allowance in each reservation.
@@ -1107,6 +1114,10 @@ The routing proof writes its crate from `scripts/aws_target/routing_proof.py` in
 The folder uses task `gate:aws-routing-proof`.
 The next `up` removes a folder left by a dead run.
 Its `default` development shell uses the host tools.
+
+Only the Cargo test box reads `cargo_test.debug_info` in `cloud_gate.conf`.
+The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0` for nextest.
+Set `on` to keep the project profile.
 
 Paired trials use the installed scaler service and the existing `cloud_gate.conf` settings.
 Run `python3 -m scripts.aws_target.aws_trial --base <ref> --changed <ref> --modules <folder>/<file.py> --rounds 3`.

@@ -598,12 +598,6 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                          details: new_item_dialog.ReviewSubmission, *,
                          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Issue:
     """File the user's proposal with a P number in the existing vault."""
-    key = console_text.key_for_identity("proposal", f"{recipient}/{details.request_id}")
-    from_command = isinstance(details.notice, new_item_dialog.SubmissionNotice) and details.notice.from_command
-    if not from_command:
-        first_line = words.lstrip().partition("\n")[0].strip()
-        review_title = first_line if first_line.startswith(title) else title
-        console_text.require(words.strip(), "proposal", identity=key, title=review_title, refusal=Refusal)
     slug = " ".join(re.sub(r"[^\w ]", " ", title.lower()).split())[:50].rstrip() or "proposal"
     today = datetime.now(user_zone()).date()
     why = review_events.require_waiting_why(waiting_why)
@@ -635,15 +629,11 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                                 or PROPOSAL_TAG not in found.fields.get("tags", []) or not numbers.number(saved_id)):
                             raise OSError(f"Cannot read a saved proposal at {path}.") from None
                         before_write(saved_id, path)
-                        if not from_command:
-                            console_text.clear_refusal(key)
                         return found
             except record_store.OccupiedRecordPath:
                 names.add(path.name)
                 identity = numbers.next_id_after_collision(identity, path)
                 continue
-            if not from_command:
-                console_text.clear_refusal(key)
             lines = text.splitlines()
             return Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
 

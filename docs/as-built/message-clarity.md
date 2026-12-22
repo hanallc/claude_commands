@@ -121,25 +121,38 @@ Each producer timer retry checks for late messages.
 
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
 The request names the staff ID and the previous session.
+Staff skips a previous Codex owner.
+For a legacy owner without a receipt, Staff requests recovery even if the session kept a Codex home.
 If the caller holds the previous transcript, the authority returns the previous host and session with the updated row.
 The caller then saves the request in its local inbox.
-The local release worker sends the kept messages to the member's current session.
-The release worker reads the previous queue in order.
-A bare `dequeue` consumes the oldest item, including a timer.
-A `remove` or `popAll` row consumes the matching item.
-The worker keeps peer messages with a Delivery ID or a final batch receipt.
-It uses the receipt as the group ID and keeps the whole group together.
-It skips IDs in user records of either session or in the current queue.
-It saves the messages in the staff mailbox before it removes the request.
+For a direct change on the authority, its release worker forwards the request to the previous host through Staff.
+The authority keeps the request until that host confirms the local request.
+
+The release worker reads the previous transcript immediately.
+The worker marks the request for a final read if the registry cannot confirm that all previous processes ended.
+Each normal retry checks the registry for all processes of the previous session.
+The request stays open without another transcript read until the registry confirms that none remain.
+The worker then reads the transcript again to recover late messages.
+
+The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.
+A user record, a queued command attachment, a remove or a popAll in either session confirms the matching message.
+A bare dequeue gives no evidence of receipt.
+The worker reports the file and line of a damaged record and continues.
+It keeps each remaining message in the staff mailbox and sends it to the current session.
+The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
 Codex keeps the Sent time and group text but omits the Delivery ID from the message text.
 The pending reader shows the original Sent line and the ID beside the queue time.
+
+A temporary failure leaves the request for the normal retry without a charge against the attempt limit.
+The worker prints a temporary error only when it starts or changes.
+An incomplete account search requires a retry even when another account has a transcript.
+A missing folder does not make the search incomplete.
+After all processes exit, a complete search without a transcript counts as a failed attempt.
+A Codex rollout ends the search without a failure report.
+At the limit, the worker reports a missing transcript, an invalid request or a removed mailbox.
 A stop after the staff commit or a lost remote reply can prevent the request.
-A Mac owner restore through state_backup_peer.py does not request recovery.
-A worker that changes agent families can leave a failed release request if the previous session has no Claude transcript.
-The mailbox follows the member through later session changes.
-The worker retries a transcript read error up to the release request limit.
-At the limit, it records the failure and retains the request for inspection.
+Missing receipt evidence can cause a second delivery.
 
 One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
@@ -277,9 +290,10 @@ Postmaster uses `error_retention_days` in `config/postmaster.conf` for archives 
 Postmaster removes expired files on rotation, fallback, or a status check.
 Use `review_hold.first_batch_relays(directory)` to count only the earliest relay confirmation for each key across these files.
 Send holds the batch state lock during the release event write.
-The normal write costs one file status check and one append.
-If two senders compete for the journal lock, the second sender writes one fallback file and checks the archive for expired files.
-A busy message log does not block this journal. If the journal write fails, Send saves the event under `message/batch-events/*.json`.
+Journal writers share a lock and check that the open file is still the current journal.
+Rotation needs an exclusive lock. Neither operation waits for the lock.
+The journal and the message log use separate files. Both use the same row checks.
+If rotation or the append fails, Send saves the event under `message/batch-events/*.json` and checks the archive for expired files.
 Send reports the separate file or both write errors. The timing records do not control delivery.
 
 After an unconfirmed Claude relay, Send checks the producer transcript from each saved offset for the corresponding batch receipt.
@@ -887,7 +901,12 @@ The caller uses a fixed 750 ms deadline for checks and events.
 The caller reads no configuration file.
 The check and event workers use Python `-I -S` to skip site hooks.
 They load local modules from the checkout that contains the worker.
-The worker reads policy and state, takes nonblocking locks, and publishes state.
+The worker reads policy and state, takes nonblocking state locks, and publishes state.
+Send normally appends each row with one `os.write` on a file open with `O_APPEND`.
+After a short write, Send writes the remaining bytes.
+Send checks that each row starts on a new line and that no other writer split it.
+If either check fails, Send repeats the row on a fresh line. Readers skip incomplete lines.
+Neither Send nor `escalate.py` takes a file lock to append to `log.jsonl`.
 Errors, busy locks, corrupt state, and timeouts admit the message and print a diagnostic.
 Person and phone exemptions precede worker launch.
 Lock identity is independent of reloadable capacity.

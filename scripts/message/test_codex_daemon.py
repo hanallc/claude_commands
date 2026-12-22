@@ -113,6 +113,35 @@ class CodexDaemonTests(unittest.TestCase):
             "thread/read", "thread/read",
         ])
 
+    def test_only_the_loaded_user_thread_can_own_a_client(self) -> None:
+        threads = {"one": ("user", False, None), "title": ("thread_title", True, None),
+                   "child": ("subagent", False, "one"), "other": ("subagent", False, "one")}
+
+        def conversation(connection: socket.socket) -> None:
+            reply(connection, receive_frame(connection), {})
+            _ = receive_frame(connection)
+            reply(connection, receive_frame(connection), {"data": list(threads)})
+            for identity, (source, ephemeral, parent) in threads.items():
+                reply(connection, receive_frame(connection), {"thread": {
+                    "id": identity, "cwd": str(self.root), "threadSource": source,
+                    "ephemeral": ephemeral, "parentThreadId": parent}})
+
+        path = self.root / "daemon.sock"
+        with FakeDaemon(path, conversation):
+            loaded = codex_daemon.loaded_sessions(path)
+        from scripts.herdr import fake_herdr, pane_reader
+        from scripts.message import sessions
+
+        proc = self.root / "proc"
+        fake_herdr.write_argv(proc, 41, ["codex"])
+        (proc / "41/cwd").symlink_to(self.root)
+        _ = (proc / "41/environ").write_text(f"CODEX_HOME={self.root}")
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
+              mock.patch.object(pane_reader, "_PLATFORM", "linux"),
+              mock.patch.object(sessions, "process_start", return_value="fixture"),
+              mock.patch.object(codex_daemon, "loaded_sessions", return_value=loaded)):
+            self.assertEqual(pane_reader.native_process(41, "codex", "").current_identity, "one")
+
     def test_missing_socket_has_no_sessions(self) -> None:
         self.assertEqual(codex_daemon.loaded_sessions(self.root / "missing.sock"), [])
 

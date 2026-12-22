@@ -822,13 +822,18 @@ def renamed_comment(line: str, scans: tuple[RenamedModuleScan, ...]) -> str:
 
 @dataclass(frozen=True)
 class RenamedText:
-    """A Rust file's HEAD code and comment lines with the edits of the approved renames made, in canonical order.
+    """Keep the tokens and comments after approved renames so a split can match whole items.
 
     Module sites tells whether the file names a module of an approved file rename, in its code or in a comment.
     """
 
-    code: tuple[style_footprint.CodePiece, ...]
+    words: tuple[str, ...]
+    gaps: tuple[tuple[str, ...], ...]
     module_sites: bool
+
+    @cached_property
+    def code(self) -> tuple[style_footprint.CodePiece, ...]:
+        return style_footprint.canonical_code(self.words, self.gaps)
 
     def matches(self, after: str) -> bool:
         """Whether the worktree text has this code and these comment lines in canonical order."""
@@ -969,7 +974,7 @@ def _planned_text(repo: Path, path: str, before: str, moves: tuple[FileRename, .
                  for group in style_reader.json_list(reply["comments"]))
     if len(gaps) != len(words) + 1:
         raise style_reader.ReaderError("incomplete module rename plan")
-    return RenamedText(style_footprint.canonical_code(words, gaps), reply["module_sites"] is True)
+    return RenamedText(words, gaps, reply["module_sites"] is True)
 
 
 def _move_context(repo: Path, path: str, moved: FileRename,
@@ -1008,7 +1013,7 @@ def renamed_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ..
         for pair in pairs:
             if word == pair.old and approved_reference_qualifier(words, index, use_parents, pair):
                 renamed[index] = pair.new
-    return RenamedText(style_footprint.canonical_code(tuple(renamed), renames.comments), renames.module_sites)
+    return RenamedText(tuple(renamed), renames.comments, renames.module_sites)
 
 
 def module_declaration_text(text: str) -> ModuleDeclarations | UnreadableDeclarationText:
@@ -1091,10 +1096,104 @@ def approved_module_file(repo: Path, path: str, moves: tuple[FileRename, ...], p
     return isinstance(expected, RenamedText) and expected.module_sites and expected.matches(texts[1])
 
 
+def _split_text(text: str) -> RenamedText | NoRenamedText:
+    spans = _head_spans(text)
+    if isinstance(spans, NoRenamedText):
+        return spans
+    words = tuple(span.token.value for span in spans)
+    return RenamedText(words, style_footprint.comment_gaps(text, spans, lambda line: line), False)
+
+
+def _split_item(words: tuple[str, ...], gaps: tuple[tuple[str, ...], ...],
+                item: style_footprint.SourceItem) -> tuple[style_footprint.CodePiece, ...]:
+    docs = tuple(line for line in gaps[item.start] if style_footprint.outer_doc(line))
+    return style_footprint.canonical_code(words[item.start:item.end], (docs, *gaps[item.start + 1:item.end], ()))
+
+
+def _without_items(text: RenamedText, removed: list[style_footprint.SourceItem]) -> RenamedText:
+    """Keep comments outside the removed items."""
+    words, gaps = list(text.words), list(text.gaps)
+    for item in reversed(removed):
+        leading = tuple(line for line in gaps[item.start] if not style_footprint.outer_doc(line))
+        gaps[item.end] = leading + gaps[item.end]
+        del gaps[item.start:item.end]
+        del words[item.start:item.end]
+    return RenamedText(tuple(words), tuple(gaps), text.module_sites)
+
+
+def _split_uses(text: RenamedText, start: int = 0, end: int | None = None, scope: tuple[str, ...] = ()
+                ) -> Generator[tuple[tuple[str, ...], style_footprint.SourceItem]]:
+    """Read imports in the file and its inline modules. Keep their positions in the file."""
+    for item in style_footprint.source_items(text.words[start:end]) or ():
+        if item.kind == "use":
+            yield scope, replace(item, start=start + item.start, keyword=start + item.keyword, end=start + item.end)
+        elif item.kind == "mod" and text.words[start + item.end - 1] == "}":
+            yield from _split_uses(text, start + item.keyword + 3, start + item.end - 1, (*scope, item.name))
+
+
+def _changed_uses(text: RenamedText, other: RenamedText) -> list[style_footprint.SourceItem]:
+    """Return imports that the other file lacks in the same module."""
+    counts = Counter((scope, _split_item(other.words, other.gaps, item)) for scope, item in _split_uses(other))
+    changed: list[style_footprint.SourceItem] = []
+    for scope, item in _split_uses(text):
+        key = scope, _split_item(text.words, text.gaps, item)
+        if counts[key]:
+            counts[key] -= 1
+        else:
+            changed.append(item)
+    return changed
+
+
+def _approved_split(repo: Path, expected: RenamedText, after: str, destinations: tuple[str, ...]) -> bool:
+    """Allow imports of moved items and names from removed imports. Compare all other code and comments."""
+    actual = _split_text(after)
+    if isinstance(actual, NoRenamedText):
+        return False
+    retained = Counter(_split_item(actual.words, actual.gaps, item)
+                       for item in style_footprint.source_items(actual.words) or ())
+    targets = Counter[tuple[style_footprint.CodePiece, ...]]()
+    for destination in destinations:
+        target = repo / destination
+        if target.is_file() and not target.is_symlink():
+            try:
+                content = _split_text(target.read_text())
+            except (OSError, UnicodeError):
+                return False
+            if isinstance(content, RenamedText):
+                targets.update(_split_item(content.words, content.gaps, item)
+                               for item in style_footprint.source_items(content.words) or ())
+
+    moved: list[style_footprint.SourceItem] = []
+    for item in style_footprint.source_items(expected.words) or ():
+        key = _split_item(expected.words, expected.gaps, item)
+        if retained[key]:
+            retained[key] -= 1
+        elif item.kind != "use" and targets[key]:
+            targets[key] -= 1
+            moved.append(item)
+
+    kept = _without_items(expected, moved)
+    removed = _changed_uses(kept, actual)
+    added = _changed_uses(actual, kept)
+    names = {item.name for item in moved if item.name and item.kind != "macro"}
+    for item in removed:
+        names.update(path[-1] for path in style_footprint.use_paths(kept.words[item.keyword + 1:item.end - 1]))
+    for item in added:
+        if item.start != item.keyword or any(actual.gaps[item.start + 1:item.end]):
+            return False
+        if any(map(style_footprint.outer_doc, actual.gaps[item.start])):
+            return False
+        paths = style_footprint.use_paths(actual.words[item.keyword + 1:item.end - 1])
+        if not paths or any(path[-1] not in names for path in paths):
+            return False
+    return _without_items(kept, removed).code == _without_items(actual, added).code
+
+
 def approved_renamed_file(repo: Path, moved: FileRename, moves: tuple[FileRename, ...],
                           pairs: tuple[ApprovedRename, ...], *, declarations: tuple[ApprovedRename, ...] = (),
-                          extractions: tuple[style_ledger.HeldFinding, ...] = ()) -> bool:
-    """Check the renamed file against HEAD and any approved extraction replacements.
+                          extractions: tuple[style_ledger.HeldFinding, ...] = (),
+                          split_destinations: tuple[str, ...] = ()) -> bool:
+    """Check the renamed file against HEAD and approved splits or extractions.
 
     The old file must be gone and no file may be at the new path in HEAD. Self references such as `crate::ledger::lock`
     take the new name. The file's `use` and `mod` lines may take another order, which moves no definition between files.
@@ -1112,6 +1211,9 @@ def approved_renamed_file(repo: Path, moved: FileRename, moves: tuple[FileRename
         return True
     expected = renamed_text(repo, moved.old, texts[0], moves, pairs, declarations=declarations)
     if isinstance(expected, RenamedText) and expected.matches(texts[1]):
+        return True
+    if split_destinations and isinstance(expected, RenamedText) and _approved_split(
+            repo, expected, texts[1], split_destinations):
         return True
     if not extractions:
         return False
@@ -2122,7 +2224,14 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         declarations = approved_rename_pairs(tuple(finding for finding in findings if finding.path == move.old))
         extractions = tuple(finding for finding in findings
                             if finding.path == move.old and style_ledger.crate_extraction(finding))
-        if not approved_renamed_file(repo, move, moves, pairs, declarations=declarations, extractions=extractions):
+        destinations = tuple(dict.fromkeys(
+            path for finding in findings
+            if finding.path == move.old and finding.kind == "restructure" and _is_when_to_split_rule(finding.rule)
+            for path in ledger.split_destinations(finding, "HEAD").new
+            if path != move.new and path in permitted
+        ))
+        if not approved_renamed_file(repo, move, moves, pairs, declarations=declarations, extractions=extractions,
+                                     split_destinations=destinations):
             changed.append(move)
     if changed:
         raise style_ledger.LedgerError("renamed files with other changes: " + ", ".join(

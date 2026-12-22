@@ -441,15 +441,17 @@ Stop Move closes the fence while it saves the stop request.
 A member that has received SIGTERM resumes on the admitted destination.
 For an active Claude unit, the thread proves the destination process and account, then releases the row before it sends the resume message.
 Claude moves with a resume message allow up to 90 seconds for submission.
-After submission, the thread allows up to 90 seconds for the first answer.
+After submission, the thread allows up to 90 seconds for the first answer or the start of compaction.
 The move deadline can shorten this period.
 The thread checks the process outside the row lock and fails the move if the process exits.
-The thread checks the current transcript immediately and then once each second.
-After a copy, it checks the new session and ignores records from before launch.
+The thread checks the compaction marker and the transcript immediately and then once each second.
+A Claude marker for this session counts the move immediately if compaction started after launch.
+Compaction can start before submission returns.
+After a copy, the thread checks the new session and ignores records from before launch.
 Any message can start the turn, even if Claude still has the resume message in its queue.
 The first assistant record with a model name counts the move immediately, except for synthetic records and API errors.
 A separate process then checks that Claude stays active for 10 seconds.
-Without that record, the move fails and the pending move alert includes the member.
+Without either signal, the move fails and the pending move alert includes the member.
 A live process alone cannot clear this failure.
 The row records the opening message status separately from the move count.
 Member step times include the wait for the signal and claim locks.
@@ -553,15 +555,29 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
+The refusal watcher checks for a live local batch of the group while it holds the selection claim.
+This check also covers a weekly refusal that triggers the next rule.
+The watcher logs the running batch and leaves the group to that batch.
+It records the existing selection for refusals on the source account.
+A later pass completes remaining sessions on that account selection without repeating the refusal.
 The completion pass checks for a live local batch with the same group and selection.
 The process ID and start time identify the owner.
 The completion pass logs the live owner once and leaves the members to that batch.
 A later pass can complete remaining members after the owner exits, even without an end mark.
 A manual move keeps priority over an automatic move.
 The row deadline does not limit the total time of the batch.
-An automatic move starts free rows first. At `move.stuck_seconds` from `config/accounts.conf`, it sends SIGTERM to the confirmed holder of a busy row.
-It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
+An automatic move starts free rows first.
+At `move.stuck_seconds` from `config/accounts.conf`, the mover checks the holder of each busy row.
+The mover sends SIGTERM to a confirmed holder.
 It sends SIGKILL if the same job still holds the row after the grace period.
+Only automatic moves check the holder’s group progress before each signal.
+The check matches the process ID and start time.
+The automatic mover skips the signal if the group mover wrote progress within `move.stuck_seconds`.
+It also skips the signal while a stopped member has no saved resume message.
+Other jobs can still lose the row while they make progress.
+After the holder exits, the new mover records each unfinished session as failed, including sessions outside the new batch.
+It keeps the stop status and sends each pending resume message through the local relay once.
+It records the relay result and keeps the command if the relay cannot confirm delivery.
 A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
@@ -808,9 +824,10 @@ A worker gets exit checks only for its captured session.
 New requests require a saved SIGKILL result for the leader. Cleanup keeps the first confirmed capture for each leader lifetime.
 Legacy requests use the recorded worker evidence. All requests require confirmed exits for the recorded processes.
 The cleanup uses pane proof and checks the account, session, and open pass under the worker lock.
-An unknown pane keeps the request open. The first attempt sends the saved director one notice that names the pane.
-Any unread pane on the herdr server keeps the request open, also a pane of another session.
-The notice and the fault alert name such a pane apart from the worker: it is not proved to hold the worker.
+An unread pane keeps the request open only when the worker launched it or it is in a tab of the worker's director.
+An unread pane that the worker launched is named in one notice to the saved director at the first attempt.
+An unread pane in a tab of the director is not named: the worker is not proved stopped.
+An unread pane of another session in another tab is not tied to the worker and does not keep the request open.
 An unknown backend or unreadable pass keeps that worker's request open for a later check.
 The cleanup sends no signals.
 After the worker check, cleanup queues a report for the saved director. It includes canceled passes and paths for continuing detached runs.

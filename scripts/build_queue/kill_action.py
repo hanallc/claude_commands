@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Generic, Literal, NotRequired, TypeVar, TypedDict, cast, final
 
+from scripts.build_targets.execution_transport import is_box_target
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
@@ -966,7 +967,7 @@ def remote_verify_owner(step: admission_records.RunningStep, machine: str) -> Re
     if (machine == "natedev" and step.started_at > 0
             and isinstance(claim, placement.ProviderClaimReference)
             and claim.target == step.assignment_target
-            and (claim.target, claim.provider) in (("hana-gpu", "ssh"), ("mac", "mac"))
+            and ((is_box_target(claim.target) and claim.provider == "ssh") or (claim.target, claim.provider) == ("mac", "mac"))
             and claim.episode and claim.attempt and claim.claim_id
             and isinstance(step.measured, admission_records.RemoteMemoryUnavailable)
             and isinstance(step.verify, admission_records.VerifyCall)
@@ -1185,17 +1186,21 @@ class SavedKillAction:
 def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
     """Confirm that the exact GPU trial or Mac claim has ended."""
     try:
-        if (claim.target, claim.provider) == ("hana-gpu", "ssh"):
+        if is_box_target(claim.target) and claim.provider == "ssh":
             trial = execution_identity.assigned_claim_id(claim.episode, claim.attempt)
             if trial != claim.claim_id:
                 return False
             if gpu_trial_records.assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
                 return True
+            if claim.target == "cargo-aws":
+                from scripts.aws_target import cargo_placement
+
+                gpu_trial_records.stop_active_controller(trial, cargo_placement.controller_unit(trial))
             status = admission_client.placement_status(claim.episode, claim.attempt).status
             return (isinstance(status, admission_wire.KnownPlacementStatus) and status.claim == claim
                     and placement.assigned_claim_reference(status.assignment) == claim
                     and isinstance(status.state, placement.ClosedAssignment)
-                    and gpu_trial_records.settled_gpu_attempt_never_booked(trial))
+                    and gpu_trial_records.settled_gpu_attempt_never_booked(trial, claim.target))
         if (claim.target, claim.provider) == ("mac", "mac"):
             paths = claim_state.state_paths()
             identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)

@@ -69,7 +69,7 @@ def _log_requester(line: str) -> str | None:
     except ValueError:
         return None
     match entry:
-        case {"fields": {"requested_by": str(value)}}:
+        case {"action": "Added" | "Updated", "fields": {"requested_by": str(value)}}:
             return value
         case _:
             return None

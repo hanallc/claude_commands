@@ -11,6 +11,7 @@ from typing import NamedTuple
 import unicodedata
 import unittest
 
+from scripts.lib.ast_walk import child_nodes, walk_nodes
 from scripts.lib.source_scan_test_support import parse_module, selected_nodes
 
 
@@ -131,7 +132,7 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
             continue
 
         if parents is None:
-            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+            parents = {child: node for node in walk_nodes(tree) for child in child_nodes(node)}
         scope: ast.AST = call
         while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scope = parents[scope]

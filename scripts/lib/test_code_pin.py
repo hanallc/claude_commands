@@ -101,6 +101,18 @@ class CodePinTests(unittest.TestCase):
         with self.assertRaisesRegex(ImportError, "cannot import name 'TIER_LIMIT'"):
             _ = importlib.import_module(f"{self.package}.reader")
 
+    def test_a_group_run_keeps_its_start_commit_when_another_run_moves_the_checkout(self) -> None:
+        limits = importlib.import_module(f"{self.package}.limits")
+        pin = code_pin.pin_code()
+        self.assertIsNotNone(pin)
+        self.assertIs(code_pin.pin_code(), pin)
+        _ = self.git("merge", "-q", "--ff-only", self.new)
+        importlib.invalidate_caches()
+        reader = importlib.import_module(f"{self.package}.reader")
+        self.assertFalse(hasattr(reader, "TIER_LIMIT"))
+        self.assertIs(sys.modules[f"{self.package}.limits"], limits)
+        self.assertEqual([finder for finder in sys.meta_path if isinstance(finder, code_pin.PinnedCode)], [pin])
+
     def test_a_checkout_with_local_changes_is_not_pinned(self) -> None:
         _ = (self.checkout / self.package / "limits.py").write_text("LIMIT = 3\n")
         with redirect_stderr(io.StringIO()) as stderr:

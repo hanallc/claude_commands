@@ -505,6 +505,7 @@ class ProductionRenameFixture(StaffTestCase):
         self.staff_file: Path = self.root / "state/staff/staff.json"
         self.env.update(STAFF_FILE=str(self.staff_file), STAFF_TEST_OWNER_FILE=str(self.staff_file))
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, self.env)))
+        self.bind_message_state()
         _ = self.enterContext(isolated_source_readers())
         _ = fixture_member("showrunner", name=OLD, doc=staff.LiveDoc(remote.local_machine(), self.doc))
         with staff.operation(), unit_move.production_lock():

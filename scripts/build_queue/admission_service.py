@@ -81,7 +81,7 @@ from scripts.build_queue import memory_trace
 from scripts.build_queue import cloud_progress
 from scripts.build_queue import person_actions, queue_snapshot
 from scripts.build_targets import target_config
-from scripts.build_targets.execution_transport import ExecutionTransport, HanaGpuNextestTransport
+from scripts.build_targets.execution_transport import BoxTransport, ExecutionTransport, HanaGpuNextestTransport, is_box_target
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
 from scripts.build_queue.system_clock import SystemClock as SystemClock
 from scripts.lint import memory_admit as gate
@@ -2321,6 +2321,10 @@ def repeated_answer(previous: placement.HostEvidence | None, evidence: placement
             and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
+def is_box_destination(destination: placement.PlacementDestination) -> bool:
+    return destination.provider == "ssh" and is_box_target(destination.target)
+
+
 def is_hana_gpu_destination(destination: placement.PlacementDestination) -> bool:
     return destination.provider == "ssh" and destination.target == "hana-gpu"
 
@@ -2397,7 +2401,7 @@ def same_remote_resource(first: placement.PlacementDestination, second: placemen
     from scripts.mac_test.mac_test import scopes_overlap
 
     return (first.provider == second.provider and first.target == second.target
-            and not is_hana_gpu_destination(first)
+            and not is_box_destination(first)
             and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
@@ -3215,6 +3219,7 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: Re
             constraints.command, constraints.session, constraints.source_key, routing,
             step_selection.Pinned(pin) if pin else step_selection.ROUTED,
             writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu,
+            merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts,
             readers=readers if readers is not None else build_targets.GIT_REPOSITORY_READERS)
     except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
         return str(error)
@@ -6112,7 +6117,7 @@ class AdmissionServer:
             consumed_at = permission.consumed_at if isinstance(permission, placement.PermissionConsumed) else 0
             local = request.local
             scaler = assignment.destination.provider == "scaler"
-            hana_gpu = is_hana_gpu_destination(assignment.destination)
+            hana_gpu = is_box_destination(assignment.destination)
             sidecar = (Path(local.sidecar) if (guest or scaler or hana_gpu) and consumed
                        and isinstance(local, wire.LocalAdmissionContext) and local.sidecar else None)
             reported_vcpus: int | records.GuestCpuCountUnavailable = records.GuestCpuCountUnavailable()
@@ -6150,7 +6155,7 @@ class AdmissionServer:
                 assignment_host=assignment.destination.host, verify=identity.verify,
                 assignment_target=assignment.destination.target,
                 assignment_key=key if hana_gpu else "",
-                remote_claim=(saved.provider if assignment.destination.target in ("mac", "hana-gpu")
+                remote_claim=(saved.provider if assignment.destination.target == "mac" or hana_gpu
                               else placement.NoProviderClaim()),
                 placement_candidates=saved.placement_candidates or self._placement_candidate_reading(request),
                 confirmed_guest=confirmed, counter=counter, remote_use=use,
@@ -6874,7 +6879,7 @@ class AdmissionServer:
                 settings = configuration.read(target.settings)
                 if key.destination.provider == "ssh":
                     transport = configuration.transport(target)
-                    if isinstance(transport, HanaGpuNextestTransport):
+                    if isinstance(transport, BoxTransport):
                         return settings.number("api_timeout_s")
                 return settings.number("probe_timeout_s")
             file = key.settings.path if isinstance(key.settings, placement.ExplicitProviderSettings) else "mac_test"
@@ -7663,10 +7668,11 @@ class AdmissionServer:
                                   load=conf.read_bytes)
         if isinstance(target, target_config.SshTarget):
             transport = target_config.read_execution_transport(target, configuration=configuration)
-            if isinstance(transport, HanaGpuNextestTransport):
+            if isinstance(transport, BoxTransport):
                 from scripts.aws_target.hana_placement_adapter import read_gpu_evidence
 
-                return read_gpu_evidence(transport, key, request, configuration=configuration)
+                return read_gpu_evidence(transport, key, request, configuration=configuration,
+                    merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts)
         cycle = _MAC_HOST_PROBE_CYCLE.get()
         shared: _MacHostReading | _ReadProviderPerKey = _ReadProviderPerKey()
         if destination.provider == "mac" and isinstance(cycle, _MacHostProbeCycle):
@@ -8133,7 +8139,7 @@ done
                 and isinstance(saved.state, placement.CurrentAssignment)
                 and self._ended_claim_holder(saved) and self._next_claim_takes_over(saved)):
             # The coordinator reports a verdict or loss before it resubmits.
-            report = self._lost_report()
+            report = self._lost_report(saved.assignment)
             self._close_for_report(replace(saved, terminal_report=report), report, persist_change=False)
 
     def _next_claim_takes_over(self, saved: records.SavedPlacementAssignment) -> bool:
@@ -8146,7 +8152,7 @@ done
         if destination.provider != "ssh":
             return destination.provider == "mac"
         transport = self._ssh_transport(saved)
-        return transport is not None and not isinstance(transport, HanaGpuNextestTransport)
+        return transport is not None and not isinstance(transport, BoxTransport)
 
     def _ssh_transport(self, saved: records.SavedPlacementAssignment) -> ExecutionTransport | None:
         """The transport of an ssh assignment's target; None when the target is not ssh or cannot be read."""
@@ -8162,7 +8168,13 @@ done
         except (OSError, ValueError):
             return None
 
-    def _lost_report(self) -> placement.TerminalAttemptReport:
+    def _lost_report(self, assignment: placement.PlacementAssignment) -> placement.TerminalAttemptReport:
+        if assignment.destination.target == "cargo-aws":
+            from scripts.aws_target import cargo_placement
+
+            if (code := cargo_placement.saved_exit(assignment)) is not None:
+                return placement.TerminalAttemptReport(placement.AttemptCompleted(code), placement.DispatchPathSettled(),
+                                                       self.clock.now())
         return placement.TerminalAttemptReport(placement.AttemptDeclined("lost"), placement.DispatchPathSettled(),
                                                self.clock.now())
 
@@ -8176,7 +8188,7 @@ done
                 transport = self._ssh_transport(saved)
                 if transport is None:
                     return True
-                if isinstance(transport, HanaGpuNextestTransport):
+                if isinstance(transport, BoxTransport):
                     from scripts.aws_target.hana_placement_adapter import gpu_claim_pending
 
                     return gpu_claim_pending(destination.target,
@@ -8351,6 +8363,8 @@ done
         if saved is None:
             return placement.RetryAt(0)
         retry = saved.retry
+        if destination.target == "cargo-aws":
+            return retry
         report = saved.terminal_report
         # A guest retry after settlement can reuse the current availability reading.
         if (isinstance(retry, placement.RetryAt)
@@ -8389,7 +8403,7 @@ done
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
-        if is_hana_gpu_destination(destination):
+        if is_box_destination(destination):
             return allowed
         retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
@@ -8572,7 +8586,7 @@ done
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
             current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route,
-                                                                         self.repository_identities)
+                self.repository_identities, merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts)
         return current
 
     @staticmethod
@@ -8630,13 +8644,6 @@ done
             == (request.episode, request.owner, request.since, request.constraints.source_key, destination)
             for saved in self.assignments.values())
 
-    def _has_other_place(self, request: wire.PlacementRequest, destination: placement.PlacementDestination) -> bool:
-        """Tell whether a candidate other than this destination is not excluded for good."""
-        current = self._current_fixed_eligibility(request)
-        return any(candidate.destination != destination
-                   and not isinstance(current.get(candidate.destination.target, candidate.eligibility), placement.FixedExclusion)
-                   for candidate in request.constraints.candidates)
-
     def _lane_eligibility(self, request: wire.PlacementRequest, destination: placement.PlacementDestination
                           ) -> placement.AllowedHost | placement.FixedExclusion | placement.TemporaryExclusion:
         """Check the current lane and the switch for new work."""
@@ -8673,9 +8680,9 @@ done
             try:
                 if isinstance(target_config.lane_limit(registry, destination.target, name, required=True),
                               target_config.ClosedLane):
-                    if (destination.provider == "local" and request.identity.gate_targets is None
-                            and self._has_other_place(request, destination)):
-                        # A closed local lane keeps ordinary steps out of its line (List 2760).
+                    if destination.provider == "local" and request.identity.gate_targets is None:
+                        # A closed local lane keeps ordinary steps out of its line (List 2760). A step with no other
+                        # place then has only fixed exclusions, so it ends at once (List 2754).
                         return placement.FixedExclusion(
                             f"the {target_config.lane_repository_name(name)} lane on {destination.target} is 0")
                     return placement.TemporaryExclusion(closed)
@@ -9408,6 +9415,9 @@ done
                     mac_test.stop_copy(claim.record)
             return wait.wait
 
+        cargo_grants = {placement.assigned_claim_reference(saved.assignment).claim_id
+                        for saved in self.assignments.values() if isinstance(saved.state, placement.CurrentAssignment)
+                        and saved.assignment.destination.target == "cargo-aws"}
         gpu_grants: dict[str, PinValue] = {}
         hana_cpu_grants: set[str] = set()
         for episode, attempt_key in self.current_assignments.items():
@@ -9573,6 +9583,17 @@ done
                         if not isinstance(wait, placement.AllowedHost):
                             candidate_waits[destination] = wait
                             continue
+                    if destination.target == "cargo-aws":
+                        from scripts.aws_target.cargo_placement import cargo_slots
+
+                        cargo_evidence = self._request_host_evidence(request, destination)
+                        if not isinstance(cargo_evidence, placement.FreshHostEvidence):
+                            continue
+                        occupied = cargo_grants | {c.reference.claim_id for c in
+                                                   (*cargo_evidence.claims, *cargo_evidence.cleanup_claims)}
+                        if len(occupied) >= cargo_slots(_provider_configuration().read("build_targets")):
+                            candidate_waits[destination] = PlacementPassWait("The Cargo lane is full")
+                            continue
                     hana_gpu = is_hana_gpu_destination(destination)
                     hana_cpu = hana_gpu and hana_cpu_request(request)
                     if hana_gpu:
@@ -9622,6 +9643,8 @@ done
                     gpu_grants[claim_id] = request.constraints.hana_gpu_region
                     if hana_cpu:
                         hana_cpu_grants.add(claim_id)
+                if destination.target == "cargo-aws":
+                    cargo_grants.add(placement.assigned_claim_reference(assignment).claim_id)
                 taken.append(assignment)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copies.append(assignment)
@@ -10003,12 +10026,12 @@ done
         else:
             evidence = self._request_host_evidence(submitted, destination)
             if not isinstance(evidence, placement.FreshHostEvidence):
-                if destination.target == 'hana-gpu':
+                if is_box_destination(destination):
                     return self._placement_status(assignment, 'adoption evidence is unavailable or stale')
                 state = "stale" if isinstance(evidence, placement.StaleHostEvidence) else "unavailable"
                 return self._placement_status(assignment, f"adoption evidence is {state}: {evidence.reason}")
-            if destination.target == 'hana-gpu' and not isinstance(evidence.eligibility, placement.AllowedHost):
-                return self._placement_status(assignment, 'The Hana GPU step is no longer eligible')
+            if is_box_destination(destination) and not isinstance(evidence.eligibility, placement.AllowedHost):
+                return self._placement_status(assignment, 'The Hana GPU step is no longer eligible' if is_hana_gpu_destination(destination) else 'The Cargo step is no longer eligible')
             if not any(claim.reference == reference and claim.holder == request.holder
                        and claim.session == assignment.session and claim.host == destination.host
                        and claim.generation == evidence.generation for claim in evidence.claims):
@@ -10069,7 +10092,7 @@ done
         if destination.target == mac_linux.TARGET:
             self.pass_stale = True
         local = submitted.local
-        sidecar = local.sidecar if is_hana_gpu_destination(destination) and isinstance(local, wire.LocalAdmissionContext) else ""
+        sidecar = local.sidecar if is_box_destination(destination) and isinstance(local, wire.LocalAdmissionContext) else ""
         return wire.FirstAuthorization(assignment, reference, sidecar=sidecar,
                                        item=saved.item or submitted.identity.item)
 
@@ -10130,7 +10153,7 @@ done
                 if reason in ("cancelled", "completed"):
                     self._end_placement_rank(request)
                 local = request.local
-                if (is_hana_gpu_destination(assignment.destination)
+                if (is_box_destination(assignment.destination)
                         and isinstance(saved.permission, placement.PermissionConsumed)
                         and isinstance(local, wire.LocalAdmissionContext) and local.sidecar):
                     sidecar = Path(local.sidecar)
@@ -10211,7 +10234,7 @@ done
             if isinstance(report, placement.NoTerminalReport):
                 if self._awaits_mac_report(saved):
                     continue
-                report = self._lost_report()
+                report = self._lost_report(saved.assignment)
                 saved = replace(saved, terminal_report=report)
             self._close_for_report(saved, report)
 
@@ -10437,7 +10460,7 @@ done
                 and report.outcome == GUEST_SETTLEMENT_REQUESTED):
             report = replace(report, outcome=GUEST_SETTLED_WITHOUT_START)
         terminal = (replace(report, path=placement.DispatchPathSettled())
-                    if isinstance(report, placement.TerminalAttemptReport) else self._lost_report())
+                    if isinstance(report, placement.TerminalAttemptReport) else self._lost_report(saved.assignment))
         # Keep the settlement time for a reused submission after the worker forgets the attempt.
         submitted = self.placement_requests.get(episode)
         saved_terminal = (replace(terminal, received_at=settled_at) if submitted is not None
@@ -12287,7 +12310,7 @@ done
             self._schedule_pass()
 
     def _refuse_missing_lanes(self, configuration: gate.UsableAdmissionConfiguration) -> None:
-        """End waits for lanes that the registry does not name."""
+        """End waits for lanes that the registry does not name, and natedev-only waits for a natedev lane of 0."""
         limits = configuration.config.policy.repository_runs
         cloud_lane = configuration.cloud_gate_lane
         refused = False
@@ -12302,6 +12325,12 @@ done
                 missing = cloud_lane
             elif gate.can_use_natedev(waiting.row) and limits.missing_local_lane(repository_name):
                 missing = target_config.MissingLane(target_config.lane_key("natedev", repository_name))
+            elif gate.natedev_only(waiting.row) and limits.closed_local_lane(repository_name):
+                # A step with no other place never starts in a lane of 0, so it ends at once (List 2754).
+                self._end_admission_wait(waiting, wire.Refused(
+                    f"the {target_config.lane_repository_name(repository_name)} lane on natedev is 0"))
+                refused = True
+                continue
             else:
                 continue
             self._end_admission_wait(waiting, wire.Refused(missing.reason(local=not cloud)))
@@ -12835,6 +12864,9 @@ done
         # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
         # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
         joins = [recovery.thread for recovery in recoveries]
+        if self.alerts.thread is not None:
+            # A ledger or action write that runs at close ends before close returns.
+            joins.append(self.alerts.thread)
         if self.mac_off_probe is not None:
             self.mac_off_probe.controller.close_captures()
             joins.append(self.mac_off_probe.thread)

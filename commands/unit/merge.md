@@ -18,7 +18,7 @@ Use the exact staff document for the merge branch, gate commands, and publicatio
 For an enrolled production, use its integration checkout for Git, locks, and receipts.
 Use the showrunner checkout for legacy productions.
 Resolve the production LOG and review ledger through the unit's staff parent.
-The merge unit type grants no push authority.
+A land queue row authorizes its push. The merge publishes the row's commit only to the row's destination and branch.
 Apply only the cited contracts from `commands/unit/direct.md`; do not enter its phase loop.
 
 | Contract | Source |
@@ -144,7 +144,7 @@ Other <WorkerRuns/> cancellation rules apply after rollout.
 
 | Command class | Worker destination |
 | --- | --- |
-| `land.sh`, `land_mac_ok.sh`, `queue_runner.sh` | Retained merge worker |
+| `land_queue.py run-group <id>` | Merge worker |
 | `merge_checkpoint.py --production <production>` | Merge worker |
 | `gate.py --checkout . --tests-only` | Gate worker |
 | Hana gate scripts through `copies.py run --repo <integration> --commit <sha>` | Gate worker at the recorded commit |
@@ -152,7 +152,6 @@ Other <WorkerRuns/> cancellation rules apply after rollout.
 | `cargo fmt`, `cargo test`, `cargo nextest` | Gate worker under the production's existing build rules |
 | Cargo release builds | Build worker under the production's existing build rules |
 | `smoke_launch.sh` and other production smoke scripts | Gate worker in an item 143 test copy at the exact tip |
-| `demo_mac.zsh`, `demo_natedev.zsh` | Separate build workers |
 | `gh run watch` and CI collection | CI worker |
 | Merge, fetch, push, and promotion commands, including compound shells | Merge worker |
 | Long notification loops | Authorized notification worker or the existing group messaging command |
@@ -214,8 +213,8 @@ Start it once more with `bump_gate.py --record <step record> --retry-placement`.
 ## Builds and promotion
 
 <MergePromotion>
-Dispatch demo builds and smoke checks under <CIPoint/> and <PromoteMain/> and the production's rules.
-Require the showrunner's destination authorization before any push or promotion.
+Dispatch smoke checks and Mac runs under <CIPoint/> and <PromoteMain/> and the production's rules.
+Push or promote only to the destination and branch of the land queue row.
 Verify the installed artifact's commit before reporting a demo ready.
 Preserve each completed push receipt when a later promotion step fails.
 </MergePromotion>
@@ -249,7 +248,7 @@ When one named flaky test holds a merge, send its name and repair item to the or
 Apply <RestartTakeover/> before new merge dispatches.
 Compare each operation's evidence with its authorized order under <MergeResults/>.
 Use the saved launcher receipt before resubmitting a prompt.
-Resume pending publication only within the order's destination authorization.
+Resume pending publication only to the destination and branch of the order's land queue row.
 Use `land_queue.py resume-group <id>` to request more runs after a search limit hold.
 </MergeRecovery>
 

@@ -2186,11 +2186,17 @@ def open_group_batches(group: role_map.ClaudeGroup) -> tuple[TrackedMove, ...]:
     return tuple(sorted(records, key=lambda record: record.progress.started, reverse=True))
 
 
-def running_group_batch(group: role_map.ClaudeGroup, selection: str) -> TrackedMove | None:
+@dataclass(frozen=True)
+class AnyGroupSelection:
+    """A refusal must leave every live selection of this group alone."""
+
+
+def running_group_batch(group: role_map.ClaudeGroup, selection: str | AnyGroupSelection) -> TrackedMove | None:
     """Find the local owner of this selection, including a child without a user claim."""
     return next((record for record in tracked_group_batches(group)
                  if not record.progress.machine and record.remote_expires is None
-                 and record.progress.selection_id == selection and isinstance(record.ended, MoveNotEnded)
+                 and (isinstance(selection, AnyGroupSelection) or record.progress.selection_id == selection)
+                 and isinstance(record.ended, MoveNotEnded)
                  and group_batch_live(record)), None)
 
 
@@ -2821,7 +2827,7 @@ def record_resume_delivery(session: str, prompt: str) -> None:
                 record = read_tracked_move(path.stem)
                 progress = record.progress
                 for row in progress.members:
-                    if not row.resume_command or not isinstance(row.state, MemberMoved):
+                    if not row.resume_command or not isinstance(row.state, (MemberMoving, MemberMoved, MemberMoveFailed)):
                         continue
                     args = shlex.split(row.resume_command)
                     text = args[args.index("--text") + 1]
@@ -3059,6 +3065,72 @@ def record_console_group_refusal(group: role_map.ClaudeGroup, target: str, reaso
     finish_move_progress(TrackedMove(progress, own_claim_owner(), now))
 
 
+def _local_moves_of(owner: ClaimOwner) -> Generator[TrackedMove]:
+    for path in _progress_folder().glob("*.json"):
+        try:
+            record = read_tracked_move(path.stem)
+        except (FileNotFoundError, ValueError):
+            continue
+        if (not record.progress.machine and record.remote_expires is None and isinstance(record.ended, MoveNotEnded)
+                and record.owner.pid == owner.pid and record.owner.start in ("", owner.start)):
+            yield record
+
+
+def signal_stalled_holder(owner: ClaimOwner, stuck_seconds: float, send: Callable[[], None]) -> bool:
+    """Check the last group update under the writer lock before each signal."""
+    directory = _progress_folder()
+    directory.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(directory / ".lock"):
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=stuck_seconds)
+        for record in _local_moves_of(owner):
+            if not record.progress.stop_allowed:
+                continue
+            if record.updated > cutoff:
+                return False
+            # The owner still has the only copy of the opening message before launch.
+            if any(isinstance(row.state, MemberMoving) and row.state.stopped and row.resume_message is None
+                   for row in record.progress.members):
+                return False
+        send()
+        return True
+
+
+def record_ended_moves(owner: ClaimOwner, deliver: Callable[[str, str], MoveResumeMessage]) -> None:
+    """Close the old batches once. Send their saved messages outside the writer lock."""
+    pending: list[tuple[Path, MoveMemberProgress]] = []
+    with file_lock.exclusive(_progress_folder() / ".lock"):
+        now = datetime.now(timezone.utc)
+        for record in _local_moves_of(owner):
+            ended = replace(record, updated=now, ended=now)
+            progress = _ended_move_progress(ended)
+            path = _progress_path(progress.batch_id)
+            _write_move_progress(replace(ended, progress=progress), path)
+            if not progress.stopped and not progress.stop_requested:
+                pending.extend((path, row) for row in progress.members
+                               if row.resume_message is MoveResumeMessage.PENDING and row.resume_command)
+    for path, row in pending:
+        receipt = MoveResumeMessage.UNCONFIRMED
+        try:
+            args = shlex.split(row.resume_command)
+            address = args[args.index("--to") + 1]
+            message = args[args.index("--text") + 1]
+            identity = address.removeprefix("session:")
+            if address != identity and _is_native_session_id(identity) and message:
+                receipt = deliver(identity, message)
+        except (IndexError, OSError, ValueError) as error:
+            print(f"moves: {path.stem}: resume failed ({type(error).__name__})", file=sys.stderr)
+        with file_lock.exclusive(path.parent / ".lock"):
+            try:
+                current = read_tracked_move(path.stem)
+            except FileNotFoundError:
+                continue
+            members = tuple(replace(item, resume_message=receipt,
+                                    resume_command=item.resume_command if receipt is MoveResumeMessage.UNCONFIRMED else "")
+                            if item.member == row.member and item.resume_message is MoveResumeMessage.PENDING
+                            and item.resume_command == row.resume_command else item for item in current.progress.members)
+            _write_move_progress(replace(current, progress=replace(current.progress, members=members)), path)
+
+
 def visible_move_progress(record: TrackedMove) -> MoveProgress:
     progress = record.progress
     pending = any(row.resume_message is MoveResumeMessage.PENDING for row in progress.members)
@@ -3066,6 +3138,11 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
         return progress
     if group_batch_live(record):
         return progress
+    return _ended_move_progress(record)
+
+
+def _ended_move_progress(record: TrackedMove) -> MoveProgress:
+    progress = record.progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:
         if isinstance(row.state, (MoveQueued, MemberWaiting, MemberMoving)):

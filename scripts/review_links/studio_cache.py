@@ -383,6 +383,7 @@ class SourceWatcher:
 
 
 # Cached reads can report a source without opening it.
+_PATH_ONLY: int = getattr(os, "O_PATH", 0)
 _READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir", "review_links.source"))
 
 
@@ -443,10 +444,10 @@ def _record_read(event: str, args: tuple[object, ...]) -> None:
     if stamps is None or event not in _READ_EVENTS or not args:
         return
     target = args[0]
-    # Skip write-only files such as config read logs.
+    # The write guard uses O_PATH to resolve a path without reading the file.
     if event == "open" and len(args) >= 3:
         flags = args[2]
-        if isinstance(flags, int) and flags & os.O_ACCMODE == os.O_WRONLY:
+        if isinstance(flags, int) and (flags & _PATH_ONLY or flags & os.O_ACCMODE == os.O_WRONLY):
             return
     if not isinstance(target, (str, bytes, os.PathLike)):
         return

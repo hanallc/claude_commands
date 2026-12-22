@@ -1150,6 +1150,12 @@ def answer_question(root: Path, identity: str, question_id: str, text: str) -> N
     file_exchange(root, identity)
 
 
+def feedback_message(feedback: str) -> str:
+    """Keep a pasted image reference on its own line."""
+    separator = "\n" if feedback.startswith(pasted_image.LINE_PREFIX) else " "
+    return "Feedback:" + separator + feedback
+
+
 def picture_request(answer: str, feedback: str) -> tuple[str, ...]:
     """Send Feedback asks for a new picture; words with Approved ask for one when they imply a change."""
     if answer == "feedback":
@@ -1162,7 +1168,7 @@ def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) 
     origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
     return "\n".join((
         ANSWER_PREFIX + ANSWERS[answer],
-        *((f"Feedback: {feedback}",) if feedback else ()),
+        *((feedback_message(feedback),) if feedback else ()),
         *(f"{label or 'Image'}: {origin}{image_path(record, file)}" for label, file in shown_files(record)),
         f"Title: {record['title']}", *image_store.look_for_message_lines(record), f"For: {record['subject']}",
         *((f"List item: {record['list_item']}",) if "list_item" in record else ()),
@@ -1358,7 +1364,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
             if title := saved.get("heading"):
                 lines.append("Title: " + title["title"])
             if words:
-                lines.append("Feedback: " + words)
+                lines.append(feedback_message(words))
             elif heading.endswith(ANSWERS["approved"]):
                 lines.append(ANSWERS["approved"])
             attempt["message"] = "\n".join(lines)
@@ -2049,7 +2055,9 @@ function restoreForms(root, previous = []) {
   let cleared = false;
   for (const [image, state] of pictureStates) {
     if (state.answer) continue;
-    if (state.draft) {
+    const previousForm = previousEdits.get(image);
+    const unresolved = previousForm && document.hasUnresolvedImagePaste?.(previousForm.elements.feedback);
+    if (state.draft && !unresolved) {
       const {words, token, retryAction, retryRound} = state.draft;
       let digest;
       if (confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
@@ -2061,11 +2069,10 @@ function restoreForms(root, previous = []) {
     }
     const draft = state.draft;
     let form = editable.get(image);
-    if (!form && keepDraft(draft)) {
+    if (!form && draft && (keepDraft(draft) || unresolved)) {
       const template = document.querySelector('[data-image-draft-template]').content;
       const savedCard = removed.get(image);
       if (suppressed.has(draft.token)) continue;
-      const previousForm = previousEdits.get(image);
       const linkedSequence = root.dataset.linkedImage === image &&
         root.querySelector('[data-linked-picture] [data-image-sequence]');
       const original = linkedSequence || savedCard || previousForm?.closest('[data-image-draft]') ? template.firstElementChild
@@ -2183,8 +2190,9 @@ document.addEventListener('close', event => {
   showSequence(box, Number(shown.dataset.sequenceImage));
   shown.focus({preventScroll: true});
 }, true);
-function bind(root) {
+function bind(root, previous) {
   showSequences(root);
+  document.restorePastedImagePreviews?.(root, previous);
   for (const form of forms(root)) {
     const state = pictureState(imageId(form));
     syncAnswerRoutes(form, state.draft);
@@ -2349,7 +2357,7 @@ async function submit(event) {
     });
   }
 }
-const sending = () => [...pictureStates.values()].some(state => state.active);
+const sending = () => list.querySelector('[data-paste-sending]') || [...pictureStates.values()].some(state => state.active);
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const own = ++refreshRequest;
   const linked = linkedRequest();
@@ -2373,7 +2381,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
         if (form.elements.feedback) readEdit(form, pictureState(imageId(form)));
       }
     }
-    const newer = reloadForNewScript(page, () => sending() || !saveDrafts());
+    const newer = reloadForNewScript(page, () => sending() || document.hasUnresolvedImagePaste?.() || !saveDrafts());
     if (newer) return newer;
     const facts = pageRefreshFacts(page);
     if (!currentImageSnapshot(facts) || sending()) return;
@@ -2400,9 +2408,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const previousTarget = linkedScrollTarget()?.id;
     const restoreFocus = restoreFocusAfterRefresh();
     motion.finish();
-    list.replaceWith(fresh);
+    const replaced = list;
+    replaced.replaceWith(fresh);
     list = fresh;
-    bind(list);
+    bind(list, replaced);
     apply();
     restoreFocus();
     if (previousRate !== refreshSeconds()) pageRefresh.restart();

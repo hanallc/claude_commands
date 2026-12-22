@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from itertools import chain
 from pathlib import Path
-from threading import Lock, get_ident
+from threading import get_ident
 from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
@@ -1078,8 +1078,8 @@ def kept_command(identity: StaffId) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
 
 
-def request_unread_delivery(identity: StaffId, previous: StaffId) -> None:
-    _start_release([*kept_command(identity), "--unread", previous])
+def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = "") -> None:
+    _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
 
 
 def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> None:
@@ -1720,7 +1720,6 @@ def machine() -> str:
 
 release_clock: Callable[[], datetime] = now
 release_log_directory: Callable[[], Path] = message_state_directory
-release_log_lock = Lock()
 _lost_release_rows = 0
 
 
@@ -1734,7 +1733,7 @@ ReleaseWaitEntry = TypedDict("ReleaseWaitEntry", {
 def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline: float | None, *,
                      inbox_ns: int | None = None, summary: str = "") -> None:
     global _lost_release_rows
-    # A busy message lock can cause the wait. Only take the log lock here.
+    # A busy message state lock can cause the wait. Append without taking that lock.
     at = release_clock()
     if deadline is not None and deadline <= at.timestamp():
         deadline = None
@@ -1751,12 +1750,7 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
         entry["outcome"] = "measured"
     directory = release_log_directory()
     try:
-        # A sibling thread can hold the file lock through both nonblocking attempts.
-        with release_log_lock:
-            try:
-                repeat_guard.append_jsonl(directory / "log.jsonl", entry)
-            except BlockingIOError:
-                repeat_guard.append_jsonl(directory / "log.jsonl", entry)
+        repeat_guard.append_jsonl(directory / "log.jsonl", entry)
     except OSError as error:
         _lost_release_rows += 1
         repeat_guard.warn(f"lost {_lost_release_rows} release rows in PID {os.getpid()}: {receipt or recipient}: {error}")
@@ -1990,6 +1984,8 @@ def _start_release(command: list[str]) -> None:
                         raise
                     report_release_error("release worker", f"Retrying the worker launch. {error}")
     except OSError as error:
+        if command[4:5] == ["--unread"]:
+            raise
         report_release_error("release worker", f"producer batch release: {error}")
 
 
@@ -2483,7 +2479,13 @@ def batch_event(directory: Path, key: str, event: str, recipient: str, *,
                         archive.mkdir(parents=True, exist_ok=True)
                         _ = journal.rename(archive / (uuid4().hex + ".jsonl"))
                 postmaster.prune_batch_events(directory)
-        repeat_guard.append_jsonl(journal, row)
+        directory.mkdir(parents=True, exist_ok=True)
+        with journal.open("a+b", buffering=0) as current:
+            # A rotation can move the open file before this writer takes the shared lock.
+            fcntl.flock(current, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(current.fileno()), journal.stat()):
+                raise OSError("The batch journal changed during rotation")
+            repeat_guard.write_jsonl_row(current.fileno(), row)
     except OSError as error:
         path = archive / (uuid4().hex + ".json")
         try:

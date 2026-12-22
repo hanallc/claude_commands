@@ -6,6 +6,7 @@ from scripts.lib.process_supervisor import ManagedProcess, launch as launch_proc
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, without_user_test_manager)
 
+from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 from dataclasses import dataclass
@@ -122,6 +123,7 @@ class ModuleToolProfileTests(unittest.TestCase):
             self.assertIn("stderr: probe failure\nstdout: version output", errors.getvalue())
 
 FORK_AUDIT_CASES = """\
+from collections.abc import Callable
 from contextlib import ExitStack
 import gc
 import json
@@ -664,6 +666,113 @@ config.write_text("expired")
                 self.assertEqual(result.stdout, "refused\n")
         self.assertEqual(config.read_text(), "expired")
         self.assertFalse((root / "sitecustomize.py").exists())
+
+    def capture_guard(self, root: Path) -> Callable[[str, tuple[object, ...]], None]:
+        # Keep the two guards separate. Python cannot remove an audit hook.
+        hooks: list[Callable[[str, tuple[object, ...]], None]] = []
+        with patch.object(sys, "addaudithook", hooks.append):
+            module_run.install_live_config_guard(str(root / "protected"), str(root / "violations"), str(RUNNER))
+        return hooks[0]
+
+    def test_guard_checks_each_route_to_the_protected_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        protected = root / "protected"
+        protected.mkdir()
+        target = protected / "file"
+        target.touch()
+        parent = root / "parent"
+        parent.symlink_to(protected)
+        link = root / "link"
+        link.symlink_to(target)
+        dangling = root / "dangling"
+        dangling.symlink_to(protected / "missing")
+        fd = os.open(protected, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        guard = self.capture_guard(root)
+        for path in (target, parent / "new", link, dangling):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "write live configuration"):
+                guard("open", (str(path), "w", os.O_WRONLY | os.O_CREAT))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.rename", (str(root / "source"), str(target), -1, -1))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.mkdir", ("relative", 0o700, fd))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.truncate", (fd, 0))
+        self.assertNotEqual(protected.stat().st_dev, os.stat(os.devnull).st_dev)
+        guard("open", (os.devnull, "w", os.O_WRONLY))
+        self.assertEqual((root / "violations").read_text(), f"{target}\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
+    def test_kernel_and_realpath_guards_agree(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "protected").mkdir()
+        (root / "private").mkdir()
+        kernel = self.capture_guard(root)
+        with patch.object(os, "O_PATH", 0):
+            fallback = self.capture_guard(root)
+        for folder in (root / "protected", root / "private"):
+            target = folder / "file"
+            target.touch()
+            parent_link = root / (folder.name + "-folder")
+            parent_link.symlink_to(folder)
+            final_link = root / (folder.name + "-file")
+            final_link.symlink_to(target)
+            fd = os.open(folder, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            for guard in (kernel, fallback):
+                for event, args in (
+                    ("os.remove", (str(parent_link / "file"), -1)),
+                    ("open", (str(final_link), "w", os.O_WRONLY)),
+                    ("open", (str(folder / "missing"), "w", os.O_WRONLY | os.O_CREAT)),
+                    ("os.mkdir", (str(folder / "missing" / "child"), 0o700, -1)),
+                    ("os.remove", ("file", fd)),
+                ):
+                    with self.subTest(folder=folder, kernel=guard is kernel, event=event, args=args):
+                        if folder.name == "protected":
+                            with self.assertRaisesRegex(AssertionError, "write live configuration"):
+                                guard(event, args)
+                        else:
+                            guard(event, args)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
+    def test_guard_refuses_write_when_open_fails_with_emfile(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        protected = root / "protected"
+        protected.mkdir()
+        target = protected / "file"
+        target.touch()
+        with patch.object(os, "open", side_effect=OSError(errno.EMFILE, "Too many open files")) as failed:
+            guard = self.capture_guard(root)
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("open", (str(target), "w", os.O_WRONLY))
+        failed.assert_called_with(str(target), os.O_PATH | os.O_CLOEXEC)
+
+    def test_guarded_write_adds_no_repository_or_used_read(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        target = root / "output"
+        target.touch()
+        source = root / "input"
+        source.touch()
+        log = root / "reads"
+        code = f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(RUNNER.parents[2])!r})
+from scripts.test_times import module_run
+root = Path.cwd()
+contents = set()
+module_run.install_live_config_guard(str(root / "protected"), str(root / "violations"), module_run.__file__)
+sys.addaudithook(module_run.RepositoryReadAudit(root, set(), contents))
+module_run.install_used_read_log((str(root),), str(root / "reads"))
+(root / "output").write_text("allowed")
+(root / "input").read_bytes()
+print(sorted(contents))
+"""
+        result = subprocess.run([sys.executable, "-I", "-c", code], cwd=root, capture_output=True, text=True,
+                                timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "['input']")
+        self.assertEqual(log.read_text().splitlines(), [f"f\t{source}"])
+        self.assertEqual(target.read_text(), "allowed")
 
     def test_guard_allows_mkdir_on_a_private_symlink(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

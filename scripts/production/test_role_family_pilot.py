@@ -659,10 +659,10 @@ status.accounts.age_limit_seconds=45
         shell_environment: dict[str, str] = {}
         _, directory = shutdown_record.launch_folder(source, staff.local_snapshot())
         if family == "codex":
-            expected_permissions = ["-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
+            expected_permissions = ["--no-daemon", "-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
                                     + '={trust_level="trusted"}}']
             if role == "workers":
-                expected_permissions = ["--no-daemon", *expected_permissions, "--sandbox", "read-only",
+                expected_permissions = [*expected_permissions, "--sandbox", "read-only",
                                         "--ask-for-approval", "never", "-c", "notice.hide_rate_limit_model_nudge=true"]
         elif role == "workers":
             stop_command = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "herdr/turn_end.py")])

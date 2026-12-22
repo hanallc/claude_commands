@@ -57,6 +57,27 @@ from scripts.lib.transcript_test_support import compressed_copy
 MISSING_ID = staff.StaffId("s00000000000")
 
 
+class UnreadRequestIsolationTests(unittest.TestCase):
+    def test_isolated_staff_keeps_requests_private_and_reports_a_late_redirect(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        outside = root / "outside"
+        private = root / "private"
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(outside)}),
+              self.assertRaisesRegex(AssertionError, "Unsafe release path"),
+              isolated_staff_file(private / "staff.json", {})):
+            owner = fixture_member("showrunner", name="style-owner")
+            unit = fixture_member("unit", name="names", parent=owner.id,
+                                  worktree=staff.PresentWorktree(remote.local_machine(), private))
+            first = staff.native_id(fixture_runtime_id("names-current"))
+            _ = staff.update_current_session(unit.current_session, first)
+            request, = (private / "state/message/releases").glob("*.json")
+            self.assertEqual(json.loads(request.read_text()), ["deliver-kept", unit.id, "--unread", unit.current_session])
+            with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(outside / "redirect")}),
+                  redirect_stderr(io.StringIO())):
+                _ = staff.update_current_session(first, staff.native_id(fixture_runtime_id("names-next")))
+        self.assertFalse(outside.exists())
+
+
 class StaffCommandTestCase(StaffTestCase):
     """Run local CLI logic with the real parser, handlers, and private state."""
 
@@ -3302,9 +3323,26 @@ class StaffTests(StaffCommandTestCase):
                                                    home=staff.SessionHome(self.root / ".codex2"))
             _ = staff.publish_owner(switched, staff.native_id(fixture_runtime_id("return")), "claude", "natedev",
                                     started_at=at + timedelta(seconds=3))
+            legacy = fixture_member("producer", name="legacy", doc=staff.LiveDoc("natedev", self.root / "legacy.md"))
+            _ = staff.set_home(legacy.id, staff.SessionHome(self.root / ".codex2"))
+            claude = staff.update_current_session(
+                legacy.current_session, staff.native_id(fixture_runtime_id("legacy-next")),
+                owner_start=staff.NativeOwnerStart("claude", "natedev", at),
+            )
+            _ = staff.update_current_session(claude.current_session, staff.native_id(fixture_runtime_id("legacy-last")))
             self.assertCountEqual([cast(object, json.loads(path.read_text())) for path in inbox.glob("*.json")],
                                   [["deliver-kept", row.id, "--unread", row.current_session]
-                                   for row in (producer, moved, first, second)])
+                                   for row in (producer, moved, first, second, legacy, claude)])
+
+    def test_a_fixture_session_change_saves_the_unread_request_and_starts_no_worker(self) -> None:
+        _ = self.private_publication_build_root()
+        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "message"))
+        producer = fixture_member("producer", name="reader", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
+        with mock.patch.object(review_hold, "_start_release") as launch:
+            _ = staff.update_current_session(producer.current_session, staff.native_id(fixture_runtime_id("next")))
+        launch.assert_not_called()
+        self.assertEqual([json.loads(path.read_text()) for path in review_hold.release_inbox().glob("*.json")],
+                         [["deliver-kept", producer.id, "--unread", producer.current_session]])
 
     def test_a_producer_transfer_sets_the_session_home_and_launch_folder_in_one_write(self) -> None:
         _ = self.private_publication_build_root()
@@ -3749,6 +3787,14 @@ class StaffTests(StaffCommandTestCase):
             request, payload = review_hold.release_request(
                 [*review_hold.kept_command(producer.id), "--unread", session])
             self.assertEqual(request.read_text(), payload)
+
+        with (mock.patch.object(review_hold, "message_state_directory", return_value=self.root / "message"),
+              (review_hold.release_inbox() / "owner").open("a") as lock):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            inbox = review_hold.release_inbox()
+            _ = staff.update_current_session(successor, staff.native_id(fixture_runtime_id("in-process")))
+            self.assertEqual([json.loads(path.read_text()) for path in inbox.glob("*.json")],
+                             [["deliver-kept", producer.id, "--unread", successor, "mac"]])
 
     def test_a_remote_producer_transfer_uses_one_owner_write(self) -> None:
         morty = fixture_member("producer", name="morty")
