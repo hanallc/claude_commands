@@ -89,6 +89,8 @@ finish_run completed
     def test_invalid_package_lists_stop_before_cargo(self) -> None:
         empty = "verify.sh: the package list contains an empty name."
         for arguments, message in (
+            (("tui_pane,cargo-port", "--features", "tui_pane/fast debug"),
+             "verify.sh: use --features package/feature for several packages."),
             (("tui_pane,unknown",), "verify.sh: package unknown not found in workspace"),
             ((",tui_pane",), empty), (("tui_pane,",), empty), (("tui_pane,,cargo-port",), empty),
             (("tui_pane,cargo-port,tui_pane",), "verify.sh: repeated package: tui_pane"),
@@ -120,7 +122,7 @@ finish_run completed
     def test_verify_refuses_an_invalid_verb_list_before_setup(self) -> None:
         script = Path(__file__).with_name("verify.sh")
         cases = (("test,unknown",), ("test,build",), ("test,",), ("test,,doc",),
-                 ("test,lint", "--test", "one"), ("test,lint", "+"))
+                 ("test,lint", "--test", "one"), ("test,lint", "+"), ("test,lint", "a,b"))
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "trace"
             environment = {**verify_test_environment(), "VERIFY_PY_TRACE": str(trace)}

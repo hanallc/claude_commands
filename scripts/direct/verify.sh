@@ -726,6 +726,7 @@ if [[ "${VERIFY_QUERY_ARGS[0]:-}" == *,* ]]; then
         comma_args=("${comma_args[@]:1}")
     fi
     if [[ ! "${VERIFY_QUERY_ARGS[0]}" =~ ^($verify_list_verbs)(,($verify_list_verbs))+$ ||
+            "${VERIFY_COMMA_PACKAGE[0]:-}" == *,* ||
             ( ${#comma_args[@]} -gt 0 && "${comma_args[0]}" != --gpu-tests ) ]]; then
         echo 'verify.sh: a verb list accepts only test, lint, doc and one optional package. Use commas between verbs.' >&2
         exit 2
@@ -1012,7 +1013,7 @@ compose_nextest_args() {
     done
     take_features "$mode" ${rest[@]+"${rest[@]}"}
     if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then
-        IFS=, read -r -a requested <<< "$REQUESTED_FEATURES"
+        IFS=", " read -r -a requested <<< "${REQUESTED_FEATURES//[[:space:]]/ }"
         for feature in ${requested[@]+"${requested[@]}"}; do
             if [[ "$feature" != */* ]]; then
                 echo 'verify.sh: use --features package/feature for several packages.' >&2
