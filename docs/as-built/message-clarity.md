@@ -439,6 +439,10 @@ Both legacy commands arm the retry timer before they stop their own timer.
 An unsuccessful handoff leaves the legacy timer active for another attempt.
 
 The timer `director-group-retry-<platform>` runs `director_group_recovery.sh --retry`.
+Each request checks the service command and environment together.
+If either differs, the request replaces the timer once the service stops.
+After a code rollback, run `systemctl --user stop director-group-retry-linux.timer` on natedev.
+For the Mac timer, run `systemctl --user stop director-group-retry-darwin.timer` on natedev.
 The timer stays active when no group waits.
 The launcher checks batch files, retirement journals and staff mailboxes before it loads the delivery code.
 A missing folder counts as empty. The scan reports a folder that it cannot read.

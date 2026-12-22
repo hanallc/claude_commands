@@ -437,6 +437,8 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             start = next(i for i, arg in enumerate(command[1:], 1) if not arg.startswith("--"))
             _ = (self.root / f"{name}.timer").write_text(" ".join(command))
             _ = (self.root / f"{name}.service").write_text(" ".join(command[start:]))
+            settings = [arg.removeprefix("--setenv=") for arg in command if arg.startswith("--setenv=")]
+            _ = (self.root / f"{name}.environment").write_text(" ".join(settings))
             return ""
         unit = self.root / command[-1]
         match command[2]:
@@ -450,7 +452,13 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
                     return "ActiveState=active" if unit.is_file() else "ActiveState=inactive"
                 state = "active" if unit.with_suffix(".running").exists() else "inactive"
                 argv = unit.read_text() if unit.is_file() else ""
-                return f"ActiveState={state}\nExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}\n"
+                timer = self.root / command[-2]
+                active = "active" if timer.is_file() else "inactive"
+                prefix = f"ActiveState={active}\n\n" if timer.suffix == ".timer" else ""
+                environment = unit.with_suffix(".environment")
+                settings = environment.read_text() if environment.exists() else ""
+                return (f"{prefix}ActiveState={state}\nEnvironment={settings}\n"
+                        f"ExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}\n")
             case _:
                 raise AssertionError(command)
 

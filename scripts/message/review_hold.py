@@ -1586,8 +1586,10 @@ def _timer_active(unit: str) -> bool:
     return _run_timer(["systemctl", "--user", "is-active", "--quiet", f"{unit}.timer"], report_failure=False)
 
 
-def _stop_timer(unit: str) -> bool:
-    return not _timer_active(unit) or _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
+def _stop_timer(unit: str, *, known_active: bool = False) -> bool:
+    if not known_active and not _timer_active(unit):
+        return True
+    return _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
 
 
 def _timer_prefix(key: BatchRecipientKey) -> str:
@@ -2020,15 +2022,45 @@ def arm_director_group_scan() -> None:
 
 def arm_director_group_retry() -> None:
     unit = f"director-group-retry-{sys.platform}"
-    if _timer_active(unit):
-        return
     shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
     command, environment = _timer_invocation([str(shell), "--retry"])
+    expected = f" ; argv[]={' '.join(command)} ; "
+    settings = {arg.removeprefix("--setenv=") for arg in environment}
+
+    def retry_state() -> Literal["missing", "current", "busy", "stale"]:
+        output = _timer_output(["systemctl", "--user", "show", "--property=ActiveState,ExecStart,Environment",
+                                f"{unit}.timer", f"{unit}.service"], report_failure=False)
+        timer, _, service = (output or "").partition("\n\n")
+        if timer.strip() in ("ActiveState=inactive", "ActiveState=failed"):
+            return "missing"
+        properties = dict(line.split("=", 1) for line in service.splitlines() if "=" in line)
+        if timer.strip() != "ActiveState=active" or not properties.get("ActiveState"):
+            raise OSError("cannot check the director group retry timer")
+        try:
+            actual = set(shlex.split(properties.get("Environment", "")))
+        except ValueError as error:
+            raise OSError("cannot read the director group retry environment") from error
+        if expected in properties.get("ExecStart", "") and actual == settings:
+            return "current"
+        if properties["ActiveState"] in ("inactive", "failed"):
+            return "stale"
+        return "busy"
+
+    state = retry_state()
+    if state in ("current", "busy"):
+        return
+    if state == "stale" and not _stop_timer(unit, known_active=True):
+        # Another caller can replace the timer before the stop reaches systemd.
+        state = retry_state()
+        if state in ("current", "busy"):
+            return
+        if state == "stale":
+            raise OSError("cannot stop the old director group retry timer")
     interval = batch_retry_seconds()
     if not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", "--on-active=30.000000s",
                        f"--on-unit-active={interval}s", f"--on-unit-inactive={interval}s",
                        f"--property=RuntimeMaxSec={2 * interval}s", "--timer-property=AccuracySec=1ms",
-                       *environment, *command], report_failure=False) and not _timer_active(unit):
+                       *environment, *command], report_failure=False) and retry_state() != "current":
         raise OSError("cannot start the group retry timer for the director scan")
 
 
