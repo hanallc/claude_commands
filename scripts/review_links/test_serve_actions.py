@@ -2321,13 +2321,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
     def test_needs_me_refresh_keeps_only_rows_from_the_unreadable_store(self) -> None:
-        *_, body = self.go_fixture()
+        keeper, _, item, _, body = self.go_fixture()
         members = staff.snapshot()
-        with patch.object(staff, "snapshot", side_effect=[staff.StaffUnreadable("Single staff failure."), members]):
+        with (patch.object(staff, "snapshot", side_effect=[staff.StaffUnreadable("Single staff failure."), members]),
+              redirect_stderr(StringIO()) as log):
             failed = self.request(for_you_page.PAGE_PATH)
         self.assertEqual(failed.status, 200)
         self.assertIn(b'data-keep-rows="list-go"', failed.body)
-        self.assertIn(b"staff: Single staff failure.", failed.body)
+        # The page names the source with one plain reason. The server log keeps the full reason.
+        self.assertIn(b"staff: At least one record could not be read.", failed.body)
+        self.assertNotIn(b"Single staff failure.", failed.body)
+        self.assertIn("For you staff: Single staff failure.", log.getvalue())
         revision = "b" * 40
         need.add_need("mac", revision, "Apply settings.", "release")
         store = ActionStore()
@@ -2359,10 +2363,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = store.mark_done(action.key, evidence="Access works.")
             refresh("staff", go, "Rebuild mac")
         _ = list_page.save_go_no(self.root, body)
-        for unreadable, reason in ((True, "The List could not be read."), (False, "The List index is still refreshing.")):
-            scan = the_list.ListProjectionScan((), unindexed=not unreadable, unreadable=unreadable)
-            with patch.object(the_list, "list_projections", return_value=scan):
-                refresh("List: " + reason, go, "Rebuild mac")
+        record = list_records.folder(keeper.id) / f"{item.id}.md"
+        saved = record.read_bytes()
+        _ = record.write_bytes(b"unreadable record")
+        refresh("List: At least one record could not be read.", go, "Rebuild mac")
+        # The restored record has no current index row. The page reads the full record, so the closed Go leaves.
+        _ = record.write_bytes(saved)
+        refresh("", "Rebuild mac")
         with patch.object(need, "read_needs", side_effect=OSError("Fixture requests failure.")):
             refresh("rebuild needs", "Rebuild mac")
         pending = store.add(title="Check permissions", command="yes", machine="mac", cwd="/fixture",
@@ -2381,7 +2388,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(ActionStore, "list", side_effect=OSError("Fixture action failure.")),
               patch.object(Path, "is_file", read_file)):
             _ = store.mark_done(pending.key, evidence="Permissions work.")
-            refresh("rebuild clear receipt: Cannot read the receipt.", "Rebuild natedev", pending.title)
+            refresh("rebuild clear receipt: At least one record could not be read.", "Rebuild natedev", pending.title)
         refresh("", "Rebuild natedev")
         (need.needs_folder() / f"natedev-{revision}.json").unlink()
         refresh("")
@@ -2740,9 +2747,9 @@ const until=async(test,message)=>{
  const warning=stops().querySelector('[data-for-you-sources]');
  const lines=warning.textContent.split('\n');
  check(lines.length===3 && lines[0]==='Unavailable sources' &&
-       lines.some(line=>line.startsWith('action bad.json: Expecting property name')) &&
-       lines.includes('action <bad>&'+'x'.repeat(200)+'.json: An action record must be an object.'),
-       'Each damaged file has one line with its name and reason.');
+       lines.includes('action bad.json: At least one record could not be read.') &&
+       lines.includes('action <bad>&'+'x'.repeat(200)+'.json: At least one record could not be read.'),
+       'Each damaged file has one line with its name and the plain reason.');
  check(!warning.children.length,'The browser treats the filename as text.');
  for(const width of [1200,390]){
   actionFrame.style.width=width+'px';
