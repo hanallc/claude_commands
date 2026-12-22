@@ -1274,8 +1274,8 @@ def _remove_branch_config(repo: Path, branch: str) -> None:
         raise Refused(1, failure_detail(config))
 
 
-def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
-    """Scan current records and handle the selected worktrees.
+def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
+    """Scan current records and handle each worktree.
 
     A present worktree needs this run's merge branch. An absent one with a merge branch ends on any run of
     its repository, because its merge branch can stop running checkpoints; cleanup still proves its tips are
@@ -1317,9 +1317,8 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
             if os.path.lexists(tree_path) or tree_path in registered:
                 if record.merge_branch != merge_branch:
                     continue
-                if present is not False:
-                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
-            elif present is not True:
+                results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
+            else:
                 # A gone tree has no user, so a branch with no work of its own ends too.
                 results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads,
                                                     keep_without_own_work=False))
