@@ -11,7 +11,9 @@ from typing import override
 from unittest.mock import patch
 
 from scripts.production import staff, unit_queue
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, file_lock
+from scripts.lib.showrunner_state import state_root
+from scripts.list_stop import admission
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
 
@@ -68,6 +70,39 @@ class UnitQueueTests(unittest.TestCase):
                 self.assertEqual(unit_queue.main(["add", "--text", text]), 0)
         self.assertEqual(unit_queue.read(self.member.id), ["First work"])
         self.assertEqual(unit_queue.read(second.id), ["Second work"])
+
+    def test_queue_writers_lock_the_file_before_admission_and_show_can_read(self) -> None:
+        admission.prepare()
+        identity = self.member.id
+        path = unit_queue.state_path(identity)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(unit_queue.main(["add", "--text", "Review", "--after", "old/one"]), 0)
+
+        class AdmissionWait(Exception):
+            pass
+
+        class WaitNotice(io.StringIO):
+            @override
+            def write(self, text: str, /) -> int:
+                if "The List is stopped." in text:
+                    raise AdmissionWait(file_lock.probe_existing_exclusive(path.with_suffix(".lock")))
+                return super().write(text)
+
+        with file_lock.exclusive(state_root() / admission.GATE_LOCK), contextlib.redirect_stderr(WaitNotice()):
+            for command in ("done", "rename"):
+                with self.subTest(command=command):
+                    with self.assertRaises(AdmissionWait) as waiting:
+                        if command == "done":
+                            _ = unit_queue.main(["done"])
+                        else:
+                            _ = unit_queue.rename_dependencies(identity, "old", "new")
+                    self.assertEqual(waiting.exception.args, (file_lock.LockAvailability.HELD,))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(unit_queue.main(["show"]), 0)
+            self.assertEqual(output.getvalue(), "1. Review (after old/one)\n")
+        self.assertTrue(unit_queue.rename_dependencies(identity, "old", "new"))
+        self.assertEqual(unit_queue.read_items(identity), [unit_queue.QueuedItem("Review", "new/one")])
 
     def test_unreadable_queue_is_not_replaced_by_an_edit(self) -> None:
         path = unit_queue.state_path(self.member.id)

@@ -953,7 +953,7 @@ Causes stay open until someone clears them.
 
 ### Compact ledger staging
 
-The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
+The live `cost-ledger.json` uses version 3. It holds open bookings, quota refusals, and spending totals.
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
 The spend-day reader uses the saved account evidence and the open bookings in `cost-ledger.json`.
 It uses the booking index to read closed boxes that can affect the spend days.
@@ -1024,7 +1024,7 @@ An older request uses the record's spending time if that time is later.
 The start record stores the closed charges for trials with open bookings.
 The worker uses that subtotal while the spending inputs match.
 A booking for a trial without a subtotal reads that trial's ended bookings from history.
-The deployed ledger still uses version 2.
+The live ledger uses version 3.
 
 ### Current files for a gate run
 
@@ -1041,6 +1041,7 @@ New gates then use form C to transfer the current files in a source pack.
 Between the first save and the final file replacement, a failure leaves the new deployment data without `source_tool_paths`.
 If the final save replaces the file but cannot confirm directory synchronization, the deployment reports failure.
 New gates then use the packed files.
+Each gate checkout uses the origin URL of the tested repository.
 Without these paths, new gates use the public clone at `clone_url`.
 For these deployments, the controller sends an incremental bundle for commits beyond `origin/main`.
 Saved launches keep their source method.

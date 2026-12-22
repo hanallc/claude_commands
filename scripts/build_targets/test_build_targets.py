@@ -23,7 +23,7 @@ from unittest import mock
 import unittest
 
 
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.build_queue import admission_state
 from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -1000,12 +1000,12 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
         def start(pid: int) -> process_identity.ProcessStart:
             return process_identity.Started("cleanup-owner") if pid == args.pid else process_identity.Gone()
 
-        for checked in (offload.LeftoversRemain(1), offload.LeftoversEnded(),
+        for checked in (offload_folder_record.LeftoversRemain(1), offload_folder_record.LeftoversEnded(),
                         copies.BusyRemoteMirror("fixture busy mirror"), OSError("fixture SSH error")):
             with self.subTest(checked=checked):
                 mac_test.write_json(path, record)
 
-                def check(*_args: object, **_kwargs: object) -> offload.LeftoverCheckResult:
+                def check(*_args: object, **_kwargs: object) -> offload_folder_record.LeftoverCheckResult:
                     taken, = mac_test.read_claims(paths)
                     self.assertEqual(taken.record["pid"], args.pid)
                     if isinstance(checked, (OSError, copies.BusyRemoteMirror)):
@@ -1089,11 +1089,11 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
               mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("cleanup-owner")),
               mock.patch.object(eligibility, "read_connection_settings", return_value=connection),
               mock.patch.object(offload, "mac_cleanup_lease", return_value=nullcontext()),
-              mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversRemain(1)) as cleanup):
+              mock.patch.object(offload, "check_leftovers", return_value=offload_folder_record.LeftoversRemain(1)) as cleanup):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         saved = offload.fixed_folder_record(claim_state.claim_identity(record), "mac", "hana")
-        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved,
+        cleanup.assert_called_once_with(connection, "test-mac", offload_folder_record.ALL_MIRRORS, "mac", 1, saved_folder=saved,
                                         identity=claim_state.claim_identity(record))
         release.assert_not_called()
 
@@ -1113,7 +1113,7 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
 
         with (mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.RepositoryScope("hana")),
               mock.patch.object(process_identity, "process_start", side_effect=owner_start),
-              mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as cleanup):
+              mock.patch.object(offload, "check_leftovers", return_value=offload_folder_record.LeftoversEnded()) as cleanup):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         cleanup.assert_not_called()

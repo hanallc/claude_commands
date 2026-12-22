@@ -62,11 +62,9 @@ Verify checks the natedev folder form before it takes the local Cargo token.
 It supplies the selected route and the outer run identity to offload.
 It prints the binary path from the output folder that the runner reports.
 
-Native Mac offload checks the legacy mirror target while it holds the repository claim and the fixed folder lease.
-It moves a populated target to the fixed folder with one rename on the same volume.
-If the fixed target exists, the volumes differ, or the rename fails, the run declines with the disk reason.
-The run stays on natedev.
-If the legacy target is absent or empty, the run uses the fixed folder without a move.
+Native Mac offload copies source and builds only in the fixed folder.
+It holds the repository claim and the fixed folder lease during the run.
+It does not read or move a target from an old mirror under `mirror_root`.
 
 The Mac Linux guest uses the default build root `~/build` and the main checkout `~/.claude` for the `gate-runner` user.
 The guest gate and hand-made commands hold the fixed folder lease during the run.
