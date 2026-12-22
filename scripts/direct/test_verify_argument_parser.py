@@ -1,5 +1,6 @@
 """Call the routing parser without a complete verify run."""
 
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,10 +20,109 @@ from scripts.direct.verify_machine_pin_test_support import FIXTURE_PIN_READER, P
 
 
 class VerifyArgumentParserTests(unittest.TestCase):
+    def package_run(self, *arguments: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = test_verify_mac_arguments.NextestArgumentTests.compose_script(
+                root, "verify_option_takes_value", "parse_command_arguments", "run_local_test",
+                "finish_local_test", "finish_run",
+            ) + r'''
+run() {
+    printf '%s\0' "$@" >> calls
+    printf '\n' >> calls
+    tee log >&2 <<'OUTPUT'
+    PASS [0.01s] (1/3) tui_pane first
+    PASS [0.02s] (2/3) cargo-tile::integration second
+    TRY 2 PASS [0.03s] (3/3) cargo-tile third
+    Summary [0.06s] 3 tests run: 3 passed, 0 skipped
+OUTPUT
+}
+PINNED_TARGET=hana-gpu NEXTEST_PROFILE=
+parse_command_arguments "$@"
+compose_nextest_args
+[[ "$PKG" == "$1" ]]
+run_local_test
+RUN_LOG=log RUN_STARTED=0 EXIT_STATUS=0 CACHE_DIR=
+build_seconds() { echo 0; }
+note_event() { :; }
+finish_run completed
+'''
+            names = ["tui_pane", "cargo-tile", "cargo-port"]
+            _ = (root / "cargo-metadata").write_text(json.dumps({
+                "workspace_root": directory, "workspace_members": names,
+                "packages": [{"id": name, "name": name, "features": {},
+                              "targets": [{"name": name, "kind": ["lib"], "test": True}]} for name in names],
+            }))
+            result = subprocess.run(
+                ["bash", "-e", "-c", script, "package-test", *arguments], cwd=root,
+                env=verify_test_environment(), text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
+            )
+            calls = root / "calls"
+            lines = calls.read_text().splitlines() if calls.exists() else []
+            return result, [line.rstrip("\0").split("\0") for line in lines]
+
+    def test_one_package_keeps_the_nextest_arguments(self) -> None:
+        result, calls = self.package_run("tui_pane")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [["cargo", "nextest", "run", "--no-fail-fast", "--workspace", "--lib",
+                                  "-E", "package(tui_pane)", "--no-tests=warn"]])
+        self.assertEqual(result.stdout, "")
+
+    def test_three_packages_use_one_call_and_keep_only_the_nextest_summary(self) -> None:
+        result, calls = self.package_run("tui_pane,cargo-tile,cargo-port")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:3], ["cargo", "nextest", "run"])
+        self.assertEqual(calls[0].count("--lib"), 1)
+        self.assertEqual(calls[0][calls[0].index("-E") + 1],
+                         "(package(=tui_pane) | package(=cargo-tile) | package(=cargo-port))")
+        self.assertNotIn("--status-level", calls[0])
+        self.assertNotIn("--show-progress", calls[0])
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), [
+            "    PASS [0.01s] (1/3) tui_pane first",
+            "    PASS [0.02s] (2/3) cargo-tile::integration second",
+            "    TRY 2 PASS [0.03s] (3/3) cargo-tile third",
+            "    Summary [0.06s] 3 tests run: 3 passed, 0 skipped",
+        ])
+
+    def test_invalid_package_lists_stop_before_cargo(self) -> None:
+        empty = "verify.sh: the package list contains an empty name."
+        for arguments, message in (
+            (("tui_pane,cargo-port", "--features", "tui_pane/fast debug"),
+             "verify.sh: use --features package/feature for several packages."),
+            (("tui_pane,unknown",), "verify.sh: package unknown not found in workspace"),
+            ((",tui_pane",), empty), (("tui_pane,",), empty), (("tui_pane,,cargo-port",), empty),
+            (("tui_pane,cargo-port,tui_pane",), "verify.sh: repeated package: tui_pane"),
+            (("tui_pane,cargo-port", "--test", "smoke"), "verify.sh: --test accepts only one package."),
+        ):
+            with self.subTest(arguments=arguments):
+                result, calls = self.package_run(*arguments)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stderr.splitlines(), [message])
+                self.assertEqual(calls, [])
+
+    def test_admission_probe_skips_package_report_and_cache(self) -> None:
+        script = shell_functions(Path(__file__).with_name("verify.sh"), "finish_run") + """
+VERIFY_MULTI_TEST=1 VERIFY_PACKAGE=a,b RUN_LOG=log EXIT_STATUS=0
+CACHE_DIR=. BUILDLOG_FIRST_STEP_REQUEST=request
+cache_record() { echo cached; }
+finish_run completed
+[[ ! -e log && -z "$RUN_LOG" ]]
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "log").touch()
+            result = subprocess.run(
+                ["bash", "-e", "-c", script], cwd=directory, env=verify_test_environment(),
+                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [])
+
     def test_verify_refuses_an_invalid_verb_list_before_setup(self) -> None:
         script = Path(__file__).with_name("verify.sh")
         cases = (("test,unknown",), ("test,build",), ("test,",), ("test,,doc",),
-                 ("test,lint", "--test", "one"), ("test,lint", "+"))
+                 ("test,lint", "--test", "one"), ("test,lint", "+"), ("test,lint", "a,b"))
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "trace"
             environment = {**verify_test_environment(), "VERIFY_PY_TRACE": str(trace)}

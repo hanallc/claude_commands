@@ -272,7 +272,33 @@ On the Mac, Herdr supplies both the PID and argv.
 
 Claude processes use their Claude session id.
 Codex processes use their Codex thread id.
-A fresh Codex uses its pane session report before it has a resume argument.
+The launchers pass `--no-daemon` once for interactive Codex starts, resumes and forks.
+The builder preserves noninteractive commands such as `exec` and `mcp list`.
+A fresh Codex process with `--no-daemon` uses its pane session report.
+The reader ignores the Herdr session report for daemon clients.
+The daemon can send the report to the pane where the daemon started.
+Herdr can retain that report after the client exits.
+
+The reader checks each Codex home separately.
+
+1. Count live interactive clients. Exclude app servers, `exec` commands and processes with `--no-daemon`.
+2. Count loaded user threads. Exclude ephemeral threads and threads with a parent.
+3. Require equal counts. A client with `resume X` claims X only if X is a loaded user thread.
+4. Require equal counts of unclaimed threads and clients without claims.
+5. Accept each unique claim. Match a client without a claim only if one client and one thread remain and their working folders match.
+
+A plain hand session can have a loaded user thread before the first prompt.
+The reader counts a client with `-c` unless its arguments include `--no-daemon`.
+Codex can run that client without the daemon.
+If the counts differ, end that session.
+Start it again with `codex resume <thread>`.
+Run the command again.
+
+Restart can confirm the expected thread without a pane report.
+If the reader cannot prove the thread, it reports the home, candidate PIDs and thread IDs with this instruction.
+
+> Close the other Codex session of <home>, or wait until it ends, then run the command again.
+
 The identity reader excludes only `scripts/herdr/turn_end.py` from the foreground process count.
 Every other foreground process prevents the pane report from proving a sole Codex process.
 Copied `STAFF_ID` values, folders, names, and retired pane marks do not select rows.

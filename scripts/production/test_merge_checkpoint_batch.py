@@ -189,8 +189,9 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     validation_push = merge_checkpoint.run_validation_push
 
                     def stop_after_push(command: list[str], checkout: Path, log: Path, environment: dict[str, str],
-                                        *, pass_fds: tuple[int, ...] = ()) -> str:
-                        output = validation_push(command, checkout, log, environment, pass_fds=pass_fds)
+                                        *, pass_fds: tuple[int, ...] = (),
+                                        wait: merge_checkpoint.ValidationWait = merge_checkpoint.wait_complete) -> str:
+                        output = validation_push(command, checkout, log, environment, pass_fds=pass_fds, wait=wait)
                         if "--publish-only" in command:
                             published = command[-1]
                             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)

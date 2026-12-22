@@ -432,7 +432,7 @@ class CloneCommandTests(StaffTestCase):
         stop.assert_called_once_with(clone.current_session, "claude")
         started.assert_called_once()
         self.assertEqual(started.call_args.args[1:3], (pane, "codex"))
-        self.assertEqual(cast(list[str], started.call_args.args[3])[4:], settings)
+        self.assertEqual(cast(list[str], started.call_args.args[3])[4:], ["--no-daemon", *settings])
         resumed = staff.by_id(clone.id)
         assert resumed is not None
         self.assertEqual((resumed.current_session, resumed.home, resumed.clone_of),

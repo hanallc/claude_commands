@@ -8,6 +8,8 @@ import os
 import pickle
 import subprocess
 import tempfile
+import time
+import tracemalloc
 import unittest
 from weakref import WeakSet
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -154,7 +156,7 @@ def _codex_part(seconds: int, part: dict[str, object]) -> dict[str, object]:
             "type": "response_item", "payload": part}
 
 
-def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
+def alternating_events(root: Path, count: int) -> tuple[ToolCall, transcripts.EpisodeEvents]:
     step = timedelta(microseconds=1_000)
     cache = PersistentScanCache(root / "stress.pickle")
     with _writer(cache) as writer:
@@ -169,6 +171,11 @@ def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
         events = transcripts.EpisodeEvents(writer.path, "test.jsonl", "Claude", "local")
     shot = ToolCall(START, START + (count + 1) * step, "session", "test.jsonl", "Claude",
                     "studio", "shot", "mcp_brp", tool_use_id="shot")
+    return shot, events
+
+
+def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
+    shot, events = alternating_events(root, count)
     write_episodes(output, split_episodes([shot], 300, tool_events=events))
 
 
@@ -676,7 +683,19 @@ class TranscriptTest(unittest.TestCase):
             self.assertEqual(first.bytes_read, transcript.stat().st_size)
             self.assertLess(cache.path.stat().st_size, 100_000)
             self.assertNotIn(payload[:100].encode(), cache.path.read_bytes())
-            self.assertEqual(scan_calls(root / "claude", root / "codex", cache=cache).bytes_read, 0)
+            for change in ("unchanged", "mtime"):
+                with self.subTest(change=change):
+                    if change == "mtime":
+                        stat = transcript.stat()
+                        os.utime(transcript, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                    again = scan_calls(root / "claude", root / "codex", cache=cache)
+                    self.assertEqual(again.bytes_read, 0)
+                    self.assertEqual(list(again), list(first))
+            line = b'{"type":"system","message":"done"}\n'
+            with transcript.open("ab") as output:
+                _ = output.write(line)
+            appended = scan_calls(root / "claude", root / "codex", cache=cache)
+            self.assertEqual(appended.bytes_read, len(line))
 
     def test_truncated_record_rebuilds_only_once(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -848,11 +867,27 @@ class TranscriptTest(unittest.TestCase):
                 self.assertEqual(sum(chunk.count(b"{") for chunk in iter(lambda: source.read(65536), b"")),
                                  count + 2)
 
+            for event_count in (10_000, 40_000):
+                with self.subTest(event_count=event_count):
+                    shot, events = alternating_events(root, event_count)
+                    groups = {shot.transcript_path: [shot]}
+                    stores = {shot.transcript_path: events}
+                    expected = episode_module.write_scan_episodes(output, groups, {"mcp_brp"}, stores)
+                    tracemalloc.start()
+                    try:
+                        reused = episode_module.write_scan_episodes(output, groups, {"mcp_brp"}, stores)
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                    self.assertEqual(reused, expected)
+                    self.assertLess(peak, 2 * 1024 * 1024, f"Reused {output.stat().st_size} report bytes")
+
     def test_append_does_not_read_previous_event_stream(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "claude" / "session.jsonl"
-            _claude_case(path, [("Bash", "grim /tmp/front.png", "done"), ("Bash", "grim /tmp/back.png", "done")])
+            _claude_case(path, [("Bash", "grim /tmp/front.png", "done"), ("Read", "", "text"),
+                                ("Bash", "grim /tmp/back.png", "done")])
             rows = path.read_text().splitlines(keepends=True)
             _ = path.write_text("".join(rows[:2]))
             cache = PersistentScanCache(root / "scan.pickle")
@@ -867,6 +902,46 @@ class TranscriptTest(unittest.TestCase):
             output = root / "episodes.jsonl"
             write_episodes(output, split_episodes(result, 300, tool_events=result.event_records[str(path)]))
             self.assertEqual(read_episodes(output), split_episodes(full, 300, tool_events=full.tool_events))
+
+            with transcripts.scan_lock(root):
+                reused = scan_calls(path.parent, root / "codex", cache=cache, source_host="mac", defer_events=True)
+            events = reused.event_records[str(path)]
+            self.assertEqual([(event.agent, event.source_host) for event in events.all_events()],
+                             [(event.agent, event.source_host) for event in full.tool_events])
+            with events.windows() as windows:
+                for split in (300, 900):
+                    with self.subTest(split=split):
+                        write_episodes(output, split_episodes(result, split, tool_events=windows))
+                        self.assertEqual(read_episodes(output), split_episodes(full, split, tool_events=full.tool_events))
+
+            for zone, reader_zone in ((timezone.utc, "UTC"), (None, "UTC"), (None, "America/New_York")):
+                with self.subTest(zone=zone, reader_zone=reader_zone):
+                    earlier = START - timedelta(days=2)
+                    replacement = root / path.name
+                    _claude_case(replacement, [("Read", "", "earlier")])
+                    prefix = replacement.read_text().replace('"0"', '"earlier"')
+                    for seconds in (0, 5):
+                        stamp = START + timedelta(seconds=seconds)
+                        local = (earlier + timedelta(seconds=seconds)).replace(tzinfo=zone)
+                        prefix = prefix.replace(stamp.isoformat(), local.isoformat())
+                    _ = replacement.write_text(prefix + "".join(rows))
+                    _ = replacement.replace(path)
+                    try:
+                        with patch.dict(os.environ, {"TZ": "UTC"}):
+                            time.tzset()
+                            with transcripts.scan_lock(root):
+                                mixed = scan_calls(path.parent, root / "codex", cache=cache, defer_events=True)
+                            stored = mixed.event_records[str(path)]
+                            os.environ["TZ"] = reader_zone
+                            time.tzset()
+                            with stored.windows() as windows:
+                                self.assertEqual(list(windows.between(path.stem, START, START + timedelta(minutes=2))),
+                                                 list(stored.between(path.stem, START, START + timedelta(minutes=2))))
+                                for reader in (stored, windows):
+                                    matches = reader.between(path.stem, earlier, earlier + timedelta(seconds=10))
+                                    self.assertEqual([event.tool_use_id for event in matches], ["earlier"])
+                    finally:
+                        time.tzset()
 
     def test_cache_version_and_damage_trigger_cold_rebuild(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

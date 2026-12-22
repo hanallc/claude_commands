@@ -186,8 +186,10 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
               patch("builtins.print") as output):
             row = registry_rows.RowChange("roles", "producer.dwight", line)
             with main_push_lock.merge_lock(self.repo, "cast-test"):
-                configuration = producer_cast.save_profile(row)
-                _ = producer_cast.save_profile(row)
+                configuration = producer_cast.save_profile(models_registry.prepare_cast_profile(
+                    models_registry.current_launch_snapshot(), row))
+                _ = producer_cast.save_profile(models_registry.prepare_cast_profile(
+                    models_registry.current_launch_snapshot(), row))
                 save.assert_called_once()
                 self.assertTrue(save.call_args.kwargs["publish_conditionally"])
                 output.assert_any_call("The producer.dwight row is live now. The running merge publishes it to main.")
@@ -791,7 +793,7 @@ mac.hosts=mac-fixture.local
                 patch.object(fcntl, "flock", observe_lock), ThreadPoolExecutor(max_workers=1) as executor:
             def start_save(checkout: Path, rows: waiting_rows.WaitingRows,
                            environment: dict[str, str] | None = None) -> None:
-                if environment is None:
+                if environment is not None and environment["GIT_INDEX_FILE"].endswith("/waiting-rows.index"):
                     saves.append(executor.submit(save))
                     self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
                     self.assertTrue(blocked.is_set(), "The Save acquired the lock during the move")

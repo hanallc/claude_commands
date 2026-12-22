@@ -3937,6 +3937,18 @@ class AccountsTests(unittest.TestCase):
                                        datetime(2026, 10, 10, tzinfo=timezone.utc)), [])
         self.assertEqual(log.read_bytes(), before)
 
+    def test_selection_reads_one_claude_directory_once_for_many_sessions(self) -> None:
+        self.login_directory("claude3", "unit@example.invalid")
+        directory = accounts.account_dir("claude3")
+        owners = [sessions.SessionRecord(pid=pid, sessionId=str(pid), name=str(pid),
+                  messagingSocketPath="/fixture.sock", updatedAt=1, tmux="", formerNames=[]) for pid in range(10001, 10011)]
+        with (patch.object(sessions, "live_sessions", return_value=owners),
+              patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
+              patch.object(account, "claude_account", wraps=account.claude_account) as read):
+            selection = accounts.claude_account_selection()
+        self.assertTrue(selection.is_in_use("unit@example.invalid"))
+        self.assertEqual(read.call_args_list.count(call(directory)), 1)
+
     def test_account_selection_uses_whoami_accounts_in_use_type_and_checked_directories(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
         self.login_directory("claude3", "unit@example.invalid")

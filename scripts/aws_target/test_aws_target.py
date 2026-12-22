@@ -1425,11 +1425,16 @@ class TurnOnPriceReadTests(CostFixture):
         self.assertEqual(self.starts, [(self.settings, self.state)])
 
     def test_the_tick_refreshes_the_account_with_only_hana_gpu_on(self) -> None:
-        self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\nenabled.hana-gpu=on')
-        with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
-            self.tick()
-        self.assertEqual(self.starts, [(self.settings, self.state)])
-        charges.assert_called_once()
+        for target in ('hana-gpu', 'cargo-aws'):
+            with self.subTest(target=target):
+                self.starts.clear()
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\n'
+                    + f'enabled.hana-gpu={"on" if target == "hana-gpu" else "off"}\n'
+                    + f'enabled.cargo-aws={"on" if target == "cargo-aws" else "off"}')
+                with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
+                    self.tick()
+                self.assertEqual(self.starts, [(self.settings, self.state)])
+                charges.assert_called_once()
 
     def test_the_tick_starts_no_read_while_a_quota_row_is_current(self) -> None:
         _ = (self.state / 'spot-prices.json').write_text(json.dumps({'prices': [], 'regions': [

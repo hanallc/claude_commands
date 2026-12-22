@@ -93,14 +93,17 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
-- **Merge tests:** <backticked commands for the integration checkout on every merge,
-  in addition to the changed packages' tests. The nightly run checks types.
-  Exclude type checks from Merge tests.
-  Use `bash ~/.claude/scripts/direct/verify.sh test app`, for example.
-  Text after the first unbackticked `(` is commentary>; `—` if none. Each command runs with no shell;
-  `~` and `$VAR` expand. Its first word must be on PATH or an executable file in the
-  checkout: a package name, a directory or an unset variable is refused before the merge
-  starts
+- **Merge tests:** Use `—` for no extra tests. By default, the merge tests each package that owns a changed file.
+  Write changed crates and their dependents without backticks in place of crate names.
+  This rule also selects crates that name changed files in Rust source and all direct and indirect workspace dependents.
+  A non-Markdown change outside the member folders or in the root package selects all workspace members.
+  A Markdown file in a member package, including the root package, selects that package and its dependents.
+  An external Markdown file selects only crates that name it and their dependents.
+  You can also list commands in backticks, such as `bash ~/.claude/scripts/direct/verify.sh test app`.
+  Each command runs on every merge in the integration checkout without a shell.
+  The first `(` outside backticks starts a comment. The merge expands `~` and `$VAR` and refuses unset variables.
+  The first word must name a program on PATH or an executable file in the checkout.
+  Exclude type checks. The nightly run checks types.
 - **Capacity:** <cores and memory read by /producer:greenlight, and the unit count it allows>
 - **UX guide:** <path to the project's UX rules, e.g. `~/rust/hanadocs/ux`>; omit when
   nothing users see changes

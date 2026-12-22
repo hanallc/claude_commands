@@ -231,6 +231,8 @@ class MergeEvidence:
         self.deferred_repositories = deferred_repositories
         self.checkout = checkout
         self.diagnostic = diagnostic
+        self.fetched_main: dict[Path, bool] = {}
+        self.fetched_branches: dict[tuple[Path, str], bool] = {}
         self.exact_tips = {tip for row in rows for tip in row.tips}
         self.destinations: dict[str, Path | None] = {}
         self.identities: dict[Path, Repository | None] = {}
@@ -258,7 +260,8 @@ class MergeEvidence:
                 return True
         return False
 
-    def carried(self, repo: Path, commit: str, deadline: float, *, on_main: bool = False) -> bool:
+    def carried(self, repo: Path, commit: str, deadline: float, *, on_main: bool = False,
+                merge_branches: Callable[[], tuple[str, ...]] | None = None) -> bool:
         if not on_main and commit in self.exact_tips:
             return True
         scoped: list[tuple[MergeRow, Path | None, tuple[str, ...]]] = []
@@ -307,7 +310,35 @@ class MergeEvidence:
                     raise ValueError(f"{row.destination}: the merge ancestry is unavailable")
             if any(contains(target, commit, tip, deadline) for tip in known):
                 carried = True
-        return carried
+        if carried or merge_branches is None:
+            return carried
+
+        require_checkpoint_commit(repo, commit, deadline)
+        if repo not in self.fetched_main:
+            try:
+                refresh_main(repo, deadline)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                raise
+            except (OSError, ValueError):
+                self.fetched_main[repo] = False
+                raise
+            self.fetched_main[repo] = True
+        for branch in merge_branches():
+            ref = f"refs/remotes/origin/{branch}"
+            if ref == MAIN_REF:
+                continue
+            key = repo, ref
+            if key not in self.fetched_branches:
+                try:
+                    _ = _git(repo, ["fetch", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}"], deadline)
+                    self.fetched_branches[key] = True
+                except TimeoutError:
+                    raise
+                except (OSError, ValueError):
+                    self.fetched_branches[key] = False
+            if self.fetched_branches[key] and contains(repo, commit, ref, deadline, local_only=True):
+                return True
+        return False
 
 
 def checkpoint_showrunner(unit: staff.StaffRow | None, members: staff.StaffSnapshot) -> staff.StaffRow | None:

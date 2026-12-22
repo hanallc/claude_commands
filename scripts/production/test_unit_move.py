@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.message import review_hold, send, sessions
+from scripts.message import codex_daemon
 from scripts.message.codex_test_support import write_codex_account
 from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
@@ -1168,6 +1169,12 @@ print(finished_output.staff_home_output_use(path, root))
                 panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1",
                     "terminal_id": "kept-terminal", "label": self.owner.name, "session_id": self.owner.current_session}]
                 resumed: list[tuple[str, list[str]]] = []
+                def loaded_sessions(path: Path, **_options: object) -> list[codex_daemon.DaemonSession]:
+                    if kind != "codex" or not backend.live or path.parent.parent != self.home / ".codex":
+                        return []
+                    folder = self.destination if resumed else self.source
+                    return [codex_daemon.DaemonSession(self.owner.current_session, str(folder), "idle", user_thread=True)]
+
                 def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
                     self.assertEqual(identity, self.owner.current_session)
                     return sessions.LiveSessionProcess(998041) if backend.live and kind == "claude" else sessions.SessionNotLive()
@@ -1216,6 +1223,7 @@ print(finished_output.staff_home_output_use(path, root))
                         "foreground_processes": [{"pid": pid, "name": kind if backend.live else "zsh", "argv": argv}]}}
                 configured = self.configured_backend(kind)
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=real_start),
+                      mock.patch.object(codex_daemon, "loaded_sessions", side_effect=loaded_sessions),
                       mock.patch.object(member_launch, "configured_launch", return_value=configured),
                       mock.patch.object(herdr, "read_conversation", side_effect=conversation),
                       mock.patch.object(restart, "stop_row", side_effect=stop),

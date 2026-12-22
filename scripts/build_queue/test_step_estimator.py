@@ -33,6 +33,12 @@ class FilteredNextestHistoryTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "admission").mkdir()
 
+    def test_progress_mode_does_not_filter_a_package_list(self) -> None:
+        command = ["cargo", "nextest", "run", "--workspace", "-E", "(package(=a) | package(=b))",
+                   "--status-level", "pass", "--show-progress", "none", "--no-tests=warn"]
+        self.assertEqual(step_estimator.test_selection(command).scope, "full")
+        self.assertEqual(step_estimator.test_selection(command + ["smoke"]).scope, "filtered")
+
     def sample(self, step: str, gib: float, *, package: str = "", filtered: bool = False,
                call_id: str = "") -> None:
         with (self.root / "admission/anon_peaks.jsonl").open("a", encoding="utf-8") as output:

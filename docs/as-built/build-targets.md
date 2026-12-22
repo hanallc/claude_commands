@@ -15,12 +15,15 @@ A held target admits only work that its hold rules permit.
 ### Targets: `config/build_targets.conf` and `scripts/build_targets/target_config.py`
 
 - `scripts/lib/conf.py` reads the config as `key=value` lines.
-  `targets=mac,natedev` lists the shipped targets in selection order.
+  No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
+  The target accepts only direct `cargo nextest run` tests for cargo-liner with the merge test mark.
+  Local steps, tree writes and macOS tests cannot use it.
+  The hourly Spot cap is 0.157 USD. The queue tries the next target if the box cannot run the test.
   natedev uses `kind.natedev=local` and `platform.natedev=linux`.
   The Mac uses `kind.mac=ssh`, `platform.mac=macos`, and `settings.mac=mac_test.conf`.
   `config/mac_test.conf` retains the Mac settings.
   The user removed the permanent AWS builder.
-  Cloud gates remain separate from this target registry.
+  The registry lists the cloud gate scaler and the Cargo test target.
 - The `needs` key beside an AWS lane names its machine kind.
 - The `cap` key gives its maximum Spot price in USD per hour.
 - A Hana GPU test counts in the Hana lane and the GPU test lane.
@@ -776,7 +779,7 @@ No package selects the whole workspace.
 | --- | --- |
 | `check [<package>]` | Workspace check; a package owns feature names without a slash. |
 | `build [<package>]` | Workspace build; a package owns feature names without a slash. |
-| `test [<package>] [--test <name>]` | Workspace or package tests; an optional integration target uses `--test`. |
+| `test [<package>[,<package>...]] [--test <name>]` | One nextest call runs the workspace or the named packages. Use `--test` with at most one package. |
 | `lint [<package>] [--check]` | Workspace judgment and scoped local formatting. |
 | `doc [<package>]` | Workspace rustdoc against staged content. |
 | `example [<package>] [--name <name>]` | Workspace or named example selection. |
@@ -1022,8 +1025,28 @@ Token wait timestamps read `scripts/lib/user_zone.py` directly and need no `USER
 
 `verify.sh` starts `verify_helper.py` with `coproc` before its first synchronous helper call.
 The helper imports each Python program once and calls its existing `main` on the main thread.
-Each request carries the arguments, environment, working directory, and input text.
-The helper restores this state after each call.
+`verify.sh` holds the lock on descriptor 72 while it writes a request and reads the reply.
+Each field ends with a NUL byte. The fields have this order.
+
+1. An empty field and the form name `verify-request-2`.
+2. The program, working directory, argument count and arguments.
+3. The input text, forwarded entries and an empty field.
+4. The raw output of `command env -0` and an empty field.
+5. The end marker `=verify-request-end`, a space and the exit status of `env` in one field.
+
+The helper reads through the end marker and uses the last form name as the start of the request.
+This discards any partial request from a writer that stopped.
+The helper requires a valid argument count, enough fields, an empty field before the end marker and status zero.
+It ignores other empty fields in the environment.
+For an incomplete request, it returns `fallback` and two empty fields without starting a program. It then accepts the next request.
+
+If the first nonempty field differs from the form name, the helper cannot locate the end of the request.
+It closes the request pipe, returns one `fallback` reply and stops.
+The shell runs this call and later calls in separate processes.
+
+The helper keeps only ASCII names that match `[A-Za-z_][A-Za-z0-9_]*` and excludes `_`.
+The request writer ignores SIGPIPE only during the write and restores the default action before it continues.
+The helper restores its arguments, working directory, environment and streams after each call.
 Between calls the helper waits in `/`, so a call can remove the folder where verify.sh started the helper.
 Each call runs in a copy of the helper's context, so a `ContextVar` value lasts for one call, as in its own process.
 It returns the exit status and captured output to the caller.
