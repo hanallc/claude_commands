@@ -340,6 +340,8 @@ No reader invents a replacement account.
 
 `account_for_group_launch()` resolves unit and showrunner launches.
 A new worker, unit, or child showrunner uses its parent's kind to select the live or test route.
+`accounts.py test-accounts submit` saves the test route. It refuses a Claude account that a live group uses, and an account of a live member pin.
+The Codex test account can be the account of the live workers.
 A saved unit launch checks the unit's kind, or its parent's kind before admission.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
