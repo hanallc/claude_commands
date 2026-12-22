@@ -3690,6 +3690,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
                 for _ in range(2):
                     paths = copy.split_destinations(finding, base)
+                    self.assertEqual(copy.split_destinations(finding, ""), paths)
+                    self.assertIn(PARENT_FILE, copy.pipeline_footprint(ticket, frozenset()))
                     self.assertEqual(paths.new, ("crates/alpha/src/new.rs",))
                     self.assertEqual(paths.existing, (PARENT_FILE,))
                     self.assertIn(PARENT_FILE, copy.pipeline_footprint(ticket, frozenset({base})))
@@ -3815,6 +3817,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     ticket = copy.ticket_get("7001")
                     plan = copy.open_ticket_reservation(ticket)
                     self.assertIn("pending.rs", plan.editable_paths)
+                    self.assertIn("pending.rs", copy.pipeline_footprint(ticket, frozenset()))
                     extra = copy.reservation_plan(ticket, plan.base, frozenset(), extra_paths=frozenset({"actual.rs"}))
                     assert isinstance(extra, style_ledger.TicketReservation)
                     self.assertIn("actual.rs", extra.paths)

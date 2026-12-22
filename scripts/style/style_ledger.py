@@ -5873,16 +5873,21 @@ class Ledger:
         if not added:
             return tuple(current)
         allowed = approved()
-        plan, overlap = cast(tuple[dict[str, object] | None, object],
-                             _decision(writer, "reservation-approved", identity, added, sorted(allowed)))
+        overlap = _decision(writer, "reservation-approved", identity, added, sorted(allowed))
         if overlap == "queued":
-            reply = self._ticket_read("widen_overlap", locked=True, id=identity, paths=added)
+            request = json.dumps({"operation": "widen_overlap", "id": identity, "paths": added})
+            try:
+                with _rule_request.session(_requirements(writer)):
+                    reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
+            except (OSError, style_reader.ReaderError) as error:
+                raise LedgerError(str(error)) from error
             if reply["revision"] != {"revision": revision}:
                 raise ChangedBeforeLock(f"{identity}: reservation changed during widening")
             overlap = reply["overlap"]
         if overlap is not None:
             holder, common = cast(tuple[str, list[str]], overlap)
             raise TicketPathOverlap(frozenset(common), holder)
+        plan = cast(dict[str, object] | None, _decision(writer, "reservation-widened-plan", identity, added))
         now = _now()
         self._apply_rust_ticket("widen", {
             "id": identity, "revision": revision, "recorded_at": now,
@@ -5952,8 +5957,7 @@ class Ledger:
             reply = json_object(_decision(writer, "reservation-plan", request))
             if "search" in reply:
                 words = self._reader_word_class.value if self._maintaining_findings else "ascii"
-                with _rule_request.session(_requirements(writer)):
-                    result = self._path_read(proposal={"input": reply["search"], "word_class": words})
+                result = self._path_read(proposal={"input": reply["search"], "word_class": words})
                 if "plan" in result:
                     result = json_object(_decision(writer, "reservation-finish", ticket["id"], ticket["unit"],
                                                    change, result["plan"]))
@@ -6074,18 +6078,21 @@ class Ledger:
 
     def open_ticket_reservation(self, ticket: TicketRecord, *, base: str = "") -> TicketReservation:
         """Plan queued work and require a saved plan for work that reached assignment."""
+        if self._ticket_writer is not None:
+            reply = json_object(_decision(self._ticket_writer, "reservation-open", ticket["id"], ticket["state"], base, []))
+            if "resolve" in reply:
+                return self._plan_assignment(ticket, self._reservation_base(ticket))
+            if "queued" in reply:
+                return self._plan_assignment(ticket, text(reply["queued"]))
+            return self._decode_reservation(json_object(reply["plan"]))
         if ticket["state"] == "queued":
             return self._plan_assignment(ticket, base or self._reservation_base(ticket))
-        if self._ticket_writer is not None:
-            data = cast(str, _decision(self._ticket_writer, "reservation-saved", ticket["id"]))
-        else:
-            row = cast(tuple[str] | None, self._connection.execute(
-                "SELECT plan FROM ticket_reservations WHERE ticket=?", (ticket["id"],),
-            ).fetchone())
-            if not row:
-                raise LedgerError(f"{ticket['id']}: missing saved reservation")
-            data = row[0]
-        return self._decode_reservation(data)
+        row = cast(tuple[str] | None, self._connection.execute(
+            "SELECT plan FROM ticket_reservations WHERE ticket=?", (ticket["id"],),
+        ).fetchone())
+        if not row:
+            raise LedgerError(f"{ticket['id']}: missing saved reservation")
+        return self._decode_reservation(row[0])
 
     @staticmethod
     def _decode_reservation(data: str | dict[str, object]) -> TicketReservation:
@@ -6248,10 +6255,11 @@ class Ledger:
         return self._reserve_references(plan, commits)
 
     def _reserve_references(self, plan: TicketReservation, commits: frozenset[str]) -> TicketReservation:
+        if self._ticket_writer is not None:
+            reply = self._path_read(expand={"plan": self._reservation_data(plan), "commits": sorted(commits)})
+            return self._decode_reservation(json_object(reply["plan"]))
         entries = set(plan.entries)
         for commit in sorted(commits):
-            if self._ticket_snapshot_available() and not self._maintaining_findings:
-                self._read_reference_names(commit, plan.reference_names)
             for name in sorted(plan.reference_names):
                 entries.update(ReservedPath(path, ReservationRole.REFERENCE_UPDATE)
                                for path in self.files_naming(commit, name, ("*.rs", "*.md")))
@@ -6262,15 +6270,14 @@ class Ledger:
 
     def pipeline_footprint(self, ticket: TicketRecord, commits: frozenset[str]) -> frozenset[str]:
         """Return the explicit paths in the ticket plan and its references at the requested commits."""
-        if ticket["state"] != "queued":
-            saved = self.open_ticket_reservation(ticket)
-            if self._ticket_writer is None:
-                return self._reserve_references(saved, commits).paths
-            if not commits or not (saved.reference_names or saved.scan_path_attributes):
-                return saved.paths
-            reply = self._path_read(references={"commits": sorted(commits), "names": sorted(saved.reference_names),
-                                                "attributes": saved.scan_path_attributes})
-            return saved.paths.union(cast(list[str], reply["paths"]))
+        if self._ticket_writer is not None:
+            reply = json_object(_decision(self._ticket_writer, "reservation-open", ticket["id"], ticket["state"],
+                                          ticket["base"], sorted(commits)))
+            if "plan" in reply:
+                saved = self._decode_reservation(json_object(reply["plan"]))
+                return self._reserve_references(saved, commits).paths if reply["search"] else saved.paths
+        elif ticket["state"] != "queued":
+            return self._reserve_references(self.open_ticket_reservation(ticket), commits).paths
         result = self.reservation_plan(ticket, ticket["base"], commits)
         if isinstance(result, RefusedReservation):
             raise LedgerError(result.reason)
@@ -6278,6 +6285,9 @@ class Ledger:
 
     def _path_read(self, **selection: object) -> dict[str, object]:
         try:
+            if self._ticket_writer is not None and not _rule_request.in_setup():
+                with _rule_request.session(_requirements(self._ticket_writer)):
+                    return _rule_request.read("ticket_paths", repo=str(self.repo), selection=selection)
             return _rule_request.read("ticket_paths", repo=str(self.repo), selection=selection)
         except (OSError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(str(error)) from error
@@ -6285,7 +6295,7 @@ class Ledger:
     def split_destinations(self, finding: HeldFinding, base: str) -> DestinationPaths:
         """Classify the split destinations that the finding names."""
         if self._ticket_writer is not None:
-            reply = self._path_read(split={"base": base or "HEAD", "kind": finding.kind,
+            reply = self._path_read(split={"base": base, "kind": finding.kind,
                                            "path": finding.path, "after": finding.after})
             return DestinationPaths(tuple(cast(list[str], reply["new"])), tuple(cast(list[str], reply["existing"])))
         return self._classify_destinations(
@@ -6294,11 +6304,11 @@ class Ledger:
     def _classify_destinations(self, paths: Iterable[str], base: str) -> DestinationPaths:
         """Use the ticket base to distinguish new files from ordinary edits."""
         paths = tuple(paths)
+        if self._ticket_writer is not None:
+            reply = self._path_read(classify={"base": base, "paths": paths})
+            return DestinationPaths(tuple(cast(list[str], reply["new"])), tuple(cast(list[str], reply["existing"])))
         if not paths:
             return DestinationPaths()
-        if self._ticket_writer is not None:
-            reply = self._path_read(classify={"base": base or "HEAD", "paths": paths})
-            return DestinationPaths(tuple(cast(list[str], reply["new"])), tuple(cast(list[str], reply["existing"])))
         tip = self._tip(base or "HEAD")
         new: list[str] = []
         existing: list[str] = []
