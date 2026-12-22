@@ -1,6 +1,6 @@
 """Test copies checkout."""
 from __future__ import annotations
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 import json
 import os
@@ -20,6 +20,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.copies import remote_copy_records
+from scripts.copies.copy_run_state import CopyRunWait
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_hold.owning_session import NoOwningSession
@@ -130,6 +131,44 @@ class StandingTests(StandingCopyFixture):
             self.assertEqual(copies.run_copy(args, ("bash", "verify.sh", "check"), policy, copies.NO_MERGE), 0)
         self.assertEqual(len(launched), 2)
         self.assertEqual(published, [launched[0], launched[1] / "source"])
+
+    def test_run_holds_the_source_name_through_the_code_copy_and_releases_it_before_wait(self) -> None:
+        hold = build_folders.hold_path_changes
+        contested: list[Path] = []
+
+        @contextmanager
+        def compete(changes: Iterable[Path], *, extra: Iterable[build_folders.PublicationName] = ()
+                    ) -> Generator[build_folders.PublicationHold]:
+            paths = tuple(changes)
+            with ExitStack() as attempt:
+                if len(paths) == 1 and paths[0].name == "run-code":
+                    folder = paths[0].parent
+                    state = folder_publication.publication_state((folder.parent,), paths=(folder,))
+                    key = folder_publication.PublicationKey(folder.parent, (folder.name,))
+                    lock = folder_publication.publication_lock_path(state, key)
+                    try:
+                        _ = attempt.enter_context(folder_publication.publication_lock(
+                            state, lock, exclusive=True, wait=False, busy=folder_publication.PublicationNameHeld(key)))
+                    except folder_publication.PublicationNameHeld:
+                        contested.append(folder)
+                with hold(paths, extra=extra) as held:
+                    yield held
+
+        def start_wait(state: CopyRunWait) -> None:
+            folder = state.pin.parent.parent
+            self.assertEqual(contested, [folder])
+            for relative in ("scripts/copies/copies.py", "config/copies.conf"):
+                self.assertEqual((state.pin.parent / relative).read_bytes(),
+                                 (state.original.parents[2] / relative).read_bytes())
+            with build_folders.independent_publications(), hold((folder,)):
+                self.assertEqual(Path.cwd(), folder / "source")
+            raise SystemExit(0)
+
+        args = copies.CopyArguments(repo=str(self.source), item="L2887")
+        with (mock.patch.object(build_folders, "hold_path_changes", compete),
+              mock.patch.object(copies, "start_copy_wait", start_wait), self.assertRaises(SystemExit) as stopped):
+            _ = copies.run_copy(args, ("true",), copies.CommittedSource(self.head), copies.NO_MERGE, wait_args=())
+        self.assertEqual(stopped.exception.code, 0)
 
     def test_requested_source_puts_the_snapshot_in_the_build_root(self) -> None:
         with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:

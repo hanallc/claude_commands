@@ -2010,9 +2010,9 @@ def validate_item(item: ListItem) -> None:
     _validate_tags(item.tags)
     validate_review_keys(item.reviews)
     _validate_asks(item.asks)
-    for report in (item.report, *item.later_reports):
-        if isinstance(report, NoListReport):
-            continue
+    if item.later_reports and item.report is NoListReport.ABSENT:
+        raise ListError("later reports require a first report")
+    for report in item_reports(item):
         validate_one_line(report.evidence_key, "report evidence key")
         if report.original_evidence_key:
             validate_one_line(report.original_evidence_key, "original report evidence key")
@@ -2183,6 +2183,49 @@ def read_tags(value: object) -> tuple[Tag, ...]:
     tags = tuple(dict.fromkeys(Tag(field_text(entry, "tag")) for entry in cast(list[object], value)))
     _validate_tags(tags)
     return tags
+
+
+def item_reports(item: ListItem) -> tuple[ListReport, ...]:
+    return (item.report, *item.later_reports) if isinstance(item.report, ListReport) else ()
+
+
+def report_with_key(item: ListItem, key: str, scope: str = "") -> ListReport | NoListReport:
+    match: ListReport | NoListReport = NoListReport.ABSENT
+    for report in item_reports(item):
+        if report.evidence_key == key:
+            return report
+        if match is NoListReport.ABSENT and scope and report.submission_scope == scope:
+            match = report
+    return match
+
+
+def with_report(item: ListItem, report: ListReport) -> ListItem:
+    first = item.report
+    if isinstance(first, ListReport) and first.kind is report.kind and first.evidence_key == report.evidence_key:
+        return replace(item, report=report)
+    later = item.later_reports
+    for index, saved in enumerate(later):
+        if saved.kind is report.kind and saved.evidence_key == report.evidence_key:
+            return replace(item, later_reports=(*later[:index], report, *later[index + 1:]))
+    if isinstance(first, NoListReport):
+        return replace(item, report=report)
+    return replace(item, later_reports=(*item.later_reports, report))
+
+
+def map_reports(item: ListItem, change: Callable[[ListReport], ListReport]) -> ListItem:
+    first = change(item.report) if isinstance(item.report, ListReport) else item.report
+    return replace(item, report=first, later_reports=tuple(map(change, item.later_reports)))
+
+
+def with_proof(item: ListItem, proof: ListProof) -> ListItem:
+    if any(saved.id == proof.id for saved in item.proofs):
+        return item
+    return replace(item, proofs=(*item.proofs, proof))
+
+
+def change_verdicts(item: ListItem, key: str) -> tuple[ChangeVerdict, ...]:
+    return tuple(entry.what for entry in item.log
+                 if isinstance(entry.what, ChangeVerdict) and entry.what.evidence_key == key)
 
 
 def shown_step(item: ListItem) -> WorkStep | NoStep:
@@ -2888,7 +2931,7 @@ KNOWN_HEADERS = frozenset("""
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
     question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
     asks item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
-    latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports
+    latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
 """.split())
 
@@ -2900,10 +2943,19 @@ def _array(text: str, name: str) -> list[object]:
     return cast(list[object], raw)
 
 
-def _later_reports(text: str) -> tuple[ListReport, ...]:
+def read_later_reports(fields: dict[str, str]) -> tuple[ListReport, ...]:
+    if "later_reports" not in fields and "later_report_review_keys" not in fields:
+        return ()
+    rows = _array(fields.get("later_reports", "[]"), "later_reports")
+    if rows and not fields.get("report"):
+        raise ListError("later reports require a first report")
+    keys = (_array(fields["later_report_review_keys"], "later_report_review_keys")
+            if "later_report_review_keys" in fields else [""] * len(rows))
+    if len(keys) != len(rows):
+        raise ListError("each later report needs one review key slot")
     reports: list[ListReport] = []
-    for row in _array(text, "later_reports"):
-        report = read_report(json.dumps(row))
+    for row, key in zip(rows, keys):
+        report = read_report(json.dumps(row), field_text(key, "later report review key"))
         if not isinstance(report, ListReport):
             raise ListError("missing later report")
         reports.append(report)
@@ -3017,7 +3069,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     design=_read_design(cast(object, json.loads(fields["design"]))) if "design" in fields else NoDesign.ABSENT,
                     working_count=_working_count(int(fields.get("working_count", "0"))),
                     not_before=required_time(fields["not_before"]) if "not_before" in fields else NoTimestamp.UNSET,
-                    later_reports=_later_reports(fields["later_reports"]) if "later_reports" in fields else (),
+                    later_reports=read_later_reports(fields),
                     proofs=tuple(_proof(row) for row in _array(fields["proofs"], "proofs")) if "proofs" in fields else (),
                     unknown_fields=tuple((key, value) for key, value in fields.items() if key not in KNOWN_HEADERS
                                          and not ("question_registration" in fields and key in record_store.QUESTION_PUSH_HEADERS)),

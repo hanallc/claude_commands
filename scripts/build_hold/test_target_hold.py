@@ -13,7 +13,6 @@ from scripts.build_hold import hold_enforcer
 from scripts.build_hold.shared_state_defaults import ssh_hold_target, target_directory
 from scripts.build_targets import targets
 from scripts.mac_test.test_target_state import IsolatedTargetState, build_hold
-from scripts.build_hold.build_hold_test_support import fixture_hold_main
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA
 
@@ -37,7 +36,7 @@ class TargetHoldTests(IsolatedTargetState):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             try:
-                status = fixture_hold_main(arguments)
+                status = build_hold.main(arguments)
             except SystemExit as error:
                 status = error.code if isinstance(error.code, int) else 1
         return subprocess.CompletedProcess(arguments, status, output.getvalue(), errors.getvalue())

@@ -578,6 +578,7 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     if not restart.stop_row(row, client):
         raise ValueError(f"{row.name}: the conversation did not stop")
     for pane, terminal in terminals.items():
+        client.wait_for_shell_after_stop(pane)
         if not client.close_tab_confirmed(pane, target=row.current_session, terminal=terminal):
             raise ValueError(f"{row.name}: the tab did not close")
     shutdown_record.remove_started([row.id])
