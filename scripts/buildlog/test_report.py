@@ -1369,6 +1369,11 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("| first build here (1–49 crates) | 1 |") for line in section), section)
         self.assertIn("| edited crate (1–3 crates) | 0 | — | — | — | — | — |", section)
 
+    def test_rebuild_package_groups_exact_and_plain_names(self) -> None:
+        for expression in ("package(hana)", "(package(=hana) | package(=other))"):
+            with self.subTest(expression=expression):
+                self.assertEqual(report.rebuild_package(f"cargo nextest run -E '{expression}'"), "hana")
+
     def test_nextest_rebuilds_show_packages_top_five_and_empty_cold_bin(self) -> None:
         self.write(self.root / "natedev" / "2026-09.jsonl", cargo_build(
             "previous", started_at=HISTORY_STAMP, ended_at=HISTORY_STAMP, argv=["cargo", "nextest", "run"],

@@ -59,7 +59,7 @@ from scripts.aws_target.config import SpendingSettings, gate_deployment, money, 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY, MEMORY_USED_AWK
-from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
+from scripts.aws_target.gpu_command_policy import PACKAGE_UNION, nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
@@ -507,7 +507,7 @@ def require_standard_nextest_filter(arguments: tuple[str, ...]) -> None:
             filters.append('')
 
     # Filtersets form a union. Require one expression in the form that Verify uses.
-    package = r'package\([\w-]+\)'
+    package = rf'(?:package\([\w-]+\)|{PACKAGE_UNION})'
     test = r'test\([A-Za-z0-9_:]+\)'
     selection = rf'(?:{package} & )?(?:(?:{test}|\({test}(?: \| {test})+\)) & )?'
     exclusion = re.escape(f'not ({groups.value})')

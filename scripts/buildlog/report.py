@@ -769,7 +769,7 @@ def nextest_rebuild_lines(steps: Sequence[KnownCrateStep]) -> list[str]:
 
 def rebuild_package(argv: str) -> str:
     matched = PACKAGE_PATTERN.search(argv)
-    return matched.group(1) if matched else "(unknown)"
+    return matched.group(1).removeprefix("=") if matched else "(unknown)"
 
 
 def package_rebuild_rows(steps: Sequence[KnownCrateStep], classes: RebuildClasses) -> list[list[str]]:
