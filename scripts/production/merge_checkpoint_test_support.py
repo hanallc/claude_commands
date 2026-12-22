@@ -38,7 +38,7 @@ from typing import IO, ClassVar, NamedTuple, cast, override
 from scripts.lib import process_group
 from scripts.lib.git_test_support import fixture_git_environment
 
-from scripts.production import merge_checkpoint
+from scripts.production import merge_checkpoint, showrunners
 from scripts.production import change_review
 from scripts.direct import progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
@@ -96,7 +96,7 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
             cwd: Path | str | None = None, stdin: int | None = None, stdout: int | None = None,
             stderr: int | None = None, input: str | None = None, errors: str | None = None,
             pass_fds: Sequence[int] = ()) -> subprocess.CompletedProcess[str]:
-        # Most calls are Git. Copy the environment and resolve paths only for a fake or the recorder.
+        # Most calls are Git. Copy the environment and resolve paths only for in-process calls.
         executable = Path(shutil.which(command[0], path=(os.environ if env is None else env).get("PATH"))
                           or command[0])
         script, args = executable, command[1:]
@@ -114,6 +114,9 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
             return invoke_cli(fake, main, args, child_environment(env), child_directory(cwd))
         if script == Path(progress_history.__file__):
             return invoke_recorder(args, child_environment(env), child_directory(cwd))
+        if script == Path(showrunners.__file__):
+            return invoke_cli(showrunners, lambda: showrunners.main(args), args, child_environment(env),
+                              child_directory(cwd), production_state=True)
         if errors is not None:
             return real_run(command, capture_output=capture_output, text=text, check=check,
                             timeout=timeout, env=env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
