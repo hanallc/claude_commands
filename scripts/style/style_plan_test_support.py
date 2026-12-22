@@ -27,6 +27,7 @@ from scripts.style import approved_renames, style_next_adapter, style_reader
 from scripts.style import style_footprint
 from scripts.style import style_plan
 from scripts.style import style_proposals
+from scripts.agents import remote
 from scripts.production import proposal_issue
 
 from scripts.lib import berth_board
@@ -282,7 +283,7 @@ class StylePlanFixture(unittest.TestCase):
             if not any(row.name == name for row in members):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                     runtime_id=fixture_runtime_id("planner-owner:" + name),
-                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + name)))
+                    worktree=staff.RemovedWorktree(remote.local_machine(), self.root / ("unused-" + name)))
         self.rule_dir.mkdir(parents=True)
         fake_fmt.install(self.root / "bin", self.root / "fmt")
         _ = self.git("worktree", "add", "-q", "-b", "style/main", str(self.style))
@@ -317,7 +318,7 @@ class StylePlanFixture(unittest.TestCase):
             members = staff.initial_snapshot().find(kind="unit", parent=owner.id)
             if not any(row.name == assignment.unit for row in members):
                 _ = fixture_member("unit", name=assignment.unit, parent=owner.id,
-                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + assignment.unit)))
+                    worktree=staff.RemovedWorktree(remote.local_machine(), self.root / ("unused-" + assignment.unit)))
         write_style_units(self.doc, assignments)
 
     def unit_plan_config(self, worktree: Path, plan_name: str) -> None:
@@ -554,7 +555,7 @@ class StylePlanFixture(unittest.TestCase):
         judge_owner = fixture_member("unit", name=f"judge-{family}", parent=owner.id)
         if isinstance(judge_owner.worktree, staff.WorktreeUnfilled):
             judge_owner = staff.set_worktree(judge_owner.id,
-                staff.RemovedWorktree("natedev", self.root / ("judge-" + family)),
+                staff.RemovedWorktree(remote.local_machine(), self.root / ("judge-" + family)),
                 expected=judge_owner.worktree)
         judge = ledger.next_ticket_id()
         ledger.ticket_add(judge, str(judge_owner.id), "read", family, "crates/alpha", [path], [rule])
@@ -635,6 +636,9 @@ class StylePlanFixture(unittest.TestCase):
 
     def refill_decisions(self) -> str:
         """Refills with the proposal commands stubbed and a GitHub root for the rule links a decision refresh writes."""
+        if not (self.rule_dir.parent / ".git").exists():
+            _ = self.git("init", "-q", "--initial-branch=main", cwd=self.rule_dir.parent)
+            _ = self.git("remote", "add", "origin", "https://github.com/example/nate_style.git", cwd=self.rule_dir.parent)
         with (mock.patch.object(style_proposals, "proposal_command"),
               mock.patch.object(style_proposals, "github_rule_root", return_value=style_proposals.GitHubRuleRoot("example/nate_style", "main"))):
             code, output, errors = self.run_next()
