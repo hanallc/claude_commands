@@ -840,6 +840,18 @@ def firefox_until_complete(destination: str, complete: threading.Event, *,
     browser = shared_firefox()
     with browser.page(destination, width, height, dark=dark):
         return complete.wait(timeout)
+
+
+UNTIL_SCRIPT = r"""
+ const until=async(test,label)=>{
+  const end=performance.now()+8000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(label);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+"""
+
 UNDO_ACTION_SCRIPT = r"""
 function fixtureUndo(){
  const realFetch=window.fetch.bind(window),posts=[];
@@ -850,13 +862,7 @@ function fixtureUndo(){
   posts.push(new URLSearchParams(options.body));
   return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
  };
- const until=async(test,label)=>{
-  const end=performance.now()+8000;
-  while(!test()){
-   if(performance.now()>end) throw new Error(label);
-   await new Promise(resolve=>requestAnimationFrame(resolve));
-  }
- };
+""" + UNTIL_SCRIPT + r"""
  const toast=()=>window.top.document.querySelector('[data-send-undo]');
  async function undo(expected='Saved.'){
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
