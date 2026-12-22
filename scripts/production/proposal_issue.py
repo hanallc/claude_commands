@@ -188,8 +188,10 @@ def _submission_reply_is_repeat(issue: Issue, key: new_item_dialog.ScopedSubmiss
     new_item_dialog.require_reply_token(origin, token)
     latest = next((entry.words for entry in reversed(events)
                    if entry.words.startswith(("Answer: ", "question: "))), "")
-    repeated = not review_is_done(issue) and isinstance(review_mark(issue), NoMark) and latest == words
-    if not repeated and not pending_review_reply(issue):
+    closed_move = issue.value("status") == "closed" and issue.value("record_key").startswith("proposal//") and moved()
+    accepts = closed_move or not review_is_done(issue)
+    repeated = accepts and isinstance(review_mark(issue), NoMark) and latest == words
+    if not repeated and not (accepts and review_mark(issue) == ReviewMark.WAITING):
         raise record_store.SubmissionError("This item no longer accepts this reply.")
     return repeated
 
@@ -589,7 +591,7 @@ def _view_fields(text: str) -> dict[str, list[str]]:
 
 def proposal_details(text: str) -> new_records.ProposalDetails:
     keys = INHERITED_FIELDS - {"stage"} | {
-        "proposed_by", "project", "area", "depends_on", "style_rules", "style_rule", "style_findings",
+        "proposed_by", "project", "area", "category", "depends_on", "style_rules", "style_rule", "style_findings",
         "style_crate", "style_rule_blob", "style_count", "style_answer", "style_answer_words", "tags",
         "review_submission", "waiting_why", REVIEW_MARK_FIELD, *REVIEW_FIELDS,
     }

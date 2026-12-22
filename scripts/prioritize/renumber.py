@@ -28,6 +28,7 @@ from collections.abc import Sequence
 from typing import TypedDict, cast
 from zoneinfo import ZoneInfo
 
+from scripts.list_stop import admission
 from scripts.prioritize import writer_lock
 from scripts.production import list_records, proposal_issue, record_store
 
@@ -1009,7 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--require-complete cannot be combined with --apply")
     try:
         if apply:
-            with writer_lock.acquire_writer_lock():
+            with admission.operation(), writer_lock.acquire_writer_lock():
                 plan = build_plan(PRODUCTION_SCOPE)
                 apply_plan(plan)
             print_plan(plan, mode="apply")

@@ -1,16 +1,66 @@
 """Exercise proposal writers after the sealed family move releases the List."""
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import date
 
+from scripts.lib.showrunner_state import state_root
+from scripts.list_copy.proof import wait_for
+from scripts.list_stop import admission, list_stop
 from scripts.list_stop.proof import Proof
+from scripts.prioritize import renumber, writer_lock
 from scripts.production import family_move, list_records, list_settings, proposal_issue, proposal_move, staff, the_list
 from scripts.production.issues import Issue
 from scripts.production.list_records import ItemState, ItemType, ListReport
 from scripts.review_links import change_browser, change_page, review_items, review_link, send_hold
 from scripts.style import style_proposals
+
+
+def ranking_in_flight() -> bool:
+    """Start a stop while the ranking command holds admission and waits for the writer lock."""
+    # The box copies the vault history and the issues. Read the goals from the same copy.
+    goals = renumber.GOALS_PATH
+    if not goals.exists():
+        _ = goals.write_bytes(subprocess.check_output(
+            ["git", "-C", str(goals.parent), "show", f"HEAD:{goals.name}"], timeout=30))
+
+    def stop_list() -> bool:
+        with list_stop.list_stop("ranking proof"):
+            return admission.is_stopped()
+
+    def gate_closed() -> bool:
+        with admission.operation(wait=False) as result:
+            return result is admission.Admission.STOPPED
+
+    with ThreadPoolExecutor(max_workers=1) as worker, ExitStack() as lock:
+        lock.enter_context(writer_lock.acquire_writer_lock())
+        child = subprocess.Popen([sys.executable, renumber.__file__, "--apply"], stdout=subprocess.DEVNULL)
+        try:
+            root = state_root()
+            wait_for("The ranking command did not take admission.",
+                     lambda: child.poll() is not None or child.pid in admission.holders(root))
+            if child.poll() is not None:
+                raise RuntimeError(f"The ranking command ended before the stop with exit {child.returncode}.")
+            stop = worker.submit(stop_list)
+            wait_for("The List stop did not close the gate.", lambda: stop.done() or gate_closed())
+            if stop.done() or child.pid not in admission.holders(root):
+                raise RuntimeError("The List stop did not wait for the ranking command.")
+            lock.close()
+            status = child.wait(timeout=90)
+            stopped = stop.result(timeout=list_stop.read_settings().drain_limit)
+            if status:
+                raise RuntimeError(f"The ranking command ended with exit {status}.")
+            with admission.operation(wait=False) as result:
+                return stopped and result is admission.Admission.ADMITTED
+        finally:
+            if child.poll() is None:
+                child.kill()
+                _ = child.wait(timeout=5)
 
 
 def after_release(plan: family_move.Plan, proof: Proof,
@@ -155,3 +205,4 @@ def after_release(plan: family_move.Plan, proof: Proof,
     check("an old form", old_form)
     check("a style refresh", refresh)
     check("a repeated declined decision", repeat)
+    check("the List stop waits for the ranking command", ranking_in_flight)

@@ -307,9 +307,6 @@ class OldNumbersEndTests(unittest.TestCase):
                 else:
                     self.assertEqual((list_records.item_type(item), item.requested_by),
                                      (list_records.ItemType.ENHANCEMENT, owner))
-                if maker == "decision":
-                    self.assertEqual((item.state, list_records.shown_step(item)),
-                                     (list_records.ItemState.WORKING, list_records.WorkStep.WRITING))
                 self.assertEqual(list(folder.glob("*.md")), [])
                 self.assertEqual(list((record_store.state_root() / "record-ids").glob("proposal.*")), [])
 
@@ -354,6 +351,9 @@ class OldNumbersEndTests(unittest.TestCase):
             self.assertEqual({row.finding_id for row in ledger.proposal_findings(path)}, {first.finding_id, second.finding_id})
             issue = proposal_issue.read_proposal(path)
             self.assertEqual((issue.value("approved_by"), issue.value("stage")), (f"rule {first.rule}", "active"))
+            working = list_records.load(keeper, path.stem)
+            self.assertEqual((working.state, list_records.shown_step(working)),
+                             (list_records.ItemState.WORKING, list_records.WorkStep.WRITING))
             _ = proposal_issue.edit(path, {"status": "closed"}, START.date())
             closed = list_records.load(keeper, path.stem)
             self.assertEqual(closed.state, list_records.ItemState.CLOSED)

@@ -3,17 +3,20 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import select
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple, final, override
+from typing import IO, NamedTuple, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_stop import admission, list_stop
 from scripts.prioritize import renumber
 from scripts.prioritize import writer_lock
 from scripts.production import list_records, list_settings, the_list
@@ -267,6 +270,56 @@ class RenumberTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
         self.assertIn("dry-run (no files written)", output.getvalue())
         self.assertIn("Run with --apply", output.getvalue())
+
+    def test_apply_waits_for_release_before_taking_the_writer_lock(self) -> None:
+        vault = self.fixture.vault
+        state = vault / "state"
+        configs = vault / "config"
+        lock = vault / "writer.lock"
+        _ = write_config_fixture(configs / "list_stop.conf", (
+            f"drain_limit_seconds=5\nwait_poll_seconds=0.02\nbackup_folder={vault / 'backups'}\n"
+            f"store.list={state}\nleave_out.list=*.lock list-stop.json\n"))
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "CONF_DIR": str(configs)}))
+        admission.prepare()
+        issue = self.fixture.add("issue.md", issue_text())
+        original = issue.read_bytes()
+        export = vault / renumber.RANKINGS_FILENAME
+        with list_stop.list_stop("ranking test") as stop:
+            stop.back_up()
+            stop.start_change()
+            stop.start_check()
+            stop.switch()
+
+        command = """
+import sys
+from functools import partial
+from pathlib import Path
+from scripts.prioritize import renumber, writer_lock
+
+vault = Path(sys.argv[1])
+renumber.PRODUCTION_SCOPE = renumber.Scope(vault, vault / "issues", vault / "prioritization goals.md")
+writer_lock.acquire_writer_lock = partial(writer_lock.acquire_writer_lock, vault / "writer.lock")
+raise SystemExit(renumber.main(["--apply"]))
+"""
+        with subprocess.Popen([sys.executable, "-c", command, str(vault)], cwd=Path(__file__).resolve().parents[3],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as child:
+            try:
+                stream = cast(IO[str], child.stderr)
+                self.assertTrue(select.select([stream], [], [], 20)[0], "No wait notice from --apply")
+                self.assertIn("The List is stopped.", stream.readline())
+                self.assertFalse(writer_lock.lock_is_held(lock))
+                self.assertEqual(issue.read_bytes(), original)
+                self.assertFalse(export.exists())
+                with list_stop.saved_stop() as saved:
+                    saved.release()
+                errors = child.communicate(timeout=20)[1]
+                self.assertEqual(child.returncode, 0, errors)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    _ = child.wait(timeout=5)
+        self.assertIn("backlog_rank: 1", issue.read_text())
+        self.assertEqual(export.read_text(), '{"name": "issue", "rank": 1, "score": 15}\n')
 
     def test_apply_preserves_unrelated_frontmatter_and_body(self) -> None:
         original = issue_text(
