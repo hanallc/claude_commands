@@ -23,9 +23,14 @@ if TYPE_CHECKING:
 
 def _paths_type() -> type[MessagePaths]:
     if __package__:
-        from .message_paths import MessagePaths
+        previous = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            from .message_paths import MessagePaths
 
-        return MessagePaths
+            return MessagePaths
+        finally:
+            sys.dont_write_bytecode = previous
 
     # An isolated command has no package search path.
     from importlib.machinery import SourceFileLoader
@@ -612,7 +617,7 @@ def _python_command(command: object, executable: object, environment: Mapping[st
         index += 1
     if _identity == (0, 0):
         share_report()
-    if not inherit and all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
+    if (not inherit or mode == "file") and all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
         return _native_request(request, name)
     ticket = _register(name + " " + mode)
     context = (_guard_path, _live, _report, _identity, ticket, _configured_state, _configured_pause)

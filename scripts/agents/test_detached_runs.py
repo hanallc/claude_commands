@@ -3505,6 +3505,8 @@ from unittest.mock import patch
 sys.argv = sys.argv[1:]
 sys.argv[0] = str(Path(sys.argv[0]).resolve())
 sys.path.insert(0, {str(script.parents[2])!r})
+from scripts.lib.python_startup import message_guard_test_support
+message_guard_test_support.install()
 from scripts.agents import detached_runs
 from scripts.message import review_hold, send
 
