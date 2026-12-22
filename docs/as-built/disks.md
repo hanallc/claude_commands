@@ -2,9 +2,22 @@
 
 A host expects a version 2 cargo-tonnage report only when it has a `tonnage_file` setting in `config/disks.conf`.
 Only natedev has this setting. It reads `/run/cargo-tonnage/sizes.json`.
-A missing or invalid report immediately opens one alert and shows the repair steps.
-Disks keeps the last complete sizes until a fresh valid report clears the alert.
-A host without a report path shows capacity only.
+When Disks cannot read a current report, `size_report_state` gives one of three states.
+
+- `no_setting` means the host has no report path. Disks shows capacity only.
+- `not_on_yet` means the report and service record are absent and systemd cannot find the service.
+  Disks clears the alert, shows a neutral card, and hides Measure now.
+- `fault` covers all other missing, unreadable, invalid, or stale reports.
+  Disks shows the repair steps and keeps one alert open until a fresh valid report arrives or the state changes.
+
+Both `not_on_yet` and `fault` show the last complete sizes when available.
+Only a missing report starts the service check.
+The report folder name gives the service name and the folder under `/var/lib`.
+After the first good report, the person who installs the service writes `/var/lib/cargo-tonnage/service-turned-on` by hand.
+Disks checks this record first. Only a “no such file” result permits the next check.
+Disks runs `systemctl show -p LoadState --value cargo-tonnage.service` with a two-second timeout.
+Only exit status zero and the exact output `not-found` permit `not_on_yet`.
+An existing record or any check error gives `fault`.
 
 Review Links writes capacity and the cleanup floor to `disks.json`. It
 refreshes the file when its age reaches `cache_seconds`. The `drives` setting
