@@ -312,6 +312,8 @@ class SampleTests(unittest.TestCase):
             row = self.power_profile_sample(self.root / "missing.ini")
         slices = cast(dict[str, Record], row["slices"])
         self.assertEqual(slices["builds"]["current_bytes"], "unavailable")
+        self.assertEqual(slices["builds"]["io_stall_some_us"], "unavailable")
+        self.assertEqual(slices["builds"]["io_stall_full_us"], "unavailable")
         self.assertEqual(slices["builds"]["cpu"], CPU)
         self.assertEqual(slices["builds"]["io"], {"state": "unavailable"})
         self.assertEqual(slices["ci"]["current_bytes"], 12 * GIB)
@@ -335,8 +337,11 @@ class SampleTests(unittest.TestCase):
              patch.object(cgroup_capture, "ci_path", return_value=ci), patch.object(Path, "read_text", read):
             row = self.power_profile_sample(self.root / "missing.ini", via_cli=True)
         self.assertEqual(cast(dict[str, Record], row["slices"])["builds"]["current_bytes"], 12 * GIB)
-        for scope in (builds, ci):
-            for name in ("memory.current", "memory.stat", "cpu.stat", "io.stat"):
+        for group, scope in (("builds", builds), ("ci", ci)):
+            reading = cast(dict[str, Record], row["slices"])[group]
+            self.assertEqual(reading["io_stall_some_us"], 750_000)
+            self.assertEqual(reading["io_stall_full_us"], 125_000)
+            for name in ("memory.current", "memory.stat", "cpu.stat", "io.stat", "io.pressure"):
                 self.assertEqual(reads.get(scope / name), 1, str(scope / name))
 
     def test_cpu_ticks_uses_aggregate_and_excludes_guest_fields(self) -> None:
