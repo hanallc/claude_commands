@@ -123,6 +123,8 @@ class NeedsMeItemsTests(ListPageFixture):
                 self.mark(number)
                 if number == 1:
                     with self.assertRaisesRegex(list_records.ListError, "Check the totals.*--what.*update"):
+                        _ = self.choice(number, "Which date?", requester=MORTY)
+                    with self.assertRaisesRegex(list_records.ListError, f"--what.*ask the item producer {MORTY.name}"):
                         _ = self.choice(number, "Which date?")
                 if number == 5:
                     _ = the_list.update(MORTY.id, item.id, {"needs_me_sentence": sentence}, source=OWNER.name)
@@ -202,7 +204,12 @@ class NeedsMeItemsTests(ListPageFixture):
         self.assertEqual(output.getvalue().strip(), '["Report"]')
         delivery_keys: dict[staff.StaffId, str] = {}
 
-        def partial(identity: staff.StaffId, sender: str, message: str, *, key: str) -> change_page.DeliveryConfirmed:
+        alerts: list[staff.StaffId] = []
+
+        def partial(identity: staff.StaffId, sender: str, message: str, *, key: str, purpose: str = "") -> change_page.DeliveryConfirmed:
+            if purpose == "alert":
+                alerts.append(identity)
+                return change_page.DeliveryConfirmed()
             self.assertEqual(sender, change_page.SENDER)
             delivery_keys[identity] = key
             self.assertIn("nate answered Keep", message)
@@ -234,6 +241,16 @@ class NeedsMeItemsTests(ListPageFixture):
             self.assertEqual(sent.call_args.kwargs["key"], delivery_keys[OWNER.id])
             self.assertEqual(sent.call_args.args[2], "nate answered Keep on item 5.\nQuestion: Check `Totals`.")
 
+        with self.subTest("The only showrunner received the answer but the target missed it"):
+            item = self.add("Check another report", owner=OTHER.id, number=6)
+            receipt = press(self.choice(6, requester=MORTY), "Keep")
+            with patch.object(change_page, "send_to_staff", side_effect=partial):
+                result = list_page.deliver_go(root, receipt)
+                self.assertEqual(alerts, [OTHER.id])
+            for failure in (result, list_page.go_words_status(root, receipt)):
+                assert isinstance(failure, change_page.FailedDelivery)
+                self.assertIn(OWNER.name, failure.last_error)
+
     def test_words_with_an_open_choice_reach_the_owner_and_producer(self) -> None:
         words = "Use the original totals."
         cases = ("tell", "read", "top", "park", "unpause", "not works", "same", "withdrawn", "no staff owner")
@@ -253,9 +270,11 @@ class NeedsMeItemsTests(ListPageFixture):
                 if action == "withdrawn":
                     self.assertEqual(messages, [(MORTY.id, f"Studio: nate's words for item {number}\n{words}")])
                     continue
-                expected = [MORTY.id] if action in ("same", "no staff owner") else [MORTY.id, OWNER.id]
+                expected = [MORTY.id, OWNER.id]
                 self.assertCountEqual([pair[0] for pair in messages], expected)
                 for recipient, message in messages:
+                    if recipient == OWNER.id and owner != OWNER.id:
+                        self.assertIn("ask the item producer", message)
                     self.assertIn(words, message, recipient)
                     self.assertIn(ask.what, message)
                     self.assertIn(f'the_list.py withdraw-ask {item.id} --ask {ask.ask_id} --reason "nate answered in words."', message)
@@ -282,6 +301,15 @@ class NeedsMeItemsTests(ListPageFixture):
 
         item = self.add("Try again", number=13, item_type=list_records.ItemType.BUG)
         _ = self.choice(13)
+        with self.subTest("The target and the owner differ at the time of the save"):
+            other = self.add("Other totals", owner=OTHER.id, number=14)
+            ask = self.choice(14, requester=MORTY)
+            root = self.root / "reviews"
+            delivery = list_page.submit(root, urlencode(self.fields(other, "tell", words=words)))
+            the_list.withdraw_ask(MORTY.id, other.id, ask.ask_id, "Already settled.", caller=MORTY)
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+                list_page.deliver(delivery)
+            self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OTHER.id, OWNER.id])
         self.write_members(MORTY, OTHER, DWIGHT)
         messages = self.page_action_messages(list_records.load(MORTY.id, item.id), "not works", words=words)
         self.assertEqual([pair[0] for pair in messages], [MORTY.id])
@@ -298,9 +326,13 @@ class NeedsMeItemsTests(ListPageFixture):
         body = urlencode(self.fields(item, "tell", words="Keep both."))
         accepted: set[tuple[staff.StaffId, str]] = set()
         offline = True
+        alerts: list[staff.StaffId] = []
 
-        def send(recipient: staff.StaffId, sender: str, message: str, *, key: str) -> change_page.DeliveryConfirmed:
+        def send(recipient: staff.StaffId, sender: str, message: str, *, key: str, purpose: str = "") -> change_page.DeliveryConfirmed:
             self.assertEqual(sender, change_page.SENDER)
+            if purpose == "alert":
+                alerts.append(recipient)
+                return change_page.DeliveryConfirmed()
             self.assertIn("Keep both.", message)
             if offline or not withdraw:
                 self.assertIn(f"withdraw-ask {item.id} --ask A1", message)
@@ -312,14 +344,23 @@ class NeedsMeItemsTests(ListPageFixture):
             accepted.add((recipient, key))
             return change_page.DeliveryConfirmed(previous)
 
-        with (patch.object(change_page, "send_to_staff", side_effect=send) as transport,
-              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+        with patch.object(change_page, "send_to_staff", side_effect=send) as transport:
             self.assertIsInstance(list_page.deliver_with_outcome(list_page.submit(root, body)), change_page.FailedDelivery)
+            self.assertEqual(alerts, [MORTY.id])
+            saved = list_records.load(MORTY.id, item.id)
+            facts, _ = list_page.project_studio_row(MORTY.id, saved, "failed")
+            self.assertEqual(facts.get("choice_failures"), (OWNER.id,))
+            self.assertIn(f"Not sent to {OWNER.name}.", self.render_card_fixture(root, include_counts=False).decode())
             self.assertEqual([pair[0] for pair in accepted], [MORTY.id])
             if withdraw:
                 the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "Answered in words.", caller=MORTY)
             offline = False
             list_page.recover_pending(root)
+            calls = [call for call in transport.call_args_list if call.kwargs.get("purpose") != "alert"]
+            self.assertEqual([call.args[0] for call in calls], [MORTY.id, OWNER.id, OWNER.id])
+            self.assertEqual(calls[1].kwargs["key"], calls[2].kwargs["key"])
+            facts, _ = list_page.project_studio_row(MORTY.id, list_records.load(MORTY.id, item.id), "retried")
+            self.assertEqual(facts.get("choice_failures"), ())
             attempts = transport.call_count
             list_page.deliver(list_page.submit(root, body))
             self.assertEqual(transport.call_count, attempts)

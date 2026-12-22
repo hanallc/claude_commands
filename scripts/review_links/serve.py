@@ -5553,7 +5553,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if receipt_state == list_page.NotFixedReceiptState.DELIVERED:
                 self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
-        if self.headers.get(send_hold.REPLAY_HEADER) == "1":
+        if self.headers.get(send_hold.REPLAY_HEADER) == "1" and not (action == "tell" and has_words):
             try:
                 outcome = list_page.deliver_with_outcome(original)
             except OSError as error:

@@ -3372,7 +3372,14 @@ The row shows a save or delivery failure once. An open dialog shows it there.
 When the row disappears, the failure appears above the list with the item number.
 Filters and refreshes move the failure. The next press for that item clears it.
 When a choice stays open, Tell, Mark read, Make top priority, Park, Unpause and Not fixed send a reminder with nate's words.
-The usual recipient and the staff owner each receive the words once. A person with both roles receives one message.
+The usual recipient, the item owner and each open choice target receive the words once per staff member.
+Studio skips people outside the staff list.
+Send keeps the draft until the sender confirms delivery.
+If delivery fails, the row or open card names the missing recipients until delivery succeeds.
+Send with the same words, Retry words and server startup use the saved key for only the missing recipients.
+A showrunner who did not miss the message gets the alert.
+If necessary, Studio tries the item producer, the List keeper and the next showrunner above the owner.
+If all missed the message, Studio alerts the first showrunner again.
 The reminder names each open question and gives its withdrawal command.
 Ask question starts a separate question. Close item and Works make the choice inactive.
 A repeated press shows the saved answer and retries delivery only for recipients who still need it.

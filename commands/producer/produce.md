@@ -172,6 +172,8 @@ A permission prompt still needs nate in the session.
 The item owner, item producer or List producer can open a choice. A choice grants no permission.
 Give the target, question, reason, next step and two to four different answers.
 Use the Needs me sentence in `--what` if no choice that nate can answer covers it.
+Only the item producer or List keeper can change the sentence with `update`.
+The usual recipient, the item owner and each open choice target receive nate's typed feedback once per staff member.
 
 `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
 

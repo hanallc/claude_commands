@@ -454,10 +454,6 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
-class NoAdditionalRecipient(Enum):
-    ABSENT = "absent"
-
-
 class PageNoticeOrigin(StrEnum):
     LIST_PAGE = "List page"
     STUDIO = "Studio"
@@ -493,11 +489,19 @@ class PageFeedback:
     parked_until: Parking = NoTimestamp.UNSET
     recipient: FeedbackRecipient = LegacyFeedbackRecipient.KEEPER
 
-    additional_recipient: staff.StaffId | NoAdditionalRecipient = NoAdditionalRecipient.ABSENT
+    additional_recipients: tuple[staff.StaffId, ...] = ()
     origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE
     carries_action_words: bool = False
     action_words_unconfirmed: bool = False
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
+
+    choice_words: bool = False
+    confirmed_recipients: tuple[staff.StaffId, ...] = ()
+    failed_recipients: tuple[staff.StaffId, ...] = ()
+
+    @property
+    def retry_after_alert(self) -> bool:
+        return self.choice_words or self.studio_save_notice or self.action is ReportVerdict.NOT_FIXED
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -517,10 +521,10 @@ class PageFeedback:
 
     def recipient_ids(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         recipient = self.recipient_id(keeper)
-        extra = self.additional_recipient
-        if extra is NoAdditionalRecipient.ABSENT or extra == recipient:
-            return (recipient,)
-        return recipient, extra
+        return tuple(dict.fromkeys((recipient, *self.additional_recipients)))
+
+    def remaining_recipients(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
+        return tuple(person for person in self.recipient_ids(keeper) if person not in self.confirmed_recipients)
 
 
 class AskKind(StrEnum):
@@ -3728,7 +3732,15 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")
-    additional = field_text(fields.get("additional_recipient", ""), "additional feedback recipient")
+
+    def recipients(name: str) -> tuple[staff.StaffId, ...]:
+        value = fields.get(name, [])
+        if isinstance(value, str) and name == "additional_recipient":
+            return (staff_id(value, name),) if value else ()
+        if not isinstance(value, list):
+            raise ListError(f"invalid {name}")
+        return tuple(staff_id(field_text(person, name), name) for person in cast(list[object], value))
+
     origin = PageNoticeOrigin(field_text(fields.get("origin", PageNoticeOrigin.LIST_PAGE), "feedback origin"))
     _validate_page_source(source, origin=origin, action=action)
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
@@ -3750,7 +3762,9 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
                         ReportVerdict.NOT_FIXED if action == "not works" else action,
                         form_words, parked_until,
                         recipient=staff_id(recipient, "feedback recipient") if recipient else LegacyFeedbackRecipient.KEEPER,
-                        additional_recipient=(staff_id(additional, "additional feedback recipient")
-                                              if additional else NoAdditionalRecipient.ABSENT), origin=origin,
+                        additional_recipients=recipients("additional_recipient"), origin=origin,
+                        choice_words=fields.get("choice_words") is True,
+                        confirmed_recipients=recipients("confirmed_recipients"),
+                        failed_recipients=recipients("failed_recipients"),
                         carries_action_words=fields.get("carries_action_words") is True,
                         action_words_unconfirmed=fields.get("action_words_unconfirmed") is True, priority=priority)
