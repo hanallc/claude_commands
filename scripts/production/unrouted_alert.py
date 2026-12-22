@@ -6,7 +6,9 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import cast
 
@@ -36,21 +38,33 @@ def send_message(recipient: str, sender: str, message: str, *, timeout: float | 
     raise RuntimeError(error)
 
 
+_list_timer = ContextVar("list_timer", default=False)
+
+
+@contextmanager
+def list_timer_sends() -> Generator[None]:
+    token = _list_timer.set(True)
+    try:
+        yield
+    finally:
+        _list_timer.reset(token)
+
+
 def message_outcome(recipient: str, sender: str, message: str, *options: str, timeout: float | None = None
                     ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
-    """An expired default limit leaves delivery unconfirmed."""
+    """Only the List timer supplies a limit when the caller omits one."""
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
     command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
     limit = timeout
-    if limit is None:
+    if limit is None and _list_timer.get():
         settings = conf.read("send")
         limit = settings.number("delivery_timeout") + settings.number("caller_margin_seconds")
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=limit,
                                 env=session_send.notice_environment())
     except subprocess.TimeoutExpired:
-        if timeout is not None:
+        if timeout is not None or limit is None:
             raise
         return send_result.UnconfirmedSendOutcome(), "The sender did not confirm delivery before the time limit."
     error = (result.stderr or result.stdout).strip() or "message delivery failed"

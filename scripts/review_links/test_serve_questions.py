@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from typing import IO, cast
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -354,6 +354,75 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(list_records.load(morty.id, item.id), saved)
         alert.assert_not_called()
 
+    def test_list_timer_limits_each_send_and_continues_after_a_timeout(self) -> None:
+        _ = write_config_fixture(conf.path("send"))
+        settings = conf.read("send")
+        limit = settings.number("delivery_timeout") + settings.number("caller_margin_seconds")
+        morty, first = self.list_keeper_item("First")
+        _, second = self.list_keeper_item("Second")
+        for item in (first, second):
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(uuid4().hex, "Check this."))
+        sent = subprocess.CompletedProcess(["send.py"], 0, "SENT: ok", "")
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
+              patch.object(subprocess, "run", side_effect=[subprocess.TimeoutExpired("send.py", limit), sent,
+                                                          subprocess.TimeoutExpired("send.py", limit), sent]) as wire,
+              patch.object(change_page, "alert_delivery_failures") as alert):
+            self.server.resend_list_words()
+            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit, limit])
+            states: list[tuple[str, tuple[staff.StaffId, ...]]] = []
+            for item in (first, second):
+                notice, = the_list.feedback_requests(list_records.load(morty.id, item.id)).values()
+                states.append((notice.state, notice.failed_recipients))
+            self.assertCountEqual(states, [("pending", ()), ("sent", ())])
+            self.server.resend_list_words()
+            self.assertEqual(wire.call_count, 3)
+            self.assertEqual(wire.call_args_list[2], wire.call_args_list[0])
+            for item, state in zip((first, second), states, strict=True):
+                notice, = the_list.feedback_requests(list_records.load(morty.id, item.id)).values()
+                self.assertEqual((notice.state, notice.failed_recipients), state)
+            list_page.recover_notices(self.root, startup=True)
+            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit, limit, limit, None])
+            self.assertEqual(wire.call_args_list[3].args, wire.call_args_list[0].args)
+            alert.assert_not_called()
+
+    def test_list_copy_limit_survives_restart_until_the_postmaster_confirms_delivery(self) -> None:
+        # The sender issues the failure notice when its three copies have no receipt.
+        held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting for a receipt", "")
+        self.check_list_restart_after_failure(held, page_alerts=0)
+
+    def test_list_refusal_alerts_once_before_restart(self) -> None:
+        failed = subprocess.CompletedProcess(["send.py"], 3, "FAILED: offline", "")
+        self.check_list_restart_after_failure(failed, page_alerts=1)
+
+    def check_list_restart_after_failure(self, initial: subprocess.CompletedProcess[str], *, page_alerts: int) -> None:
+        _ = write_config_fixture(conf.path("send"))
+        morty, item = self.list_keeper_item("Check the copy limit")
+        request = uuid4().hex
+        _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(request, "Check this."))
+        lost = subprocess.CompletedProcess(["send.py"], 6, "RETRY: no copy left\nSEND_NOT_ARRIVED: copy limit", "")
+        arrived = subprocess.CompletedProcess(["send.py"], 0, "SKIPPED: postmaster confirmed delivery of entry fixture", "")
+        members = staff.StaffSnapshot((morty,))
+        wire = Mock(side_effect=[initial, initial, initial, lost, lost, arrived])
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(staff, "authority_snapshot", return_value=members),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
+              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+            for step in range(5):
+                self.server.resend_list_words()
+                notice = the_list.feedback_requests(list_records.load(morty.id, item.id))[request]
+                self.assertEqual(notice.state, "alerted" if page_alerts else "pending")
+                self.assertEqual(notice.failed_recipients, (morty.id,) if page_alerts or step >= 3 else ())
+            self.assertEqual(wire.call_count, 5)
+            sent = self.restart_and_recover_all(Mock(return_value=change_page.DeliveryUnconfirmed(
+                held=True, not_arrived="copy limit")))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
+            self.server.resend_list_words()
+            self.assertEqual(wire.call_count, 6)
+            self.assertEqual(alert.call_count, page_alerts)
+            self.assertNotIn("Not sent to morty.", list_page.render(self.root).decode())
+            self.assertEqual(the_list.feedback_requests(list_records.load(morty.id, item.id))[request].state, "sent")
+
     def test_list_timer_releases_admission_before_the_next_item(self) -> None:
         morty, first = self.list_keeper_item("First")
         _, second = self.list_keeper_item("Second")
@@ -623,7 +692,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         child = textwrap.dedent("""
             import json, sys
             from pathlib import Path
-            from unittest.mock import patch
+            from unittest.mock import Mock, patch
             from scripts.lib import file_lock
             from scripts.review_links import go_ledger
             root = Path(sys.argv[1])

@@ -11,7 +11,7 @@ every message follows are /message (~/.claude/commands/message.md).
   send.py --to user --text-id ID --value KEY=VALUE ... [--through-silence] [--user-asked]
                           a registered push; --help lists the templates
   send.py ack KEY       later sends with KEY are skipped
-  send.py reopen KEY    forget KEY: acknowledgement and repeat window
+  send.py reopen KEY    forget KEY, including its review failure and repeat window
   send.py pending [NAME]  print and clear what is kept for this session, or for NAME's
   send.py drain-sockets   deliver recent stuck socket replies; archive files at least 24 h old
   send.py deliver-kept STAFF_ID
@@ -687,8 +687,8 @@ class PeerAcceptance(TypedDict):
 
 class MissedReview(TypedDict):
     reason: str
-    ended: float
-    delayed: bool
+    copies_exhausted: NotRequired[bool]
+    receipts: NotRequired[list[RelayTranscriptReceipt]]
     queued_at: str
     mailbox: str
 
@@ -2249,13 +2249,17 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 or isinstance(old, QueueRowNeedsInspection)
                 or not _matches_queued_key(old.message, message.key, recipient, own_path=True)]
         if message.review_delivery and message.key and kept_after_busy and not message.once_per_key:
-            # The notice belongs to the person. The transport budget belongs to this copy.
+            # Replacements share the notice and the count of forwarded copies.
             address = entry.setdefault("review_recipient", _saved_mailbox_key(entry))
-            states = read_key_states(require_readable=True)
-            notices = states.setdefault(message.key, {"last": {}}).setdefault("review_notices", {})
-            assert "kept_id" in entry
-            entry["review_notice"] = notices.setdefault(address, entry["kept_id"])
-            write_key_states(states)
+            try:
+                states = read_key_states(require_readable=True)
+            except (OSError, ValueError):
+                pass
+            else:
+                notices = states.setdefault(message.key, {"last": {}}).setdefault("review_notices", {})
+                assert "kept_id" in entry
+                entry["review_notice"] = notices.setdefault(address, entry["kept_id"])
+                write_key_states(states)
         # An identical keyed retry keeps its place in the queue.
         if (not kept_after_busy and len(kept) + 1 == len(queues[0][1])
                 and any(isinstance(old, ReadableQueueRow)
@@ -2271,7 +2275,13 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             if socket_failure:
                 state["socket_failures"] = 1
             if attempted and not result_transport(entry):
-                state.setdefault("delivery_copies", {})[_saved_mailbox_key(entry)] = 1
+                counts = state.setdefault("delivery_copies", {})
+                if "review_notice" in entry:
+                    _ = counts.setdefault(_saved_mailbox_key(entry), 1)
+                else:
+                    counts[_saved_mailbox_key(entry)] = 1
+                if initial_receipt is not None and "review_notice" in entry:
+                    state.setdefault("kept_receipts", []).append(initial_receipt)
             write_key_states(states)
         _write_queue(path, kept)
         if initial_receipt is not None:
@@ -2287,11 +2297,14 @@ def enqueue(message: Message, reason: str, at: datetime, *,
               and message.key is not None and isinstance(recipient, StableRecipient)):
             states = read_key_states(require_readable=True)
             state = states.setdefault(message.key, {"last": {}})
-            previous = state["last"].get(recipient.value)
-            if previous is None or previous <= entry["time"]:
-                state["last"][recipient.value] = entry["time"]
-                save_key_handoff(state, recipient.value, entry["time"], HandoffWait.QUEUED, text_hash(entry["text"]))
-                write_key_states(states)
+            slots = {recipient.value}
+            if "review_notice" in entry and "review_recipient" in entry:
+                slots.add(entry["review_recipient"])
+            for slot in slots:
+                if state["last"].get(slot, "") <= entry["time"]:
+                    state["last"][slot] = entry["time"]
+                    save_key_handoff(state, slot, entry["time"], HandoffWait.QUEUED, text_hash(entry["text"]))
+            write_key_states(states)
         if message.key is not None and isinstance(recipient, StableRecipient):
             for previous, entries in queues[1:]:
                 remaining = [old for old in entries
@@ -3215,30 +3228,47 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
             del state["pause_acceptance"]
 
 
-def retry_missed_review(key: str, address: str, at: datetime) -> str | RepeatPending:
-    """Release only the failed copy. A later acceptance can use the same key."""
-    with key_states(require_readable=True) as states:
+def review_arrived(missed: MissedReview) -> bool:
+    receipts = missed.get("receipts", [])
+    for receipt in receipts:
+        if "delivery_id" in receipt:
+            result = postmaster.receipt(STATE, receipt["delivery_id"])
+            if (not isinstance(result, postmaster.ResultPending) and result["outcome"] == "delivered"
+                    and result.get("session_id", receipt["session"]) == receipt["session"]):
+                return True
+    with operation_deadline.within(shared_deadline(math.inf, 3)):
+        return any(scan_kept_receipt(item, item.get("sent_at", missed["queued_at"])) for item in receipts)
+
+
+def retry_missed_review(key: str, address: str) -> str | RepeatPending:
+    """Check late receipts outside the lock. Change only the same failed copy."""
+    snapshot = read_key_states().get(key, {"last": {}}).get("missed_reviews", {}).get(address)
+    if not snapshot:
+        return ""
+    arrived = review_arrived(snapshot)
+    with key_states() as states:
         state = states.get(key)
         if state is None or "missed_reviews" not in state:
             return ""
         missed = state["missed_reviews"].get(address)
         if not missed:
             return ""
-        if missed["delayed"] and at.timestamp() < missed["ended"] + conf.read("send").number("session_batch_minutes") * 60:
+        if missed != snapshot or missed.get("copies_exhausted") and not arrived:
             return RepeatPending(missed["reason"])
         del state["missed_reviews"][address]
         for slot in {address, missed["mailbox"]}:
             if state["last"].get(slot) == missed["queued_at"]:
-                del state["last"][slot]
+                if not arrived:
+                    del state["last"][slot]
                 save_key_handoff(state, slot, missed["queued_at"], None)
                 _ = state.get("delivery_copies", {}).pop(slot, None)
-        return missed["reason"]
+        return "" if arrived else missed["reason"]
 
 
 def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.StaffRow | None, *,
                               wait: HandoffWait | None = None, resume_key: str = "",
                               held: Iterable[review_hold.PauseHeldMessage] = (),
-                              not_arrived: str = "", delay_retry: bool = False) -> None:
+                              not_arrived: str = "", copies_exhausted: bool = False) -> None:
     keyed = tuple(entry for entry in entries if (key := entry["key"])
                   and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")
                        or (resume_key and key.startswith("producer-batch:"))))
@@ -3279,10 +3309,16 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
         if "review_notice" in entry and "review_recipient" in entry:
             person = entry["review_recipient"]
             if state["last"].get(person, entry["time"]) == entry["time"]:
+                mailbox = _saved_mailbox_key(entry)
+                pending = pending_deliveries(state).get(mailbox)
+                if pending and pending["started"] <= entry["time"] and pending.get("postmaster", {}).get("stage") == "relay-unconfirmed":
+                    _ = state.get("pending", {}).pop(mailbox, None)
+                    changed = True
                 if not_arrived:
+                    attempt = states.get(kept_attempt_key(entry), {"last": {}})
                     state.setdefault("missed_reviews", {})[person] = MissedReview(
-                        reason=one_line(not_arrived), ended=now().timestamp(), delayed=delay_retry,
-                        queued_at=entry["time"], mailbox=_saved_mailbox_key(entry))
+                        reason=one_line(not_arrived), copies_exhausted=copies_exhausted,
+                        receipts=attempt.get("kept_receipts", []), queued_at=entry["time"], mailbox=mailbox)
                     changed = True
                     # Keep the wait until a retry or a late drain takes this copy.
                     continue
@@ -4717,7 +4753,8 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
         if not state["last"] and not any(field in state for field in (
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
                 "codex_batch_queue", "codex_batch_pane", "delay_notice_attempted",
-                "legacy_worker_pane", "batch_submission", "producer_receipts", "clearing", "clearings")):
+                "legacy_worker_pane", "batch_submission", "producer_receipts", "clearing", "clearings",
+                "review_notices", "missed_reviews")):
             del states[key]
 
 
@@ -11063,10 +11100,12 @@ def delivery_copies(keys: list[str], recipient: str) -> int:
     return max(states.get(key, {"last": {}}).get("delivery_copies", {}).get(recipient, 0) for key in keys)
 
 
-def record_copy(keys: list[str], recipient: str) -> int:
+def record_copy(keys: list[str], recipient: str, *, proof: RelayTranscriptReceipt | None = None) -> int:
     """The mailbox or group lock excludes another release during submission."""
     with key_states(require_readable=True) as states:
         counts = [states.setdefault(key, {"last": {}}).setdefault("delivery_copies", {}) for key in keys]
+        if proof is not None:
+            states[keys[0]].setdefault("kept_receipts", []).append(proof)
         for record in counts:
             record[recipient] = record.get(recipient, 0) + 1
         return max(record[recipient] for record in counts)
@@ -12511,7 +12550,7 @@ def kept_attempt_key(entry: QueuedMessage) -> str:
     if key and key.startswith("producer-batch:") and entry.get("review_batch") and queued_once(entry):
         return key
     assert "kept_id" in entry
-    return "kept-attempt:" + entry["kept_id"]
+    return "kept-attempt:" + (entry.get("review_notice") or entry["kept_id"])
 
 
 def active_kept(entry: QueuedMessage) -> bool:
@@ -13307,11 +13346,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     park = False
     absent_session = ""
     not_arrived = ""
-    delay_retry = False
     if ("review_notice" in entry and result.outcome in ("queued", "kept")
             and not isinstance(result, (PauseHandoff, BatchHandoff)) and not result.detail.startswith(DURABLE_ACCEPTANCE)):
         not_arrived = result.detail or "The recipient did not confirm delivery."
-        delay_retry = True
     if result_transport(entry):
         if not director_accepted(result):
             result_fallback(entry, result.detail)
@@ -13438,7 +13475,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if not exhausted_socket:
             return EXIT["failed"]
         not_arrived = "has no usable messaging socket"
-        delay_retry = True
         for item in entries:
             queue_delivery_notice(item, membership, not_arrived)
         park = accepted = True
@@ -13485,7 +13521,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             _ = sustained_absence(item, RecipientPresence.UNRESOLVED)
     if not accepted and not notice:
         print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
-        if (prior_copies := entry.get("prior_copies", 0)) > copies and initial is not None:
+        if (prior_copies := entry.get("prior_copies", 0)) > copies and (initial is not None or "review_notice" in entry):
             copies = prior_copies
         elif isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
@@ -13508,7 +13544,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if not accepted:
             not_arrived = ("Delivery copy limit reached. " if copies >= limit else "") + (
                 result.detail or "The recipient did not confirm delivery.")
-            delay_retry = True
             membership = staff.authority_snapshot()
             for item in entries:
                 if "broadcast_notice" in item:
@@ -13527,7 +13562,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         # An exhausted group keeps its inactive rows, but no copy waits for delivery.
         if (accepted or len(entries) > 1) and not (worker_result and park or entry.get("socket_reply") and event == "parked"):
             settle_queue_waits_locked(entries, member if isinstance(member, staff.StaffRow) else None,
-                                      not_arrived=not_arrived, delay_retry=delay_retry)
+                                      not_arrived=not_arrived, copies_exhausted=copies >= limit)
         ids = {item["kept_id"] for item in entries if "kept_id" in item}
         pending_turns: set[str] = set()
         claims = kept_claim(owner)
@@ -14647,9 +14682,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     window = (timedelta(minutes=options.repeat_minutes) if options.repeat_minutes is not None
               else emergency_lifetime() if emergency else None)
     if key and ordinary_review(options):
-        missed = retry_missed_review(key, stable.value, started)
+        missed = retry_missed_review(key, stable.value)
         if isinstance(missed, RepeatPending):
-            return Result("retry", "The previous copy did not arrive. Retry later.", not_arrived=missed.reason)
+            return Result("retry", "Delivery remains unconfirmed.", not_arrived=missed.reason)
         if missed:
             urgent_wait.not_arrived = missed
     message = with_staff_session_aliases(message, recipient, membership, window)
@@ -15192,9 +15227,12 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         relay_message, operation_deadline.remaining(timeout) if retry else timeout,
                         selection=options.selection,
                         pinned_generation=bool(options.director_release) or isinstance(owner, staff.StaffOwner))
-                if retry and kept is not None and not result_transport(kept) and isinstance(relayed_result, UncertainRelayDelivery):
-                    # Count the forwarded copy before a receipt or notice can time out.
-                    kept["prior_copies"] = record_copy([kept_attempt_key(kept)], _saved_mailbox_key(kept))
+                if (kept is not None and (retry or "review_notice" in kept) and not result_transport(kept)
+                        and isinstance(relayed_result, UncertainRelayDelivery)):
+                    # Save the copy count and the receipt before the notice can time out.
+                    proof = (relay_recovery_receipt(delivery_message, options, relayed_result, sent_at)
+                             if "review_notice" in kept else None)
+                    kept["prior_copies"] = record_copy([kept_attempt_key(kept)], _saved_mailbox_key(kept), proof=proof)
                 if fixed and relayed_result.outcome == "sent":
                     attempt = delivery_message.claude_attempt
                     assert isinstance(attempt, ClaudeDeliveryAttempt) and isinstance(attempt.recipient, StaffClaudeRecipient)

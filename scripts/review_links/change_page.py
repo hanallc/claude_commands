@@ -2802,7 +2802,8 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
         if header.outcome == "skipped":
             from scripts.message.send import is_key_window_skip, is_once_accepted_skip
 
-            if (header.wait is None and is_key_window_skip(detail, key)
+            if (header.wait is None and not header.not_arrived and detail.startswith("postmaster confirmed delivery of entry ")
+                    or header.wait is None and is_key_window_skip(detail, key)
                     or staff_delivery and is_once_accepted_skip(detail)):
                 return outcome, error
             return UnprovedDelivery("A prior send has no session delivery confirmation.", not_arrived=header.not_arrived), error
@@ -3427,8 +3428,8 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
               pending_recipients: set[staff.StaffId] | None = None,
               kept_recipients: set[staff.StaffId] | None = None, accept_kept_staff: bool = False,
               errors: tuple[type[Exception], ...] = SEND_ERRORS,
-              confirm: bool = False) -> list[DeliveryFailure]:
-    """Send once per recipient. Only send.py controls relay retries."""
+              confirm: bool = False, track_pending: bool = False) -> list[DeliveryFailure]:
+    """Track pending replies separately from exceptions when a List notice needs an alert on UnconfirmedSend."""
     outbound = OutboundReviewMessage(message) if isinstance(message, str) else message
     ended: list[DeliveryFailure] = []
     failures: list[DeliveryFailure] = []
@@ -3438,11 +3439,11 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
             if isinstance(result, DeliveryUnconfirmed):
                 if result.kept and kept_recipients is not None and (accept_kept_staff or not result.needs_staff_receipt):
                     kept_recipients.add(target)
-                elif (confirm or result.needs_staff_receipt) and result.held:
+                elif (confirm or track_pending or result.needs_staff_receipt) and result.held:
                     ended.append(UnconfirmedDelivery(target, "The sender keeps the message for later delivery.",
                                                      needs_staff_receipt=result.needs_staff_receipt, held=True,
                                                      not_arrived=result.not_arrived))
-                elif confirm or result.needs_staff_receipt:
+                elif confirm or track_pending or result.needs_staff_receipt:
                     failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
                                                         needs_staff_receipt=result.needs_staff_receipt, not_arrived=result.not_arrived))
                 elif pending_recipients is not None:

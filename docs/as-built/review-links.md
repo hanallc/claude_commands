@@ -3262,11 +3262,19 @@ The server sends pending List notices again at startup and each minute.
 A repost, a Retry and automatic recovery use the same key.
 While a copy waits, the sender reports the wait.
 A repeat within the key window confirms delivery when no copy waits.
+A postmaster delivery receipt also confirms delivery if no copy waits and the sender reports no missing copy.
+The List timer limits each send to `delivery_timeout` plus `caller_margin_seconds`.
+If time expires, delivery stays unconfirmed. Startup recovery and page actions have no such limit.
 A failure adds the recipient to “Not sent to”.
 If a held copy did not arrive, the sender reports this with `SEND_NOT_ARRIVED` and sends a new copy.
-After a copy limit or a socket limit, it waits `session_batch_minutes` before the new copy.
+If no copy reached a session, the next timer run tries again.
+After three copies reach a session without confirmation, the sender issues one failure notice.
+The List adds no second alert. The sender checks for a late receipt and sends no more copies.
+**Retry words** uses the same key. The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.
-The name stays on the line until a copy arrives. The server alerts once for the same notice and recipient.
+The name stays on the line until that person receives this notice or a newer notice for the same item.
+A newer receipt leaves the older words available for Retry words.
+The server alerts once for the same notice and recipient.
 The server skips old parking notices that a newer action replaces, unless the old notice carries nate's words.
 It skips start notices for closed items.
 A List stop lets the current item finish. The next run resumes with pending items.
@@ -3355,7 +3363,7 @@ The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
 If all missing recipients have left the staff, the failure stays visible. The timer skips the send and the alert.
 The sender records missing recipients in each saved request.
-The row and the open card show “Not sent to <names>.” until the sender confirms delivery.
+The row and the open card show “Not sent to <names>.” until those people receive this notice or a newer one.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
 The request becomes alerted only when at least one showrunner receives the alert.

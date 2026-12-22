@@ -57,7 +57,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_runtime_id
 from scripts.message.send_test_support import (
     INIT, REAL_RELAY, SENT_HEADER, STAND_IN, SendFixture, answer, call, local_options, stream,
-    without_sent_header, write_send_config, setUpModule as setUpModule,
+    relay_transcript, without_sent_header, write_send_config, setUpModule as setUpModule,
 )
 
 
@@ -299,6 +299,148 @@ class SendTests(SendFixture):
         self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
         self.assertEqual(self.continuation_file().read_text(encoding="utf-8").count("Use a darker border."), 1)
 
+    @contextmanager
+    def unconfirmed_review(self, name: str) -> Generator[tuple[list[str], mock.Mock]]:
+        target = "uds:/fixture/relay.sock"
+        timeout = answer(json.dumps({"success": False, "message": f"Failed to send to {target}: Timed out sending"}))
+
+        def forward(message: send.Message, *_args: object) -> send.RelayTransportResponse | send.Result:
+            self.relayed.append(message)
+            if self.outcome.outcome == "sent":
+                return self.outcome
+            events = stream(INIT, call(STAND_IN, target=target, summary=message.summary), timeout)
+            return send.RelayTransportResponse(0, events, "", target,
+                                               send.RelayRequestForwarded("t1", send.agent_text(message, via_relay=True)))
+
+        self.outcome = send.UncertainRelayDelivery("failed", "No receipt.")
+        self.session(name, name)
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_copy_limit=3")
+        with (mock.patch.object(send, "now", return_value=send.now()) as clock,
+              mock.patch.object(send, "relay", new=REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch.object(send, "_bound_relay", side_effect=forward),
+              mock.patch.object(sessions, "transcript_locations", return_value=[]),
+              mock.patch.object(review_hold, "request_kept_delivery"),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"])):
+            yield ["--here", "--to", "session:" + name, "--from", "fixture", "--text", name,
+                   "--key", "review:" + name, "--recipient-key", "person", "--review-delivery",
+                   "--repeat-minutes", "52560000"], clock
+
+    def test_review_replacement(self) -> None:
+        for arrived in (True, False):
+            name = "arrived" if arrived else "failed"
+            key = "review:" + name
+            address = staff.StaffId("session:" + name)
+            with self.subTest(arrived=arrived), self.unconfirmed_review(name) as (args, clock):
+                options = send.parse(args)
+                self.assertEqual(send.send(options).outcome, "kept")
+                self.assertEqual(send.deliver_kept(address), send.EXIT["failed"])
+                times: list[tuple[str, str]] = []
+                for _ in range(2):
+                    clock.return_value = send.now() + timedelta(minutes=1)
+                    self.assertEqual(send.send(options).outcome, "kept")
+                    row, = send.read_queue(send.queue_for(address))
+                    times.append((send.read_key_states()[key]["last"]["person"], row["time"]))
+                if arrived:
+                    self.outcome = send.Result("sent", "Delivered.")
+                status = send.deliver_kept(address)
+                state = send.read_key_states()[key]
+                with self.subTest(times=times):
+                    for person, mailbox in times:
+                        self.assertEqual(person, mailbox)
+                self.assertEqual(status, 0)
+                later = send.send(options)
+                if arrived:
+                    self.assertEqual(later.outcome, "skipped")
+                    self.assertIsNone(send.result_wait(later))
+                else:
+                    self.assertIn("person", state.get("missed_reviews", {}))
+                    self.assertIn("copy limit", later.not_arrived)
+                    proof = self.root / "late.jsonl"
+                    text = send.agent_text(self.relayed[-2], via_relay=True)
+                    write_text_atomic(proof, relay_transcript(text, send.now()))
+                    with mock.patch.object(sessions, "transcript_locations", return_value=[proof]):
+                        self.assertEqual(send.send(options).outcome, "skipped")
+                    self.assertFalse(send.read_key_states()[key].get("missed_reviews"))
+
+    def test_review_hour(self) -> None:
+        with self.unconfirmed_review("hour") as (args, clock):
+            words = "Check the saved question."
+            options = send.parse(args)._replace(text=words)
+            reader = send.staff_queue_key(self.staff_rows["id-1"].id)
+            history: list[tuple[str, int]] = []
+            for minute in range(60):
+                result = send.send(options)
+                _ = send.deliver_kept(staff.StaffId("session:hour"))
+                if minute == 1:
+                    notice, = send.read_queue(send.queue_path(reader))
+                    self.assertIn("session:hour", notice["text"])
+                    self.assertIn(words, notice["text"])
+                    self.assertIn(notice["text"], send.pending(reader))
+                if minute > 1:
+                    self.assertIn("copy limit", result.not_arrived)
+                    self.assertFalse(send.read_queue(send.queue_path(reader)))
+                history.append((result.outcome, len(self.relayed)))
+                clock.return_value = send.now() + timedelta(minutes=1)
+            self.assertEqual(history, [("kept", 2), ("kept", 3)] + [("retry", 3)] * 58, str(history[-1]))
+            self.assertIn("copy limit", send.send(options).not_arrived)
+            self.assertEqual(len(send.read_key_states()["review:hour"].get("missed_reviews", {})), 1)
+            proof = self.relayed[-1].delivery_id
+            assert proof
+            write_text_atomic(send.STATE / "postmaster/results" / (proof + ".json"), json.dumps({
+                "id": proof, "outcome": "delivered", "sha256": "a" * 64, "detail": "Delivered.",
+                "claimed_ms": 1, "finished_ms": 2, "session_id": "hour"}))
+            self.assertEqual(send.send(options).outcome, "skipped")
+            self.assertFalse(send.read_key_states()["review:hour"].get("missed_reviews"))
+            self.assertEqual(len(self.relayed), 3)
+
+    def test_review_without_socket(self) -> None:
+        with self.unconfirmed_review("offline") as (args, clock):
+            (self.root / "sessions/offline.json").unlink()
+            del self.staff_rows["offline"]
+            options = send.parse(args)
+            history: list[str] = []
+            with mock.patch.object(send, "recipient_presence", return_value=send.RecipientPresence.ABSENT):
+                for _ in range(60):
+                    result = send.send(options)
+                    if history and result.outcome == "queued":
+                        self.assertIn("no longer exists", result.not_arrived)
+                    history.append(result.outcome)
+                    _ = send.deliver_kept(staff.StaffId("session:offline"))
+                    clock.return_value = send.now() + timedelta(minutes=1)
+            self.assertEqual(len(self.relayed), 0)
+            self.assertEqual([i for i, outcome in enumerate(history) if outcome == "queued"], [0, 16, 32, 48])
+            self.session("offline", "offline")
+            self.outcome = send.Result("sent", "Delivered.")
+            self.assertEqual(send.deliver_kept(staff.StaffId("session:offline")), 0)
+            self.assertEqual(len(self.relayed), 1)
+            self.assertIsNone(send.result_wait(send.send(options)))
+
+    def test_unreadable_review_keys(self) -> None:
+        self.session("recipient", "Recipient")
+        options = local_options(["--to", "session:recipient", "--key", "review:invalid",
+                                 "--text", "Review", "--review-delivery"])
+        write_text_atomic(send.STATE / "keys.json", "invalid")
+        self.assertEqual(send.send(options).outcome, "sent")
+        write_text_atomic(send.STATE / "keys.json", "invalid")
+        queued = send.Message("session:recipient", "fixture", "Question", "Review", "review:queued",
+                              review_delivery=True, review_queue_recipient="person")
+        send.enqueue(queued, "offline", send.now(), kept_after_busy=True)
+        self.assertEqual((send.STATE / "keys.json").read_text(), "invalid")
+        self.assertEqual(len(send.read_queue(send.queue_for("session:recipient"))), 1)
+
+    def test_forget_preserves_review_notice(self) -> None:
+        key = "review:forget"
+        at = send.now()
+        identity = push_reference.PushIdentity("fixture", key)
+        with send.key_states() as states:
+            states[key] = {"last": {identity.state_slot: at.isoformat()}, "review_notices": {"person": "first"}}
+        send.forget_sent(identity, at)
+        self.assertEqual(send.read_key_states()[key].get("review_notices"), {"person": "first"})
+
     def test_review_retry_after_a_held_copy_ends(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_copy_limit=3")
         start = send.now()
@@ -368,13 +510,14 @@ class SendTests(SendFixture):
                     self.assertFalse(send.read_queue(path))
                 if case in ("limit", "busy", "socket", "absent"):
                     reason = {"limit": "copy limit", "busy": "copy limit", "socket": "no usable", "absent": "no longer exists"}[case]
-                    if case != "absent":
-                        clock.return_value = start + timedelta(minutes=14)
-                        _ = submit("retry", reason)
-                        self.assertEqual(len(send.read_queue(path)), int(parked))
-                    clock.return_value = start + timedelta(minutes=16)
-                    if case == "busy":
-                        path = send.queue_path(address)
+                    if case in ("limit", "busy"):
+                        for minute in (0, 16, 60):
+                            clock.return_value = start + timedelta(minutes=minute)
+                            _ = submit("retry", reason)
+                            self.assertFalse(send.read_queue(path))
+                        notices = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+                        self.assertEqual(sum("Question " + case in item["text"] for item in notices), 1)
+                        continue
                     if case == "absent":
                         # The same logical recipient can now have a different mailbox.
                         args[2] = "restarted"
@@ -391,7 +534,6 @@ class SendTests(SendFixture):
                         for attempt in range(3):
                             self.assertEqual(send.deliver_kept(member.id), 0 if attempt == 2 else send.EXIT["failed"])
                         self.assertEqual(len(send.read_queue(path)), 1)
-                        clock.return_value = start + timedelta(minutes=32)
                         _ = submit("queued", reason)
                     transport.return_value = send.Result("sent", "Delivered.")
                     self.assertEqual(send.deliver_kept(member.id), 0)

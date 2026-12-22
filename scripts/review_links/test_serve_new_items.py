@@ -6992,7 +6992,6 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         notices: list[staff.StaffId] = []
         attempts: list[tuple[staff.StaffId, str]] = []
-        from scripts.message.send import key_window_skip_reason
 
         delivered: set[tuple[staff.StaffId, str]] = set()
         fail_notice_for = staff.StaffId("")
@@ -7009,7 +7008,7 @@ addEventListener('DOMContentLoaded', async () => {
                 return send_result.UnconfirmedSendOutcome(), "The result is uncertain."
             if attempt in delivered:
                 return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
-                    "skipped", key_window_skip_reason(attempt[1], recipient, "12:00", 5), "")), ""
+                    "skipped", "postmaster confirmed delivery of entry fixture", "")), ""
             notices.append(recipient)
             delivered.add(attempt)
             return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", "")), ""

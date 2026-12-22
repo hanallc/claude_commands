@@ -59,6 +59,11 @@ class UnroutedAlertTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return cast(Callable[[str, str, str], None], module.send_message)
 
+    def test_a_send_outside_the_list_timer_has_no_limit(self) -> None:
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: ok", "")) as wire:
+            unrouted_alert.send_message(self.recipient, "fixture", "Check the alert.")
+        self.assertIsNone(cast(float | None, wire.call_args.kwargs["timeout"]))
+
     def test_an_explicit_timeout_still_raises(self) -> None:
         with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send.py", 4)) as wire,
               self.assertRaises(subprocess.TimeoutExpired)):

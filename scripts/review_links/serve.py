@@ -46,7 +46,7 @@ from scripts.review_links import loaded_revision
 
 LOADED_REVISION = loaded_revision.read(Path(__file__).resolve().parents[2], STARTED_NS)
 
-from scripts.production import list_records, workflow
+from scripts.production import list_records, unrouted_alert, workflow
 from scripts.accounts import accounts, moves, next_moves
 from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
@@ -5714,7 +5714,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 notice = the_list.feedback_requests(item).get(delivery.request)
                 if notice is not None:
                     members = list_page.words_preview_members()
-                    result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members)
+                    missing = list_page.notice_failures(the_list.feedback_requests(item).values())
+                    result["words_retry_preview"] = list_page.list_words_preview(delivery.keeper, notice, members, missing)
         self.json_response(200, result)
 
     def go_post(self) -> None:
@@ -7484,7 +7485,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     raise ListRecoveryStopped
                 yield
 
-        with reply_tokens.serving(self.store_folder), suppress(ListRecoveryStopped):
+        with reply_tokens.serving(self.store_folder), suppress(ListRecoveryStopped), unrouted_alert.list_timer_sends():
             stopping = self._stopping.is_set
             list_page.recover_goes(self.store_folder, stopping=stopping, admit=admit)
             if not stopping():

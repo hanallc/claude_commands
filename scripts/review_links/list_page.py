@@ -1822,6 +1822,9 @@ def notice_failures(notices: Iterable[list_records.PageFeedback]) -> dict[staff.
     """Use the same missing recipients for the row and the saved words lookup."""
     missing: dict[staff.StaffId, str] = {}
     for notice in notices:
+        # A newer receipt clears the name. The older words still need their own proof.
+        for person in notice.confirmed_recipients:
+            _ = missing.pop(person, None)
         names = dict(notice.recipient_names)
         for person in notice.failed_recipients:
             missing[person] = names.get(person, missing.get(person, staff.NAME_UNAVAILABLE))
@@ -4819,7 +4822,7 @@ def words_preview_members() -> staff.StaffSnapshot:
 
 
 def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
-                       members: staff.StaffSnapshot) -> WordsRetryPreview:
+                       members: staff.StaffSnapshot, missing: Mapping[staff.StaffId, str]) -> WordsRetryPreview:
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
     if notice.action == "action-words" and not words:
         words = notice.form_words
@@ -4835,7 +4838,7 @@ def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
     preview = WordsRetryPreview(words=words, recipients=recipients)
     if missed := notice.failed_recipients:
         preview["failed"] = tuple(recipient_name(person, members, names.get(person, staff.NAME_UNAVAILABLE))
-                                  for person in missed)
+                                  for person in missed if person in missing)
     return preview
 
 
@@ -4872,6 +4875,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
     complete = True
+    missing = notice_failures(the_list.feedback_requests(item).values())
     for request, notice in unconfirmed_list_words(item):
         try:
             prefix, _ = ListFormRequestPrefix.parse(request)
@@ -4882,7 +4886,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         if notice.typed_words and notice.action == "tell":
             kind = "tell"
         retries.append(SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
-                                      preview=list_words_preview(keeper, notice, members)))
+                                      preview=list_words_preview(keeper, notice, members, missing)))
     for ask in item.asks:
         if not ask.go_id:
             continue
@@ -4905,7 +4909,6 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         if isinstance(ask.status, list_records.ChoiceAnswered):
             retry_fields["answer"] = ask.status.answer
         retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
-    missing = notice_failures(the_list.feedback_requests(item).values())
     return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()))
 
 
@@ -5379,7 +5382,7 @@ def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, m
             failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
         else:
             failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,
-                                                   confirm=confirm, pending_recipients=pending))
+                                                   confirm=confirm, track_pending=pending is None, pending_recipients=pending))
     return failures
 
 
@@ -5417,7 +5420,7 @@ def unreported_failures(feedback: list_records.PageFeedback, previous: tuple[sta
 
 
 def send_start_notice(owner: staff.StaffId, words: str, key: str) -> the_list.AssignmentDelivery | the_list.AssignmentFailure:
-    failures = change_page.send_once(the_list.list_sender_name(staff.snapshot()), (owner,), words, key=key, confirm=True)
+    failures = change_page.send_once(the_list.list_sender_name(staff.snapshot()), (owner,), words, key=key, track_pending=True)
     if not failures:
         return the_list.AssignmentDelivery.ACCEPTED
     if isinstance(failures[0], change_page.UnconfirmedDelivery):
@@ -5488,13 +5491,15 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             outcome = change_page.FailedDelivery(feedback.request, source, item.id,
                                                  missing_names(previous, members, feedback.recipient_names))
             return feedback
+        confirm = (feedback.action in (list_records.ReportVerdict.NOT_FIXED, "action-words", "scheduled-assignee", "unpause")
+                   or feedback.studio_save_notice)
         if feedback.typed_words:
             failures: list[change_page.DeliveryFailure] = []
             confirmed = list(feedback.confirmed_recipients)
             for person in recipients:
                 note = the_list.choice_feedback_note(item, delivery.keeper, person, feedback.choice_ids)
                 text = message + "\n\n" + note if note else message
-                missed = send_to_recipients((person,), text, key, members)
+                missed = send_to_recipients((person,), text, key, members, confirm=confirm)
                 if missed:
                     failures.extend(missed)
                 else:
@@ -5526,7 +5531,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                 return replace(feedback, state="pending")
             outcome = change_page.DeliveryConfirmed()
             return replace(feedback, state="sent", action_words_unconfirmed=False, alerted_to="")
-        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key, confirm=True)
+        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key, confirm=confirm, track_pending=True)
         confirmed_failures = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
         if failures:
             unresolved = {failure.recipient for failure in failures}
@@ -5565,7 +5570,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if not failures:
             outcome = change_page.DeliveryConfirmed()
             return replace(feedback, state="sent", alerted_to="", failed_recipients=(),
-                           action_words_unconfirmed=False)
+                           confirmed_recipients=feedback.recipient_ids(delivery.keeper), action_words_unconfirmed=False)
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
         failures = unreported_failures(feedback, previous, failures)
         if not failures:
@@ -5864,7 +5869,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     return change_page.FailedDelivery(go_id, source, item.id, reason)
 
 
-RECOVERY_ERRORS = (OSError, ValueError, staff.StaffRefused, RuntimeError, subprocess.SubprocessError)
+RECOVERY_ERRORS = (KeyError, OSError, ValueError, staff.StaffRefused, RuntimeError, subprocess.SubprocessError)
 type ItemAdmission = Callable[[], AbstractContextManager[object]]
 
 
@@ -5958,19 +5963,24 @@ def recover_notices(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                     admit: ItemAdmission = nullcontext) -> None:
     """Retry saved notices at startup and on each timer run."""
     status = change_page.DeliveryStatus(ledger)
-    for entry in _records_for_feedback_recovery():
+    try:
+        entries = _records_for_feedback_recovery()
+    except RECOVERY_ERRORS as error:
+        print(f"List feedback recovery: {error}", file=sys.stderr)
+        return
+    for entry in entries:
         if stopping():
             return
-        if not startup and not any(_retry_feedback(note) for note in the_list.feedback_requests(entry.item).values()):
-            continue
-        with admit():
-            try:
+        try:
+            if not startup and not any(_retry_feedback(note) for note in the_list.feedback_requests(entry.item).values()):
+                continue
+            with admit():
                 current = ListRecord(entry.keeper, list_records.load(entry.keeper, entry.item.id))
                 if startup:
                     _recover_questions(current, status, stopping)
                 _repeat_notices(ledger, current, status, send_notice, stopping, startup)
-            except RECOVERY_ERRORS as error:
-                print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
+        except RECOVERY_ERRORS as error:
+            print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
 def _repeat_notices(ledger: Path, entry: ListRecord, status: change_page.DeliveryStatus,
