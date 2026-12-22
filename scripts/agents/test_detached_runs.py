@@ -2997,6 +2997,33 @@ sys.exit(1)
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
         self.assertFalse(folder.parent.exists())
 
+    def test_private_temp_prune_removes_read_only_folders_without_changing_link_targets(self) -> None:
+        path = self.finished_run("backup", pid=DEAD_PID)
+        private = self.reserve_temp(path)
+        backup = private / "backup"
+        nested = backup / "nested"
+        nested.mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        _ = (outside / "keep").write_text("original")
+        (nested / "link").symlink_to(outside, target_is_directory=True)
+        for folder in (private, backup, nested):
+            (folder / "data").touch()
+
+        def restore(folder: Path) -> None:
+            with contextlib.suppress(FileNotFoundError):
+                folder.chmod(0o700)
+
+        for folder in (nested, backup, private, outside):
+            self.addCleanup(restore, folder)
+            folder.chmod(0o500)
+
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem], errors.getvalue())
+        self.assertEqual(list(private.parent.parent.iterdir()), [])
+        self.assertEqual(outside.stat().st_mode & 0o7777, 0o500)
+        self.assertEqual((outside / "keep").read_text(), "original")
+
     def test_private_temp_cleanup_stays_inside_reservation(self) -> None:
         bwrap = shutil.which("bwrap")
         if bwrap is None:

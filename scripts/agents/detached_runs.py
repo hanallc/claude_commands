@@ -1355,15 +1355,20 @@ def _directory_identity(info: os.stat_result) -> str:
 
 
 def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: bool) -> None:
-    import shutil
-
     with _directory(name, parent) as directory:
-        if _directory_identity(os.fstat(directory)) != identity:
+        info = os.fstat(directory)
+        if _directory_identity(info) != identity:
             raise OSError(f"temporary directory identity changed: {name}")
         if contents:
+            mode = stat.S_IMODE(info.st_mode)
+            if info.st_uid == os.geteuid() and mode & 0o700 != 0o700:
+                os.fchmod(directory, mode | 0o700)
             for entry in os.listdir(directory):
-                if stat.S_ISDIR(os.stat(entry, dir_fd=directory, follow_symlinks=False).st_mode):
-                    shutil.rmtree(entry, dir_fd=directory)
+                child = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISDIR(child.st_mode):
+                    if child.st_dev != info.st_dev:
+                        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), entry)
+                    _remove_owned_directory(directory, entry, _directory_identity(child), contents=True)
                 else:
                     os.unlink(entry, dir_fd=directory)
         if _directory_identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity:
