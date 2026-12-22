@@ -10205,6 +10205,26 @@ def finish_design(keeper: staff.StaffId, identity: str, run: str) -> bool:
     return isinstance(result, SavedEdit) and isinstance(result.item.design, list_records.DesignReady)
 
 
+def link_document(keeper: staff.StaffId, identity: str, document: str, run: str) -> ListItem:
+    """Save the Plan document and the design in one List update."""
+    design_changed = False
+
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        nonlocal design_changed
+        finished = list_design.finish(item, run)
+        design_changed = finished.design != item.design
+        plan = {**item.record_details.get("plan", {}), "document": document}
+        return replace(finished, record_details={**item.record_details, "plan": plan})
+
+    def event(item: ListItem) -> FieldChange:
+        if design_changed:
+            return _design_event(item)
+        # Updated needs a field. Record the work period that received the link.
+        return FieldChange("Updated", {"working_count": item.working_count})
+
+    return _change(keeper, identity, edit, event, "design-ready", unread=False, keep_unread=True).item
+
+
 def choose_mockup(keeper: staff.StaffId, identity: str, choice: list_design.MockupChoice, request: str) -> ListItem:
     page = PageRequest(request_id(request), "choose-mockup", choice.value)
     return _change(keeper, identity, lambda item, _: list_design.choose_mockup(item, choice),

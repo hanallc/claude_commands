@@ -696,6 +696,11 @@ The approval flag records whether the log contains a Plan approval.
 
 ## Plan approval
 
+`plan_document.save_document` stores the document path in `record_details["plan"]["document"]`.
+It uses `~/` for paths under the home folder and an absolute path elsewhere.
+The same write sets the design to ready only if the design still names the run.
+`plan_document.document` expands `~` on the local machine and returns `NoDocument.ABSENT` when the item has no text path.
+
 The signed List action `approve-plan` uses the Undo hold and the List stop.
 The `revision` field names the saved document. The `words` field selects **Work on now** or **Add to queue**.
 The action reads the saved text from `plan_approval.approved_text`. With the new model off, it changes nothing and sends nothing.
