@@ -286,8 +286,8 @@ def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> 
         dialog = new_item_dialog.render_studio if page == "studio" else new_item_dialog.render
         return page_frame.with_owner(content, page, owner.shown, members, dialog,
                                      recipient=owner.recipient, actions=actions)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        print(f"review-links page owner for {page}: {error}", file=sys.stderr)
     return content
 
 
@@ -3262,6 +3262,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         members = staff.authority_snapshot()
                 if self.headers.get("X-New-Item-Route") == "producer":
                     assert settings is not None
+                    fields["zone"] = user_zone().key
                     fields.update(review_submissions.new_item_routing(selected[0] if selected else "", settings, members))
                 elif selected:
                     assert settings is not None

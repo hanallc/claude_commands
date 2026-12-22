@@ -529,7 +529,12 @@ A Task and a Scheduled item have no mockup or work buttons.
   At server start, Studio retries pending notices with the same key to prevent duplicate messages.
 - A Task with a start time keeps its type and enters Scheduled.
 
-The Scheduled choice creates a Scheduled item with a start time and instructions.
+Select **Scheduled** in **New item** to create a Scheduled item.
+Enter the instruction in the words box.
+Use the date, time, and repeat controls for the schedule.
+The browser sends the local start, the IANA time zone, and the repeat rule with the instruction.
+An empty rule gives one run.
+**Edit schedule** uses the same controls.
 The type filter shows the clock icon. **Start now** remains available.
 The scheduled job starts the work and sends the owner a message.
 Confirmation keeps the item Working. Delivery needs proof.
