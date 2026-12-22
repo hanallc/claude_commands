@@ -2392,6 +2392,42 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     closed, = list_records.load(MORTY.id, item.id).asks
                     self.assertEqual((closed.is_open, closed.go_id), (False, go_id))
 
+        retired = staff.StaffSnapshot((MORTY,), retired_producers=(OWNER,))
+        legacy = staff.StaffId("old producer")
+        self.assertEqual(list_page.missing_names((legacy,), retired, ((legacy, "Sam"),)), "Sam")
+        with patch.object(change_page, "send_to_staff") as sender:
+            self.assertTrue(list_page.send_to_recipients((OWNER.id,), "Words", "test", retired))
+            sender.assert_not_called()
+        for words in ("", "Keep the notes."):
+            item = self.add("A held Go")
+            self.assertEqual(list_page.delivery_alert_targets(MORTY.id, replace(item, producer=OWNER.id), retired, []),
+                             (MORTY.id,))
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                                   what="Run it.", why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+            token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+            body = urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token,
+                                  page="/console/list.html", words=words))
+            go_id, _ = list_page.save_go(root, root, body, "192.0.2.2")
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(held=True, kept=True)) as held:
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryUnconfirmed)
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryUnconfirmed)
+                self.assertEqual(held.call_count, 2)
+            self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryUnconfirmed)
+            self.assertEqual(list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id],
+                             list_page.NO_DELIVERY_UNCONFIRMED)
+            if words:
+                with (patch.object(staff, "snapshot", return_value=retired),
+                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                      patch.object(change_page, "alert_delivery_failures") as alert):
+                    for _ in range(2):
+                        self.assertIsInstance(list_page.deliver_go(root, go_id, retry_words=True), change_page.FailedDelivery)
+                    alert.assert_called_once()
+                self.assertIn(OWNER.name, list_page.answer_failures(root, (go_id,), retired, None)[ask.ask_id])
+                self.assertTrue(go_ledger.read(root, go_id)["reported"][OWNER.id])
+                log = list_records.load(MORTY.id, item.id).log
+                self.assertEqual([line.what.recipient for line in log if isinstance(line.what, list_records.GoNotDelivered)],
+                                 [OWNER.id])
+
         with self.subTest("The Go target leaves staff after the save"):
             item = self.add("The last Go")
             ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,

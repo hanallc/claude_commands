@@ -13,9 +13,11 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 8 entry with the current record stamp needs no record read.
-For versions 6 and 7 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
-The first scan reads each older record once. It rebuilds rows with asks or feedback to check marks, missed recipients and retries.
+The reader skips the record for a version 9 entry with the current record stamp.
+For versions 6 through 8 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The first scan reads each older record once.
+It rebuilds rows with asks, feedback or possible escaped fields.
+The row stores delivery IDs for answers. Studio checks the Go ledger for their current status when it displays an open item.
 Version 6 also requires a record header without `design` or `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
@@ -707,6 +709,7 @@ Only `done` and `refused` store `result` and `result_at`.
   Without a choice, Studio sends the words to the usual recipients only. It adds no withdrawal instruction.
   Each failure stays on the row and open card through later updates.
   **Retry words** and server startup retry only recipients who still need the words.
+  A closed card also offers **Retry answer delivery** for words that an answer recipient still needs.
   The Tell note uses the time of delivery confirmation when the record includes it.
   The owner, item producer or List keeper can withdraw the choice if the words answer it.
   Other recipients must ask the item producer to withdraw it.

@@ -104,7 +104,7 @@ class NeedsMeItemsTests(ListPageFixture):
     def choice(self, number: int, question: str = "Check the totals.", *, requester: staff.StaffRow = OWNER) -> list_records.Ask:
         return the_list.add_ask(MORTY.id, f"L{number}", kind=list_records.AskKind.CHOICE, target=OWNER.id,
             what=question, why="The report needs a check.", config=False, requester=requester.id,
-            source=requester.name, details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+            source=requester.name, details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report.")).ask
 
     def test_choice_keeps_only_unanswered_sentences(self) -> None:
         names = staff_names.StaffNames(staff.snapshot())
@@ -164,6 +164,17 @@ class NeedsMeItemsTests(ListPageFixture):
         self.assertIn(list_records.ItemMark.NEEDS_ME, saved.marks)
         legacy = replace(saved, needs_me_sentence=choice.what)
         self.assertEqual(the_list.separate_needs_me_sentence(legacy, names.members), "")
+        self.assertEqual(list_page.needs_me_html(legacy), "")
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, legacy)
+        self.mark(9)
+        reopened = list_records.load(MORTY.id, item.id)
+        self.assertEqual(the_list.separate_needs_me_sentence(reopened, names.members), choice.what)
+        self.mark(9)
+        self.assertEqual(list_records.load(MORTY.id, item.id), reopened)
+        with store.locked():
+            the_list.save_item(store, saved)
         the_list.withdraw_ask(MORTY.id, item.id, approval.ask_id, "Already published.", caller=MORTY)
         self.assertNotIn(list_records.ItemMark.NEEDS_ME, list_records.load(MORTY.id, item.id).marks)
 
@@ -214,6 +225,8 @@ class NeedsMeItemsTests(ListPageFixture):
             _ = press(choice, "Undo")
         self.assertFalse(go_ledger.check(root, receipt, OWNER.id)["ok"])
         grant = press(approval, "")
+        page = self.render_card_fixture(root, include_counts=False).decode()
+        self.assertRegex(page, r'data-answer-failures="[^"]*' + re.escape(list_page.NO_DELIVERY_UNCONFIRMED))
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
             _ = list_page.deliver_go(root, grant)
         output = io.StringIO()
@@ -567,6 +580,7 @@ class NeedsMeItemsTests(ListPageFixture):
         from scripts.review_links import serve
         held = serve.held_delivery_result(change_page.DeliveryUnconfirmed(held=True))
         script = list_page.SCRIPT.removesuffix("})();") + r"""
+window.refreshAnswers=()=>refresh();
 window.openChoice=key=>showListCard(key,'Review totals',{restore:()=>{}});
 window.refreshChoice=snapshot=>{
  const {item,view}=activeListCard();
@@ -636,6 +650,14 @@ window.refreshChoice=snapshot=>{
  check(draft().value==='Keep these words' && !dialog.innerText.includes('You answered Undo.'),'Keep the failed draft.');
  check(dialog.innerText.includes('The sender has not confirmed delivery.'),'Keep the first notice at the next press.');
  check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
+ const confirmedPage=new DOMParser().parseFromString(snapshot,'text/html');
+ const confirmedRow=confirmedPage.querySelector('tbody[data-number="1"]');
+ confirmedRow.dataset.answerFailures=JSON.stringify({A7:'',A3:'',A6:''});
+ recordDetails(confirmedRow).replaceChildren();
+ refreshMarkup=studioFixtureMarkup(confirmedPage.documentElement);
+ await refreshAnswers();await flush();
+ check(!dialog.innerText.includes('The sender has not confirmed delivery.') &&
+  !dialog.innerText.includes('Not sent: Offline.'),'Remove confirmed notices while the dialog stays open.');
  fresh.remove();
  submit('tell',draft().form);
  finishPost({words_receipt:true,delivery:'linked'});await flush();
@@ -659,9 +681,26 @@ window.refreshChoice=snapshot=>{
         retries = list_page.saved_words_retries(root, root, fields)
         with self.subTest("saved labels"):
             self.assertEqual([retry["fields"].get("answer") for retry in retries], ["Undo"])
-        self.browser_action_sequence("readback=()=>({words_retries:" + json.dumps(retries) + """});
+        script = list_page.SCRIPT.removesuffix("})();") + """
+window.reloadRetries=async row=>{
+ const source=recordDetails(row).querySelector('[data-saved-words-retries]');
+ source.removeAttribute('data-loaded');
+ await restoreSavedWordsRetries(row,source);
+};
+})();"""
+        with patch.object(list_page, "SCRIPT", script):
+            self.browser_action_sequence("const answers=" + json.dumps(retries) + """;
+ readback=()=>({words_retries:answers});
  row.querySelector('.list-toggle').click();await flush();
  row.querySelector('.list-toggle').click();await flush();await flush();
+ readback=()=>({words_retries:[...answers,{kind:'list',fields:{request:'park'},preview:{words:'Later',recipients:['Sam']}}]});
+ await reloadRetries(row);
+ check(recordDetails(row).querySelectorAll('[data-words-retry]').length===2,'Keep the answer and the action.');
+ readback=()=>({words_retries:[]});
+ await reloadRetries(row);
+ check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove both confirmed retries.');
+ readback=()=>({words_retries:answers});
+ await reloadRetries(row);
  const retry=recordDetails(row).querySelector('[data-action-words-retries] button');
  check(retry?.textContent==='Retry answer delivery','Retry label: '+retry?.textContent);
  check(recordDetails(row).innerText.includes('Check the totals. Not sent to '),'Restore the failed answer on reload.');
@@ -675,7 +714,14 @@ window.refreshChoice=snapshot=>{
    words_retry_preview:{words:text,recipients:[name]}} : {words_receipt:true,words_delivery:'delivered'});
   await flush();
  };
+ const serverLine=document.createElement('small');
+ serverLine.dataset.choiceFailure='';
+ serverLine.dataset.missing=JSON.stringify(['Alex']);
+ serverLine.textContent='Not sent to Alex.';
+ row.querySelector('.list-row [data-label="State"]').append(serverLine);
  await tell('First','Chris');
+ check(field.form.innerText.includes('Not sent to Alex, Chris.'),'Keep the saved name before the first read.');
+ serverLine.remove();
  await tell('Second','Sam');
  await tell('Third','');
  check(recordDetails(row).innerText.includes('Not sent to Chris, Sam.'),'Keep both failed sends.');
@@ -694,6 +740,16 @@ window.refreshChoice=snapshot=>{
  finishWordsStatus({words_receipt:true,words_delivery:'unconfirmed',delivery_unconfirmed:true,
   send_failure:'The sender has not confirmed delivery.'});await flush();
  check(field.value==='Held words' && field.form.innerText.includes('The sender has not confirmed delivery.'),'Show the held Tell.');
+ const button=field.form.querySelector('[data-words-retry] button');
+ const held=Object.fromEntries(requests.at(-1));
+ readback=()=>({words_retries:[{kind:'tell',fields:held,preview:{words:'Held words',recipients:['Sam']}}]});
+ await reloadRetries(row);
+ const focused=field.form.querySelector('[data-words-retry] button');
+ focused.focus();
+ await reloadRetries(row);
+ check(document.activeElement===focused && button,'Keep focus on the same retry.');
+ edit('Draft');edit('Held words');
+ readback=()=>({words_retries:[]});
  refreshMarkup=listSnapshot();
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();await flush();await flush();
@@ -702,6 +758,11 @@ window.refreshChoice=snapshot=>{
   !refreshed.innerText.includes('The sender has not confirmed delivery.'),'Clear the confirmed Tell on refresh.');
 """, add_item=False, reduced_motion=True)
 
+        closed_answer = the_list.close(MORTY.id, item.id, "The report is complete.", source=MORTY.name)
+        entry = list_page.ListRecord(MORTY.id, closed_answer)
+        self.assertIn(ask.ask_id, list_page.saved_words_retry_source(entry, list_page.form_secret(root)))
+        self.assertEqual(list_page.saved_words_retries(root, root, fields), retries)
+        self.assertTrue(retries[0]["preview"].get("failed"))
         closed = self.add("Closed report", number=2)
         submission = list_page.submit(root, urlencode(self.fields(closed, "tell", words="Check the totals again.")))
         with (patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")),

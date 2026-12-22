@@ -32,7 +32,7 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast, overload
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -1592,7 +1592,7 @@ class StudioRowFacts(TypedDict):
     feedback: tuple[str, str, str]
     choice_failures: NotRequired[tuple[staff.StaffId, ...]]
     choice_names: NotRequired[dict[staff.StaffId, str]]
-    answer_failures: NotRequired[tuple[str, ...]]
+    answer_deliveries: tuple[str, ...]
     review_version: str
     question_review_key: str
     prose_numbers: list[int]
@@ -1682,7 +1682,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 8
+_LIST_PROJECTION_VERSION = 9
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1735,7 +1735,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1750,7 +1750,9 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 if (allowed and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
-                        and (data["version"] == _LIST_PROJECTION_VERSION or _compatible_version_seven(content))):
+                        and (data["version"] == _LIST_PROJECTION_VERSION or _compatible_delivery_fields(content))):
+                    if data["version"] != _LIST_PROJECTION_VERSION:
+                        data["studio_facts"]["answer_deliveries"] = ()
                     data["version"] = _LIST_PROJECTION_VERSION
                     data["stamp"] = stamp
                 else:
@@ -1778,9 +1780,9 @@ def _compatible_version_six(content: bytes) -> bool:
     return b"\ndesign: " not in header and b"\nlater_reports: " not in header
 
 
-def _compatible_version_seven(content: bytes) -> bool:
+def _compatible_delivery_fields(content: bytes) -> bool:
     """Only asks and feedback can change the mark, failure lines or recovery."""
-    return b"\nasks:" not in content and b'"alerted_to"' not in content and b'"ask"' not in content
+    return not any(marker in content for marker in (b"\nasks:", b'"ask"', b'"feedback"', b"Feedback to ", b"\\u"))
 
 
 class ProjectionPublication(Enum):
@@ -1918,7 +1920,7 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
     allowance = AllowanceRead()
     fields, body = store.parse_text(path.stem, content.decode())
     item = read_item(store, path.stem, fields, body, allowance=allowance)
-    item = _settled_item(item)
+    item = settled_item(item)
     replies = unread_reply_times(item)
     kind = item_type(item)
     projection = {
@@ -5139,7 +5141,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             review_keys: tuple[str, ...] = (), review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN,
             reply_cutoff: Callable[[], Timestamp] | None = None,
             read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
-            refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
+            refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False) -> ListEdit:
     """Save one edit and its log entry under the write lock, then start the items that waited only on it.
 
     `follow` gives the entries that come after the edit's own entry, from the item before and after the edit.
@@ -5147,7 +5149,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
-                            read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread)
+                            read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence)
     if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
             and result.item.state is ItemState.CLOSED and result.item.reviews):
         from scripts.production import change_review
@@ -5214,7 +5216,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    reply_cutoff: Callable[[], Timestamp] | None = None,
                    locked_store: _LockedListStore | None = None, keep_unread: bool = False,
                    read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
-                   refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
+                   refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False) -> ListEdit:
     store = item_store(keeper) if locked_store is None else locked_store.records()
     if store.owner != keeper:
         raise RuntimeError("The List write lock is for another keeper.")
@@ -5277,7 +5279,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         schedule_changed = schedule_fields(item.schedule) != schedule_fields(changed.schedule)
         reads_question = question_move is QuestionMove.READ and isinstance(item.question_kind, QuestionItemKind)
         cutoff = reply_cutoff() if reply_cutoff is not None else NoTimestamp.UNSET
-        if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime) or refusal is not None:
+        asks_again = sets_sentence and bool(changed.needs_me_sentence) and not _open_sentence(item)
+        if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime) or refusal is not None or asks_again:
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
             # A new type sorts the item and is no news for nate, as a tag is not.
@@ -8005,7 +8008,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     with (_lock_question_for_conversion(keeper, identity) if sets_work_type
           else nullcontext(ConversionSourceLock.NOT_REQUIRED)) as question_source:
         return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit,
-                                        follow=unpause_notice, action_words=unpause_words))
+                                        follow=unpause_notice, action_words=unpause_words,
+                                        sets_sentence="needs_me_sentence" in changes))
 
 
 def unpause_item(keeper: staff.StaffId, identity: str, request: str, words: str = "") -> ListItem:
@@ -10374,9 +10378,26 @@ class _ChoiceAlreadyOpen(Exception):
         self.ask: Ask = ask
 
 
+@dataclass(frozen=True)
+class ChoiceAlreadyOpen:
+    ask: Ask
+
+
+@overload
 def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staff.StaffId, what: str, why: str,
             config: bool, requester: staff.StaffId, source: str,
-            details: AskDetails = NoGoDetails.LEGACY, on_existing: Callable[[Ask], None] | None = None) -> Ask:
+            details: ChoiceDetails) -> AskOpened | ChoiceAlreadyOpen: ...
+
+
+@overload
+def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staff.StaffId, what: str, why: str,
+            config: bool, requester: staff.StaffId, source: str,
+            details: GoRequestDetails | NoGoDetails = NoGoDetails.LEGACY) -> Ask: ...
+
+
+def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staff.StaffId, what: str, why: str,
+            config: bool, requester: staff.StaffId, source: str,
+            details: AskDetails = NoGoDetails.LEGACY) -> Ask | AskOpened | ChoiceAlreadyOpen:
     """Open an ask or return the matching open choice without a write."""
     validate_one_line(what, "--what")
     validate_one_line(why, "--why")
@@ -10392,7 +10413,7 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
             if kind is AskKind.CHOICE:
                 raise ListError("only the owner, item producer or List producer can open a choice")
             raise ListError("only the item's producer or the List producer can open an ask")
-        if kind is AskKind.CHOICE:
+        if kind is AskKind.CHOICE and isinstance(details, ChoiceDetails):
             for existing in open_asks(item):
                 if existing.kind is AskKind.CHOICE and _same_question(existing.what, what):
                     raise _ChoiceAlreadyOpen(existing)
@@ -10408,11 +10429,10 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
         ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment, details)
         return replace(item, asks=(*item.asks, ask))
     try:
-        return _change(keeper, identity, edit, lambda changed: AskOpened(changed.asks[-1]), source).item.asks[-1]
+        opened = _change(keeper, identity, edit, lambda changed: AskOpened(changed.asks[-1]), source).item.asks[-1]
+        return AskOpened(opened) if isinstance(details, ChoiceDetails) else opened
     except _ChoiceAlreadyOpen as existing:
-        if on_existing is not None:
-            on_existing(existing.ask)
-        return existing.ask
+        return ChoiceAlreadyOpen(existing.ask)
 
 
 def can_withdraw_choice(item: ListItem, keeper: staff.StaffId, person: staff.StaffId) -> bool:
@@ -10523,7 +10543,7 @@ def choice_feedback_note(item: ListItem, keeper: staff.StaffId, recipient: staff
         for ask in open_asks(item) if ask.ask_id in choice_ids)
 
 
-def _settled_item(item: ListItem) -> ListItem:
+def settled_item(item: ListItem) -> ListItem:
     if item.needs_me_sentence and not _open_sentence(item):
         return _clear_settled_mark(replace(item, needs_me_sentence=""))
     return item
@@ -10926,7 +10946,7 @@ def studio_request_items(failures: record_store.RecordReadFailures, *,
     """Read current rows and decode only records without a usable row."""
     return display_projected_list_records(
         lambda row: StudioRequestItem(row.summary.keeper, row.studio.display, row.studio.facts["asked_after_park"]),
-        lambda keeper, item, _: StudioRequestItem(keeper, _settled_item(item), asked_after_park(item)),
+        lambda keeper, item, _: StudioRequestItem(keeper, settled_item(item), asked_after_park(item)),
         sources=failures, aliases=aliases)
 
 
@@ -12819,16 +12839,14 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
             console_text.require(line, "list field", refusal=ListError)
     console_text.require(context, "question", identity=key, title=what, refusal=ListError,
                          keep_title=True)
+    result = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
+                     requester=caller.id, source=caller.name, details=details)
+    opened = result if isinstance(result, Ask) else result.ask
     suffix = ""
-
-    def already_open(ask: Ask) -> None:
-        nonlocal suffix
+    if isinstance(result, ChoiceAlreadyOpen):
         suffix = ", already open"
-        if isinstance(ask.details, ChoiceDetails) and (ask.target != target or ask.details != details):
-            suffix += ", " + " / ".join(ask.details.answers)
-
-    opened = add_ask(keeper, identity, kind=kind, target=target, what=what, why=why, config=cast(bool, args.config),
-                     requester=caller.id, source=caller.name, details=details, on_existing=already_open)
+        if isinstance(opened.details, ChoiceDetails) and (opened.target != target or opened.details != details):
+            suffix += ", " + " / ".join(opened.details.answers)
     console_text.clear_refusal(key)
     print(f"{identity} {opened.ask_id}{suffix}")
 

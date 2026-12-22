@@ -3293,6 +3293,9 @@ After a lost Park or Close response, the List reads the current item before it r
 It checks the receipt for the exact request, including a Close that saved without a notice.
 Changed feedback uses the fresh signed request from the page.
 A successful send clears the saved request ID and only the text that the user sent.
+The page checks the current text even when the user edits the words and then restores them.
+A complete read removes retries that another browser confirmed. It keeps sends that started during the read.
+The card keeps keyboard focus on **Retry words** when the retry data stays the same.
 Each successful POST returns a fresh signed request ID for the next action.
 A retry retains its original request ID.
 The form disables its action controls while the request runs.
@@ -3480,7 +3483,8 @@ An accepted click does these steps in this order:
    A producer that is a Go recipient gets the Go message with the next-step line at its end. The notice becomes sent with it.
    Another producer gets the next-step notice alone, through the List Tell sender.
    The server sets `sent` to true for each recipient whose send succeeds or returns `pending`.
-   A `pending` result leaves the words unconfirmed for that recipient.
+   A `pending` result leaves delivery unconfirmed for that recipient, even for a Go without typed words.
+   Only active staff receive messages and alerts. The failure line uses the saved name when the staff record has no name.
    A failed send alerts the item's showrunners with the title “List Go needs attention”.
    It also adds the log line “Go not delivered to <agent>”, so nate sees it.
    The alert and the log line occur once for each recipient of a Go.
@@ -3492,6 +3496,8 @@ The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
 The retry shows the ask's **What** text beside the saved words and recipients.
+An open or closed card lists both answer words and List feedback that still need delivery.
+The page reads the Go ledger for a closed item when you open its card.
 When the item opens after a reload, the page reads the saved delivery and shows the retry button.
 It also sends to any recipient whose original send failed.
 The retry preserves the closed ask and the next-step notice state for each accepted send.

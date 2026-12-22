@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -368,7 +369,7 @@ class TheListTests(unittest.TestCase):
     def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
         folder = list_records.folder(MORTY.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        for version, change, decodes in ((8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (6, "copy", 0), (6, "same", 0),
+        for version, change, decodes in ((9, "copy", 0), (8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (7, "legacy", 1), (6, "copy", 0), (6, "same", 0),
                                           (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -379,13 +380,25 @@ class TheListTests(unittest.TestCase):
                     for key in ("runner/C14", "runner/C13"):
                         _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
                     item = list_records.load(MORTY.id, item.id)
-                if change == "feedback":
+                if change in ("feedback", "legacy"):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 8:
+                if version < 9:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
+                    if change in ("feedback", "legacy"):
+                        lines = path.read_text().splitlines()
+                        last = cast(dict[str, object], json.loads(lines[-1].removeprefix("- ")))
+                        feedback = cast(dict[str, object], last["feedback"])
+                        if change == "legacy":
+                            del last["feedback"]
+                            last["note"] = "Feedback to Sam: " + json.dumps(feedback)
+                        else:
+                            del feedback["alerted_to"]
+                        lines[-1] = "- " + json.dumps(last)
+                        _ = path.write_text("\n".join(lines) + "\n")
+                        cast(dict[str, object], data["studio_facts"])["revision"] = hashlib.sha256(path.read_bytes()).hexdigest()
                     fields = cast(dict[str, str], data["studio_fields"])
                     _ = fields.pop("design", None)
                     _ = fields.pop("later_reports", None)
@@ -408,7 +421,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 8)
+                self.assertEqual(repaired["version"], 9)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -5598,10 +5611,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         choice = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
             what="Which view?", why="The report has two views.", config=False, requester=MORTY.id, source=MORTY.name,
             details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        repeat = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
+            what="Which view?", why="The report has two views.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        self.assertIsInstance(choice, list_records.AskOpened)
+        self.assertIsInstance(repeat, the_list.ChoiceAlreadyOpen)
+        self.assertEqual(choice.ask, repeat.ask)
         with self.subTest("state"):
             self.assertIn("Which view? (Keep / Undo)", the_list.table(MORTY.id).splitlines()[-1].split("|")[5])
         with self.subTest("current owner"):
-            the_list.withdraw_ask(MORTY.id, item.id, choice.ask_id, "The report changed.", caller=RUNNER)
+            the_list.withdraw_ask(MORTY.id, item.id, choice.ask.ask_id, "The report changed.", caller=RUNNER)
             self.assertNotIn("Which view?", the_list.table(MORTY.id))
 
     def test_owner_names_answers_and_withdraws_the_choice(self) -> None:
