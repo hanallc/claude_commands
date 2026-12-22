@@ -645,6 +645,14 @@ Cleanup continues when it proves that the saved shell is gone.
 If shell identity is uncertain, the journal stays for retry.
 A confirmed close removes the saved pane launch record.
 
+After staff removes the unit and clears the cleanup receipt, the worktree host saves proof before it removes the journal.
+A forwarding host also saves proof after the worktree host confirms completion.
+Each host writes `retired_units/<staff-id>.json` beside the `retire-worktrees` folder under `SHUTDOWN_STATE_DIR` (default `~/.local/state/shutdown`).
+The file records the staff ID, unit name, former names and retirement time in nanoseconds since the Unix epoch.
+A write failure leaves the journal for retry. A retry preserves the original time.
+The record proves retirement even when the unit kept work. It cannot prove that a name remains free.
+Test units, showrunners, workers, pauses, exits, restarts and renames produce no record.
+
 Retirement removes build folders only for a test unit with a recorded output assignment.
 The journal saves the verified output path before checkout removal.
 If retirement cannot verify the assignment, it reports the reason and keeps the output.

@@ -137,6 +137,7 @@ from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import (
     pause_tree,
     producer_map,
+    retired_units,
     staff,
     staff_sources,
     session_staff,
@@ -3958,8 +3959,9 @@ def retirement_complete(row: staff.StaffRow) -> int:
         if outcome["code"] or outcome.get("cleanup_pending"):
             return outcome["code"]
         try:
+            retired_units.record_retirement(row)
             retirement_journal(row).unlink(missing_ok=True)
-        except OSError as error:
+        except (OSError, ValueError, staff.StaffRefused) as error:
             report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
             return 0
         if outcome.get("work_kept"):
@@ -4097,8 +4099,9 @@ def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
     try:
         if row.kind == "test_unit" and not saved.get("kept_work") and "build_output" in saved:
             remove_test_unit_output(Path(str(saved["build_output"])))
+        retired_units.record_retirement(row)
         retirement_journal(row).unlink(missing_ok=True)
-    except (OSError, staff.StaffRefused) as error:
+    except (OSError, ValueError, staff.StaffRefused) as error:
         report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
         return RetirementResult.PENDING
     if isinstance(reason := saved.get("kept_work"), str) and reason:

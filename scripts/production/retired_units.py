@@ -1,0 +1,154 @@
+"""Keep evidence of completed unit retirements separate from open journals."""
+from __future__ import annotations
+
+import json
+import stat
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from time import time_ns
+from typing import cast
+
+from scripts.lib import atomic_file, removal_guard
+from scripts.message.review_hold import retirement_journal_folder
+from scripts.production import staff
+
+
+@dataclass(frozen=True)
+class RetiredUnit:
+    staff_id: staff.StaffId
+    name: str
+    former_names: tuple[str, ...]
+    retired_ns: int
+
+
+@dataclass(frozen=True)
+class RetirementHistory:
+    records: tuple[RetiredUnit, ...]
+    problems: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CleanupNames:
+    names: frozenset[str]
+    problems: tuple[str, ...]
+
+
+def record_folder() -> Path:
+    return retirement_journal_folder().with_name("retired_units")
+
+
+def _path(identity: staff.StaffId) -> Path:
+    return record_folder() / f"{staff.native_id(identity)}.json"
+
+
+def _files(folder: Path) -> list[Path]:
+    try:
+        mode = folder.lstat().st_mode
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(mode):
+        raise ValueError(f"{folder} is not a directory")
+    return sorted(path for path in folder.iterdir() if path.suffix == ".json")
+
+
+def _fields(path: Path) -> dict[str, object]:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("expected a regular file")
+    raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    if not isinstance(raw, dict):
+        raise ValueError("expected a JSON object")
+    return cast(dict[str, object], raw)
+
+
+def _unit_name(value: object) -> str:
+    if not isinstance(value, str) or value in (".", ".."):
+        raise ValueError("invalid unit name")
+    staff.validate_name("unit", value)
+    return value
+
+
+def _read(path: Path) -> RetiredUnit:
+    fields = _fields(path)
+    if fields.keys() != {"staff_id", "name", "former_names", "retired_ns"}:
+        raise ValueError("invalid retirement fields")
+    identity = staff.native_id(path.stem)
+    if fields["staff_id"] != identity:
+        raise ValueError("staff ID differs from the file name")
+    former = fields["former_names"]
+    if not isinstance(former, list):
+        raise ValueError("expected a list of former names")
+    retired = fields["retired_ns"]
+    if type(retired) is not int or retired <= 0:
+        raise ValueError("invalid retirement time")
+    return RetiredUnit(identity, _unit_name(fields["name"]),
+                       tuple(_unit_name(name) for name in cast(list[object], former)), retired)
+
+
+def record_retirement(row: staff.StaffRow) -> None:
+    """Publish once. A retry must preserve the first retirement time."""
+    if row.kind != "unit":
+        return
+    current = staff.authority_snapshot()
+    if (current.completeness != staff.StaffCompleteness.COMPLETE or current.by_id(row.id) is not None
+            or row.id in current.retirement_cleanup):
+        raise staff.StaffRefused(f"{row.id}: staff cannot confirm retirement")
+    path = _path(row.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not stat.S_ISDIR(path.parent.lstat().st_mode):
+        raise ValueError(f"{path.parent} is not a directory")
+    record = RetiredUnit(row.id, _unit_name(row.name), tuple(map(_unit_name, row.former_names)), time_ns())
+    if not atomic_file.create_text_atomic(path, json.dumps(asdict(record)) + "\n"):
+        prior = _read(path)
+        if (prior.name, prior.former_names) != (row.name, row.former_names):
+            raise ValueError(f"{path}: conflicting retirement names")
+        atomic_file.sync_folder(path.parent)
+    atomic_file.sync_folder(path.parent.parent)
+
+
+def delete_record(identity: staff.StaffId) -> None:
+    path = _path(identity)
+    path.unlink()
+    atomic_file.sync_folder(path.parent)
+
+
+READ_ERRORS = (OSError, ValueError, staff.StaffRefused, RecursionError)
+
+
+def read_records() -> RetirementHistory:
+    records: list[RetiredUnit] = []
+    problems: list[str] = []
+    try:
+        for path in _files(record_folder()):
+            try:
+                records.append(_read(path))
+            except READ_ERRORS as error:
+                problems.append(f"{path}: {error}")
+    except READ_ERRORS as error:
+        problems.append(f"{record_folder()}: {error}")
+    return RetirementHistory(tuple(records), tuple(problems))
+
+
+def free_names() -> CleanupNames:
+    history = read_records()
+    try:
+        current = staff.authority_snapshot()
+        if current.completeness != staff.StaffCompleteness.COMPLETE:
+            raise ValueError("incomplete staff record")
+        owners = {row.id: row for row in current.all_rows}
+        for path in _files(retirement_journal_folder()):
+            try:
+                row = staff.StaffRow.from_json(_fields(path).get("completed_row"))
+                if row.id != path.stem:
+                    raise ValueError("journal staff ID differs from the file name")
+            except READ_ERRORS as error:
+                raise ValueError(f"{path}: {error}") from error
+            owners[row.id] = row
+        # Receipts contain IDs, not names. An unresolved ID can hide any alias.
+        for identity, receipt in current.retirement_cleanup.items():
+            if identity not in owners and not isinstance(receipt, staff.ShowrunnerRetirementReceipt):
+                raise ValueError(f"no staff row or journal identifies retirement names for {identity}")
+    except READ_ERRORS as error:
+        return CleanupNames(frozenset(), (*history.problems, f"cannot check staff and retirement journals: {error}"))
+    held = {name.casefold() for row in (*current.all_rows, *owners.values()) for name in row.current_and_former_names}
+    names = frozenset(name.casefold() for record in history.records for name in (record.name, *record.former_names))
+    return CleanupNames(names - held - removal_guard.RESERVED_UNIT_NAMES, history.problems)

@@ -36,7 +36,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send as message_send, send_budget, sessions
 from scripts.production import (
-    change_review, production_admission, production_doc, producer_map, record_store, showrunners, staff,
+    change_review, production_admission, production_doc, producer_map, record_store, retired_units, showrunners, staff,
     the_list, unit_move, worker,
 )
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -67,9 +67,9 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
 
     def test_idle_scan_starts_recovery_only_for_work_or_uncertainty(self) -> None:
         command = [self.recovery_command()[0], "--retry"]
-        path = review_hold.BatchRecipientKey.director("idle").state_path
-        path.parent.mkdir(parents=True)
-        review_hold._write_state(path, review_hold.RecipientBatchState())
+        key = review_hold.BatchRecipientKey.director("idle")
+        path = key.state_path
+        review_hold.record_user_prompt(key, 1.0)
         calls = self.root / "calls"
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertFalse(calls.exists())
@@ -80,7 +80,7 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
                 self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
                 calls.unlink()
         path.unlink()
-        journal = shutdown.retirement_journal_folder() / "retired.json"
+        journal = review_hold.retirement_journal_folder() / "retired.json"
         journal.parent.mkdir(parents=True, exist_ok=True)
         journal.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
@@ -150,6 +150,41 @@ alias exec=handoff
 def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
     worktree = staff.PresentWorktree(remote.local_machine(), Path("/fixture") / name)
     return fixture_member("unit", name=name, parent=parent, worktree=worktree)
+
+
+class RetirementProofTests(StaffTestCase):
+    def test_completed_retirement_retains_proof_across_retries(self) -> None:
+        parent = fixture_member("showrunner", name="studio")
+        for name in ("complete", "blocked", "kept"):
+            with self.subTest(name=name):
+                row = fixture_member("unit", name=name, parent=parent.id,
+                                     worktree=staff.PresentWorktree(remote.local_machine(), self.root / name))
+                self.forget_rows(row.id)
+                journal = shutdown.retirement_journal(row)
+                facts: dict[str, object] = {
+                    "session": row.current_session, "branch": name, "worktree": str(self.root / name),
+                    "checkout": str(self.root), "pane_id": "", "pane_session": "", "cleanup_complete": True,
+                    "cleanup_token": "a" * 32, "completed_row": row.to_json(), "parent": parent.to_json(), "workers": [],
+                }
+                if name == "kept":
+                    facts["kept_work"] = "local changes"
+                self.write_json(journal, facts)
+                if name == "blocked":
+                    obstacle = retired_units.record_folder() / f"{row.id}.json"
+                    obstacle.mkdir(parents=True)
+                    self.assertIs(shutdown.finish_retirement_from_journal(row), shutdown.RetirementResult.PENDING)
+                    self.assertEqual(shutdown.saved_retirement(row), facts)
+                    obstacle.rmdir()
+                expected = shutdown.RetirementResult.KEPT if name == "kept" else shutdown.RetirementResult.COMPLETE
+                self.assertIs(shutdown.finish_retirement_from_journal(row), expected)
+                self.assertEqual(shutdown.saved_retirement(row), {})
+                history = retired_units.read_records()
+                self.assertEqual(history.problems, ())
+                self.assertEqual([(item.staff_id, item.name) for item in history.records], [(row.id, row.name)])
+                self.write_json(journal, facts)
+                self.assertIs(shutdown.finish_retirement_from_journal(row), expected)
+                self.assertEqual(retired_units.read_records(), history)
+                retired_units.delete_record(row.id)
 
 
 class EnrolledProductionShutdownTests(StaffTestCase):
