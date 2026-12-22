@@ -131,6 +131,7 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
     # List 2818: check the files that a worker's shell command changed; cargo-berth's deadline is ten seconds.
     CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", 30, "Bash"),
+    CodexHook("self-edit-watch", PythonHookScript("post-tool-use-self-edit-watch.py"), timeout=60),
 )
 
 PRIVATE_ROLE_HOOKS: tuple[CodexHook, ...] = (
