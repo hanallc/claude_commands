@@ -34,7 +34,7 @@ import stat
 import subprocess
 import sys
 import tarfile
-from tempfile import mkstemp, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from threading import current_thread, Event, Lock, main_thread, Thread
 import time
 import tokenize
@@ -4698,16 +4698,10 @@ class GpuTrialWorker:
     def download_result(self, bucket: str, key: str, path: Path) -> bool:
         if not gpu_object_exists(self.gates.api, bucket, key):
             return False
-        descriptor, name = mkstemp(dir=path.parent, prefix=path.name + '.')
-        os.close(descriptor)
-        temporary = Path(name)
         try:
-            if not self.gates.download(bucket, key, temporary):
-                return False
-            _ = temporary.replace(path)
-            return True
-        finally:
-            temporary.unlink(missing_ok=True)
+            return self.gates.download(bucket, key, path)
+        except subprocess.TimeoutExpired:
+            raise GpuAwsTimeout('get-object: TimeoutExpired') from None
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
                 poll_seconds: int, *, instance: str) -> None:

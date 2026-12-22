@@ -2552,7 +2552,7 @@ class FakeGpuAws:
     def execute(self, arguments: Sequence[str], *, capture_output: bool, text: bool,
                 timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         del capture_output, text, check
-        if arguments[0] != 'aws':
+        if arguments[0] != 'aws' and arguments[0] != 'https':
             raise AssertionError('Unexpected external command: ' + str(arguments))
         offset = arguments.index('--region')
         region, service, operation = arguments[offset + 1:offset + 4]
@@ -2908,6 +2908,14 @@ gpu_size_trial_lifetime_minutes=60
         self.book.record_inventory(ledger.ResourceInventory(int(self.fake.now) - 1, (), 'fixture', builder_removed=True))
         gates = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'sidecar',
                                      clock=self.fake.clock, pause=self.fake.pause)
+
+        def read_object(bucket: str, key: str, target: Path) -> bytes:
+            _ = api.execute(['https', '--profile', api.profile, '--region', api.region, 's3api', 'get-object',
+                             '--bucket', bucket, '--key', key, str(target)],
+                            capture_output=True, text=True, timeout=api.timeout_s, check=False)
+            return b''
+
+        _ = self.enterContext(mock.patch.object(gates.artifacts, '_read', side_effect=read_object))
         _ = self.enterContext(mock.patch.object(gates, 'charges'))
         _ = self.enterContext(mock.patch.object(gates, 'start_reconcile', return_value=None))
         self.worker = trial.GpuTrialWorker(gates, launch_times)
