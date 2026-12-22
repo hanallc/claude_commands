@@ -3828,7 +3828,7 @@ def return_fix(
             return changes
         if not changes.changed and not changes.removed:
             return fix_return.FixNone()
-        with tempfile.TemporaryDirectory(prefix="mac-fix-") as staging:
+        with tempfile.TemporaryDirectory(prefix="mac-fix-", ignore_cleanup_errors=True) as staging:
             if changes.changed:
                 with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="mac-fix-files-") as names:
                     _ = names.write("".join(f"{path}\n" for path in changes.changed))
@@ -3853,6 +3853,8 @@ def report_fix(result: FixResult) -> None:
               if result.withheld else f"mac_test: the Mac fix pass passed; wrote {files} into the worktree")
     elif isinstance(result, fix_return.FixNone):
         print("mac_test: the Mac fix pass passed and changed no file")
+    elif isinstance(result, fix_return.FixStopped):
+        print(f"mac_test: the Mac fix pass passed, but the write {result.report()}")
     elif isinstance(result, (fix_return.FixRefused, fix_return.FixFailed)):
         print(f"mac_test: the Mac fix pass passed, but no file was written: {result.reason}; natedev repairs the tree")
     for line in fix_return.withheld_lines(result, "mac_test: "):
