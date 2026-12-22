@@ -173,7 +173,19 @@ The move check uses expiry evidence only for a move already blocked by a missing
 It compares the login end from the live sign-in check with the usage store and uses the later date.
 It leaves the probe record unchanged.
 If the probe was refused and the stored login end has passed, the page still shows the login step.
-For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
+Before the weekly reset, a refused probe with no known login expiry keeps the reading current.
+Status omits the problem line and the `*` in this case.
+After the reset, the dot stays red and `read_ok` stays false until a new weekly reading arrives.
+Status marks a failed read with `*`.
+Status and the Accounts page show the last read time and the reason in the reading's time zone.
+For an expired or missing Claude token, they show the next renewal time.
+Renewal is due immediately after a reset that follows the last attempt, or if no attempt exists.
+Otherwise, the next attempt uses `login_renewal_interval_minutes` from the last attempt.
+A confirmed expiry takes priority and shows `login expired`.
+Otherwise, a reset after the last attempt changes `login failed` to `login renewal due`.
+A failure or refusal after the reset shows `login failed` again.
+The **left** message extends across three empty cells. The dot label repeats the message.
+Account pickers show a dash for the missing percentage.
 An observation removes a reported date when the same account has a different known end date.
 A missing date keeps the reported date.
 The natedev Accounts page uses the timer's next request selector with local dates.

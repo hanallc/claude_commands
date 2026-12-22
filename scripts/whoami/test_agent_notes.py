@@ -888,16 +888,16 @@ class AgentNotesTests(unittest.TestCase):
                         claude.weekly_fable = Quota("Fable", 100 - left, self.future)
                     reports = [claude, Report("Codex", email=worker.login, source=CodexHomeSource(home),
                                               quotas=[Quota("Weekly", 100 - codex, self.future)])]
-                    self.assertEqual(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now), not reuse)
+                    self.assertEqual(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now, self.now), not reuse)
             queue.return_value = (units(0),)
             reports = [Report("Claude", email=login, quotas=[Quota("Weekly", 50, self.future)])]
-            self.assertFalse(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now))
+            self.assertFalse(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now, self.now))
             _ = write_config_fixture(self.job_config, "usage.fast_read_percent=50\n")
-            self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now))
+            self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, reports, self.now, self.now))
             queue.return_value = ()
-            self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, [], self.now))
+            self.assertTrue(agent_notes.urgent_usage_read(notes, selection, home, [], self.now, self.now))
             queue.side_effect = next_moves.NextMoveError("fixture")
-            self.assertTrue(agent_notes.urgent_usage_read([], selection, home, [], self.now))
+            self.assertTrue(agent_notes.urgent_usage_read([], selection, home, [], self.now, self.now))
 
     def test_exhausted_inactive_spare_does_not_disable_timer_reuse(self) -> None:
         _ = self.note("claude1.md", "spare@example.invalid", "weekly_remaining_usage: 0\n")
@@ -909,6 +909,15 @@ class AgentNotesTests(unittest.TestCase):
             _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
             _ = agent_notes.update_alert_pass(selection, self.root / ".codex")
         self.assertEqual(collect.call_count, 1)
+
+        last_read = self.now - timedelta(seconds=30)
+        usage_store.save([Report("Claude", email="spare@example.invalid",
+            quotas=[Quota("Weekly", 20, self.now)])], last_read)
+        with patch.object(agent_notes, "next_move_needs_usage", return_value=False):
+            for observed, expected in ((last_read, True), (self.now, False)):
+                with self.subTest(observed=observed):
+                    self.assertEqual(agent_notes.urgent_usage_read(
+                        note_file.read_notes(), selection, self.root / ".codex", [report], self.now, observed), expected)
 
     def test_exhausted_selected_five_hour_window_requires_fresh_usage(self) -> None:
         home = self.root / ".codex"

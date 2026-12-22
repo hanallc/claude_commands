@@ -1801,6 +1801,18 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
         return {}
 
 
+def _reset_after_attempt(previous: LoginRenewalAttempt, reset: datetime | NoResetKnown, now: datetime) -> bool:
+    return isinstance(reset, datetime) and previous.at < reset <= now
+
+
+def next_login_renewal(previous: LoginRenewalAttempt | None, reset: datetime | NoResetKnown,
+                       now: datetime, interval: timedelta) -> datetime:
+    """A weekly reset permits a new attempt before the interval ends."""
+    if previous is None or _reset_after_attempt(previous, reset, now):
+        return now
+    return max(now, previous.at + interval)
+
+
 def save_login_renewal_attempt(label: str, attempt: LoginRenewalAttempt, *,
                                replaces: LoginRenewalAttempt | None = None) -> None:
     """Save one attempt without overwriting another writer's update."""
@@ -7983,6 +7995,38 @@ def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:
     return StatusUnavailable()
 
 
+def weekly_unread_text(row: StatusRow, weekly: WeeklyNotReadSince, zone: tzinfo, now: datetime,
+                       *, account_config: conf.ConfigRead) -> str:
+    """Explain why the last reading cannot show this week's quota."""
+    prefix = f"not read since {weekly.read_at.astimezone(zone):%H:%M}: "
+    outcome = row.read_outcome
+    if row.tool == "claude" and outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
+        attempt = login_renewal_attempts().get(row.label)
+        expiry = claude_login_expiry(row.label, row.login, row.login_ends_at, outcome, attempt, now)
+        if expiry is not ClaudeLoginExpiry.UNPROVEN:
+            reason = "login expired"
+        elif (attempt is not None and not _reset_after_attempt(attempt, row.stored_weekly_reset, now)
+              and isinstance(attempt.result, (LoginRenewalFailed, LoginProbeRefused))):
+            reason = "login failed"
+        else:
+            reason = "login renewal due"
+        interval = timedelta(minutes=account_config.whole("login_renewal_interval_minutes"))
+        due = next_login_renewal(attempt, row.stored_weekly_reset, now, interval)
+        retry = "now" if due <= now else due.astimezone(zone).strftime("%H:%M")
+        return f"{prefix}{reason}, next try {retry}"
+    match outcome:
+        case agent_accounts.UsageReadOutcome.OK | agent_accounts.UsageReadOutcome.HELD:
+            return prefix + "next read is due"
+        case agent_accounts.UsageReadOutcome.RATE_LIMITED_429:
+            return prefix + "too many reads"
+        case agent_accounts.UsageReadOutcome.REFUSED_401:
+            return prefix + "login refused"
+        case agent_accounts.UsageReadOutcome.ERROR:
+            return prefix + "read failed"
+        case _:
+            return prefix + "login unavailable"
+
+
 def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> tuple[str, ...]:
     account_config = read_account_settings(account_config)
     weekly = row.weekly_left_percent
@@ -7991,9 +8035,7 @@ def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, acc
     read = row.read_at
     role_cell = _role_count_text(row, row.roles[0]) if row.roles else NO_VALUE if row.tool == "codex" else ""
     if isinstance(weekly, WeeklyNotReadSince):
-        weekly_cell = f"not read since {weekly.read_at.astimezone(zone):%H:%M}"
-        if isinstance(weekly.reason, agent_accounts.StaleTokenSkip):
-            weekly_cell += ": no session to refresh its login"
+        weekly_cell = weekly_unread_text(row, weekly, zone, checked_at, account_config=account_config)
     else:
         weekly_cell = weekly.cell if isinstance(weekly, StatusUnavailable) else f"{weekly:.0f}%"
     failed = (row.read_outcome != agent_accounts.UsageReadOutcome.OK
@@ -8056,6 +8098,8 @@ def _role_spans(role: str, selected: bool, colors: dict[str, str]) -> list[Board
 
 
 def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead) -> bool:
+    if isinstance(row.weekly_left_percent, WeeklyNotReadSince):
+        return False
     if renewal_waits_for_reset(row, reading.checked_at):
         return isinstance(row.read_at, datetime) and row.on_credits != "stale"
     return (isinstance(row.read_at, datetime) and not _reading_is_old(row.read_at, reading.checked_at, account_config=account_config)
@@ -8064,7 +8108,9 @@ def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.Con
 
 
 def renewal_waits_for_reset(row: StatusRow, now: datetime) -> bool:
-    """Keep the reading current if the credit check refused the probe and the login has no known end in the past."""
+    """A refusal can keep the old reading current only until the weekly reset."""
+    if isinstance(row.weekly_left_percent, WeeklyNotReadSince):
+        return False
     if isinstance(row.login_ends_at, agent_accounts.LoginEndKnown) and row.login_ends_at.at <= now:
         return False
     if row.read_outcome not in CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
@@ -8627,7 +8673,7 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 failed_probe = f"a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
                 cause, step = f"{failed_probe}; login state unknown", ""
             elif attempt is not None and isinstance(attempt.result, LoginProbeRefused):
-                waits_for_reset, step = True, ""
+                waits_for_reset, step = not isinstance(row.weekly_left_percent, WeeklyNotReadSince), ""
             else:
                 step = "start a session on it"
         case agent_accounts.UsageReadOutcome.REFUSED_401:

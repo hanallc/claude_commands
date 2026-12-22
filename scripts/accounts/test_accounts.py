@@ -9200,6 +9200,28 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 row, = (row for row in document["accounts"] if row["label"] == "claude2")
                 self.assertIs(row["read_ok"], current)
                 self.assertEqual(row["weekly_left_percent"], 0)
+        reset = read + timedelta(hours=47, minutes=50)
+        last_read = read + timedelta(hours=25)
+        usage_store.save([self.reading("idle@example.invalid", None,
+                                       agent_accounts.Quota("Weekly", 100, reset))], last_read)
+        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], read + timedelta(hours=26))
+        _ = write_config_fixture(conf.path("accounts"), "login_renewal_interval_minutes=60\n")
+        zone = ZoneInfo("America/Los_Angeles")
+        after = reset + timedelta(minutes=5)
+        retry = (after + timedelta(hours=1)).astimezone(zone)
+        for at, reason in ((reset - timedelta(minutes=5), "login renewal due, next try now"),
+                           (after, f"login failed, next try {retry:%H:%M}")):
+            with self.subTest(at=at):
+                attempt = accounts.LoginRenewalAttempt(at, accounts.LoginProbeRefused("refused"))
+                _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+                _, output, _ = self.run_cli("status", "--stored", "--json")
+                document = cast(accounts.StatusDocument, json.loads(output))
+                self.assertFalse(next(item["read_ok"] for item in document["accounts"] if item["label"] == "claude2"))
+                _, output, _ = self.run_cli("status", "--stored")
+                cells = next(line.split("|") for line in output.splitlines() if "| claude2 " in line)
+                self.assertEqual(cells[4].strip(), f"not read since {last_read.astimezone(zone):%H:%M}: {reason}")
+                self.assertTrue(cells[8].strip().endswith("*"))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
@@ -9405,7 +9427,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertEqual((code, error), (0, ""))
         row = next(line for line in output.splitlines() if "| claude2 " in line)
         self.assertEqual(row.split("|")[4].strip(),
-                         "not read since 05:29: no session to refresh its login")
+                         "not read since 05:29: login renewal due, next try now")
         self.assertEqual(usage_store.store_file().read_bytes(), before)
         self.live_reads.assert_not_called()
         self.codex_reads.assert_not_awaited()
@@ -9419,7 +9441,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live[accounts.account_dir("claude2")] = agent_accounts.Report("Claude", email="idle@example.invalid",
             quota_problem="Weekly quota: not read (stale token; a Claude session on this account refreshes it)")
         row = self.status_rows()[0]
-        self.assertEqual(row[3], "not read since 05:29")
+        self.assertEqual(row[3], "not read since 05:29: read failed")
         self.assertEqual(row[4], "unavailable")
         self.assertEqual(row[7], "01-02 05:29 PST*")
         self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
@@ -9445,11 +9467,11 @@ with path.with_name(path.name + ".lock").open("a") as lock:
               patch.object(urllib.request, "urlopen",
                   side_effect=AssertionError("stale token used for a read"))):
             skipped = self.status_rows()[0]
-            self.assertEqual(skipped[3], "not read since 05:29: no session to refresh its login")
+            self.assertEqual(skipped[3], "not read since 05:29: login renewal due, next try now")
             self.assertIsInstance(usage_store.weekly_read_skip(usage_store.load()[login]),
                                   agent_accounts.StaleTokenSkip)
             failed = self.status_rows()[0]
-        self.assertEqual(failed[3], "not read since 05:29")
+        self.assertEqual(failed[3], "not read since 05:29: read failed")
         self.assertEqual((failed[4], failed[7]), ("unavailable", "01-02 05:29 PST*"))
         held = usage_store.load()[login]
         self.assertEqual(held.get("weekly"), before.get("weekly"))
