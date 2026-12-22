@@ -249,7 +249,7 @@ class Operations:
                     page.picture("failed-send")
             finally:
                 answer_sends("")
-            # The server sends a pending message again only at its start.
+            # The server sends a pending message again at startup and each minute.
             page.server.stop()
             page.server.start()
             wait_for("no retry reached the outbox",

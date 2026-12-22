@@ -6634,6 +6634,10 @@ class ImageReadResult:
     failed_regions: tuple[str, ...] = ()
 
 
+class ListRecoveryStopped(Exception):
+    """A List stop prevents the next item from starting."""
+
+
 class ReviewLinksServer(ThreadingHTTPServer):
     accounts_program: ReadyProgram | accounts_page.RenderMode = accounts_page.RenderMode.ON_DEMAND
 
@@ -6958,7 +6962,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 if entered is list_admission.Admission.ADMITTED:
                     _ = operation()
 
-        thread = threading.Thread(target=run, name=name, daemon=True)
+        return self.start_recovery_thread(name, run)
+
+    @staticmethod
+    def start_recovery_thread(name: str, operation: Callable[[], object]) -> threading.Thread:
+        thread = threading.Thread(target=operation, name=name, daemon=True)
         thread.start()
         return thread
 
@@ -7468,11 +7476,20 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self._list_projection_thread.start()
 
     def resend_list_words(self) -> None:
-        with reply_tokens.serving(self.store_folder):
+        """Release List admission between items so a stop waits for at most one item."""
+        @contextmanager
+        def admit() -> Generator[None]:
+            with self.list_operation(wait=False) as entered:
+                if entered is list_admission.Admission.STOPPED:
+                    raise ListRecoveryStopped
+                yield
+
+        with reply_tokens.serving(self.store_folder), suppress(ListRecoveryStopped):
             stopping = self._stopping.is_set
-            list_page.recover_goes(self.store_folder, stopping=stopping)
+            list_page.recover_goes(self.store_folder, stopping=stopping, admit=admit)
             if not stopping():
-                list_page.recover_notices(self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping)
+                list_page.recover_notices(self.store_folder, send_notice=self.deliver_list_notice,
+                                          stopping=stopping, admit=admit)
 
     def resend_questions(self) -> None:
         with reply_tokens.serving(self.store_folder):
@@ -7580,7 +7597,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if (now >= self.next_list_words_resend
                     and (self.list_words_resend is None or not self.list_words_resend.is_alive())):
                 self.next_list_words_resend = now + settings.number("unrouted_alert_retry_seconds")
-                self.list_words_resend = self.recovery_thread("List words resend", self.resend_list_words)
+                self.list_words_resend = self.start_recovery_thread("List words resend", self.resend_list_words)
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):

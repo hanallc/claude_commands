@@ -6547,7 +6547,7 @@ def remind_late_producers(store: record_store.NumberedRecords, members: staff.St
             return
         try:
             text = f"Late Working items for {day} ({len(lines)})\n" + "\n".join(lines)
-            _send_assignment_notice(target, text, once_key=f"list-late:{day}:{producer}", accept_deferred=True)
+            _ = _send_assignment_notice(target, text, once_key=f"list-late:{day}:{producer}", accept_deferred=True)
             write_text_atomic(receipt, day + "\n", new_file_mode=0o600)
         except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
             finished = False
@@ -6685,7 +6685,7 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
             receipt = _question_receipt(receipts, item, question, reminder)
             text = _question_reminder_text(item, question, reminder, asked,
                                            owner.name if owner is not None else "its owner", store.owner)
-            _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+            _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
             receipts.mkdir(mode=0o700, exist_ok=True)
             write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
         except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
@@ -7093,6 +7093,16 @@ def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_record
             + f"The items before it are done: {done}. {when}")
 
 
+class AssignmentDelivery(Enum):
+    ACCEPTED = "accepted"
+    PENDING = "pending"
+
+
+@dataclass(frozen=True)
+class AssignmentFailure:
+    reason: str
+
+
 def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedback) -> None:
     """Use the same key if the process stops before it saves the receipt."""
     def send(item: ListItem, saved: PageFeedback) -> PageFeedback:
@@ -7106,7 +7116,11 @@ def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedb
                 if saved.failed_recipients:
                     return saved
                 raise ListError("the owner has no staff row")
-            _send_assignment_notice(owner, saved.words, once_key=saved.request)
+            result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
+            if result is AssignmentDelivery.PENDING:
+                return saved
+            if isinstance(result, AssignmentFailure):
+                raise ListError(result.reason)
         except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             details = " ".join(str(error).splitlines())
             print(f"the_list: {identity} started. The notice to its owner {recipient} failed. {details}", file=sys.stderr)
@@ -11841,6 +11855,23 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
         return feedback
 
 
+def _notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
+    """Keep the first request order even when a later log entry records a failed send."""
+    if notice.action == "follower-start":
+        return item.state is ItemState.CLOSED
+    if notice.action not in ("park", "unpark") or notice.typed_words or notice.carries_action_words:
+        return False
+    # The command line can park or unpark with no page request.
+    if (item.parked_until is NoTimestamp.UNSET) == (notice.action == "park"):
+        return True
+    for request, action in reversed(_page_requests(item).items()):
+        if request == notice.request:
+            return False
+        if isinstance(action, (PageFeedback, PageRequest)) and action.action in ("park", "unpark"):
+            return True
+    return False
+
+
 def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                      send: Callable[[ListItem, PageFeedback], PageFeedback], *, retry_words: bool = False) -> None:
     """Claim one request in this process and release the List lock before sending."""
@@ -11862,7 +11893,10 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                                                       or feedback.action is ReportVerdict.NOT_FIXED))
                 or (words_retry and feedback.action_words_unconfirmed)):
             return
-        result = send(item, feedback)
+        if _notice_replaced(item, feedback):
+            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="")
+        else:
+            result = send(item, feedback)
         if result == feedback:
             return
         with store.locked():
@@ -12162,7 +12196,7 @@ def _run_eta_move(keeper: staff.StaffId, members: staff.StaffSnapshot, root: Pat
                   file=sys.stderr)
             continue
         try:
-            _send_assignment_notice(member, words, accept_deferred=True)
+            _ = _send_assignment_notice(member, words, accept_deferred=True)
         except (OSError, ListError, subprocess.SubprocessError) as error:
             print(f"the_list: ETA move request for {name} failed. {error}", file=sys.stderr)
             failed = True
@@ -12575,13 +12609,12 @@ def _cli_item_id(text: str) -> str:
 
 
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
-                            accept_deferred: bool = False, once_key: str = "") -> None:
+                            accept_deferred: bool = False, once_key: str = "") -> AssignmentDelivery | AssignmentFailure:
     """An urgent notice passes the recipient's review hold at once."""
     if once_key.startswith("list-follower:"):
-        send = cast(Callable[[staff.StaffId, str, str], None],
+        send = cast(Callable[[staff.StaffId, str, str], AssignmentDelivery | AssignmentFailure],
                     import_module("scripts.review_links.list_page").send_start_notice)
-        send(recipient.id, text, once_key)
-        return
+        return send(recipient.id, text, once_key)
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
                                      "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
@@ -12590,7 +12623,7 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
             and (outcome.header.outcome in ("sent", "kept", "skipped")
                  or accept_deferred and outcome.header.outcome in ("queued", "held", "pending"))):
-        return
+        return AssignmentDelivery.ACCEPTED
     raise ListError((result.stderr or result.stdout).strip() or "message delivery failed")
 
 
@@ -12643,7 +12676,7 @@ def _notify_question_asker(item: ListItem, reservation: Path,
                 write_bytes_atomic(pending, (once_key + "\n").encode(), mode=0o600)
                 message = (f"{caller_name} withdrew the question on List item {item.number}: {item.title}\n"
                            f"{_withdrawal_source(close, members)}'s closing words:\n{item.closing_words}")
-                _send_assignment_notice(recipient, message, once_key=once_key)
+                _ = _send_assignment_notice(recipient, message, once_key=once_key)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
             raise ListError(f"{item.id} close is saved. Repeat the close to send only the notice to {asker_name}. "
@@ -12700,7 +12733,7 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
                 if isinstance(reference, UnassignedOwner):
                     raise ListError("the item has no assigned showrunner")
                 raise ListError("the owner has no current showrunner or unit staff row")
-            _send_assignment_notice(recipient, message)
+            _ = _send_assignment_notice(recipient, message)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
             print(f"the_list: {item.id} was saved. The {role} notice to {reference} failed. {details}", file=sys.stderr)
@@ -13226,7 +13259,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
         member = record.by_id(_queue_owner(item))
         producer_notice = item.producer != keeper and item.owner == item.producer and item.producer != caller_id
         if member is not None and not producer_notice and (item.producer == keeper or base_kind(member.kind) == "producer"):
-            _send_assignment_notice(member, f"Start {item.id}: {item.title}", once_key=f"list-start:{keeper}:{item.id}")
+            _ = _send_assignment_notice(member, f"Start {item.id}: {item.title}", once_key=f"list-start:{keeper}:{item.id}")
     return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
 
 

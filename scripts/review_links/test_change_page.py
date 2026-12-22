@@ -2105,7 +2105,7 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "models", "nix_env", "notify", "the_list"):
+        for stem in ("change_review", "models", "nix_env", "notify", "send", "the_list"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
@@ -2874,6 +2874,11 @@ class ChangePageTests(unittest.TestCase):
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         status = change_page.DeliveryStatus(self.root)
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                  ["send.py"], 0, "SENT: delivered\nSEND_NOT_ARRIVED: the first copy expired", ""))):
+            self.assertIsInstance(change_page.send_to_staff(
+                runner.id, "fixture", "Saved answer", key="review:replacement"), change_page.DeliveryConfirmed)
         for code, output in ((0, "KEPT: sender holds the message"), (1, "QUEUED: recipient absent"), (5, "PENDING: delivery unconfirmed")):
             with self.subTest(output=output):
                 result = subprocess.CompletedProcess([], code, output, "")

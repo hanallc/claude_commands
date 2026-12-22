@@ -3252,15 +3252,24 @@ A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a batched message, a send with no result header and a busy key leave delivery unconfirmed.
-For a staff recipient, such a result is held: the sender has the words of the key.
-A held send gets no second try, and it stays held until the staff receipt of the key (List 3052).
+The sender keeps one copy for each held key.
 Only `send.py` manages a pending question after the first send. Each new Ask after a refusal has a new attempt ID and alert key.
 When the relay reports that it used all tries without a receipt, the review server records a failure.
 It alerts once and removes the delivery from recovery.
 A restart cannot start another round for that delivery.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
-A List notice that stays unconfirmed waits for its staff receipt.
-A repost, a Retry or a recovery sends no copy of a held notice; the staff receipt finishes it.
+The server sends pending List notices again at startup and each minute.
+A repost, a Retry and automatic recovery use the same key.
+While a copy waits, the sender reports the wait.
+A repeat within the key window confirms delivery when no copy waits.
+A failure adds the recipient to “Not sent to”.
+If a held copy did not arrive, the sender reports this with `SEND_NOT_ARRIVED` and sends a new copy.
+After a copy limit or a socket limit, it waits `session_batch_minutes` before the new copy.
+A saved question follows the same rule while its send is unconfirmed.
+The name stays on the line until a copy arrives. The server alerts once for the same notice and recipient.
+The server skips old parking notices that a newer action replaces, unless the old notice carries nate's words.
+It skips start notices for closed items.
+A List stop lets the current item finish. The next run resumes with pending items.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
 Tell clears Needs me in the same write that saves the feedback. Tell moves a Delivered item to Working.

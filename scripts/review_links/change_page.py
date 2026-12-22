@@ -324,11 +324,14 @@ class DeliveryConfirmed:
 
 @dataclass(frozen=True)
 class DeliveryUnconfirmed:
-    """This call has no confirmed transport result. held: the sender has the words of the key; send no copy."""
+    """This call has no confirmed transport result. held: the sender has the words of the key.
+
+    A repeat of the key is safe: the sender keeps one copy. not_arrived: why its last copy ended."""
 
     needs_staff_receipt: bool = False
     held: bool = False
     kept: bool = False
+    not_arrived: str = ""
 
 
 type DeliveryOutcome = DeliveryConfirmed | FailedDelivery | DeliveryUnconfirmed
@@ -2728,27 +2731,27 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
             result = send_message(address, sender, message, key=key, recipient_key=identity, review_ask=review_ask)
         else:
             result = send_message(address, sender, message, key=key, recipient_key=identity)
-        # A pending send is kept, queued or in flight. Another send of the key only adds a copy (List 3052).
+        if isinstance(result, DeliveryUnconfirmed):
+            return result
         if result == "kept":
             return DeliveryUnconfirmed(held=True, kept=True)
         return DeliveryUnconfirmed(held=True) if result == "pending" else DeliveryConfirmed(result == "skipped")
     options = ("--review-ask", review_ask) if review_ask else ()
     outcome, error = owned_words_outcome(owner, sender, message, key or action_key or "console:" + secrets.token_hex(16),
                                          *options, purpose=purpose)
-    if isinstance(outcome, UnprovedDelivery) and outcome.kept:
-        return DeliveryUnconfirmed(needs_staff_receipt=True, held=True, kept=True)
+    if isinstance(outcome, UnprovedDelivery):
+        return DeliveryUnconfirmed(needs_staff_receipt=True, held=True, kept=outcome.kept, not_arrived=outcome.not_arrived)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         match outcome.header.outcome:
             case "kept" | "queued":
-                return DeliveryUnconfirmed(needs_staff_receipt=True, held=True, kept=True)
+                return DeliveryUnconfirmed(needs_staff_receipt=True, held=True, kept=True, not_arrived=outcome.header.not_arrived)
             case "sent" | "skipped":
                 return DeliveryConfirmed(outcome.header.outcome == "skipped")
             case "failed" | "refused" | "replaced" | "closed" | "absent":
                 raise FinalSendFailure(error)
             case _:
                 pass
-    # Kept, held, batched, queued, in flight or unknown: the sender has the words of this key, and another send only
-    # adds a copy (List 3052). The staff receipt confirms the delivery.
+        return DeliveryUnconfirmed(needs_staff_receipt=True, held=True, not_arrived=outcome.header.not_arrived)
     return DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
 
 
@@ -2765,6 +2768,7 @@ class UnprovedDelivery:
     reason: str
     held: bool = False
     kept: bool = False
+    not_arrived: str = ""
 
 
 ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome | UnprovedDelivery
@@ -2789,22 +2793,19 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
             # Keep the queue receipt for callers that track the queued state.
             if accept_handoff or header.outcome == "queued":
                 return outcome, error
-            if not staff_delivery or wait is not send_result.HandoffWait.QUEUED:
+            if not staff_delivery or wait is not send_result.HandoffWait.QUEUED or header.outcome == "skipped":
                 kept = not staff_delivery or header.outcome == "kept"
-                return UnprovedDelivery("The message is still held.", held=True, kept=kept), error
+                return UnprovedDelivery("The message is still held.", held=True, kept=kept, not_arrived=header.not_arrived), error
         detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
         if header.outcome == "failed" and relay_failed(detail):
             raise FinalSendFailure(detail)
         if header.outcome == "skipped":
-            if staff_delivery or accept_handoff:
-                from scripts.message.send import is_key_window_skip, is_once_accepted_skip
+            from scripts.message.send import is_key_window_skip, is_once_accepted_skip
 
-                if (staff_delivery and is_once_accepted_skip(detail)
-                        or accept_handoff and is_key_window_skip(detail, key)):
-                    return outcome, error
-            if not detail.startswith("postmaster confirmed delivery of entry "):
-                # A repeat-window skip can also match a queued copy.
-                return UnprovedDelivery("A prior send has no session delivery confirmation."), error
+            if (header.wait is None and is_key_window_skip(detail, key)
+                    or staff_delivery and is_once_accepted_skip(detail)):
+                return outcome, error
+            return UnprovedDelivery("A prior send has no session delivery confirmation.", not_arrived=header.not_arrived), error
     return outcome, error
 
 
@@ -2834,7 +2835,7 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
                  recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words",
                  staff_delivery: bool = False, on_handoff: Callable[[send_result.HandoffWait], None] | None = None,
                  unread_handoff_pending: bool = False
-                 ) -> Literal["skipped", "pending", "kept"] | None:
+                 ) -> Literal["skipped", "pending", "kept"] | DeliveryUnconfirmed | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
@@ -2845,6 +2846,13 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
                                                staff_delivery=staff_delivery, accept_handoff=on_handoff is not None)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    if on_handoff is None:
+        if isinstance(outcome, UnprovedDelivery) and outcome.not_arrived:
+            return DeliveryUnconfirmed(held=True, kept=outcome.kept, not_arrived=outcome.not_arrived)
+        if (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.not_arrived
+                and outcome.header.outcome in ("queued", "pending", "held", "retry")):
+            return DeliveryUnconfirmed(held=True, kept=outcome.header.outcome == "queued",
+                                       not_arrived=outcome.header.not_arrived)
     if isinstance(outcome, UnprovedDelivery) and outcome.kept:
         return "kept"
     # No result header can follow a delivery, and another sender of the key can still deliver it.
@@ -3411,6 +3419,7 @@ class UnconfirmedDelivery(DeliveryFailure):
 
     needs_staff_receipt: bool = False
     held: bool = False
+    not_arrived: str = ""
 
 
 def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str | OutboundReviewMessage, *,
@@ -3430,12 +3439,12 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
                 if result.kept and kept_recipients is not None and (accept_kept_staff or not result.needs_staff_receipt):
                     kept_recipients.add(target)
                 elif (confirm or result.needs_staff_receipt) and result.held:
-                    # The sender has the words of this key. Another try only adds a copy (List 3052).
                     ended.append(UnconfirmedDelivery(target, "The sender keeps the message for later delivery.",
-                                                     needs_staff_receipt=result.needs_staff_receipt, held=True))
+                                                     needs_staff_receipt=result.needs_staff_receipt, held=True,
+                                                     not_arrived=result.not_arrived))
                 elif confirm or result.needs_staff_receipt:
                     failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
-                                                        needs_staff_receipt=result.needs_staff_receipt))
+                                                        needs_staff_receipt=result.needs_staff_receipt, not_arrived=result.not_arrived))
                 elif pending_recipients is not None:
                     pending_recipients.add(target)
             if isinstance(result, DeliveryConfirmed):

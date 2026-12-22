@@ -17,7 +17,7 @@ from scripts.production import duty_alert, staff
 
 
 def send_message(recipient: str, sender: str, message: str, *, timeout: float | None = None, key: str = "") -> None:
-    """Accept delivered messages and messages kept in the sender's queue. A time limit raises TimeoutExpired.
+    """Accept delivered messages and messages kept in the sender's queue. An explicit time limit raises TimeoutExpired.
 
     With a key, send.py sends the message once for that key, and a skip means an earlier send was accepted.
     """
@@ -38,12 +38,21 @@ def send_message(recipient: str, sender: str, message: str, *, timeout: float | 
 
 def message_outcome(recipient: str, sender: str, message: str, *options: str, timeout: float | None = None
                     ) -> tuple[send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome, str]:
-    """Return the confirmed transport result and its diagnostic."""
+    """An expired default limit leaves delivery unconfirmed."""
     urgent = options[-1:] == ("--urgent",)
     arguments = options[:-1] if urgent else options
     command = session_send.send_argv("--to", recipient, "--from", sender, "--text", message, *arguments, urgent=urgent)
-    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout,
-                            env=session_send.notice_environment())
+    limit = timeout
+    if limit is None:
+        settings = conf.read("send")
+        limit = settings.number("delivery_timeout") + settings.number("caller_margin_seconds")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=limit,
+                                env=session_send.notice_environment())
+    except subprocess.TimeoutExpired:
+        if timeout is not None:
+            raise
+        return send_result.UnconfirmedSendOutcome(), "The sender did not confirm delivery before the time limit."
     error = (result.stderr or result.stdout).strip() or "message delivery failed"
     if result.returncode == send_result.EXIT["refused"] and not result.stdout.strip():
         # send.py refuses a usage or roster fault on stderr alone, before transport.

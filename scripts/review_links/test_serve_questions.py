@@ -23,6 +23,7 @@ from unittest.mock import patch
 from typing import IO, cast
 from urllib.parse import urlencode
 from uuid import uuid4
+from scripts.list_stop import admission as list_admission
 from scripts.message import send_result
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.server_test_support import started_review_server
@@ -352,6 +353,32 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(retry.call_args_list, [initial.call_args])
             self.assertEqual(list_records.load(morty.id, item.id), saved)
         alert.assert_not_called()
+
+    def test_list_timer_releases_admission_before_the_next_item(self) -> None:
+        morty, first = self.list_keeper_item("First")
+        _, second = self.list_keeper_item("Second")
+        for item in (first, second):
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(uuid4().hex, "Check this."))
+        events: list[str] = []
+
+        @contextmanager
+        def operation(*, wait: bool) -> Generator[list_admission.Admission]:
+            self.assertFalse(wait)
+            if events:
+                events.append("stopped")
+                yield list_admission.Admission.STOPPED
+                return
+            events.append("enter")
+            yield list_admission.Admission.ADMITTED
+            events.append("release")
+
+        def deliver(_notice: list_page.ListFeedbackDelivery) -> None:
+            events.append("send")
+
+        with (patch.object(self.server, "list_operation", side_effect=operation),
+              patch.object(self.server, "deliver_list_notice", side_effect=deliver)):
+            self.server.resend_list_words()
+        self.assertEqual(events, ["enter", "send", "release", "stopped"])
 
     def test_server_restart_resends_pending_park_and_go_words(self) -> None:
         morty, _unit, go_item, _ask, body = self.go_fixture(waiting=True)
