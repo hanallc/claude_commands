@@ -2166,11 +2166,17 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
-            excluded = placement.all_targets_excluded(reply.eligibility)
-            line = f"queue: {excluded.text()}" if excluded else ""
-            if line and line != self.exclusion_line:
-                self.status(line)
-            self.exclusion_line = line
+            waits = {candidate.eligibility.reason: candidate.destination.target for candidate in reply.eligibility
+                     if isinstance(candidate.eligibility, placement.TemporaryExclusion)}
+            # The spending check ends in seconds, so the line before it stays the reason.
+            if placement.AWS_SPENDING_CHECK_WAIT not in waits:
+                excluded = placement.all_targets_excluded(reply.eligibility)
+                target = waits.get(placement.CLOUD_SLOTS_FULL_REASON)
+                line = (f"queue: {excluded.text()}" if excluded
+                        else f"queue: {target}: {placement.CLOUD_SLOTS_FULL_REASON}" if target else "")
+                if line and line != self.exclusion_line:
+                    self.status(line)
+                self.exclusion_line = line
         elif (isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted)) and reply.hana_image_stale
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
