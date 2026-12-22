@@ -830,7 +830,6 @@ def repeats_question(value: object, asked: frozenset[str]) -> bool:
     return bool(text) and any(words.startswith(text) for words in asked)
 
 
-NO_ASKED_WORDS: frozenset[str] = frozenset()
 # List 1678: words that only say that an answer came; they add no fact to a status.
 ANSWER_REPORT_WORDS = frozenset({"a", "an", "the", "and", "is", "was", "it", "this", "that", "to", "of", "for",
                                  "answer", "answers", "answered", "question", "says", "said", "specifies",
@@ -855,10 +854,16 @@ def asked_words(item: list_records.ListItem) -> frozenset[str]:
     return frozenset(text.strip() for text in texts if text.strip())
 
 
+class VisibleLogField(NamedTuple):
+    label: str
+    formatter: str
+    value: object
+
+
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
-                   asked: frozenset[str] = NO_ASKED_WORDS, *, unread: bool = False,
-                   definition: workflow.Definition) -> str:
+                   visible_fields: Sequence[VisibleLogField], *, unread: bool = False,
+                   definition: workflow.Definition, use_new_model: bool) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -867,8 +872,6 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     if isinstance(content, list_records.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
-        visible_fields = [(field, value) for field, value in fields.items()
-                          if field not in ("schedule", "closer_name") and not repeats_question(value, asked)]
         if isinstance(schedule := fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries)):
             run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
@@ -882,13 +885,12 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
             body += '<dl>'
-            for field, value in visible_fields:
+            for label_field, field, value in visible_fields:
                 heading_word = (definition.word(list_records.ItemMark.NEEDS_ME)
-                                if field == "needs_me_sentence" else FIELD_LABELS[field])
-                label = names.role_label(field, heading_word)
+                                if field == "needs_me_sentence" else FIELD_LABELS[label_field])
+                label = names.role_label(label_field, heading_word)
                 text = log_field_html(field, value, today, names, evidence_id, record, definition=definition)
-                if (field == "blocked_by" and list_records.item_type(record.item) is list_records.ItemType.TASK
-                        and new_model(keeper)):
+                if field == "blocked_by" and use_new_model and list_records.item_type(record.item) is list_records.ItemType.TASK:
                     dependencies = cast(tuple[list_records.ItemDependency, ...], value)
                     if dependencies and all(link.condition == the_list.AFTER_CONDITION for link in dependencies):
                         label = "After"
@@ -990,6 +992,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
 class ItemLog(NamedTuple):
     markup: str
     url_candidates: list[list_records.ItemChange]
+    unit_label: str
 
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
@@ -1003,6 +1006,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     answer_entries: dict[str, list_records.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[list_records.ItemChange] = []
+    use_new_model = new_model(record.keeper)
     asked = asked_words(item)
     kept_unread = ({id(change) for change in list_records.unread_changes(item)}
                    if the_list.question_read_kept_updates(item) else set[int]())
@@ -1020,8 +1024,27 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                 for field in ("owner", "requested_by"):
                     if fields.get(field) == item.owner:
                         fields[field] = imported_owner_name(names.members, item.reviews)
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, asked,
-                                    unread=id(change) in kept_unread, definition=definition)
+            visible: list[VisibleLogField] = []
+            for key, value in fields.items():
+                if use_new_model and key == "unit":
+                    unit = cast(str, value)
+                    member = names.rows.get(unit)
+                    # An old log entry can hold the name of the owner in place of the staff ID.
+                    owner = fields.get("owner")
+                    owner_member = names.rows.get(owner) if isinstance(owner, str) else None
+                    if not unit or unit == owner or (member is not None and member == owner_member):
+                        continue
+                    # The Unit formatter keeps the saved text for an unknown staff ID.
+                    visible.append(VisibleLogField("owner", "owner", member.id) if member is not None
+                                   else VisibleLogField("owner", "unit", unit))
+                elif key not in ("schedule", "closer_name") and not repeats_question(value, asked):
+                    visible.append(VisibleLogField(key, key, value))
+            if (use_new_model and fields.get("unit") == "" and not visible
+                    and isinstance(content, list_records.FieldChange) and content.action == "Updated"
+                    and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):
+                continue
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
+                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -1052,7 +1075,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     if (extra_rows or answers.difference(unread_answers)
             or (item.questions and item.question_kind is not list_records.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
-    return ItemLog(''.join(markup for _, markup in rows), url_candidates)
+    return ItemLog(''.join(markup for _, markup in rows), url_candidates, FIELD_LABELS["owner" if use_new_model else "unit"])
 
 
 def item_link(keeper: staff.StaffId, number: int, *, only_item: bool = False) -> str:
@@ -2555,6 +2578,8 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
     store = pictures.store if isinstance(pictures, PictureLinkAccess) else pictures
     for link in item_link_rows(item, log, displayed_next_step, store):
         match, field, record = link.match, link.field, link.picture
+        if field == FIELD_LABELS["unit"]:
+            field = log.unit_label
         if field == FIELD_LABELS["needs_me_sentence"]:
             field = html.escape(definition.word(list_records.ItemMark.NEEDS_ME))
         target = studio_link(match)
