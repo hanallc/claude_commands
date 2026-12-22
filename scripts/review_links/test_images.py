@@ -559,7 +559,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn("await motion.removeCard(card, apply);", source)
         self.assertIn("const undone = error instanceof SendUndone;", source)
         self.assertIn("showActionFailure(status, message);", source)
-        self.assertIn("saveTimeoutWords(error) || error.message", source)
+        self.assertIn("pageSaveLine(error)", source)
         self.assertIn("new FormData(form, event.submitter)", source)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -2167,8 +2167,16 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    bubbles:true, cancelable:true, submitter:button
  }));
  const first = form('FIRST'), second = form('SECOND');
+ const controls = ['feedback', 'question'].map(action => first.querySelector('button[value=' + action + ']'));
+ check(controls.every(button => button.disabled), 'Empty words disable both sends.');
+ first.elements.feedback.value = '   ';
+ first.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ check(controls.every(button => button.disabled), 'Spaces disable both sends.');
  first.elements.feedback.value = 'Keep the title.';
+ first.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ check(controls.every(button => !button.disabled), 'Words enable both sends.');
  second.elements.feedback.value = 'Use a darker border.';
+ second.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  window.fetch = (url, options) => {
    if (url !== location.pathname) return realFetch(url, options);
    if (options?.method !== 'POST') return Promise.resolve(new Response(FRESH));
@@ -2177,6 +2185,10 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  submit(first.querySelector('button[value=feedback]'));
  check([...first.querySelectorAll('button')].every(button => button.disabled), 'The picture controls are disabled.');
  submit(first.querySelector('button[value=approved]'));
+ const saved = Object.keys(localStorage).filter(key => key.startsWith('console-save:'))
+   .map(key => JSON.parse(localStorage[key]));
+ check(saved.some(entry => entry.item.includes('First picture') && entry.button === 'Send Feedback'),
+       'The save identifies the picture and the button.');
  check(posts.length === 1, 'The picture accepts one submit at a time.');
  submit(second.querySelector('button[value=feedback]'));
  check(posts.length === 2, 'Another picture can submit.');
@@ -2424,6 +2436,21 @@ class ImageQuestionTests(ImagesFixture):
                 self.assertIn(record['id']+':Q1', images.waiting_images(console.NewsRequest(self.root)))
                 self.assertEqual(console.news(self.root, pages, 'changes'), ('images',))
                 self.assertEqual(console.news(self.root, pages, 'images'), ())
+
+    def test_late_picture_line_keeps_the_feedback_receipt(self) -> None:
+        record = self.register()
+        body = self.feedback_body(record, "Keep the gate.")
+        self.submit(body)
+        directory = images.images_root(self.root)
+        key, = image_store.read_answers(directory, record["id"])["attempts"]
+        line = "Picture 1 (gate.png) The browser could not read the picture."
+        for _ in range(2):
+            self.assertEqual(images.attach_answer_picture(self.root, record["id"], key, line), self.owner_id())
+        self.submit(body)
+        answer, = image_store.read_answers(directory, record["id"])["attempts"].values()
+        self.assertEqual(answer["message"].splitlines().count(line), 1)
+        self.assertIn("Keep the gate.", answer["message"])
+        self.assertEqual(len(self.sent), 1)
 
     def test_repeated_feedback_preserves_a_new_answer_without_resending(self) -> None:
         record = self.register()

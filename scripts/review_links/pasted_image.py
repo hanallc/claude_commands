@@ -1,7 +1,7 @@
 """Paste an image into a console words box.
 
-The box shows only the typed words and a thumbnail for each image. The box value still ends with one
-"Image: <path>" line for each image, so each send button and each saved draft takes the image with the words.
+The box shows the words and thumbnails. Completed uploads add image paths to the value.
+The outbox sends unfinished pictures after the words.
 """
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import json
 from scripts.review_links import new_item_dialog
 
 PATH = "/console/pasted-image"
+PICTURE_PATH = "/console/save-picture"
 ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
 STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
-[data-paste-sending]{display:none!important}
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
 .paste-image-preview[data-upload=failed]{outline:2px solid var(--error,#ef7372)}
@@ -68,7 +68,6 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
   preview(this);
  },
 });
-// Keep the submitter so the normal form handler sends the same action after the upload.
 const uploads = new WeakMap();
 function unsaved(box) {
  const found = parts.get(box);
@@ -77,26 +76,26 @@ function unsaved(box) {
 }
 document.hasUnresolvedImagePaste = box => box ? unsaved(box).length > 0 :
  [...document.querySelectorAll(BOX)].some(field => unsaved(field).length);
-window.deferPasteSend = (form, send) => {
+// The submit handler can remove the form before it starts the request.
+let submission;
+window.deferPasteSend = form => {
  const tiles = [...form.querySelectorAll('[data-upload]')].filter(tile => uploads.has(tile));
- if (!tiles.length) return false;
- const card = form.closest('[data-list-item]') || form;
- if (card.hasAttribute('data-paste-sending') || tiles.some(tile => tile.dataset.upload === 'failed')) return true;
- card.setAttribute('data-paste-sending', '');
- Promise.all(tiles.map(tile => uploads.get(tile).saved)).then(() => {
-  card.removeAttribute('data-paste-sending');
-  if (form.isConnected && !window.deferPasteSend(form, send)) send();
- });
- return true;
+ submission = tiles.length ? tiles : undefined;
+ if (submission) {
+  const current = submission;
+  setTimeout(() => { if (submission === current) submission = undefined; }, 0);
+ }
+ return false;
 };
-document.addEventListener('submit', event => {
- const form = event.target, button = event.submitter;
- if (!window.deferPasteSend(form, () => {
-  if (!button || button.form === form) form.requestSubmit(button);
- })) return;
- event.preventDefault();
- event.stopImmediatePropagation();
-}, true);
+document.addEventListener('submit', event => window.deferPasteSend(event.target), true);
+window.takePastedPictures = body => {
+ if (!submission) return;
+ const data = new URLSearchParams(body);
+ if (!data.has('words') && !data.has('feedback')) return;
+ const pictures = submission.map(tile => uploads.get(tile)?.take()).filter(Boolean);
+ submission = undefined;
+ if (pictures.length) return {rows: saveOutbox.describe(pictures, LIMIT), pictures};
+};
 // A form read takes the box value with its image lines.
 document.addEventListener('formdata', event => {
  for (const box of event.target.querySelectorAll('textarea[__ATTRIBUTE__][name]'))
@@ -308,7 +307,11 @@ function uploadImage(found, file, before) {
   updateStatus();
  }
  const saved = refusal ? before : save();
- uploads.set(tile, {saved, discard});
+ uploads.set(tile, {discard, take() {
+  controller.abort();
+  status.textContent = '';
+  return file;
+ }});
  return saved;
 }
 document.addEventListener('paste', event => {

@@ -47,7 +47,9 @@ from scripts.review_links import loaded_revision
 
 LOADED_REVISION = loaded_revision.read(Path(__file__).resolve().parents[2], STARTED_NS)
 
-from scripts.production import list_records, workflow
+from scripts.production import list_records, update_registration, workflow
+from scripts.production.production_doc import Production
+from scripts.review_links import review_events
 from scripts.accounts import accounts, moves, next_moves
 from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
@@ -64,7 +66,7 @@ from scripts.list_stop import admission as list_admission
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
 from scripts.whoami import agent_accounts, usage_store
@@ -77,6 +79,7 @@ QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
 AWS_IMAGE_READ_PATH = "/console/aws/image-read"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 NEW_ITEM_PATHS = frozenset((review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH))
+REVIEW_RECOVERY_PATHS = frozenset((review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH))
 CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
@@ -222,6 +225,7 @@ CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
     settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list", for_you_page.PAGE_PATH: "review",
+    workflow_page.PAGE_PATH: "workflow",
     **{path: page for path, (page, _) in POC_DOCUMENTS.items()},
 }
 
@@ -1270,6 +1274,55 @@ class ReservedResponseSave:
     response_delivery: ResponseFeedbackDeliveryTarget
     failure_attempt: str
 
+    def feedback_saved(self, record: update_registration.QuestionRecord) -> bool:
+        events = review_events.decode(record.item.get("review_log", ""))
+        return (record.status == "closed" and bool(events)
+                and events[-1].words == "feedback sent: " + self.response_delivery.words.strip())
+
+    def resume(self, status: change_page.DeliveryStatus, fields: dict[str, list[str]]) -> bool:
+        """Complete the reserved write before the original delivery can start."""
+        target = self.response_delivery
+        if (fields["row"] != [target.card_key] or fields["feedback"] != [target.words]
+                or fields["outcome"] != ["read"]):
+            raise ValueError("The reserved Response changed.")
+        path = target.source
+        row = path.stem
+        members = staff.snapshot()
+        with status.locked():
+            if self.delivery_id in status.request_attempts:
+                return False
+            owner = update_registration.read_review_question(path).owner
+            scope = review_submissions.sent_question_scope(owner, members)
+            with update_registration.outstanding_lock(update_registration.outstanding_path(scope)):
+                record = update_registration.read_review_question(path)
+                if owner != record.owner:
+                    raise review_actions.ReviewActionChanged(review_page.REVIEW_REVISION_CHANGED)
+                item = review_items.question_item(record, members)
+                complete = self.feedback_saved(record)
+                if not complete:
+                    assets: dict[str, str] = {}
+                    review_page.retain_asset(item, assets)
+                    if (item.key != target.card_key or "read" not in item.actions or
+                            fields.get("revision") != [review_page.record_revision(item, assets, members)]):
+                        raise review_actions.ReviewActionChanged(review_page.REVIEW_REVISION_CHANGED)
+                document = scope.doc if isinstance(scope, Production) else path.parent
+                words = new_item_dialog.read_words(target.words, "Your words")
+                message = change_browser.question_message("feedback", scope.name, item.title, "", words, item.key)
+                page = change_page.UserQuestionPage(path, document, (row,), "", {
+                    "saved": complete, "source": str(path), "production": str(document), "owner": record.owner,
+                    "question": item.title, "answer": "", "message": message, "kind": "feedback"})
+                slots = status.slots(page, row)
+                if isinstance(slots.verdict, change_page.DeliveryIntent) and slots.verdict.attempt != self.delivery_id:
+                    raise review_actions.ReviewActionChanged(review_page.REVIEW_REVISION_CHANGED)
+                intent = change_page.DeliveryIntent(self.delivery_id, "verdict", recipients=(record.owner,))
+                slots = slots.updated("verdict", intent)
+                if not complete:
+                    status.write_slots(page, row, slots)
+                    update_registration.review_sent_question(record, scope, "feedback", words)
+                    page = replace(page, saved={**page.saved, "saved": True})
+                status.mark_review_saved(page, row, slots, intent)
+                return True
+
     def confirmed_save(self) -> SavedReviewAttempt:
         return SavedReviewAttempt(True, self.hold_id, self.delivery_id, self.response_delivery,
                                   ReviewDeliveryInProgress(self.failure_attempt))
@@ -1467,12 +1520,12 @@ class ReviewSaveAttempts:
             record, receipt = self._record(attempt)
             if admitting_hold and isinstance(receipt, HeldReviewSave):
                 admitted = ReviewSaveAdmission.ACCEPTED
-            elif record in self._active or isinstance(receipt, ReservedResponseSave) or (isinstance(receipt, HeldReviewSave)
-                        and (not from_hold
-                             or receipt.replay_state is ReviewSaveAttemptState.REPLAY_INTERRUPTED)) or (
-                    isinstance(receipt, SavedReviewAttempt) and isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress)):
+            elif (record in self._active
+                  or isinstance(receipt, (HeldReviewSave, ReservedResponseSave)) and not from_hold
+                  or isinstance(receipt, HeldReviewSave) and receipt.replay_state is ReviewSaveAttemptState.REPLAY_INTERRUPTED
+                  or isinstance(receipt, SavedReviewAttempt) and isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress)):
                 admitted = ReviewSaveAttemptState.PENDING
-            elif (receipt is ReviewSaveAdmission.UNRECORDED or isinstance(receipt, HeldReviewSave)
+            elif (receipt is ReviewSaveAdmission.UNRECORDED or isinstance(receipt, (HeldReviewSave, ReservedResponseSave))
                   or from_hold and (receipt is ReviewSaveAttemptState.PENDING
                                     or isinstance(receipt, RefusedReviewSave) and receipt.status >= 500)):
                 self._active[record] = lease
@@ -1495,6 +1548,11 @@ class ReviewSaveAttempts:
             if first and self._read(key) is ReviewSaveAdmission.UNRECORDED:
                 self._persist_pending(key, ReviewSaveAttemptState.PENDING)
             self._persist_pending(attempt, ReviewAttemptHoldReference(key))
+
+    def reservation(self, attempt: str) -> ReservedResponseSave | Literal[ReviewSaveAdmission.UNRECORDED]:
+        with self._lock:
+            _, receipt = self._record(attempt)
+            return receipt if isinstance(receipt, ReservedResponseSave) else ReviewSaveAdmission.UNRECORDED
 
     def start_save(self, attempt: str) -> str | ReviewHoldAbsent:
         """Persist the pending attempt before the Review action can write."""
@@ -1524,6 +1582,14 @@ class ReviewSaveAttempts:
         if attempt:
             with self._lock:
                 self._finish_locked(attempt, outcome)
+
+    def recover_kept(self, attempt: str, words_saved: bool) -> None:
+        """Complete the same receipt as the handler after a stop during a kept save."""
+        if attempt:
+            with self._lock:
+                _, receipt = self._record(attempt)
+                hold = receipt.hold_id if isinstance(receipt, HeldReviewSave) else ReviewHoldAbsent.DIRECT_SAVE
+                self._finish_locked(attempt, SavedReviewAttempt(words_saved, hold))
 
     def _finish_locked(self, attempt: str, outcome: ReviewSaveOutcome) -> None:
         record, receipt = self._record(attempt)
@@ -2105,6 +2171,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 place += "&" + urlencode({"item": key, "reveal": "1"})
             self.redirect(place)
             return None
+        if route.path == workflow_page.PAGE_PATH:
+            if self.tailscale_refusal() or not self.same_origin():
+                self.send_error(403)
+                return None
+            try:
+                content = workflow_page.render().encode("utf-8")
+            except (KeyError, OSError, ValueError) as error:
+                print(f"review-links workflow: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document("<p>The workflow page is not available.</p>", "Workflows"))
+            else:
+                self.html_response(200, owned_document(content, "workflow"),
+                                   content_security_policy="default-src 'self'; script-src 'unsafe-inline'; "
+                                   + "style-src 'unsafe-inline'; img-src 'self' blob:; frame-ancestors 'self'; base-uri 'none'")
+            return None
         if route.path == settings_page.PAGE_PATH:
             if self.tailscale_refusal() or not self.same_origin():
                 self.send_error(403)
@@ -2157,10 +2237,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return None
             try:
                 with server.staff_read_scope():
-                    if route.query == "view=count":
-                        payload = console.for_you_count_view(for_you.read_for_status_line(include_reasons=True))
-                    else:
-                        payload = console.for_you_payload(delivery_status=server.delivery_status)
+                    payload = console.for_you_payload(delivery_status=server.delivery_status)
             except (OSError, ValueError) as error:
                 print(f"review-links actions: {error}", file=sys.stderr)
                 self.json_response(503, {"available": False, **extra})
@@ -2700,6 +2777,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.html_response(403, change_page.document(f"<p>{html.escape(refusal)}</p>"))
             return
+        if route.path == pasted_image.PICTURE_PATH:
+            self._write_post(lambda: self.picture_post(route.query))
+            return
         if route.path == pasted_image.PATH:
             self.pasted_image_save(route.query)
             return
@@ -2745,7 +2825,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.save_for_list_release(route)
             return
         if (self.headers.get(send_hold.REPLAY_HEADER) != "1" and
-                (route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH) or self.held_send_path(route.path))):
+                (route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH) or route.path in REVIEW_RECOVERY_PATHS
+                 or self.held_send_path(route.path))):
             self.store_direct(route, lambda: self.apply_post(route))
             return
         self.apply_post(route)
@@ -3199,6 +3280,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         return server.mode is ServerMode.LIVE and builds_operator(self.client_address)
 
+    def picture_post(self, query: str) -> None:
+        server = cast(ReviewLinksServer, self.server)
+        if not self.same_origin(required=True):
+            self.json_response(403, {"result": "retry"})
+            return
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True)
+            length, = self.headers.get_all("Content-Length", [])
+            size = int(length)
+            if size < 0 or self.headers.get("Transfer-Encoding"):
+                raise ValueError("Invalid picture size.")
+            too_large = size > new_item_dialog.read_new_item_limits().image_bytes
+            if too_large:
+                self.close_connection = True
+            data = b"" if too_large else self.rfile.read(size)
+            if not too_large and len(data) != size:
+                raise OSError("The picture request is incomplete.")
+            with list_admission.operation(wait=False) as entered:
+                if entered is list_admission.Admission.STOPPED:
+                    raise OSError("The List has stopped.")
+                with server.list_store_access(), server.staff_read_scope():
+                    result = picture_saves.receive(
+                        server.root, server.send_holds, fields["hold"][0], fields["id"][0], fields["name"][0],
+                        self.headers.get_content_type(), data,
+                        too_large=too_large or self.headers.get("X-Picture-Too-Large") == "1")
+        except (*change_page.SEND_ERRORS, ValueError, KeyError, TypeError, AttributeError, conf.Unusable) as error:
+            print(f"review-links picture: {error}", file=sys.stderr)
+            self.json_response(503, {"result": "retry"})
+            return
+        self.json_response(200, result)
+
     def pasted_image_save(self, query: str) -> None:
         """Save one image pasted into a words box and return its path."""
         if not self.same_origin(required=True):
@@ -3640,6 +3752,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 details = saved.details
                 edited = isinstance(saved, review_submissions.EditedSubmission)
                 response: dict[str, object] = {"id": saved.id, "key": created.key, "version": created.version}
+                if self.headers.get(send_hold.PICTURES_HEADER):
+                    response["picture_submission"] = saved.key
                 if not review_page.shows_on_review(created.item):
                     response["studio_report"] = review_page.studio_report_url(created.item)
                 if isinstance(saved.attachments, review_submissions.UnavailableAttachments):
@@ -4272,7 +4386,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.clear_staff_snapshot()
         self.json_response(200, dict(result))
 
-    def keep_action(self, fields: dict[str, list[str]], action: str, reason: str, attempt: str = "",
+    def keep_action(self, fields: dict[str, list[str]], reason: str, attempt: str = "",
                     review_hold: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE) -> None:
         server = cast(ReviewLinksServer, self.server)
         request = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
@@ -4282,8 +4396,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             received = datetime.fromtimestamp(server.send_holds.received(request), UTC)
             with server.list_store_access():
+                action = unapplied_saves.button_name(urlsplit(self.path).path, fields)
                 note = unapplied_saves.keep(server.store_folder, fields, request, action, reason, received)
                 reply = unapplied_saves.finish(note, list_page.deliver)
+                if note.row:
+                    server.review_cache.invalidate()
             server.review_attempts.finish(attempt, SavedReviewAttempt(bool(note.words.strip()), review_hold))
         except (OSError, ValueError, KeyError) as error:
             print(f"review-links pending feedback {request}: {error}", file=sys.stderr)
@@ -4298,7 +4415,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 delivery = org_chart.save(server.root, body)
         except the_list.ActionChanged as error:
             fields = parse_qs(body, keep_blank_values=True)
-            self.keep_action(fields, fields["action"][0].capitalize(), str(error))
+            self.keep_action(fields, str(error))
             return
         except conf.Unusable:
             self.json_response(503, {"pending": True})
@@ -4407,7 +4524,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def review_save_page(self) -> review_save_bug.SavePage:
         source = urlsplit(self.path).path
-        if source in (review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH):
+        if source in REVIEW_RECOVERY_PATHS:
             try:
                 source = urlsplit(self.headers.get("Referer", "")).path
             except ValueError:
@@ -4559,9 +4676,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             case ReviewSaveAttemptState.PENDING:
                 self.json_response(202, {"outcome": outcome})
             case ReviewSaveAttemptState.REPLAY_INTERRUPTED:
-                self.json_response(200, {"outcome": ReviewSaveAttemptState.UNKNOWN})
+                self.json_response(202, {"outcome": ReviewSaveAttemptState.UNKNOWN})
             case ReviewSaveAttemptState():
-                self.json_response(200, {"outcome": outcome})
+                self.json_response(202 if outcome is ReviewSaveAttemptState.UNKNOWN else 200, {"outcome": outcome})
 
     @staticmethod
     def review_save_logged(server: ReviewLinksServer, key: str, words: str, since: datetime) -> bool:
@@ -4621,8 +4738,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         attempt, key = (fields[field][0] for field in ('failure_attempt', 'row'))
         try:
-            if server.review_attempts.outcome(attempt, server.delivery_status) is ReviewSaveAttemptState.PENDING:
-                self.json_response(202, {"outcome": "pending"})
+            outcome = server.review_attempts.outcome(attempt, server.delivery_status)
+            if outcome in (ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.UNKNOWN,
+                           ReviewSaveAttemptState.REPLAY_INTERRUPTED):
+                self.json_response(202, {"outcome": "pending" if outcome is ReviewSaveAttemptState.PENDING else "unknown"})
                 return
             # Each reply goes out after retrying ends, so the next retry never meets this one as pending.
             retried: ReviewSaveOutcome | None = None
@@ -4664,14 +4783,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             reply = {"reason": outcome.reason, "failure_attempt": outcome.attempt}
             if outcome.reason == "The server could not record the hold.":
                 reply["code"] = send_hold.StoreError.code
-            self.json_response(outcome.status, reply, hold=marker)
+            self.json_response(outcome.status, reply, hold=marker, hold_outcome="result" if self.command == "GET" else None)
         elif outcome is ReviewSaveAttemptState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": send_hold.HoldState.UNDONE.value})
         elif outcome is ReviewSaveAttemptState.MISSING:
             self.json_response(404, {"reason": "The server has no record of this save.",
                                      "hold_state": send_hold.HoldState.MISSING.value})
         else:
-            self.json_response(202 if outcome is ReviewSaveAttemptState.PENDING else 200, {"outcome": outcome})
+            self.json_response(202, {"outcome": "pending" if outcome is ReviewSaveAttemptState.PENDING else "unknown"})
 
     def review_refusal(self, status: int, reason: str, error: Exception, fields: dict[str, list[str]],
                        attempt: str, hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE, *,
@@ -4735,6 +4854,25 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         key = fields['row'][0]
         try:
+            if (attempt and self.headers.get(send_hold.REPLAY_HEADER) == "1"
+                    and isinstance(reserved := server.review_attempts.reservation(attempt), ReservedResponseSave)):
+                hold_id = reserved.hold_id
+                try:
+                    if not reserved.resume(server.delivery_status, fields):
+                        self.review_attempt_reply(ReviewSaveAttemptState.PENDING)
+                        return
+                except (review_actions.ReviewActionChanged, FileNotFoundError) as error:
+                    self.keep_action(fields, str(error), attempt, hold_id)
+                    return
+                except (OSError, RuntimeError, ValueError) as error:
+                    print(f"review-links Response recovery: {error}", file=sys.stderr)
+                    self.json_response(503, {"pending": True})
+                    return
+                server.review_cache.invalidate()
+                resumed = self.retry_review_delivery(server, attempt, reserved.confirmed_save(),
+                                                     reserved.response_delivery, reserved.delivery_id)
+                self.review_attempt_reply(resumed)
+                return
             hold_id = server.review_attempts.start_save(attempt)
         except OSError as error:
             self.review_refusal(503, "The server could not record the save attempt.", error, fields, attempt)
@@ -4759,7 +4897,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if fields["outcome"] == ["answer"]:
                     unapplied_saves.clear_review(server.store_folder, key)
         except (the_list.ActionChanged, review_items.ReviewRecordMissing) as error:
-            self.keep_action(fields, fields["outcome"][0].capitalize(), str(error), attempt, hold_id)
+            self.keep_action(fields, str(error), attempt, hold_id)
             return
         except conf.Unusable:
             self.json_response(503, {"pending": True})
@@ -5648,7 +5786,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     review_records=server.list_review_records(), include_detail=True,
                     accepted_hold=accepted_hold, top_priority=list_page.TopPriority.SHOWN)
         except the_list.ActionChanged as error:
-            self.keep_action(fields, action.replace("-", " ").capitalize(), str(error), attempt, hold_id)
+            self.keep_action(fields, str(error), attempt, hold_id)
             return
         except conf.Unusable:
             self.json_response(503, {"pending": True})
@@ -5853,7 +5991,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    review_records=server.list_review_records())
         except the_list.ActionChanged as error:
-            self.keep_action(fields, fields.get("answer", ["Go"])[0], str(error))
+            self.keep_action(fields, str(error))
             return
         except conf.Unusable:
             self.json_response(503, {"pending": True})
@@ -5902,7 +6040,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 replay = self.headers.get(send_hold.REPLAY_HEADER) == "1" and bool(self.replay_action_id())
                 closed = list_page.save_go_no(server.root, body, replay=replay)
         except the_list.ActionChanged as error:
-            self.keep_action(parse_qs(body, keep_blank_values=True), "No", str(error))
+            self.keep_action(parse_qs(body, keep_blank_values=True), str(error))
             return
         except conf.Unusable:
             self.json_response(503, {"pending": True})
@@ -5971,6 +6109,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if isinstance(delivery, images.SavedImageAnswer):
             result: dict[str, object] = {"state": "done"}
+            if self.headers.get(send_hold.PICTURES_HEADER):
+                result["picture_answer"] = delivery.key
             if delivery.keep_picture:
                 result["keep_picture"] = True
             try:
@@ -6250,12 +6390,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                   if path in LIST_ACTION_PATHS or path in (for_you_page.CLEAR_PATH, console_tune.PAGE_PATH) else None)
         self.json_response(status, fields, hold=marker)
 
-    @staticmethod
-    def save_limit(*, capture: bool) -> int:
+    def save_limit(self, *, capture: bool) -> int:
+        server = cast(ReviewLinksServer, self.server)
         try:
             limits = new_item_dialog.read_new_item_limits()
         except (OSError, conf.Unusable):
-            return the_list.LIST_POST_MAX_BYTES
+            try:
+                settings = conf.read(conf.repository_root() / "config" / "review_links.conf")
+                limits = new_item_dialog.read_saved_item_limits(settings)
+            except (OSError, conf.Unusable):
+                return server.largest_save_bytes
+        server.largest_save_bytes = max(server.largest_save_bytes, limits.body_read_bytes + limits.capture_read_chars)
         return limits.body_read_bytes + (limits.capture_read_chars if capture else 0)
 
     def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
@@ -6452,6 +6597,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.redirect(result.location)
             else:
                 self.held_response(held["hold"], result)
+        elif result is send_hold.HoldState.CONFIRMED:
+            self.confirmed_reply()
         elif not stopped:
             self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
         elif self.accepts_html_without_metadata():
@@ -6602,6 +6749,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             body = self.distinct_action(route.path, body, key)
                             if review_attempt:
                                 review_attempt = send_hold.action_id(key)
+                        if request_id and server.send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
+                            self.confirmed_reply()
+                            return
                         with server.review_attempts.processing(review_attempt, admitting_hold=True) as admission:
                             if admission is not ReviewSaveAdmission.ACCEPTED:
                                 self.review_attempt_reply(admission, hold_admission=True)
@@ -6628,6 +6778,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError:
                 self.hold_admission_refusal(route.path, 503, "The server could not record the hold.")
 
+    def confirmed_reply(self) -> None:
+        self.json_response(404 if self.command == "GET" else 200, {"hold_state": "confirmed"}, hold_outcome="confirmed")
+
     def hold_result(self, hold_id: str) -> None:
         """Answer with the response of a released send, or say that it is still held."""
         server = cast(ReviewLinksServer, self.server)
@@ -6647,6 +6800,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if preview and (progress := server.pause_actions.status(hold_id)):
                 saved = dict(progress)
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
+        elif result is send_hold.HoldState.CONFIRMED:
+            self.confirmed_reply()
         elif result is send_hold.HoldState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
                                hold_outcome="undone")
@@ -6672,16 +6827,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.json_response(202, {"pending": True}, hold=send_hold.HoldHeader.PENDING)
                     return
                 if isinstance(receipt, SavedReviewAttempt):
-                    self.json_response(result.status, {**fields, **receipt.reply_fields()})
+                    self.json_response(result.status, {**fields, **receipt.reply_fields()}, hold_outcome="result")
                 elif isinstance(receipt, RefusedReviewSave):
                     self.review_attempt_reply(receipt)
                 else:
                     self.json_response(202, {"pending": True}, hold=send_hold.HoldHeader.PENDING)
                 return
         if result.content_type.startswith("text/html"):
-            self.encoded_response(result.status, result.body, result.content_type, {}, apply_theme=False)
+            self.encoded_response(result.status, result.body, result.content_type,
+                                  {"X-Send-Hold-Outcome": "result"}, apply_theme=False)
             return
         self.send_response(result.status)
+        self.send_header("X-Send-Hold-Outcome", "result")
         self.send_header("Content-Type", result.content_type)
         self.send_header("Content-Length", str(len(result.body)))
         self.send_header("Cache-Control", "no-store")
@@ -6691,7 +6848,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def json_response(self, status: int, fields: Mapping[str, object], *,
                       hold: send_hold.HoldHeader | None = None,
-                      hold_outcome: Literal["undone", "missing"] | None = None) -> None:
+                      hold_outcome: Literal["undone", "missing", "confirmed", "result"] | None = None) -> None:
+        if hold is send_hold.HoldHeader.HELD and isinstance(key := fields.get("hold"), str):
+            if cast(ReviewLinksServer, self.server).send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
+                self.confirmed_reply()
+                return
         content = json.dumps(fields).encode("utf-8")
         if self.direct_save is not None:
             self.direct_save.result = send_hold.HeldResponse(status, "application/json; charset=utf-8", content,
@@ -6766,8 +6927,9 @@ class StudioSendHolds(send_hold.Holds):
     new_item_paths: frozenset[str] = NEW_ITEM_PATHS
 
     def __init__(self, folder: Path, replay: send_hold.Replay, *,
-                 record_replay: send_hold.RecordHoldReplay = send_hold.replay_response,
+                 attempts: ReviewSaveAttempts | None = None,
                  tracked_paths: frozenset[str] = send_hold.NO_TRACKED_PATHS) -> None:
+        records = attempts or ReviewSaveAttempts(folder.parent / REVIEW_SAVE_ATTEMPTS_FOLDER)
         # The receipt reader uses the server's Review attempt types.
         read = cast(send_hold.Check, import_module("scripts.review_links.save_receipts").check)
 
@@ -6778,13 +6940,20 @@ class StudioSendHolds(send_hold.Holds):
                 if not isinstance(note, unapplied_saves.Note):
                     raise OSError("The stored note is unavailable.")
                 try:
-                    return send_hold.Done(unapplied_saves.finish(note, list_page.deliver), kept=True)
+                    receipt = send_hold.Done(unapplied_saves.finish(note, list_page.deliver), kept=True)
                 except ValueError as error:
                     raise OSError("The producer message is pending.") from error
+            if isinstance(receipt, send_hold.Done) and receipt.kept:
+                header = review_page.SAVE_ATTEMPT_HEADER.lower()
+                attempt = next((value for key, value in headers.items() if key.lower() == header), "")
+                fields = parse_qs(body.decode("utf-8", errors="replace"))
+                attempt = fields.get("failure_attempt", [attempt])[0]
+                if re.fullmatch(r"[0-9a-f]{32}", attempt):
+                    records.recover_kept(attempt, receipt.response.get("words_saved") is True)
             return receipt
 
-        super().__init__(folder, replay, record_replay=record_replay, tracked_paths=tracked_paths,
-                         other_paths=OUTSIDE_LIST, check=check)
+        super().__init__(folder, replay, record_replay=records.record_hold_replay, tracked_paths=tracked_paths,
+                         other_paths=OUTSIDE_LIST, check=check, picture_receipt=picture_saves.batch)
         self._held_unlinks: dict[str, list_page.HeldSequenceUnlink] = {}
         self.admission_lock: threading.Lock = threading.Lock()
 
@@ -6794,7 +6963,22 @@ class StudioSendHolds(send_hold.Holds):
         if path == QUEUE_MOVE_PATH:
             return frozenset(("build-queue",))
         if path in SETTING_PATHS or path == pause_actions.PATH:
-            return frozenset((path,))
+            body = base64.b64decode(saved["body"])
+            if path == pause_actions.PATH:
+                target = pause_actions.Request.read(cast(object, json.loads(body))).target
+                return frozenset((f"{path}/{target}",))
+            fields = dict(parse_qsl(body.decode(errors="replace"), keep_blank_values=True))
+            for field in ("theme", "studio-closed", "seconds", "zone", "duty", "alert", "key",
+                          "credit_account", "quota_account", "context_role"):
+                if field in fields:
+                    target = "" if path == settings_page.PAGE_PATH else fields[field]
+                    return frozenset((f"{path}/{field}/{target}",))
+            return frozenset()
+        if path in CARD_SAVE_PATHS:
+            fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
+            # Go and List use the item number. Review also keeps its full address in the log.
+            identity = fields.get("studio_item", "").rpartition("/")[2]
+            return frozenset((identity,)) if identity else frozenset()
         if path not in LIST_ACTION_PATHS and path != console_tune.PAGE_PATH:
             return frozenset()
         fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
@@ -6937,7 +7121,7 @@ class FixtureSendHolds(StudioSendHolds):
         self._server: ReviewLinksServer = server
         self._undo_writes: dict[str, Future[send_hold.UndoResult]] = {}
         super().__init__(server.root / send_hold.HOLD_FOLDER, replay,
-                         record_replay=server.review_attempts.record_hold_replay,
+                         attempts=server.review_attempts,
                          tracked_paths=frozenset((for_you_page.CLEAR_PATH,)))
 
     @override
@@ -7134,6 +7318,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if mode is ServerMode.LIVE:
             _ = sweep_snapshots(self.root, time.time())
         super().__init__(address, ReviewLinksHandler)
+        self.largest_save_bytes: int = the_list.LIST_POST_MAX_BYTES
+        try:
+            limits = new_item_dialog.read_saved_item_limits()
+            self.largest_save_bytes = max(self.largest_save_bytes, limits.body_read_bytes + limits.capture_read_chars)
+        except (OSError, conf.Unusable):
+            pass
         self.review_attempts: ReviewSaveAttempts = ReviewSaveAttempts(self.store_folder / REVIEW_SAVE_ATTEMPTS_FOLDER)
         replay = send_hold.replay_to(self.bound_address, self.server_port)
         self.send_holds: StudioSendHolds
@@ -7142,7 +7332,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         else:
             self.send_holds = StudioSendHolds(
                 self.root / send_hold.HOLD_FOLDER, self.pause_actions.replay_with_progress(replay),
-                record_replay=self.review_attempts.record_hold_replay,
+                attempts=self.review_attempts,
                 tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH,
                                          console_tune.PAGE_PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()

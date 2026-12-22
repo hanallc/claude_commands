@@ -47,6 +47,7 @@ class PastedImageTests(unittest.TestCase):
         self.assertEqual(saved.read_bytes(), PNG)
         self.assertEqual(review_submissions.save_pasted_image("image/png", data), saved)
         self.assertEqual(review_submissions.pasted_image_file(saved.name), saved)
+        self.assertEqual(review_submissions.save_picture_bytes("image/png", PNG), saved)
 
     def test_a_pasted_image_must_be_a_listed_type_that_matches_its_data(self) -> None:
         data = base64.b64encode(PNG).decode()
@@ -101,25 +102,51 @@ Image: __PATH__
   await request;
  };
  await upload();
- const sends=[];
+ const sends=[],pictures=[];
+ const uploadFetch=window.fetch;
+ window.fetch=async(url,options)=>{
+  if(url==='/answer'){
+   const rows=JSON.parse(decodeURIComponent(options.headers.get('X-Save-Pictures')));
+   sends.push({rows,words:new URLSearchParams(options.body).get('words')});
+   return Response.json({saved:true});
+  }
+  if(url.endsWith('/confirm')) return Response.json({});
+  if(url.startsWith('/console/save-picture?')){
+   pictures.push({id:new URL(url,location.href).searchParams.get('id'),bytes:new Uint8Array(options.body)});
+   return Response.json({result:'stored'});
+  }
+  return uploadFetch(url,options);
+ };
+ let sent;
+ const finish=async()=>{
+  await sent;
+  while(saveOutbox.active.size) await new Promise(requestAnimationFrame);
+ };
  words.form.addEventListener('submit',event=>{
   event.preventDefault();
-  sends.push(new FormData(words.form).get('words'));
+  sent=heldFetch('/answer',{method:'POST',body:new URLSearchParams(new FormData(words.form))});
  });
  words.form.requestSubmit();
- check(!sends.length && !words.form.getClientRects().length,'the form leaves before the upload completes');
+ check(sends.length===1 && sends[0].words==='Look at this.','Send starts while the upload is pending.');
+ await finish();
+ check(sends[0].rows.length===1 && pictures.length===1 && pictures[0].id===sends[0].rows[0].id &&
+       btoa(String.fromCharCode(...pictures[0].bytes))==='__PNG__','The outbox sends the picture with its original bytes.');
+ reply(Response.json({path:'__PATH__'}));
+ words.value='';
+ words.value='Look at this.';
+ await upload();
  const saved = new Promise(resolve => words.addEventListener('input', resolve, {once:true}));
  reply(Response.json({path:'__PATH__'}));
  await saved;
  await new Promise(requestAnimationFrame);
- check(sends.length===1 && sends[0]===words.value,'the queued send includes the image once');
+ check(sends.length===1 && pictures.length===1,'The old upload did not send the words or picture twice.');
  check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box value gets one image line: ' + JSON.stringify(words.value));
  check(words.textLength === 'Look at this.'.length, 'the box shows only the words (List 2553)');
  check(new FormData(document.getElementById('form')).get('words') === words.value, 'a form send takes the image line');
  const drawn = document.getElementById('drawn');
  check(drawn.textLength === 'Seen'.length && drawn.value === 'Seen\nImage: __PATH__\n' &&
        !drawn.nextElementSibling.hidden, 'a box drawn with an image line shows its words and a preview');
- check(posts.length === 1 && posts[0].media_type === 'image/png' && posts[0].base64_data === '__PNG__',
+ check(posts.length === 2 && posts[0].media_type === 'image/png' && posts[0].base64_data === '__PNG__',
        'the image goes to the server once');
  check(inputs >= 1, 'the box sends an input event');
  const previews = words.nextElementSibling;
@@ -142,7 +169,7 @@ Image: __PATH__
  check(!zoom?.open && document.activeElement === link, 'Escape closes the zoom and returns focus to the preview');
  paste(title, png);
  await new Promise(r => setTimeout(r, 50));
- check(title.value === '' && posts.length === 1, 'a box without the mark takes no image');
+ check(title.value === '' && posts.length === 2, 'a box without the mark takes no image');
  paste(words, new File(['x'], 'a.bmp', {type: 'image/bmp'}));
  await new Promise(r => setTimeout(r, 50));
  check(previews.nextElementSibling.textContent === 'Paste PNG, JPEG, GIF or WebP images.', 'a BMP is refused');
@@ -162,7 +189,9 @@ Image: __PATH__
  check(previews.querySelector('[data-upload="failed"]')?.textContent.includes('Upload refused.') &&
        words.value === 'Look at this.', 'a failed preview keeps the words and shows the reason');
  words.form.requestSubmit();
- check(sends.length===1,'the failed image prevents a text-only send');
+ await finish();
+ check(sends.length===2 && sends[1].words==='Look at this.' && sends[1].rows.length===2 &&
+       pictures.length===3,'The refused and failed pictures leave the words intact.');
  const revoked=[],revoke=URL.revokeObjectURL;
  URL.revokeObjectURL=url=>{revoked.push(url);revoke(url);};
  const blob=previews.querySelector('img').src;
@@ -182,7 +211,8 @@ Image: __PATH__
         url = pasted_image.PATH + "?name=" + "a" * 20 + ".png"
         probe = (probe.replace("__PNG__", base64.b64encode(PNG).decode()).replace("__PATH__", path)
                  .replace("__URL__", url))
-        page = ("<!doctype html><html><head>" + setup + "</head><body>" + probe + "</body></html>").encode()
+        page = ("<!doctype html><html><head>" + setup + "<script>" + page_frame.HELD_SEND_SCRIPT
+                + "</script></head><body>" + probe + "</body></html>").encode()
         self.assertEqual(firefox_probe_results(page_frame.with_zoom(pasted_image.with_assets(page))), [[]])
 
 

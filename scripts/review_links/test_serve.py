@@ -51,7 +51,7 @@ from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXT
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, refusal_answer_index, review_page, send_hold, serve, settings_page, studio_page,
+    list_page, refusal_answer_index, review_page, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -1686,7 +1686,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
             raise OSError("Fixture publication error.")
 
-        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(self.root), MODELS_CONFIG_FILE=str(self.root / "models.conf")):
+            status, content = self.post_context_after_failed_publication(advance_then_fail)
+            recovered = save_receipts.check(accounts_page.PAGE_PATH, {}, b"context_role=unit&context_tokens=300000",
+                                            send_hold.new_hold_id())
+            self.assertEqual(recovered, send_hold.Done(cast(dict[str, object], json.loads(content))))
         self.assertEqual((status, json.loads(content)), (200, {
             "state": "saved", "window": 333000,
             "notice": "Max context is saved locally. Publication failed. Fixture publication error.",

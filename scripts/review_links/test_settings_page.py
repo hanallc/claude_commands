@@ -1,6 +1,7 @@
 """Check how the console reads its Undo time, its theme and the Studio closed-items switch."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -9,13 +10,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
+from urllib.parse import parse_qs
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from scripts.agents import remote
-from scripts.lib import conf, zone
+from scripts.lib import atomic_file, conf, user_zone, zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import console_theme, console_tune, send_hold, settings_page
+from scripts.review_links import console_theme, console_tune, save_outbox, save_receipts, send_hold, settings_page
 from scripts.review_links.browser_test_support import UNTIL_SCRIPT, firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
 from scripts.whoami import github_unlock
@@ -82,6 +84,25 @@ class UndoTimeTests(TestCase):
             path = root / settings_page.SETTINGS_FILE
             _ = path.write_text('{"seconds":7}', encoding="utf-8")
             self.assertEqual(settings_page.undo_seconds(root, config), 7)
+
+    def test_recovery_syncs_the_visible_undo_time(self) -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        with TemporaryDirectory() as folder, patch.dict(os.environ, REVIEW_LINKS_ROOT=folder):
+            root = Path(folder)
+            request = send_hold.new_hold_id()
+
+            def receipt() -> save_receipts.Receipt:
+                return save_receipts.check(settings_page.PAGE_PATH, {}, b"seconds=7", request)
+
+            with patch.object(atomic_file, "sync_folder", side_effect=OSError("Interrupted sync")):
+                with self.assertRaises(settings_page.SaveSyncUnconfirmed) as failed:
+                    _ = settings_page.save(root, config, "7")
+                with self.assertRaises(settings_page.SettingsSyncUnconfirmed):
+                    _ = receipt()
+            result = receipt()
+            assert isinstance(result, save_receipts.Done)
+            self.assertEqual(result.response["hold"], failed.exception.visible["hold"])
+            self.assertEqual(result.response["seconds"], 7)
 
     def test_invalid_saved_undo_time_uses_the_config_default(self) -> None:
         config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
@@ -184,7 +205,8 @@ with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', 
                               (expires, send_hold.UndoResult.ALREADY_SENT)):
             with self.subTest(now=now), TemporaryDirectory() as folder:
                 root = Path(folder)
-                with (patch.object(zone, "change_zone", return_value=zone.ZoneChange(chosen, before, True)),
+                with (patch.object(user_zone, "configured_zone_name", return_value=before),
+                      patch.object(zone, "change_zone", return_value=zone.ZoneChange(chosen, before, True)),
                       patch.object(time, "time_ns", return_value=saved_at)):
                     saved = settings_page.save_zone(root, chosen, seconds)
                 self.assertTrue(saved["hold"])
@@ -192,6 +214,37 @@ with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', 
                                         cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected.value)
+
+
+    def test_zone_retry_keeps_the_original_undo_after_the_zone_write(self) -> None:
+        before, chosen = "America/New_York", "Asia/Tokyo"
+        with TemporaryDirectory() as folder, patch.dict(os.environ, CONF_DIR=folder):
+            root = Path(folder)
+            path = root / "user_zone.conf"
+            _ = path.write_text(f"zone={before}\n")
+
+            def interrupt(name: str, **options: object) -> zone.ZoneChange:
+                self.assertEqual(options["expected"], user_zone.configured_zone_name())
+                _ = path.write_text(f"zone={name}\n")
+                raise InterruptedError("Stopped after the zone write.")
+
+            with patch.object(zone, "change_zone", interrupt), self.assertRaises(InterruptedError):
+                _ = settings_page.save_zone(root, chosen, 30)
+            first = settings_page.ZONE_UNDO.read(root)
+            assert isinstance(first, settings_page.UndoReceipt)
+            with patch.object(zone, "change_zone", return_value=zone.ZoneChange(chosen, chosen, True)):
+                again = settings_page.save_zone(root, chosen, 30)
+            self.assertEqual((again["hold"], again["previous"]), (first.undo_id, before))
+
+            def restore(name: str, **options: object) -> zone.ZoneChange:
+                previous = user_zone.configured_zone_name()
+                self.assertEqual(options["expected"], previous)
+                _ = path.write_text(f"zone={name}\n")
+                return zone.ZoneChange(name, previous, True)
+
+            with patch.object(zone, "change_zone", restore):
+                self.assertIs(settings_page.undo_zone(root, again["hold"]), send_hold.UndoResult.UNDONE)
+            self.assertEqual(user_zone.configured_zone_name(), before)
 
 
 class TimeZoneMenuTests(TestCase):
@@ -283,6 +336,79 @@ class TimeZoneMenuTests(TestCase):
 })();
 </script>""")
 
+    def test_reload_saves_the_last_theme_before_the_first_reply(self) -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        with (TemporaryDirectory() as folder, patch.object(settings_page, "unlock_card", return_value=""),
+              patch.dict(os.environ, USER_ZONE="UTC")):
+            root = Path(folder)
+            page = settings_page.render(root, config, "fixture-token")
+            choices: list[str] = []
+
+            def save(body: bytes) -> tuple[int, bytes]:
+                choice = settings_page.save_theme(root, parse_qs(body.decode())["theme"][0])
+                choices.append(choice.value)
+                return 200, json.dumps({"theme": choice.value}).encode()
+
+            probe = br"""<script>
+(async()=>{""" + UNTIL_SCRIPT.encode() + br"""
+ const send=fetch,failures=[];
+ try{
+  if(!sessionStorage.reloading){
+   window.fetch=()=>new Promise(()=>{});
+   document.querySelector('#theme button[value=dark]').click();
+   document.querySelector('#theme button[value=light]').click();
+   sessionStorage.reloading='1';
+   location.reload();
+   return;
+  }
+  const keys=()=>Object.keys(localStorage).filter(key=>key.startsWith('console-save:'));
+  if(keys().length!==2) throw Error('The reload lost a choice.');
+  top.fetch=(url,options)=>url.endsWith('/confirm') ? Promise.resolve(top.Response.json({}))
+   :send('/accounts',options);
+  const script=top.document.createElement('script');
+  script.textContent=""" + json.dumps(save_outbox.SCRIPT).encode() + br""";
+  top.document.head.append(script);
+  await until(()=>!keys().length,'The console did not finish both saves.');
+ }catch(error){failures.push(String(error));}
+ await send('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+            self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>"), post_page=save), [[]])
+            self.assertEqual(choices, ["dark", "light"])
+            self.assertEqual(settings_page.theme(root), settings_page.Theme.LIGHT)
+
+    def test_outage_before_the_reply_keeps_undo_for_the_time_and_zone(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{""" + UNTIL_SCRIPT.encode() + br"""
+ const send=fetch,failures=[],attempts=new Map();
+ window.fetch=async(url,options)=>{
+  if(url.endsWith('/confirm')) return new Promise(()=>{});
+  if(!url.endsWith('/console/settings.html')) return send(url,options);
+  const fields=new URLSearchParams(options.body);
+  const key=fields.has('seconds') ? 'time' : 'zone';
+  if(!attempts.has(key)){
+   attempts.set(key,performance.now());
+   return Response.json({code:'console_down'},{status:503});
+  }
+  const value=key==='time' ? {seconds:6,previous:10} :
+   {zone:fields.get('zone'),label:'UTC',previous:'America/New_York',previous_label:'EST'};
+  return Response.json({...value,hold:(key==='time'?'a':'b').repeat(24),remaining_seconds:0.75,processing_seconds:0});
+ };
+ try{
+  const input=document.querySelector('#undo-time input[type=range]');
+  input.value='6';
+  input.dispatchEvent(new Event('change',{bubbles:true}));
+  const undo=()=>top.document.querySelector('[data-send-undo] button');
+  await until(()=>undo(),'The slider lost Undo during the outage.');
+  const previous=undo();
+  document.getElementById('time-zone-picker').click();
+  document.querySelector('#time-zone-cities [data-zone="UTC"]').click();
+  await until(()=>undo() && undo()!==previous,'The city lost Undo during the outage.');
+ }catch(error){failures.push(String(error));}
+ await send('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
     def test_city_matches_rank_by_prefix_and_span(self) -> None:
         self.check_menu(b"""<script>
 (async()=>{
@@ -324,7 +450,7 @@ class TimeZoneMenuTests(TestCase):
  window.fetch=async(url,options)=>{
   if(String(url).endsWith('/undo')) return {ok:true,json:async()=>({outcome:'undone'})};
   if(!String(url).endsWith('/console/settings.html')) return realFetch(url,options);
-  const seconds=Number(options.body.get('seconds'));
+  const seconds=Number(new URLSearchParams(options.body).get('seconds'));
   posts.push(seconds);
   if(posts.length===2) await new Promise(resolve=>{release=resolve;});
   return Response.json({seconds,previous:10,hold:'9'.repeat(24),remaining_seconds:8,processing_seconds:0});

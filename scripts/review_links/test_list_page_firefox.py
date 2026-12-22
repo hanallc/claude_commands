@@ -433,15 +433,20 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
  let release;
  const held=new Promise(resolve=>{release=resolve;});
  window.fetch=async (url,options)=>{
-  const action=options?.body?.get?.('action');
-  if(action!=='add-tag') return fetchPage(url,options);
-  sent.push(options.body.get('words'));
+  const body=new URLSearchParams(options?.body);
+  if(body.get('action')!=='add-tag') return fetchPage(url,options);
+  sent.push(body.get('words'));
   const response=await fetchPage(url,options);
   if(sent.length===1) await held;
   return response;
  };
  enter('first tag');
  enter('second tag');
+ const saved=Object.keys(localStorage).filter(key=>key.startsWith('console-save:'))
+  .map(key=>JSON.parse(localStorage[key])).filter(entry=>entry.slot?.startsWith('tags/'));
+ check(saved.length===2 && saved[0].slot===saved[1].slot &&
+       saved.map(entry=>new URLSearchParams(entry.body).get('words')).sort().join()==='first tag,second tag',
+       'Both edits survive a reload before the first reply.');
  check(!pending().hidden && pending().textContent==='2 tag edits pending.',
        'The field reports both pending edits.');
  await Promise.resolve();

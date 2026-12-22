@@ -48,7 +48,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
-    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, serve, studio_cache,
+    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, save_receipts, send_hold, serve, studio_cache,
 )
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
@@ -1812,7 +1812,21 @@ window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>ans
   refuse();await paint();
   check(!stop.hidden,'a refused Stop brings the button back');
   check(document.querySelector('[data-color-save-error]').textContent==='Fixture refusal.',
-   'a refused Stop shows the reason');"""
+   'a refused Stop shows the reason');
+  stop.click();
+  answers.shift()(Response.json({reason:'Stop failed.'},{status:503}));
+  await paint();
+  const fault=()=>JSON.parse(localStorage.getItem('console-account-command-fault'));
+  check(fault()?.reason==='Stop failed.' && fault()?.outcome==='failed','Stop keeps the unsent fault');
+  answers.shift()(Response.json({}));
+  await paint();
+  stop.click();
+  answers.shift()(Response.json({}));
+  await paint();
+  check(fault()?.outcome==='saved','Stop keeps the recovery report until it arrives');
+  answers.shift()(Response.json({}));
+  await paint();
+  check(!fault(),'Stop clears the confirmed report');"""
         clear = """
   const row=()=>document.querySelector('[data-moves-history] [data-move-row="BATCH"]');
   row().querySelector('[data-clear-move]').click();
@@ -2632,6 +2646,9 @@ window.fetch=(url,options)=>url.endsWith('/confirm') ? Promise.resolve(Response.
   check(heldRefresh,'a refresh is in flight while the panel is open');
   clear.click();
   check(panel.hidden && button.hidden,'Clear closes the panel and the alert leaves at the press');
+  const stored=Object.keys(localStorage).filter(key=>key.startsWith('console-save:'))
+   .map(key=>JSON.parse(localStorage.getItem(key)));
+  check(stored.some(entry=>entry.button==='Clear' && entry.item==='claude1'),'Clear stores the account and action');
   check(clearForm?.get('quota_account')==='claude1' && clearForm.get('quota_level')==='urgent',
    'Clear posts the account and level');
   await paint();
@@ -3794,6 +3811,27 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                 saved = accounts_page.save_context("unit", "251000")
                 self.assertEqual(saved, accounts_page.ContextWindowSaved("unit", 284000))
                 self.assertEqual(models_registry.parse_registry(registry.read_text(encoding="utf-8")), expected)
+
+    def test_context_recovery_keeps_the_publication_warning(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nunit=283800\n")
+        self.review_root.mkdir(exist_ok=True)
+        save = models_registry.save_compact_window
+
+        def offline(role: models_registry.CompactRole, window: models_registry.CompactWindow) -> models_registry.SavedRegistry:
+            return save(role, window)._replace(publication=models_registry.RegistryPublication.UNCONFIRMED, detail="Offline.")
+
+        with patch.dict(os.environ, MODELS_CONFIG_PUBLISH="0"):
+            with patch.object(models_registry, "save_compact_window", offline):
+                result = accounts_page.save_context("unit", "251000")
+            assert isinstance(result, accounts_page.ContextWindowSaved)
+            self.assertIn("Offline.", result.notice)
+            request = b"context_role=unit&context_tokens=251000"
+            receipt = save_receipts.check(accounts_page.PAGE_PATH, {}, request, send_hold.new_hold_id())
+            self.assertEqual(receipt, save_receipts.Done({"state": "saved", "window": 284000, "notice": result.notice}))
+            self.assertEqual(accounts_page.save_context("unit", "251000"), result)
+            _ = accounts_page.save_context("unit", "252000")
+            self.assertEqual(accounts_page.context_notice("unit", 284000), "")
 
     def test_roles_shows_the_test_route_without_changing_live_rows(self) -> None:
         live = replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",))

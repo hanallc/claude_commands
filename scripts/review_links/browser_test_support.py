@@ -858,6 +858,7 @@ function fixtureUndo(){
  const realFetch=window.fetch.bind(window),posts=[];
  window.fetch=async(url,options={})=>{
   if(options.method!=='POST') return realFetch(url,options);
+  if(String(url).endsWith('/confirm')) return Response.json({});
   if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
   if(new Headers(options.headers).get('X-Undo-Hold')!=='1') throw new Error('The action sent no hold header.');
   posts.push(new URLSearchParams(options.body));
@@ -1059,7 +1060,7 @@ window.fetch=async(url,options={})=>{
  // The Disks page also reads the Builds data; the status checks count only the page's own reads.
  if(original.includes('<title>Disks</title>') && String(url).includes('memory.json')) return {ok:false,status:404};
  if(options.method==='POST' && String(url)!=='measure')
-  return saveFails ? {...response(502),json:async()=>({reason:'HTTP 502'})} : response();
+  return saveFails && !String(url).endsWith('/confirm') ? Response.json({reason:'Read refused.'},{status:400}) : Response.json({});
  if(String(url)==='measure') return {ok:!measureFails,status:measureFails ? 502 : 200,
   json:async()=>({state:'current',reason:measureFails ? 'HTTP 502' : ''})};
  reads++;
@@ -1237,7 +1238,7 @@ window.fetch=async(url,options={})=>{
   if(failedSaveForm){
    mode='pending';saveFails=true;const first=pending.length;await read();
    failedSaveForm.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await flush();
-   check(failedSaveForm.querySelector('[data-save-status]').textContent==='Not saved: HTTP 502',
+   check(failedSaveForm.querySelector('[data-save-status]').textContent==='Read refused.',
     'the failed investigation save retains its error');
    const before=reads;await read();
    check(reads===before+1,'a failed investigation save permits the next scheduled read while the older read remains pending');

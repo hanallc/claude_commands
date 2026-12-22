@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from functools import partial
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
@@ -18,7 +19,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
 from scripts.buildlog import store, treekey
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, cancellation, conf
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, FirstStepRefused as FirstStepRefused, StepJob
 from scripts.build_queue.admission_wire import (
@@ -728,6 +729,27 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
     return grant
 
 
+def early_selection_file(assignment_file: Path) -> Path:
+    """Name the file that holds the test modules selected before the place request."""
+    return assignment_file.with_name(assignment_file.name + '.early-selection')
+
+
+def _select_early(command: Sequence[str], source: Path, assignment_file: Path) -> None:
+    """Select the test modules with the code of the source, so that a gate holds no place during the selection.
+
+    The process ends before the request, so the wait holds none of its memory.
+    After a failure, or with a source that has no early selection, the gate selects after the grant.
+    """
+    if ('--affected' not in command or '--full' in command
+            or not (source / 'scripts/production/early_selection.py').is_file()):
+        return
+    argv = [str(source / 'scripts/lib/py'), '-m', 'scripts.production.early_selection', str(source), str(assignment_file)]
+    result = cancellation.interruptible(partial(subprocess.run, argv, cwd=source, check=False))
+    if result.returncode:
+        print(f'The early test selection ended with status {result.returncode}. The gate selects after the grant.',
+              file=sys.stderr, flush=True)
+
+
 @contextmanager
 def admitted_run(command: Sequence[str], source: Path, *,
                  targets: placement.GateTargets | None = None,
@@ -796,6 +818,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
                 request = replace(request, identity=replace(request.identity, replaces=replaces))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
+                _select_early(command, source, assignment_file)
                 gate_request = _gate_request(command, source, selection, owner, position, run,
                                              folder / 'placement.cgroup', replaces, no_handoff=no_handoff,
                                              run_kind=run_kind)

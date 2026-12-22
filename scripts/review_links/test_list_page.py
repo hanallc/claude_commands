@@ -509,10 +509,15 @@ class ListPageTests(ListPageFixture):
   check(!reply.getClientRects().length,'immediate response');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
-  await flush();await flush();
+  await waitForAction(()=>reply.getClientRects().length);
   check(reply.getClientRects().length && reply.querySelector('[role=alert]').textContent==='Cannot save '+action,'failure');
   check(field.value==='Use blue.','keep the words');
  }
+ Object.defineProperty(window,'localStorage',{get(){throw new Error('Storage unavailable.');}});
+ submit('answer-question',reply);
+ check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
+ finishPost({reason:'Storage unavailable.'});
+ await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
 """, add_item=False, open_number=item.number)
 
     def test_work_buttons_by_model_type_state_and_owner(self) -> None:
@@ -655,7 +660,7 @@ class ListPageTests(ListPageFixture):
                     item = self.add("Second review", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
                     body = urlencode(self.fields(item, "top", words=words))
                 with (patch.object(staff, write, side_effect=OSError("Disk full")),
-                      self.assertRaisesRegex(list_records.ListError, "started.*priority save failed")):
+                      self.assertRaisesRegex(OSError, "Disk full")):
                     _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
                 started = list_records.load(MORTY.id, item.id)
                 self.assertIs(started.state, list_records.ItemState.WORKING)
@@ -3043,6 +3048,44 @@ addEventListener('load',async()=>{
         self.assertEqual(restored.title, item.title)
         self.assertEqual(restored.log[-1].source, "nate")
         self.assertEqual(restored.log[-1].what, list_records.FieldChange("Updated", {"title": item.title}))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_kept_edits_close_and_reload_the_item(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        item = self.add("Earlier title", number=1)
+        _ = the_list.update(MORTY.id, item.id, {"description": "Earlier description"}, source="morty")
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, """
+ const originalFetch=window.fetch;
+ window.fetch=(url,options)=>['edit-title','edit-description'].includes(new URLSearchParams(options?.body).get('action'))
+  ? Promise.resolve(Response.json({state:'saved',applied:false})) : originalFetch(url,options);
+ titleRow(1).querySelector('.list-toggle').click();
+ titleWait(()=>recordDetails(titleRow(1))?.querySelector('[data-description-editor]'));
+""")
+            for field in ("title", "description"):
+                with self.subTest(field=field):
+                    if field == "title":
+                        _ = the_list.update(MORTY.id, item.id, {"title": "Original title"}, source="morty")
+                    else:
+                        _ = the_list.update(MORTY.id, item.id, {"description": "Original description"}, source="morty")
+                    self.assertEqual(self.title_eval(browser, """
+(async field=>{
+ const row=titleRow(1);
+ const scope=row=>field==='title' ? row : recordDetails(row);
+ scope(row).querySelector('[data-edit-'+field+']').click();
+ const form=scope(row).querySelector('[data-'+field+'-editor]');
+ form.elements[field].value='Changed '+field;
+ form.requestSubmit();
+ await titleWait(()=>{
+  const current=titleRow(1);
+  if(!current || !scope(current)?.querySelector('[data-'+field+'-editor]')?.hidden) return false;
+  const value=field==='title' ? titleText(1) : scope(current).querySelector('[data-description]').dataset.description;
+  return value==='Original '+field;
+ });
+ const fresh=scope(titleRow(1));
+ return [fresh.querySelector('[data-'+field+'-editor]').hidden,
+         field==='title' ? titleText(1) : fresh.querySelector('[data-description]').dataset.description];
+})(""" + json.dumps(field) + ")"), [True, "Original " + field])
 
     def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
         first = self.add("Ship the store", list_records.ItemState.DELIVERED, number=1)

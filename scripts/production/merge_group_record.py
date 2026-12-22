@@ -361,6 +361,11 @@ class GroupRecord:
                             tuple(member.row for member in self.members) if rows is None else rows)
 
     @property
+    def finished_rows(self) -> frozenset[Row]:
+        """The rows that need no more work: each one merged or went back, and its receipt is saved."""
+        return frozenset(member.row for member in self.members if member.completion_receipt)
+
+    @property
     def counts(self) -> Counts:
         return Counts(
             changes=len(self.members),

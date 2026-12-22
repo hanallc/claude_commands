@@ -66,19 +66,41 @@ class BrowserDelay:
         return NoBrowserDelay.ABSENT
 
 
+def end(folder: Path) -> int:
+    try:
+        return (folder / FILE).stat().st_size
+    except OSError:
+        return 0
+
+
 def record(folder: Path, request: str, target: Target, state: State, due: float,
-           browser: BrowserDelay | NoBrowserDelay = NoBrowserDelay.ABSENT) -> None:
+           browser: BrowserDelay | NoBrowserDelay = NoBrowserDelay.ABSENT, *, offset: int = 0) -> None:
     now = time.time()
     entry: dict[str, object] = {"time": datetime.fromtimestamp(now, UTC).isoformat(), "request_id": request,
              "item": target.item, "action": target.action, "state": state, "delay_seconds": max(0.0, now - due)}
     if isinstance(browser, BrowserDelay):
         entry.update(pressed_ms=browser.pressed_ms, delay_seconds=browser.delay_ms / 1000)
     try:
-        descriptor = os.open(folder / FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-            _ = stream.write(json.dumps(entry) + "\n")
+        descriptor = os.open(folder / FILE, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(descriptor, "a+b") as stream:
+            if isinstance(browser, BrowserDelay):
+                # A stop can leave a complete delay row before the hold changes to confirmed.
+                _ = stream.seek(offset if offset <= stream.tell() else 0)
+                for line in stream:
+                    if request.encode() not in line:
+                        continue
+                    try:
+                        row = cast(dict[str, object], json.loads(line))
+                    except ValueError:
+                        continue
+                    if row.get("request_id") == request and row.get("state") == "confirmed":
+                        os.fsync(stream.fileno())
+                        return
+            _ = stream.write(json.dumps(entry).encode() + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
     except OSError as error:
+        if isinstance(browser, BrowserDelay):
+            raise
         # A log failure must not cancel a durable save.
         print(f"review-links save log {request}: {error}", file=sys.stderr)

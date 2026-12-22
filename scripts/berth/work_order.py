@@ -480,13 +480,15 @@ def _read_document(document: str, repository_root: Path) -> tuple[Path, str, str
     absolute = requested if requested.is_absolute() else repository_root / requested
     absolute = absolute.resolve()
     root = repository_root.resolve()
-    try:
+    if absolute.is_relative_to(root):
         relative = absolute.relative_to(root).as_posix()
-    except ValueError as error:
+        _ = validate_lexical_path(relative, "plan document")
+    elif requested.is_absolute():
+        relative = requested.as_posix()
+    else:
         raise WorkOrderValidationError(
             [f"plan document is outside the repository: {absolute}"]
-        ) from error
-    _ = validate_lexical_path(relative, "plan document")
+        )
     try:
         contents = absolute.read_text(encoding="utf-8")
     except OSError as error:

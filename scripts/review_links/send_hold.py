@@ -36,7 +36,8 @@ LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
 # Keep the body type, origin checks, and receipt request for replay.
 REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
-REPLAY_HEADERS = frozenset(("x-review-save-attempt", "content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
+PICTURES_HEADER = "X-Save-Pictures"
+REPLAY_HEADERS = frozenset((PICTURES_HEADER.lower(), "x-review-save-attempt", "content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 RESULT_WAIT_SECONDS = 25.0
@@ -91,7 +92,15 @@ class PendingFile(TypedDict):
     token_checked: NotRequired[Literal[True]]
 
 
+class PictureBatch(TypedDict):
+    manifest: str
+    target: dict[str, str]
+    results: dict[str, dict[str, str]]
+
+
 class ReleasedFile(TypedDict):
+    log_offset: NotRequired[int]
+    pictures: NotRequired[PictureBatch]
     state: Literal["released"]
     status: int
     content_type: str
@@ -104,6 +113,7 @@ class ReleasedFile(TypedDict):
 
 
 class ConfirmedFile(TypedDict):
+    pictures: NotRequired[PictureBatch]
     state: Literal["confirmed"]
     digest: str
     confirmed_at: float
@@ -154,6 +164,18 @@ class HeldResponse:
     location: str = ""
     kept: bool = False
 
+    def needs_retry(self) -> bool:
+        if self.status != 202:
+            return self.status >= 500
+        try:
+            reply = cast(object, json.loads(self.body))
+            if not isinstance(reply, dict):
+                return False
+            fields = cast(dict[str, object], reply)
+            return fields.get("outcome") in ("pending", "unknown") or fields.get("pending") is True
+        except ValueError:
+            return False
+
 
 @dataclass
 class DirectSave:
@@ -190,6 +212,7 @@ def replay_response(_hold_id: str, outcome: RecordedHoldReplay) -> HeldResponse:
 
 
 class HoldState(Enum):
+    CONFIRMED = "confirmed"
     PENDING = "pending"
     UNDONE = "undone"
     MISSING = "missing"
@@ -260,6 +283,9 @@ def released_file(response: HeldResponse) -> ReleasedFile:
     return saved
 
 
+type PictureReceipt = Callable[[str, PendingFile, HeldResponse], PictureBatch]
+
+
 class Holds:
     """Keep the saved sends of one server and release each one when its time ends.
 
@@ -269,13 +295,14 @@ class Holds:
     """
 
     def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
-                 check: Check | None = None,
+                 check: Check | None = None, picture_receipt: PictureReceipt | None = None,
                  other_paths: frozenset[str] = NO_TRACKED_PATHS,
                  tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
         self._replay: Replay = replay
         self._check: Check | None = check
+        self._picture_receipt: PictureReceipt | None = picture_receipt
         self._recovering: set[str] = set()
         self._read_retries: set[str] = set()
         self._retrying: set[str] = set()
@@ -462,7 +489,7 @@ class Holds:
             yield action
         finally:
             try:
-                if isinstance(action.result, HeldResponse) and action.result.status < 500:
+                if isinstance(action.result, HeldResponse) and not action.result.needs_retry():
                     self._record_replay(key, action.result)
                 else:
                     with self._lock:
@@ -893,7 +920,7 @@ class Holds:
                 else:
                     self._failed[hold_id] = replay_response(hold_id, outcome)
             return False
-        if self._check is not None and outcome.status >= 500:
+        if self._check is not None and outcome.needs_retry():
             with self._lock:
                 self._retrying.add(hold_id)
             return True
@@ -914,8 +941,11 @@ class Holds:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
         target = self._targets[hold_id]
-        released.update(item=target.item, action=target.action)
+        released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
         saved = self._active[hold_id]
+        manifest = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
+        if manifest and self._picture_receipt and 200 <= response.status < 300:
+            released["pictures"] = self._picture_receipt(manifest, saved, response)
         digest = saved.get("digest")
         if saved["path"] in self.new_item_paths:
             original = base64.b64decode(saved["body"])
@@ -934,17 +964,39 @@ class Holds:
                                  "refused" if 400 <= response.status < 500 else "applied")
         save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"])
 
+    def pictures(self, hold_id: str) -> PictureBatch:
+        with self._lock:
+            saved = self._existing(hold_id)
+            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+                if "pictures" in saved:
+                    return saved["pictures"]
+            raise StoreError("The words have no picture receipt yet.")
+
+    def record_picture(self, hold_id: str, identity: str, result: dict[str, str]) -> None:
+        with self._lock:
+            saved = self._existing(hold_id)
+            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+                if "pictures" in saved:
+                    saved["pictures"]["results"][identity] = result
+                    self._write(hold_id, saved)
+                    return
+            raise StoreError("The picture receipt is unavailable.")
+
     def confirm(self, hold_id: str, browser: save_log.BrowserDelay | save_log.NoBrowserDelay = save_log.NoBrowserDelay.ABSENT) -> None:
-        """Keep only the request digest after the page receives the result."""
+        """Keep the digest and picture receipts after the page receives the result."""
         with self._lock:
             saved = self._unwritten.get(hold_id) or self._existing(hold_id)
             if saved is BadFile.UNREADABLE or saved["state"] != "released":
                 return
-            self._write(hold_id, {"state": "confirmed", "digest": saved.get("digest", ""),
-                                  "confirmed_at": time.time()})
+            confirmed: ConfirmedFile = {"state": "confirmed", "digest": saved.get("digest", ""),
+                                        "confirmed_at": time.time()}
+            if "pictures" in saved:
+                confirmed["pictures"] = saved["pictures"]
             if isinstance(browser, save_log.BrowserDelay):
                 target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
-                save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser)
+                save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser,
+                                offset=saved.get("log_offset", 0))
+            self._write(hold_id, confirmed)
             if hold_id in self._unwritten:
                 del self._unwritten[hold_id]
                 del self._failed[hold_id]
@@ -984,7 +1036,9 @@ class Holds:
                 return HoldState.PENDING
             case "undone":
                 return HoldState.UNDONE
-            case "closing" | "joined" | "confirmed":
+            case "confirmed":
+                return HoldState.CONFIRMED
+            case "closing" | "joined":
                 return HoldState.MISSING
             case "released":
                 return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]),
@@ -1039,8 +1093,9 @@ class Holds:
                     continue
                 try:
                     saved = self._read_hold(path)
-                    if (saved is BadFile.UNREADABLE
-                            or saved["state"] == "released" and saved["released_at"] < oldest
+                    if saved is not BadFile.UNREADABLE and saved["state"] == "released" and saved["released_at"] < oldest:
+                        self.confirm(path.stem)
+                    elif (saved is BadFile.UNREADABLE
                             or saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
                             or saved["state"] == "undone" and saved["undone_at"] < oldest
                             or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])
