@@ -419,7 +419,10 @@ class WriterComparisonCase(unittest.TestCase):
                                exercise: Callable[[style_ledger.Ledger], object], *, coverage: bool = False,
                                proves: tuple[str, ...] = (), read_only: bool = False,
                                resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
-        """Compare each result and each saved row. Keep the exact write order separate from the named proofs."""
+        """Compare each result and each saved row. Keep the exact write order separate from the named proofs.
+
+        Run test_ticket_writer_* and test_style_ledger_*_comparisons.py with unittest. The inventory checks that tests name each live action.
+        """
         if not has_ticket_extension():
             self.skipTest("requires the ticket extension beside the reader")
         write = style_reader.TicketWriter.write

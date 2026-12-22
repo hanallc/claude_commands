@@ -4556,8 +4556,6 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 self.assertEqual(self.ledger_contents(copy), before)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    # Rust reports ticket-work for a missing commit. Python reports merge-base.
-    @unittest.expectedFailure
     def test_ticket_writer_missing_history(self) -> None:
         seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
         rule = seed.ticket_get("1001")["rules"][0]
