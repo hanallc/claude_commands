@@ -823,7 +823,7 @@ print(finished_output.staff_home_output_use(path, root))
                     self.assertEqual(unit_move.pending_rename(owner.id), pending)
                     with redirect_stdout(io.StringIO()) as output:
                         self.assertTrue(unit_move.continue_rename(renamed, pending))
-                    line = f"{renamed.name}: the folder moved while its session runs; run agents restart --only {owner.id}"
+                    line = f"{renamed.name}: the folder moved while its session runs; when it is idle, run agents restart --all --only {owner.id}"
                     self.assertEqual(output.getvalue().splitlines().count(line), int(live))
                     self.assertFalse(os.path.lexists(old))
                     self.assertEqual(self.git("branch", "--show-current", cwd=new), self.new_name)
@@ -2298,7 +2298,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         recipients = [str(self.owner.id)]
         if step in {"deferred", "worker"}:
             recipients.append(str(fixture_worker("idle", self.owner.id).id))
-        line = f"{self.new_name}: the folder moved while its session runs; run agents restart --only {self.owner.id}"
+        line = f"{self.new_name}: the folder moved while its session runs; when it is idle, run agents restart --all --only {self.owner.id}"
         real_publish = staff.set_worktree
         real_prepare = shutdown.rename_prepare_notice
         real_notify = shutdown.rename_notify_unit
@@ -2369,7 +2369,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     self.assertEqual(len(attempts), 1)
                     self.assertIn(str(self.destination), attempts[0][2])
                     self.assertIn("Do not create the old folder again.", attempts[0][2])
-                    self.assertIn("the agent that ran the rename does the one restart.", attempts[0][2])
+                    self.assertIn("Continue your work in the new folder.", attempts[0][2])
+                    self.assertIn(f"Only the director needs a restart, one time: agents restart --all --only {self.owner.id}.", attempts[0][2])
+                    self.assertIn("the director asks its showrunner to run that command.", attempts[0][2])
                     return
                 if step == "notice write":
                     save = moving.write_json
@@ -2408,7 +2410,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     self.assertNotIn(line, result.stdout)
                     self.assertEqual([recipient for recipient, _, _ in attempts], recipients[1:])
                 else:
-                    self.assertEqual(result.stdout.count("agents restart --only"), int(step == "incomplete"))
+                    self.assertEqual(result.stdout.count("agents restart "), int(step == "incomplete"))
                     self.assertEqual(len(attempts), int(step == "incomplete"))
                 if step == "incomplete":
                     self.assertEqual(result.stdout.splitlines().count(line), 1)
@@ -2435,14 +2437,14 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     self.assertIn(str(self.destination), text)
                     self.assertIn("restart", text)
                     self.assertNotIn("Continue the current work", text)
-                self.assertIn(f"agents restart --only {self.owner.id}", result.stdout)
+                self.assertIn(f"agents restart --all --only {self.owner.id}", result.stdout)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIsNone(moving.pending_rename(self.owner.id))
                 if step == "recreated":
                     self.assertEqual((self.source / "session.log").read_text(), "director output")
                 return
             if step == "move":
-                line = f"{self.new_name}: the folder moved while its session runs; run agents restart --only {self.owner.id}"
+                line = f"{self.new_name}: the folder moved while its session runs; when it is idle, run agents restart --all --only {self.owner.id}"
                 self.assertEqual(result.stdout.splitlines().count(line), 1)
                 self.assertEqual(len(attempts), 1)
                 first = attempts[0]
@@ -3326,9 +3328,9 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     result = self.command()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 start.assert_not_called()
-                command = f"agents restart --only {self.owner.id}"
+                command = f"agents restart --all --only {self.owner.id}"
                 lines = [line for line in (result.stdout + result.stderr).splitlines() if command in line]
-                notice = f"{self.new_name}: the folder moved while its session runs; run {command}"
+                notice = f"{self.new_name}: the folder moved while its session runs; when it is idle, run {command}"
                 self.assertEqual(lines, [] if workers else [notice])
                 self.assertEqual(len(messages), 1)
                 if workers:

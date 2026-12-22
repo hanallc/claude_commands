@@ -83,7 +83,7 @@ Before the move, the pending rename record saves whether the director runs.
 If the director runs, the command prints this line as soon as the folder moves, before the branch push.
 
 ```text
-<name>: the folder moved while its session runs; run agents restart --only <staff id>
+<name>: the folder moved while its session runs; when it is idle, run agents restart --all --only <staff id>
 ```
 
 If the push fails, the caller still sees the restart line.
@@ -99,8 +99,13 @@ They get it even if they already received the name message.
 The move message gives the new name and both paths.
 Use the new path for each command and each file.
 Do not create the old folder again.
-The agent that ran the rename restarts the director once.
-The director must not restart its own session.
+The message tells each member to continue its work in the new folder.
+Only the director needs a restart, and the message gives its command.
+The agent that ran the rename runs that command once, while the director is idle.
+Without `--all`, `agents restart --only` restarts no live session.
+No member restarts its own session.
+If the director ran the rename, it asks its showrunner to run the command.
+It also asks its showrunner if no restart came when its current work ends.
 The command uses the shared send path and stable staff IDs.
 The sender is `agents rename`.
 The name and move messages use different delivery keys.
