@@ -2175,8 +2175,6 @@ class ReviewSnapshotCache:
 
     def publish_delivery_result(self, key: str) -> None:
         """Publish the delivery result before reporting that delivery ended."""
-        # Wait for the Review data before the lock, so other Review writes continue.
-        _ = self.get()
         with self._save_lock:
             current = self.published()
             if isinstance(current, SnapshotUnavailable):
