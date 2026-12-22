@@ -2178,6 +2178,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         ledger, finding, _, tip = self.site_with_comment_checkpoint()
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            with copy.selection_write(), copy.selection_effect():
+                for requested in ((finding,), (finding, finding)):
+                    site = copy.finding_sites(requested, tip)[finding.finding_id]
+                    assert isinstance(site, style_ledger.UnchangedSite)
+                    self.assertEqual((site.path, site.line), (finding.path, 2))
+                stale = replace(finding, text="a different finding")
+                self.assertIsInstance(copy.finding_site(stale, tip), style_ledger.NeedsJudgment)
             self.assertIsInstance(copy.finding_site(finding, tip), style_ledger.UnchangedSite)
             outcome, = self.follow_approved(copy, [finding.finding_id])
             self.assertIsInstance(outcome, style_ledger.FindingSite)
