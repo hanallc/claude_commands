@@ -6540,16 +6540,27 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(len(self.agent.submitted), 2)
 
     def test_named_json_add_reconciles_a_lost_acknowledgment(self) -> None:
-        code, output, errors = self.command("add", "astra-designer", "--name", "astra-designer-held1", "--json",
+        code, output, errors = self.command("add", "review", "--name", "review-held1", "--json",
                                             "--session-dir", str(self.run_dir))
         self.assertEqual(code, 0, errors)
         first = cast(dict[str, object], json.loads(output))
         launches = len(self.fixture.world.launches)
-        code, output, errors = self.command("add", "astra-designer", "--name", "astra-designer-held1", "--json")
+        code, output, errors = self.command("add", "review", "--name", "review-held1", "--json")
         self.assertEqual(code, 0, errors)
         self.assertEqual(json.loads(output), first)
         self.assertEqual(len(self.fixture.world.launches), launches)
         self.assertEqual(self.agent.submitted, [])
+
+    def test_cli_refuses_the_old_design_roles(self) -> None:
+        for role in ("astra-designer", "astra-reviewer"):
+            for arguments in (("add", role), ("assign", role, str(self.prompt), "--session-dir", str(self.run_dir),
+                              "--slot", "review", "--phase", "8", "--kind", "review", "--launcher-command", "[]")):
+                with self.subTest(arguments=arguments[:2]), redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as stopped:
+                        _ = worker.main(list(arguments))
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIn(f"argument role: invalid choice: '{role}'", errors.getvalue())
+        self.assertEqual(self.fixture.world.launches, [])
 
     def test_cli_accepts_json_launcher_arguments_and_reply_alias(self) -> None:
         code, output, errors = self.command("assign", "impl", str(self.prompt),
@@ -6634,10 +6645,9 @@ class WorkerCommandTests(unittest.TestCase):
               patch.object(worker_panes, "resolve_production_paths", return_value=paths),
               patch.object(worker_panes, "launch_policy", return_value=policy)):
             self.agent.without_done = True
-            code, output, errors = self.command("assign", "astra-reviewer", str(self.prompt), "--to", "active-review",
-                "--session-dir", str(self.run_dir), "--slot", "review", "--phase", "8", "--kind", "review",
-                "--reply", str(self.reply), "--launcher-command", json.dumps(["assign.sh", "--role", "review"]))
-            self.assertEqual((code, output), (0, "submitted\n"), errors)
+            code = worker.assign(owner.id, "astra-reviewer", self.prompt, name="active-review", session_dir=self.run_dir,
+                slot="review", phase="8", kind="review", reply=self.reply, launcher_command=["assign.sh", "--role", "review"])
+            self.assertEqual(code, worker.ExitCode.OK)
             pane, _ = self.agent.submitted[-1]
             active = self.agent.row(pane)
             dispatch = progress_history.active_dispatch(active.id, self.run_dir)
@@ -6748,17 +6758,18 @@ class WorkerCommandTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": owner.current_session}),
               patch.object(worker_panes, "resolve_production_paths", return_value=paths),
               patch.object(worker_panes, "launch_policy", side_effect=launch_policy)):
-            def assign_review(role: staff.WorkerRole, reply: Path) -> tuple[int, str, str]:
-                return self.command("assign", role, str(self.prompt), "--to", role,
-                    "--session-dir", str(self.run_dir), "--slot", role, "--phase", "8", "--kind", "review",
-                    "--reply", str(reply), "--launcher-command", json.dumps(["assign.sh", "--role", role]))
+            def assign_review(role: staff.WorkerRole, reply: Path) -> tuple[int, str]:
+                with redirect_stderr(io.StringIO()) as errors:
+                    code = worker.assign(owner.id, role, self.prompt, name=role, session_dir=self.run_dir,
+                        slot=role, phase="8", kind="review", reply=reply, launcher_command=["assign.sh", "--role", role])
+                return int(code), errors.getvalue()
 
             for role, location in zip(families, (main, integration), strict=True):
                 with self.subTest(reply_link_in=location.name):
                     link = location / "verdict.md"
                     link.symlink_to(self.run_dir / "unwritten.md")
-                    code, output, errors = assign_review(role, link)
-                    self.assertEqual((code, output), (int(worker.ExitCode.REFUSED), ""), errors)
+                    code, errors = assign_review(role, link)
+                    self.assertEqual(code, int(worker.ExitCode.REFUSED), errors)
                     self.assertEqual(self.agent.submitted, [])
                     self.assertTrue(link.is_symlink())
 
@@ -6767,8 +6778,8 @@ class WorkerCommandTests(unittest.TestCase):
                     directory = self.run_dir / role
                     directory.mkdir()
                     reply = directory / "verdict.md"
-                    code, output, errors = assign_review(role, reply)
-                    self.assertEqual((code, output), (0, "submitted\n"), errors)
+                    code, errors = assign_review(role, reply)
+                    self.assertEqual(code, 0, errors)
 
             self.assertEqual(len(self.agent.submitted), 2)
             self.assertEqual(self.agent.notices, [])
