@@ -1,6 +1,7 @@
 """Exercise proposal writers after the sealed family move releases the List."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from datetime import date
 
@@ -8,7 +9,7 @@ from scripts.list_stop.proof import Proof
 from scripts.production import family_move, list_records, list_settings, proposal_issue, proposal_move, staff, the_list
 from scripts.production.issues import Issue
 from scripts.production.list_records import ItemState, ItemType, ListReport
-from scripts.review_links import change_browser, change_page, review_link, send_hold
+from scripts.review_links import change_browser, change_page, review_items, review_link, send_hold
 from scripts.style import style_proposals
 
 
@@ -34,6 +35,25 @@ def after_release(plan: family_move.Plan, proof: Proof,
 
     def file(title: str) -> Issue:
         return proposal_issue.NewProposal(owner, title, words, {"fields": {"proposed_by": [owner]}}).file()
+
+    def page_cards() -> bool:
+        """Count the cards of each item under its old key and under its List key."""
+        cards = Counter(item.key for item in review_items.read(review_link.review_root(), show="all")
+                        if item.type is review_items.ReviewType.PROPOSAL)
+        wrong: list[str] = []
+        opened = 0
+        for row in plan.moved():
+            item = list_records.load(keeper, row["item"])
+            names = {row["key"], *(key for key in cards if key.endswith(f"/{item.id}"))}
+            count = sum(cards[key] for key in names)
+            is_open = item.state is not ItemState.CLOSED
+            opened += is_open
+            if count != 1 and (is_open or count):
+                wrong.append(f"{item.id} has {count} cards: {row['key']}")
+        print(f"Review page cards: {opened} open proposals of {len(plan.moved())}, {len(wrong)} with a wrong count.")
+        for line in wrong:
+            print(f"  {line}")
+        return opened > 0 and not wrong
 
     def create() -> bool:
         new = proposal_issue.proposal_item(file("Daily totals").path)
@@ -127,6 +147,7 @@ def after_release(plan: family_move.Plan, proof: Proof,
         return (not created and proposal_issue.proposal_item(declined.path) == before
                 and list_records.load(keeper, before.id) == before)
 
+    check("each open proposal is on the Review page one time", page_cards)
     check("a new proposal", create)
     check("an owner change", assign)
     check("a close", close)

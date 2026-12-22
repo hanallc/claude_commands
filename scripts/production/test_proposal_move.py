@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 from scripts.agents.remote import local_machine
@@ -25,7 +25,7 @@ from scripts.production import record_store, staff, the_list, unit_names
 from scripts.production.list_records import ItemState, ListItem, ListReport, ReportKind
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import change_page, decision_items, moved_saves, new_item_dialog, reply_proofs, reply_tokens, review_events
-from scripts.review_links import review_page, send_hold
+from scripts.review_links import review_items, review_page, send_hold
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
 
@@ -128,6 +128,18 @@ class ProposalMoveTests(ListPageFixture):
             _ = the_list.update(MORTY.id, before.id, {"title": f"{before.title} later"}, source="nate")
         for check in family_move.check(FAMILY):
             self.assertTrue(check.passed, check)
+        members = staff.snapshot()
+        cards = review_items.proposal_items(members, (), include_registered=True)
+        opened = [(f"proposal/{path}", before) for (path, before), _ in cases if before.state is not ItemState.CLOSED]
+        self.assertCountEqual([(card.key, card.title) for card in cards],
+                              [(key, f"{before.title} later") for key, before in opened])
+        for key, before in opened:
+            with self.subTest(key=key):
+                card, = review_items.records_by_key(self.root, key, members)
+                self.assertEqual((card.key, card.title), (key, f"{before.title} later"))
+                saved = list_records.load(MORTY.id, before.id)
+                self.assertEqual(moved_saves.link(key, Mock(spec=review_page.ReviewSnapshot)),
+                                 moved_saves.studio_url(list_records.ScannedListRow(MORTY.id, saved)))
 
     def test_proposal_move_leaves_found_answer_for_recovery(self) -> None:
         from scripts.production.test_list_questions import WORK
