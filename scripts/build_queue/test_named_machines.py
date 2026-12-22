@@ -113,6 +113,55 @@ class CallerRoleTests(unittest.TestCase):
         (folder / "sessions").mkdir()
         return ProcessChain(folder / "proc", folder / "sessions")
 
+    def test_only_a_complete_unmarked_terminal_chain_proves_a_user(self) -> None:
+        chain = self.chain()
+        tool = chain.proc / str(TOOL_PID)
+        shell = chain.proc / str(SHELL_PID)
+        parent = chain.proc / str(SUPERVISOR_PID)
+        write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+        _ = (tool / "environ").write_bytes(b"")
+
+        def write_shell(terminal: bool, marker: str = "") -> None:
+            write_process(chain.proc, SHELL_PID, parent=SUPERVISOR_PID, name="zsh")
+            if terminal:
+                stat = shell / "stat"
+                _ = stat.write_text(stat.read_text().replace(" 0 0 0 ", " 0 0 9 ", 1))
+            _ = (shell / "environ").write_text(marker)
+
+        with (mock.patch.object(os, "getpid", return_value=TOOL_PID),
+              mock.patch.object(named_machines, "sessions_directory", return_value=chain.sessions)):
+            members = staff.StaffSnapshot(tuple(ROWS.values()))
+            for name, marker, group, terminal, allowed in (
+                ("systemd", "", "run-p1-i2.scope", True, True),
+                ("login", "", "session-1.scope", True, True),
+                ("sshd-session", "", "session-1.scope", True, True),
+                ("ssh", "", "", True, True), ("systemd-run", "", "", True, True),
+                ("bash", "CODEX_THREAD_ID=worker", "", True, False),
+                ("bash", "CLAUDE_CODE_SESSION_ID=agent", "", True, False),
+                ("nohup", "UNIT_RUN_DIR=worker", "", True, False),
+                ("setsid", "UNIT_SESSION_DIR=agent", "", True, False),
+                ("bash", "PLAN_DELEGATE_BOARD_DIR=board", "", True, False),
+                ("bash", "PLAN_DELEGATE_SESSION_DIR=session", "", True, False),
+                ("bash", "UNIT_DETACHED_RECORD=missing", "", True, False),
+                ("claude", "", "", True, False), ("codex-code-mode", "", "", True, False),
+                ("bash", "", "", False, False), ("sshd-session", "", "", False, False),
+                ("systemd", "", "run-x.service", False, False),
+            ):
+                with self.subTest(parent=name, marker=marker, group=group, terminal=terminal):
+                    write_process(chain.proc, SUPERVISOR_PID, name=name)
+                    write_shell(terminal, marker)
+                    for folder in (tool, shell, parent):
+                        _ = (folder / "cgroup").write_text(f"0::/user.slice/app.slice/{group}")
+                    caller = named_machines.hold_caller(members, proc=chain.proc)
+                    self.assertEqual(isinstance(caller, named_machines.UserTerminal), allowed)
+            write_shell(True)
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.UserTerminal)
+            (tool / "environ").unlink()
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.NotProducer)
+            _ = (tool / "environ").write_bytes(b"")
+            (parent / "stat").unlink()
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.NotProducer)
+
     def test_a_producer_session_on_the_chain_is_proved(self) -> None:
         chain = self.chain()
         chain.claude(PRODUCER_SESSION)
@@ -142,6 +191,18 @@ class CallerRoleTests(unittest.TestCase):
         write_process(chain.proc, CODEX_PID, parent=CLAUDE_PID, name="codex-code-mode")
         write_process(chain.proc, TOOL_PID, parent=CODEX_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("a Codex worker"))
+
+        worker = replace(staff_row("worker", "child", UNKNOWN_SESSION), parent=staff.ReportsTo(ROWS[UNIT_SESSION].id))
+        members = staff.StaffSnapshot((*ROWS.values(), worker))
+        with (mock.patch.object(os, "getpid", return_value=TOOL_PID),
+              mock.patch.object(named_machines, "sessions_directory", return_value=chain.sessions)):
+            _ = (chain.proc / str(CODEX_PID) / "environ").write_text(f"CODEX_THREAD_ID={PRODUCER_SESSION}")
+            for thread, expected in (("", ROWS[PRODUCER_SESSION]), (UNKNOWN_SESSION, worker),
+                                     ("absent", named_machines.NotProducer("a Codex worker"))):
+                with self.subTest(thread=thread):
+                    _ = (chain.proc / str(TOOL_PID) / "environ").write_text(f"CODEX_THREAD_ID={thread}")
+                    self.assertEqual(named_machines.hold_caller(members, proc=chain.proc), expected)
+                    self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("a Codex worker"))
 
     def test_a_detached_run_is_proved_by_its_run_record(self) -> None:
         bob = str(ROWS[PRODUCER_SESSION].id)
@@ -973,6 +1034,40 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertIn("producer bob pinned this run of builds to mac", written)
         self.assertEqual(server.machine_permissions[key].run, first.run, "the assignment takes the permission")
 
+    def test_a_second_run_of_the_unit_leaves_the_permission_to_the_pinned_run_that_waits(self) -> None:
+        # dwight, Dec 22: a later test of the same unit got the Mac place first and took the permission of the waiting probe.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        second = wire.RunIdentity(first.owner.pid + 1, first.owner.start_time)
+        self.assertEqual(self.pin(second), [wire.MachinePin("")], "verify.sh shows the pin only to the pinned run")
+        _, written = self.step(second)
+        self.assertNotIn("pinned", written)
+        self.assertEqual(self.pin(first.run), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.machine_permissions[key].pinned, first.run)
+        # A busy Mac closes the attempt, and the pinned run sends its step again.
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run)
+
+    def test_the_next_run_gets_the_permission_when_the_pinned_run_ends_without_a_place(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        second = wire.RunIdentity(first.owner.pid + 1, first.owner.start_time)
+        with mock.patch.object(server, "_run_alive", return_value=False):
+            self.assertEqual(self.pin(second), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+            request, _ = self.step(second)
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.pinned_episodes.get(request.episode), key, "the next run is pinned")
+        self.assertEqual(server.machine_permissions[key].pinned, second)
+
     def test_a_new_permission_keeps_the_pin_of_the_run_that_waits(self) -> None:
         # L3116 (nate, dwight Dec 19 01:28 +07): a second permission replaced the first, and the waiting run lost the pin.
         _ = self.allow()
@@ -1026,7 +1121,7 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual(self.allow(minutes=0), [wire.Refused("a machine permission needs an end time in the future")])
         self.assertEqual(self.allow(machine="natedev", words="Mac reserved for the shots"), [wire.Refused(
             'a natedev permission needs a test that cannot pass on macOS ("Mac reserved for the shots"). '
-            + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+            + "To keep tests off the Mac, use /build:mac block <why> hours N. Tests skip a held Mac. "
             + "/build:status shows the hold. The hold ends at its expiry")])
         refusal, = self.allow(machine="mars")
         self.assertIsInstance(refusal, wire.Refused)
@@ -1165,7 +1260,7 @@ class MachinePermissionTests(unittest.TestCase):
                         for name, number in (("trace473", 22), ("impl8", 23)))
         self.case.fixture.member_row = lambda reference: named if reference == "trace473" else None
         _ = self.allow("trace473")
-        key = service.permission_key(str(unit.id), "mac")
+        key = service.permission_key(str(unit.id), "mac", str(named.id))
         self.assertEqual(self.case.fixture.server.machine_permissions[key].named_id, str(named.id),
                          "the unit holds the permission for its named worker")
         self.case.role_for(named_machines.NotProducer("the worker impl8", str(unit.id), staff_id=str(other.id)))
@@ -1179,6 +1274,69 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual(self.pin(run), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
         named_request, _ = self.step(run)
         self.assertEqual(self.case.fixture.server.pinned_episodes.get(named_request.episode), key, "the named worker's run")
+
+    def test_a_worker_permission_leaves_the_waiting_run_of_another_worker_its_own_permission(self) -> None:
+        # List 6007 (dwight, Dec 22): the new permission of test3 took the pin of a waiting run of the worker pin.
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        older, newer = (replace(staff_row("worker", name, str(uuid.UUID(int=number))), parent=staff.ReportsTo(unit.id))
+                        for name, number in (("pin", 32), ("test3", 33)))
+        self.case.fixture.member_row = {"errors": unit, "test3": newer}.get
+        as_older, as_newer = (named_machines.NotProducer(f"the worker {row.name}", str(unit.id), staff_id=str(row.id))
+                              for row in (older, newer))
+        _ = self.allow("errors", words="Mac probe")
+        self.case.role_for(as_older)
+        first, _ = self.step()
+        assert isinstance(first.run, wire.RunIdentity)
+        granted, = self.allow("test3", words="Mac test")
+        self.assertIsInstance(granted, wire.MachinePermissionGranted)
+        server = self.case.fixture.server
+        unit_key = service.permission_key(str(unit.id), "mac")
+        worker_key = service.permission_key(str(unit.id), "mac", str(newer.id))
+        self.assertEqual(server.machine_permissions[unit_key].pinned, first.run, "the waiting run keeps its permission")
+        self.assertEqual(server.machine_permissions[worker_key].pinned, wire.NO_RUN)
+        self.case.role_for(as_newer)
+        second = wire.RunIdentity(first.run.pid + 1, first.run.start_time)
+        self.assertEqual(self.pin(second), [wire.MachinePin("mac", "bob", "Mac test")])
+        request, _ = self.step(second)
+        self.assertEqual(server.pinned_episodes[request.episode], worker_key)
+        self.assertEqual(server.machine_permissions[worker_key].pinned, second)
+        self.case.role_for(as_older)
+        self.assertEqual(self.pin(first.run), [wire.MachinePin("mac", "bob", "Mac probe")])
+        # A busy Mac closes the attempt, and the waiting run sends its step again.
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of errors to mac: Mac probe", written)
+        self.assertEqual(server.machine_permissions[unit_key].run, first.run)
+        self.assertEqual(server.machine_permissions[worker_key].run, wire.NO_RUN, "the permission of test3 stays free for its run")
+
+    def test_a_worker_permission_replaces_an_unused_permission_of_its_unit(self) -> None:
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        worker = replace(staff_row("worker", "test3", str(uuid.UUID(int=33))), parent=staff.ReportsTo(unit.id))
+        self.case.fixture.member_row = {"errors": unit, "test3": worker}.get
+        _ = self.allow("errors")
+        _ = self.allow("test3")
+        self.assertEqual(list(self.case.fixture.server.machine_permissions),
+                         [service.permission_key(str(unit.id), "mac", str(worker.id))])
+
+    def test_a_saved_worker_permission_without_the_worker_in_its_key_keeps_its_waiting_run(self) -> None:
+        # List 6007: a reload finds the key of the unit and the machine for a permission that names a worker.
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        worker = replace(staff_row("worker", "test3", str(uuid.UUID(int=33))), parent=staff.ReportsTo(unit.id))
+        self.case.fixture.member_row = {"test3": worker}.get
+        _ = self.allow("test3")
+        self.case.role_for(named_machines.NotProducer("the worker test3", str(unit.id), staff_id=str(worker.id)))
+        request, _ = self.step()
+        server = self.case.fixture.server
+        old, key = service.permission_key(str(unit.id), "mac"), service.permission_key(str(unit.id), "mac", str(worker.id))
+        server.machine_permissions = {old: server.machine_permissions[key]}
+        server.pinned_episodes = {request.episode: old}
+        server.persist()
+        self.case.fixture.restart()
+        server = self.case.fixture.server
+        self.assertEqual(server.machine_permissions[key].pinned, request.run)
+        self.assertEqual(server.pinned_episodes, {request.episode: key})
 
     def test_a_run_in_line_at_the_grant_gets_no_pin_at_a_later_verify_call(self) -> None:
         # L3152: verify.sh asks at each verify call, so a run that started before the grant asks after it.

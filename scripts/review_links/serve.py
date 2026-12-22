@@ -287,8 +287,8 @@ def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> 
         dialog = new_item_dialog.render_studio if page == "studio" else new_item_dialog.render
         return page_frame.with_owner(content, page, owner.shown, members, dialog,
                                      recipient=owner.recipient, actions=actions)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        print(f"review-links page owner for {page}: {error}", file=sys.stderr)
     return content
 
 
@@ -2100,10 +2100,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return None
             try:
                 with server.staff_read_scope():
-                    if route.query == "view=count":
-                        payload = console.for_you_count_view(for_you.read_for_status_line(include_reasons=True))
-                    else:
-                        payload = console.for_you_payload(delivery_status=server.delivery_status)
+                    payload = console.for_you_payload(delivery_status=server.delivery_status)
             except (OSError, ValueError) as error:
                 print(f"review-links actions: {error}", file=sys.stderr)
                 self.json_response(503, {"available": False, **extra})
@@ -3280,6 +3277,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         members = staff.authority_snapshot()
                 if self.headers.get("X-New-Item-Route") == "producer":
                     assert settings is not None
+                    fields["zone"] = user_zone().key
                     fields.update(review_submissions.new_item_routing(selected[0] if selected else "", settings, members))
                 elif selected:
                     assert settings is not None

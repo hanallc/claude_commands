@@ -234,6 +234,9 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
     content = content.replace(b'</head>', style + b'</head>', 1)
     if recipient is not OwnerNewItem.UNAVAILABLE:
         markup = dialog()
+        for asset in re.finditer(r'<(script|style|template) data-shared[^>]*>(.*?)</\1>', markup, re.S):
+            if asset[2].encode() in content:
+                markup = markup.replace(asset[0], '', 1)
         if CONSOLE_DIALOG_ASSETS.encode() in content:
             markup = markup.replace(CONSOLE_DIALOG_ASSETS, '', 1)
         content = content.replace(b'</body>', markup.encode() + b'</body>', 1)

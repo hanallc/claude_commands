@@ -264,10 +264,13 @@ def require_merge_branch(production: Production) -> None:
 def relative_plan(production: Production, raw: str) -> Path:
     path = Path(raw).expanduser()
     resolved = (path if path.is_absolute() else production.checkout / path).resolve()
-    try:
+    if resolved.is_relative_to(production.checkout):
         return resolved.relative_to(production.checkout)
-    except ValueError as error:
-        raise Refusal("the plan must be inside the production checkout") from error
+    if not path.is_absolute():
+        raise Refusal("the plan must be inside the production checkout")
+    if not path.is_file():
+        raise Refusal(f"Missing plan file: {path}")
+    return path
 
 
 def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
@@ -1315,7 +1318,8 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
                        f"refs/heads/{request.branch}", check=False).returncode == 0
     if not has_worktree and ((local_branch and not pending) or remote_head(production, request.branch)):
         raise Refusal(f"branch {request.branch} already exists")
-    if isinstance(launch.plan, PlanGiven) and isinstance(plan_context, ProductionPlanRequired):
+    if (isinstance(launch.plan, PlanGiven) and not launch.plan.path.is_absolute()
+            and isinstance(plan_context, ProductionPlanRequired)):
         result = git(production, "show", f"{production.merge_branch}:{launch.plan.path.as_posix()}", check=False)
         valid_plan = result.returncode == 0 or _is_excluded_standing_plan(production, launch.plan.path)
         if not valid_plan:
@@ -1464,7 +1468,7 @@ def ensure_worktree(request: UnitLaunch) -> None:
             allow_existing=True, record_adoption=True)
     except (worktree_records.Refused, worktrees.UnknownRepoWord) as error:
         raise Refusal(str(error)) from error
-    if isinstance(request.plan, PlanGiven):
+    if isinstance(request.plan, PlanGiven) and not request.plan.path.is_absolute():
         destination = worktree / request.plan.path
         if not destination.exists():
             if _is_excluded_standing_plan(production, request.plan.path):

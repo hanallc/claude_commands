@@ -1278,7 +1278,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                         self.check_committed_replacement_retry(request, assignment, config, kept, script)
                     continue
                 if recovery == "status":
-                    status_config = mac_test.MacTestConfig("", "", "", "", 1, 0, 1, 1, 1)
+                    status_config = mac_test.MacTestConfig("", "", "", "", 1, 0, 1, 1)
                     self.assertEqual(mac_test.command_status(self.paths, status_config), 0)
                 elif recovery in ("sweep", "release-wait", "release-unreadable", "waiter-ended"):
                     with claim_state.locked(self.paths.lock):
@@ -1412,7 +1412,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
         _ = marker.write_text(offload.pending_start_key(identity))
         if not pending:
             marker.unlink()
-        status_config = mac_test.MacTestConfig("", "", "", "", 1, 0, 1, 1, 1)
+        status_config = mac_test.MacTestConfig("", "", "", "", 1, 0, 1, 1)
         self.assertEqual(mac_test.command_status(self.paths, status_config), 0)
         self.assertFalse(reserved.path.exists())
         kept, = claim_state.read_claims(self.paths)
@@ -2136,7 +2136,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
     def test_mac_activity_watcher_leaves_guest_claim_for_its_holder(self) -> None:
         with mac_run.held(self.checkout, "mac", SuiteMode.GATE, GATE_JOB_NOT_RECORDED):
             claim, = claim_state.read_claims(self.paths)
-            config = mac_test.MacTestConfig("", "", "", "", 1, 1, 1, 1, 1)
+            config = mac_test.MacTestConfig("", "", "", "", 1, 1, 1, 1)
             with mock.patch.object(mac_test, "check_mac_activity", return_value=mac_test.MacIdle()) as probe:
                 self.assertFalse(mac_test.claim_watch_pass(self.paths, config))
             probe.assert_not_called()

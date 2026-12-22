@@ -181,6 +181,7 @@ def write_page_proof_fixture(folder: Path) -> None:
     _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
     page = folder / "memory_live.html"
     _ = write_config_fixture(folder / "review_links.conf")
+    _ = write_config_fixture(folder / "user_zone.conf")
     with patch.dict(os.environ, {"CONF_DIR": str(folder)}):
         _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
                                                    staff.StaffSnapshot(()), new_item_dialog.render))
