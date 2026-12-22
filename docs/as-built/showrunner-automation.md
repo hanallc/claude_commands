@@ -415,7 +415,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
-     Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
+     Use `verify.sh test [<package>[,<package>...]] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
      For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).

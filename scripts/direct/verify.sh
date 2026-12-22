@@ -15,7 +15,7 @@
 #
 # Commands:
 #   check [<package>]      check every workspace target, test code included
-#   test [<package>]       run package tests; try the Mac, else natedev
+#   test [<package>[,<package>...]]  run package or workspace tests
 #   lint [<package>]       repair and format code; check TOML and run Clippy
 #   doc [<package>]        document the staged workspace; deny warnings
 #   example [<package>]    run Clippy on examples on an eligible target
@@ -58,9 +58,13 @@
 # End help.
 #
 # Help test:
-# Usage: verify test [<package>] [--test <name>] [flags]
+# Usage: verify test [<package>[,<package>...]] [--test <name>] [flags]
 #
-# Run package tests with nextest. No package selects the workspace.
+# Single package: verify test [<package>] [--test <name>]
+# Separate package names with commas. Omit names for the workspace.
+# One nextest call runs all named packages.
+# For several packages, use package/feature and omit --test.
+# The nextest Summary line gives the total for all selected packages.
 # Try eligible targets in config/build_targets.conf order.
 # The default order is Mac, natedev, then AWS.
 # A busy or unavailable Mac allows natedev to run the tests.
@@ -202,7 +206,7 @@
 # Usage: verify example-test
 #
 # This command was removed. Examples contain no tests.
-# Use verify test [<package>] for unit and integration tests.
+# Use verify test [<package>[,<package>...]] for unit and integration tests.
 # End help.
 #
 # Help help:
@@ -470,6 +474,8 @@ verify_option_takes_value() {
 parse_command_arguments() {
     local ignored_only=0 integration_target=0
     VERIFY_PACKAGE=""
+    VERIFY_TEST_PACKAGES=()
+    VERIFY_MULTI_TEST=0
     COMMAND_ARGS=()
     SAVED_FINAL=0
     SAVED_TREE=""
@@ -494,7 +500,7 @@ parse_command_arguments() {
                 COMMAND_ARGS+=("$1" "$2"); shift 2 ;;
             --run-ignored)
                 if [[ "$CMD" != test || "${2:-}" != only ]]; then
-                    echo 'verify.sh: use test [<package>] --run-ignored only, without --test.' >&2
+                    echo 'verify.sh: use test [<package>[,<package>...]] --run-ignored only, without --test.' >&2
                     exit 2
                 fi
                 ignored_only=1
@@ -511,13 +517,39 @@ parse_command_arguments() {
                 VERIFY_PACKAGE=$1; shift ;;
         esac
     done
+    if [[ "$CMD" == test && "$VERIFY_PACKAGE" == *,* ]]; then
+        if [[ "$VERIFY_PACKAGE" == ,* || "$VERIFY_PACKAGE" == *, || "$VERIFY_PACKAGE" == *,,* ]]; then
+            echo 'verify.sh: the package list contains an empty name.' >&2
+            exit 2
+        fi
+        if [[ "$VERIFY_PACKAGE" == *[[:space:]]* ]]; then
+            echo 'verify.sh: use commas without spaces between package names.' >&2
+            exit 2
+        fi
+        local package seen=,
+        IFS=, read -r -a VERIFY_TEST_PACKAGES <<< "$VERIFY_PACKAGE"
+        for package in "${VERIFY_TEST_PACKAGES[@]}"; do
+            if [[ "$seen" == *",$package,"* ]]; then
+                echo "verify.sh: repeated package: $package" >&2
+                exit 2
+            fi
+            seen+="$package,"
+        done
+        if (( integration_target )); then
+            echo 'verify.sh: --test accepts only one package.' >&2
+            exit 2
+        fi
+        VERIFY_MULTI_TEST=1
+    fi
     if [[ "$ignored_only" == 1 && "$integration_target" == 1 ]]; then
-        echo 'verify.sh: use test [<package>] --run-ignored only, without --test.' >&2
+        echo 'verify.sh: use test [<package>[,<package>...]] --run-ignored only, without --test.' >&2
         exit 2
     fi
     [[ -z "$SAVED_TREE" || "$SAVED_FINAL" == 1 ]] || { command_help final >&2; exit 2; }
     [[ "$SAVED_FINAL" == 0 || ${#COMMAND_ARGS[@]} == 0 ]] || { command_help final >&2; exit 2; }
     ARGS=("$VERIFY_PACKAGE" ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"})
+    # Use workspace scope for dependency checks. Keep the package list for routing.
+    if (( VERIFY_MULTI_TEST )); then ARGS[0]=""; fi
 }
 
 parse_verify_step_list() {
@@ -789,7 +821,7 @@ set_claude_checkout() {
     (( ${#words[@]} )) || return 0
     variable=${words[0]}
     for package in "${words[@]:1}"; do
-        if [[ -z "$VERIFY_PACKAGE" || "$VERIFY_PACKAGE" == "$package" ]]; then selected=1; fi
+        if [[ -z "$VERIFY_PACKAGE" || ",$VERIFY_PACKAGE," == *",$package,"* ]]; then selected=1; fi
     done
     (( selected )) || return 0
     CLAUDE_CHECKOUT_KEY="unpinned:$$:$RANDOM"
@@ -954,7 +986,8 @@ parse_lint_arguments() {
 
 NEXTEST_ARGS=()
 compose_nextest_args() {
-    local mode=${1:-prepare} ignored_only=0 rest=()
+    local mode=${1:-prepare} ignored_only=0 rest=() package packages="" feature
+    local requested=()
     PKG="${ARGS[0]:-}"
     set -- "${ARGS[@]:1}"
     TARGET=""
@@ -978,12 +1011,29 @@ compose_nextest_args() {
         fi
     done
     take_features "$mode" ${rest[@]+"${rest[@]}"}
+    if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then
+        IFS=, read -r -a requested <<< "$REQUESTED_FEATURES"
+        for feature in ${requested[@]+"${requested[@]}"}; do
+            if [[ "$feature" != */* ]]; then
+                echo 'verify.sh: use --features package/feature for several packages.' >&2
+                exit 2
+            fi
+        done
+    fi
     [[ "$mode" != validate ]] || return 0
     require_member "$PKG"
     # --no-fail-fast: nextest cancels every remaining test after the first
     # failure, so one broken test silently hides the rest of the suite. A
     # phase gate has to report the whole result, not the first stop.
-    # Keep workspace feature resolution; -E runs only this package's tests.
+    # Keep workspace feature resolution. Match each selected package by name.
+    packages="${PKG:+package($PKG)}"
+    if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then
+        for package in "${VERIFY_TEST_PACKAGES[@]}"; do
+            packages+="${packages:+ | }package(=$package)"
+        done
+        packages="($packages)"
+        PKG=$VERIFY_PACKAGE
+    fi
     if [[ ${#FILTERS[@]} -gt 0 ]]; then
         # Any of the names: & binds tighter than |, so a union of two or
         # more goes in parentheses.
@@ -994,9 +1044,9 @@ compose_nextest_args() {
         if [[ ${#FILTERS[@]} -gt 1 ]]; then
             FILTER="($FILTER)"
         fi
-        TEST_FILTER="${PKG:+package($PKG) & }$FILTER"
+        TEST_FILTER="${packages:+$packages & }$FILTER"
     else
-        TEST_FILTER="${PKG:+package($PKG)}"
+        TEST_FILTER="$packages"
     fi
     if [[ -n "${GPU_TEST_SELECTION:-}" ]]; then
         TEST_FILTER="${TEST_FILTER:+$TEST_FILTER & }$GPU_TEST_SELECTION"
@@ -2466,7 +2516,16 @@ load_metadata() {
     local values features="" kind="" name="" valid=1
     local requests=() words=("${ARGS[@]:1}")
     local package="${ARGS[0]:-}" index word
-    if [[ "${CHECK_UNTESTED_EXAMPLES:-0}" == 1 ]]; then
+    if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then
+        for name in "${VERIFY_TEST_PACKAGES[@]}"; do
+            requests+=("member:$name")
+        done
+        if [[ "${CHECK_UNTESTED_EXAMPLES:-0}" == 1 ]]; then
+            for name in "${VERIFY_TEST_PACKAGES[@]}"; do
+                requests+=("untested-examples:$name")
+            done
+        fi
+    elif [[ "${CHECK_UNTESTED_EXAMPLES:-0}" == 1 ]]; then
         requests+=("untested-examples:$EXAMPLE_SCOPE")
     fi
     case "$CMD" in
@@ -2487,7 +2546,7 @@ load_metadata() {
             done
             features="$(merge_dev_features "$features")"
             features="$(qualify_features "$package" "$features")"
-            requests+=("test-targets:$package:$features")
+            if [[ "${VERIFY_MULTI_TEST:-0}" != 1 ]]; then requests+=("test-targets:$package:$features"); fi
             ;;
         build)
             # Match take_build_args without emitting its usage error early:
@@ -2515,6 +2574,29 @@ load_metadata() {
     if [[ ! -s "$GATE_METADATA_FILE" ]]; then set_gate_metadata || exit 2; fi
     values="$(verify_helper --stdin "$VERIFY_METADATA_SCRIPT" "${requests[@]}" < "$GATE_METADATA_FILE")" || exit 2
     eval "$values"
+    if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then
+        # Each answer assigns TEST_TARGETS. Combine the flags before the next answer.
+        local combined="" flag target=""
+        for name in "${VERIFY_TEST_PACKAGES[@]}"; do
+            values="$(verify_helper --stdin "$VERIFY_METADATA_SCRIPT" "test-targets:$name:$features" < "$GATE_METADATA_FILE")" || exit 2
+            eval "$values"
+            while IFS= read -r word; do
+                if [[ -n "$target" ]]; then
+                    flag="$target"$'\n'"$word"
+                    target=""
+                else
+                    case "$word" in
+                        --test|--bin|--bench) target=$word; continue ;;
+                        *) flag=$word ;;
+                    esac
+                fi
+                if [[ $'\n'"$combined"$'\n' != *$'\n'"$flag"$'\n'* ]]; then
+                    combined+="${combined:+$'\n'}$flag"
+                fi
+            done <<< "$TEST_TARGETS"
+        done
+        TEST_TARGETS=$combined
+    fi
     METADATA_READY=1
 }
 
@@ -3241,6 +3323,7 @@ tree_key() {
         done < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort -u)
     fi
     if [[ "$CMD" == test ]]; then
+        if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then words+=("$VERIFY_PACKAGE"); fi
         if [[ -n "${GPU_TEST_MODE:-}" ]]; then
             words+=(--gpu-tests "$GPU_TEST_MODE" --gpu-test-filter "$GPU_TEST_SELECTION" --gpu-test-targets "$GPU_TEST_TARGETS")
         fi
@@ -4083,6 +4166,7 @@ initialize_step_record() {
     esac
     if [[ "$CMD" == final ]]; then arguments+=(--remote-kinds-file "$HOLD_WAIT_DIR/remote-step-kinds"); fi
     PKG="${ARGS[0]:-}"
+    if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then PKG=$VERIFY_PACKAGE; fi
     arguments+=(--package "$PKG")
     if [[ "$MAC_ONLY" == 1 ]]; then arguments+=(--mac); fi
     if [[ "$LOCAL_ONLY" == 1 ]]; then arguments+=(--local "$LOCAL_REASON"); fi
@@ -5770,6 +5854,12 @@ lint_failure_is_the_tree() {
 finish_run() {
     local status=$1 outcome=failed wall build repeat kind="" code="${EXIT_STATUS}"
     [[ -n "${RUN_LOG}" ]] || return 0
+    # Admission only prepares a request. It supplies no test result.
+    if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
+        rm -f "$RUN_LOG"
+        RUN_LOG=""
+        return 0
+    fi
     wall=$(( SECONDS - RUN_STARTED ))
     build="$(build_seconds)"
     repeat=$(( wall - ${build:-0} ))
@@ -5829,6 +5919,7 @@ if [[ "$CMD" == final || ( "$CMD" == test && ( ${#ARGS[@]} -eq 1 \
     fi
     load_metadata
 fi
+if [[ "$VERIFY_MULTI_TEST" == 1 ]]; then load_metadata; fi
 # The test key needs the package dependencies from Cargo metadata.
 if [[ "$CMD" == test && ! -s "$GATE_METADATA_FILE" ]]; then
     set_gate_metadata 2>/dev/null || true
@@ -5980,6 +6071,7 @@ TOKEN_WAITERS_AHEAD=0
 TOKEN_WAIT_NOTE_MIN=5
 token_waiters_key() {
     local key_args=(${ARGS[@]+"${ARGS[@]}"})
+    if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then key_args+=("$VERIFY_PACKAGE"); fi
     if [[ "$CMD" == lint && ${#key_args[@]} -gt 0 && "${key_args[0]}" != --* ]]; then
         key_args=("${key_args[@]:1}")
     fi

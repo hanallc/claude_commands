@@ -779,7 +779,7 @@ No package selects the whole workspace.
 | --- | --- |
 | `check [<package>]` | Workspace check; a package owns feature names without a slash. |
 | `build [<package>]` | Workspace build; a package owns feature names without a slash. |
-| `test [<package>] [--test <name>]` | Workspace or package tests; an optional integration target uses `--test`. |
+| `test [<package>[,<package>...]] [--test <name>]` | One nextest call runs the workspace or the named packages. Use `--test` with at most one package. |
 | `lint [<package>] [--check]` | Workspace judgment and scoped local formatting. |
 | `doc [<package>]` | Workspace rustdoc against staged content. |
 | `example [<package>] [--name <name>]` | Workspace or named example selection. |

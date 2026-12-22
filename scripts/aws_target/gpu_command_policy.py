@@ -69,6 +69,11 @@ def nextest_name_filters(arguments: Sequence[str]) -> list[tuple[str, bool]]:
     return names
 
 
+# Verify groups the exact package names before it adds a test or GPU filter.
+EXACT_PACKAGE = r'package\(=[A-Za-z0-9_-]+\)'
+PACKAGE_UNION = rf'\({EXACT_PACKAGE}(?: \| {EXACT_PACKAGE})+\)'
+
+
 def nextest_allows_empty(arguments: Sequence[str]) -> bool:
     """Allow an empty workspace, package, or GPU group selection."""
     options = arguments[:arguments.index('--')] if '--' in arguments else arguments
@@ -87,7 +92,7 @@ def nextest_allows_empty(arguments: Sequence[str]) -> bool:
             option, separator, value = '-E', '=', argument[2:].removeprefix('=')
         if option in {'-E', '--filterset'}:
             expression = value if separator else next(parts, '')
-            package = r'package\([A-Za-z0-9_-]+\)'
+            package = rf'(?:package\([A-Za-z0-9_-]+\)|{PACKAGE_UNION})'
             group = r'group\([^()]+\)'
             group_selection = rf'(?P<package>{package} & )?(?:not )?\({group}(?: \| {group})*\)'
             if re.fullmatch(package, expression):
