@@ -1691,12 +1691,9 @@ A later success replaces the failed count and line. An older session read cannot
 For a group, the card uses the previous completed selection with the same cause, group and machine.
 It excludes the current selection, retries, stopped batches and batches whose writer died.
 Only batches that ended by the start of this move qualify.
-Each batch needs two or more successful results at distinct times.
+The time budget is the full time of that selection, from the start of its first batch to its last successful result.
 The card counts members already on the target and excludes later recoveries.
-It divides the span from the first success to the last by the number of gaps.
-It averages those values with equal weight for each batch.
-
-Each member adds one average gap to the time budget.
+The number of members does not change the budget, because members move at the same time.
 Without a sample, the whole group gets `move.start_default_seconds` from `config/accounts.conf`.
 The card divides this budget equally among the members.
 It shows the smaller of the unfinished members’ share and the budget minus the time since the first batch started.
