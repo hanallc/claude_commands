@@ -953,7 +953,7 @@ Causes stay open until someone clears them.
 
 ### Compact ledger staging
 
-The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
+The live `cost-ledger.json` uses version 3. It holds open bookings, quota refusals, and spending totals.
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
 The spend-day reader uses the saved account evidence and the open bookings in `cost-ledger.json`.
 It uses the booking index to read closed boxes that can affect the spend days.
@@ -1024,7 +1024,7 @@ An older request uses the record's spending time if that time is later.
 The start record stores the closed charges for trials with open bookings.
 The worker uses that subtotal while the spending inputs match.
 A booking for a trial without a subtotal reads that trial's ended bookings from history.
-The deployed ledger still uses version 2.
+The live ledger uses version 3.
 
 ### Current files for a gate run
 

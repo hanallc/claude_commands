@@ -100,7 +100,8 @@ class ReviewPageTests(ReviewPageFixture):
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(requester=row.requester_reference, page=page):
                     if page == 'For you':
-                        self.assertIn(f'<div class="stop-owner">{expected}</div><div class="stop-producer"></div>', card)
+                        self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{expected}</span>', card)
+                        self.assertNotIn("Producer ", card)
                         self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
                         continue
                     self.assertEqual(card.count('<dt>Requester</dt>'), 1)
@@ -266,7 +267,7 @@ class ReviewPageTests(ReviewPageFixture):
         unavailable = for_you.UnavailableSource('action bad.json', 'The record is unreadable.', partial=True)
         actions = for_you.ForYouSnapshot((opened, completed, withdrawn, rebuild), (unavailable,), members=staff.snapshot())
         with patch.object(for_you, 'read', return_value=actions):
-            payload = console.for_you_payload()
+            payload = console.for_you_payload(delivery_status=self.status)
             snapshot = review_page.build_snapshot(self.root)
             for closed in (completed, withdrawn):
                 self.assertNotIn(closed.key, snapshot.records)
@@ -293,7 +294,7 @@ window.fetch=async(_url,options)=>options?.method==='POST'
 const sendProbe=fetch;
 window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resolve(Response.json(NOTIFIER)) :
  String(url).endsWith('/console/news') ? Promise.resolve(Response.json({new:[]})) : sendProbe(url,options);
-</script>""".replace('NOTIFIER', json.dumps({**payload, 'go_count': 0, 'needs_me_count': 0}).replace('</', '<\\/')), 1)
+</script>""".replace('NOTIFIER', json.dumps(payload).replace('</', '<\\/')), 1)
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};

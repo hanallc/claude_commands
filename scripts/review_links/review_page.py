@@ -2037,10 +2037,17 @@ class ReviewSnapshotCache:
             raise ValueError('The Review snapshot is not available.')
         return current
 
+    def published(self) -> ReviewSnapshot | SnapshotUnavailable:
+        """Return the present snapshot at once. Use this under the save lock, because the worker publishes under it."""
+        with self._condition:
+            return self._snapshot
+
     def invalidate(self) -> None:
+        """Ask for a build. Before the first snapshot, keep the running build and ask for one more after it."""
         with self._condition:
             self._initialization_requested = True
-            self._generation += 1
+            if isinstance(self._snapshot, ReviewSnapshot):
+                self._generation += 1
             self._request_check()
 
     def studio_inline_body(self, snapshot: ReviewSnapshot, key: str, studio_item: str) -> tuple[bytes, str]:
@@ -2169,7 +2176,10 @@ class ReviewSnapshotCache:
     def publish_delivery_result(self, key: str) -> None:
         """Publish the delivery result before reporting that delivery ended."""
         with self._save_lock:
-            current = self.get()
+            current = self.published()
+            if isinstance(current, SnapshotUnavailable):
+                self.invalidate()
+                return
             if key not in current.records:
                 return
             try:
@@ -2290,7 +2300,9 @@ class ReviewSnapshotCache:
 
     def _publish_submission_evidence(self, request_id: str) -> None:
         try:
-            current = self.get()
+            current = self.published()
+            if isinstance(current, SnapshotUnavailable):
+                return
             key = current.submission_keys.get(request_id)
             if key is not None:
                 _ = self.publish_record(current, key, members=current.members)

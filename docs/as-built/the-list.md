@@ -45,8 +45,9 @@ A successful `add` clears all refusals of its draft.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
-The model sees the first line as a title once. The saved item keeps nate's words.
-`/new_item` gets the same rule for the title and the words. A title-limit refusal is the one refusal.
+The New item page and `/new_item` keep nate's words as the description. They skip the title limit and text review for his words.
+For a session's own words, `/new_item` skips both checks for a Bug, Enhancement or Feature.
+For other types, the model sees the title once. A refusal includes both the title limit and the model findings.
 A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
 The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
@@ -192,10 +193,14 @@ After a title conflict, the next save uses the current title as its starting val
 A title states the work to do. A Bug title states the fix.
 An Enhancement title states the new ability. Put results and details in the status.
 The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
-New item checks the first line with words before it creates a Review record.
-A List item from Review uses at most 120 characters from that line.
-The New item message asks the producer to replace that title with a short summary title. A Scheduled item keeps its instruction.
-A Scheduled item uses the instruction as its title.
+New item makes the title from the first line with words.
+The page accepts up to 40,000 characters by default (`new_item.max_words_chars`).
+The title limit is 100 characters for a Question and 120 for other types.
+If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
+If no word fits, the List cuts the first word. The limit includes the ellipsis.
+The New item message asks the producer for a short summary title.
+A Scheduled item uses the same title rule for its instruction. Its description and run keep the full instruction.
+The start must be a valid future time. `--preview` checks the start and repeat without saving.
 
 | Type | Bad title | Good title |
 | --- | --- | --- |

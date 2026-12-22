@@ -933,13 +933,12 @@ Busy refusals can name the unit director's session.
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 
-Remove the four historical Mac mirrors once from natedev.
-Start removal after this change is live on natedev and the Mac.
-Wait until all coordinators that started before this change have ended.
-A Part 2 coordinator can still copy hand-made and probe recovery source to the old root.
+No run copies source to the historical mirrors below `mirror_root`.
+Three of them still have a registration on natedev: `cargo-liner`, `hana`, and `.claude`.
+Remove them once from natedev with these steps.
 
 1. Select the exact `RemoteMirror` registrations from `copies.remote_mirrors()`.
-   Match the Mac host and the paths for `bevy_brp`, `cargo-liner`, `hana`, and `.claude` below `mirror_root`.
+   Match the Mac host and the three paths below `mirror_root`.
 2. Enter `copies.remote_lease(mirror)` for each selected registration.
 3. Read `copies.read_remote_registration(copies.remote_record_path(mirror))` again while you hold the lease.
 4. Skip the mirror if the registration is missing or changed.
