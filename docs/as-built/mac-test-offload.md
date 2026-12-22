@@ -276,6 +276,20 @@ While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once
   A failed target probe blocks every repository.
   A version decline blocks only its repository.
   `verify.sh` passes its repository root with `--repo-root`.
+Only nate can order a clear of running work on the Mac or its guest.
+Give `--words '<quote>' --tab '<tab>' --time HH:MM` with each clear. Use the zone of `--zone`.
+
+The holder, a producer, or nate at a user terminal can end the block.
+`--holder` selects the block. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
+
 - `block --holder KEY --for TEXT --hours N [--showrunner NAME]` stores the holder key and the native session from `owning_session.owning_session()`.
   The build hold command supplies the fixed staff ID.
   A block admits its session and runs that already started on the Mac or its Linux guest.
@@ -299,8 +313,8 @@ While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once
   It also waits for live claims from other sessions and for CI.
   A queued or active run of `ci_workflow` can use the Mac until `ci_job` has status `completed`.
   The block records `ci_job` in `waiting_on` while a CI run may still use the Mac.
-  Use `/build:hold clear mac` to stop Mac steps that the queue started.
-  Use `/build:hold clear mac-linux` to stop guest gates that the queue started.
+  Only on nate’s order, use `/build:hold clear mac` to stop Mac steps that the queue started.
+  Only on nate’s order, use `/build:hold clear mac-linux` to stop guest gates that the queue started.
   Neither command stops a direct claim without a queue assignment.
 - **The message.** The block sends one free message with key `mac-free-<since>`. A staff holder receives it through the fixed staff ID. A holder outside staff uses the recorded session socket or given key. The message states which work ended and that the block remains active. A send.py exit status of 0 or 1 counts as delivery.
 - Every `gh` call is bounded by `gh_timeout_s`; the send and the session lookup by 30 s (`MAC_TEST_MESSAGE_TIMEOUT_S`). An empty `ci_repo` turns every `gh` call off.

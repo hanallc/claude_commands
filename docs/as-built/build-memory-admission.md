@@ -2244,7 +2244,32 @@ The Builds page shows the count, limit, repository, and machine for a run-limit 
 The snapshot codec writes the gate wait as `BehindHead` with a `_run_limit` field, and current readers restore it.
 An existing CI reservation continues when the enforcer cannot stop its account.
 No process permission changes support these checks.
-**Clear.** `build_hold.py clear --for '<why>' --release-eta HH:MM --zone IANA` stops queued gates and running work outside the hold's allow rules.
+Only nate can order a clear, including a renewal.
+Agents must give his exact words with `--words`, the tab with `--tab`, and the time with `--time`.
+Use `HH:MM` or `YYYY-MM-DDTHH:MM` in the zone of `--zone`.
+A time without a date means the most recent occurrence.
+The command refuses a future date and time.
+A user terminal needs no quote. An unproved caller needs all three values.
+The process chain must reach init, and the command must read each process's stat file.
+At least one process must have a terminal. No process can have an agent session or run Claude or Codex.
+The command must read its own environment. It checks every readable environment for agent markers.
+An unreadable parent environment adds no marker. SSH and systemd terminals use the same rule.
+The command cannot prove that the words are real.
+Each clear starts the enforcer before it notifies the producer of the member with the `BUILD_QUEUE_ALERTS` duty.
+A delivery failure leaves the clear in force.
+
+The holder, a producer, or nate at a user terminal can end the hold.
+`--holder` selects the hold. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
+
+**Clear.** `build_hold.py clear --words QUOTE --tab TAB --time HH:MM --for '<why>' --release-eta HH:MM --zone IANA` stops queued gates and running work outside the hold's allow rules.
 The command checks the end against `block_max_hours` in `config/mac_test.conf` before it creates a hold.
 It retains explicit keep entries and their children.
 The command leaves the target held until release.
@@ -2267,8 +2292,8 @@ A direct claim keeps its owner's run. A queue assignment without launch permissi
 The queue checks the submitting process and its ancestors against the saved PID and start time.
 Each kept run finishes all its steps. Other work waits unless it belongs to the holder.
 The block watcher waits for the kept runs and CI Mac jobs before it sends the free message.
-Use `/build:hold clear mac` to stop Mac steps that the queue started.
-Use `/build:hold clear mac-linux` to stop guest gates that the queue started.
+Only on nate’s order, use `/build:hold clear mac` to stop Mac steps that the queue started.
+Only on nate’s order, use `/build:hold clear mac-linux` to stop guest gates that the queue started.
 The queue never waits for the release lock when it gives a launch permission. A busy lock answers `build hold changing`, and the runner asks again.
 Use `/build:mac block <why> hours N` and `/build:mac unblock` for a Mac maintenance block.
 
@@ -2401,12 +2426,12 @@ Those workers may build.
 
 | Command | Behavior |
 | --- | --- |
-| `clear [target] [--holder N] --for TEXT [--keep PID]... --release-eta HH:MM --zone IANA` | The default target is natedev. A missing end or an end over 2 hours away returns exit 2 without changes. Use `HH:MM` for today or `YYYY-MM-DDTHH:MM` for a later date. Clear starts the enforcer, prints the notice and audit, and stops work outside the allow rules. It registers stopped sessions for release. Renewals retain kept processes. |
+| `clear [target] [--holder N] --words QUOTE --tab TAB --time HH:MM --for TEXT [--keep PID]... --release-eta HH:MM --zone IANA` | The default target is natedev. A missing end or an end over 2 hours away returns exit 2 without changes. Use `HH:MM` for today or `YYYY-MM-DDTHH:MM` for a later date. Clear starts the enforcer, prints the notice and audit, and stops work outside the allow rules. It registers stopped sessions for release. Renewals retain kept processes. |
 | `drain [target] [--holder N] --for TEXT [--keep PID]... --release-eta HH:MM --zone IANA` | Drain requires the same end time as clear. It keeps started runs and holds new work until release or expiry. |
 | `quiet [--max-wait 600]` | Waits for remaining builds; busy while any user's `cargo`, `rustc` or `cargo-nextest` run; counts each command by user (`your builds still running: 7 cargo, 5 rustc; ci-runner: 2 rustc`). Exit 1 when busy. Load does not delay it. Exit 0 prints `builds are quiet: no build runs. 1-minute load <load> is other work: <five heaviest processes>`, with user, command and current CPU percent over about one second, or `none visible`. Only success takes the CPU window: two reads of `/proc/<pid>/stat` user and system ticks divided by elapsed clock ticks; processes that end or use no CPU in the window are skipped. |
 | `wait` | Returns at once through the shared local hold check. Exit 0 permits a build only when no other session’s holder file exists. The sole holder may build. Exit 10 refuses and registers the session for release notice; exit 12 means unreadable state. Cycle release fields never grant permission. Start only on 0; after 10, wait for release and check again. |
 | `record-recipient --session-id --name` | Written by `top_level.py`. |
-| `release [target] [--holder N]` / `release --resume` | Removes its holder file first, then records released_at and release_started_at; notices follow after the last file is gone. Other holder files keep the hold in force. One notice per recipient; the memory gate orders builds. `--resume` refuses while any holder file exists. Other targets return exit 2 without changes. |
+| `release [target] [--holder N] [--words ANSWER]` / `release --resume` | Removes its holder file first, then records released_at and release_started_at; notices follow after the last file is gone. Other holder files keep the hold in force. One notice per recipient; the memory gate orders builds. `--resume` refuses while any holder file exists. Other targets return exit 2 without changes. |
 | `status` | One line per holder with since, reason and ETA, its keep list, cycle delivery rows, and the audit with `--keep <pid>` for each run that would stop; or `no build hold`. Then `release pending:` lines name unfinished releases and their unsent recipients, using the release drain's reader, and `/build:hold release` to finish them, even with no holder file. A damaged record or cycle is named with its path, error and the command that sets it aside. Status changes no file. Present files stay held despite cycle release fields. |
 | `audit` | Reads running build processes from `/proc`. Prints session-owned builds by class. Records other_session and no_session builds when a hold is in force. |
 
