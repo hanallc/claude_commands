@@ -3499,7 +3499,8 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
             reason = placement.candidate_reason_words(state.reason)
-            if destination.provider == "mac" and reason.startswith(placement.MAC_ASSIGNMENT_HOLD_PREFIX):
+            if destination.provider == "mac" and reason.startswith(
+                    (placement.MAC_ASSIGNMENT_HOLD_PREFIX, placement.LOST_MAC_CLAIM_PREFIX)):
                 mac_assignment_wait = True
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"

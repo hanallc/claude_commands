@@ -264,6 +264,9 @@ A claim writer can finish a saved retirement under `state.lock` after the saved 
 The native Mac fence keeps the mirror protected after retirement.
 The watcher clears it after it confirms the exact run ended on the saved Mac.
 While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once for each change of the reason.
+It also saves the unit and the reason in plain words in `lost-claim-reasons.json`.
+While the lost claim holds the Mac, a waiting run shows `Mac held by a lost run of <unit> since <HH:MM>: <reason>` in place of the busy text.
+A run without a unit shows its step. A live claim keeps the busy text.
 
 - `free-now --settings FILE [--repo-root DIR]` reads local records without a lock or remote command.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
