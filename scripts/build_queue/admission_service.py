@@ -6976,9 +6976,14 @@ class AdmissionServer:
                 self.pass_stale = True
 
     def _evidence_lifetime(self, key: placement.HostEvidenceKey) -> float:
-        """Return how long one probe can take: a waiting pass plus the probe time limit."""
+        """Return how long one probe can take: a waiting pass plus the probe time limit.
+
+        A natedev reading lives two waiting passes, because its next read starts one waiting pass after it ends.
+        A shorter life expires before each new reading, and a pass in that gap starts nothing on natedev.
+        Each pass also reads the natedev holds itself (_local_hold_reasons), so a new hold stops a start at once.
+        """
         reader = self.host_readers.get(key)
-        timeout = (0.0 if key.destination.provider == "local" else
+        timeout = (self._waiting_pass_interval() if key.destination.provider == "local" else
                    reader.timeout if reader is not None else self._host_probe_timeout(key))
         return self._waiting_pass_interval() + timeout
 

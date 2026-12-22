@@ -3871,7 +3871,7 @@ class PlacementTests(unittest.TestCase):
                     later = replace(later, profile=replace(later.profile,
                         peak=replace(later.profile.peak, bytes=50 * GIB)))
                 if stale_local:
-                    fixture.clock.advance(records.read_memory_config().waiting_pass_seconds + 1)
+                    fixture.clock.advance(2 * records.read_memory_config().waiting_pass_seconds + 1)
                     _ = publish_candidate(fixture, later)
                     key = fixture.server.host_evidence_key(local_only, local_only.constraints.candidates[0].destination)
                     self.assertIsInstance(fixture.server.host_evidence(key), placement.StaleHostEvidence)
