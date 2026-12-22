@@ -4749,9 +4749,7 @@ max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-version-list-dialog]::backdrop{background:transparent}
 /* The notice frame takes the height of the open windows, so no window or Later menu has a height limit. */
 :root[data-version-list-view] :is(dialog,.list-park [data-later-menu]){max-height:none}
-[data-version-list-dialog]>header{display:flex;justify-content:flex-end;
-padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
-[data-version-list-dialog] .list-review-close{position:static}
+[data-version-fallback-close]:not([hidden]){display:block;margin:8px 16px 8px auto}
 [data-version-list-dialog] [data-list]{opacity:1!important}
 [data-version-list-dialog] [data-list]>.list-table{margin:0}
 [data-version-list-dialog] [data-list]>.list-table thead,[data-version-list-dialog] [data-list]>:not(.list-table){display:none}
@@ -9606,13 +9604,20 @@ content.addEventListener('keydown',event=>{
  tableView.apply();
 });
 if(versionHost && tableView.openItem?.dataset.key===versionItem){
- const dialog=document.createElement('dialog'),header=document.createElement('header'),close=document.createElement('button');
+ const dialog=document.createElement('dialog');
  dialog.dataset.listReviewDialog='';dialog.dataset.versionListDialog='';
  dialog.setAttribute('aria-label','List item');
- close.type='button';close.className='list-review-close';close.dataset.close='';close.textContent='Close';
- header.append(close);content.before(dialog);dialog.append(header,content);
+ content.before(dialog);dialog.append(content);
+ // An older console has no Close button on the notice row.
+ let fallbackClose=null;
+ if(!versionHost.hasAttribute('data-version-row-close')){
+  fallbackClose=document.createElement('button');
+  fallbackClose.type='button';fallbackClose.className='list-review-close';
+  fallbackClose.dataset.versionFallbackClose='';fallbackClose.textContent='Close';
+  dialog.prepend(fallbackClose);
+ }
  const dismiss=()=>versionHost.dispatchEvent(new Event('version-card-closed'));
- bindConsoleDialog(dialog,dismiss);
+ bindConsoleDialog(dialog,dismiss,fallbackClose);
  dialog.addEventListener('keydown',event=>{
   if(event.key==='Escape' && !event.defaultPrevented){event.preventDefault();dismiss();}
  });
@@ -9626,8 +9631,10 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  },{capture:true});
  document.versionListBusy=versionListBusy;
  document.versionListHasWork=versionListHasWork;
- const publish=()=>versionHost.dispatchEvent(new CustomEvent('version-card-item',{
-  detail:reviewDialog.open ? '' : versionItem}));
+ const publish=()=>{
+  if(fallbackClose) fallbackClose.hidden=reviewDialog.open;
+  versionHost.dispatchEvent(new CustomEvent('version-card-item',{detail:reviewDialog.open ? '' : versionItem}));
+ };
  new MutationObserver(publish).observe(reviewDialog,{attributes:true,attributeFilter:['open']});
  new MutationObserver(publishVersionCardIdle).observe(reviewDialog,{
   subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
@@ -9638,10 +9645,15 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  const syncVersionOpen=trackDialogRoot(dialog,'data-list-review-open');
  document.documentElement.setAttribute('data-version-list-view','');
  // The notice frame takes the bottom of the lowest open window or Later menu, so the item shows whole.
- let reportedHeight=-1;
+ let reportedHeight=-1,reportedModal=false;
  const reportHeight=()=>{
-  const floats=document.querySelectorAll('dialog[open],[data-later-menu]:not([hidden]),[data-tag-choices]:not([hidden])');
-  const height=Math.ceil(Math.max(0,...[...floats].map(node=>node.getBoundingClientRect().bottom+(node===dialog ? 0 : 16))));
+  const floats=[...document.querySelectorAll('dialog[open],[data-later-menu]:not([hidden]),[data-tag-choices]:not([hidden])')];
+  const modal=floats.some(node=>node!==dialog && node.matches('dialog:modal'));
+  if(modal!==reportedModal){
+   reportedModal=modal;
+   versionHost.dispatchEvent(new Event('version-card-modal'));
+  }
+  const height=Math.ceil(Math.max(0,...floats.map(node=>node.getBoundingClientRect().bottom+(node===dialog ? 0 : 16))));
   if(height===reportedHeight) return;
   reportedHeight=height;
   versionHost.dispatchEvent(new CustomEvent('version-card-height',{detail:height}));

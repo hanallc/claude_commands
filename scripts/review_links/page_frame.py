@@ -466,6 +466,7 @@ background:var(--card);color:var(--ink);padding:6px 16px;font:15px/1.45 system-u
 .version-notice h2{margin:0;font-size:16px;font-weight:650}
 .version-notice button{margin-inline-start:auto;flex:none;padding:5px 12px;border-radius:8px;
 background:var(--card);color:var(--ink);border:1px solid var(--line);font:13px/18px system-ui,sans-serif;cursor:pointer}
+.version-notice [data-version-close]+button{margin-inline-start:0}
 .version-notice button:hover{background:var(--hover)}
 .version-notice ul{list-style:none;padding:0;margin:0}
 .version-notice li{border-top:1px solid var(--line);color:var(--ink-2)}
@@ -495,17 +496,49 @@ _VERSION_SCRIPT = r'''(() => {
  const rows=form.querySelector('ul'),failure=form.querySelector('[role=alert]');
  const cards=form.querySelector('[data-version-cards]'),workspace=document.querySelector('.workspace');
  const shell=document.querySelector('#console-shell');
+ const closeButton=document.createElement('button');
+ closeButton.type='button';
+ closeButton.dataset.versionClose='';
+ closeButton.textContent='Close';
+ closeButton.addEventListener('click',dismissCard);
  const listDrafts=new Map(),hiddenCards=new Map(),heldKeys=new Set(),pendingClears=[];
+ const modalBackground=[];
  let current,visible='',reading=false,clearing=false,card,selected='',opener='',requested='',edit=0;
  let refreshPending=false,revealKey='';
  const itemLink=key=>rows.querySelector('a[data-version-item="'+CSS.escape(key)+'"]');
  const itemURL=key=>new URL('/console/studio.html?'+new URLSearchParams({item:key,reveal:'1'}),location.href);
  const cardBusy=()=>card?.contentDocument?.versionListBusy?.();
+ const cardModal=()=>card?.contentDocument?.querySelector('dialog:modal:not([data-version-list-dialog])');
+ function syncModalBackground(){
+  if(!cardModal()){
+   for(const element of modalBackground.splice(0)) element.inert=false;
+   return;
+  }
+  if(modalBackground.length) return;
+  // A modal in the item frame can only make its own document inert.
+  for(let node=card;node!==document.body;node=node.parentElement){
+   for(const sibling of node.parentElement.children){
+    if(sibling===node || sibling.inert) continue;
+    sibling.inert=true;
+    modalBackground.push(sibling);
+   }
+  }
+ }
+ function placeCloseButton(){
+  const anchor=selected ? itemLink(card.dataset.versionRow) : null;
+  const clear=anchor?.parentElement.querySelector('button[name="clear"]');
+  if(!clear) closeButton.remove();
+  else if(closeButton.nextElementSibling!==clear) clear.before(closeButton);
+ }
  function selectItem(key){
   if(key===selected) return;
   itemLink(selected)?.setAttribute('aria-expanded','false');
   selected=key;
   itemLink(selected)?.setAttribute('aria-expanded','true');
+  placeCloseButton();
+ }
+ function dismissCard(){
+  if(!cardModal()) closeCard();
  }
  function closeCard(){
   workspace.scrollTop=0;
@@ -514,6 +547,7 @@ _VERSION_SCRIPT = r'''(() => {
    hiddenCards.set(requested,card);
   }else card?.remove();
   card=null;
+  syncModalBackground();
   requested='';
   selectItem('');
   const link=itemLink(opener);
@@ -547,17 +581,25 @@ _VERSION_SCRIPT = r'''(() => {
  function render(data){
   current=data;
   const signature=JSON.stringify(data.changes);
-  const focused=notice.contains(document.activeElement);
+  const active=document.activeElement;
+  const focused=notice.contains(active);
   const changed=signature!==visible;
-  const position=changed ? [...rows.children].findIndex(row=>row.contains(document.activeElement)) : -1;
+  const oldRow=changed && rows.contains(active) ? active.closest('li') : null;
+  const position=oldRow ? [...rows.children].indexOf(oldRow) : -1;
+  const key=oldRow?.querySelector('a').dataset.versionItem;
   if(changed){
    visible=signature;
    renderRows(data.changes);
   }
   syncRows();
   if(focused && position>=0){
-   const target=rows.children[Math.min(position,rows.children.length-1)]?.querySelector('button');
-   (target || document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
+   const link=itemLink(key);
+   const row=link?.closest('li') ?? rows.children[Math.min(position,rows.children.length-1)];
+   const target=active===closeButton
+    ? (closeButton.isConnected ? closeButton : link)
+    : row?.querySelector(active.matches('a') ? 'a' : 'button[name="clear"]');
+   (target && !target.closest('li').hidden ? target :
+    document.querySelector('.nav-entry[aria-current], [data-console-page]:not([hidden])'))
     ?.focus({preventScroll:true});
   }else if(focused && notice.hidden) document.querySelector('.nav-entry[aria-current]')?.focus({preventScroll:true});
  }
@@ -576,6 +618,7 @@ _VERSION_SCRIPT = r'''(() => {
    row.append(link,title,button);
    return row;
   }));
+  placeCloseButton();
  }
  function reportFailure(message){
   showActionFailure(failure,message);
@@ -639,12 +682,14 @@ _VERSION_SCRIPT = r'''(() => {
    card=hidden;requested=key;
    card.hidden=false;
    syncRows();
+   syncModalBackground();
    if(card===hidden) revealCard(card);
    hidden.dispatchEvent(new Event('version-card-shown'));
    return true;
   }
   if(!card){
    const frame=card=document.createElement('iframe');frame.title='List item';frame.dataset.versionCard='';
+   frame.dataset.versionRowClose='';
    frame.listDrafts=listDrafts;
    frame.addEventListener('version-card-closed',()=>{if(card===frame) closeCard();});
    frame.addEventListener('version-card-held',event=>{
@@ -680,6 +725,9 @@ _VERSION_SCRIPT = r'''(() => {
    frame.addEventListener('version-card-target',event=>{
     if(card===frame) openCard(event.detail,frame.dataset.versionRow);
    });
+   frame.addEventListener('version-card-modal',()=>{
+    if(card===frame) syncModalBackground();
+   });
    frame.addEventListener('version-card-height',event=>{
     frame.style.height=event.detail+'px';
     if(card!==frame || revealKey!==frame.dataset.versionKey) return;
@@ -710,8 +758,12 @@ _VERSION_SCRIPT = r'''(() => {
   const key=link.dataset.versionItem;
   if(openCard(key)) opener=key;
  });
+ // A press on the inert background can still move focus out of the frame.
+ document.addEventListener('pointerdown',event=>{
+  if(cardModal()) event.preventDefault();
+ },{capture:true});
  document.addEventListener('keydown',event=>{
-  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();closeCard();}
+  if(event.key==='Escape' && card && !event.defaultPrevented){event.preventDefault();dismissCard();}
  });
  document.addEventListener('visibilitychange',refresh);
  window.addEventListener('focus',refresh);
@@ -1215,10 +1267,10 @@ function trackDialogRoot(dialog,attribute,match='[open]',attributes=['open']){
 
 CONSOLE_DIALOG_SCRIPT = DIALOG_ROOT_SCRIPT + '''
 // A dialog takes one binding. A second call for the same dialog does nothing.
-function bindConsoleDialog(dialog,close){
+function bindConsoleDialog(dialog,close,button=dialog.querySelector('[data-close]')){
  if(dialog.dataset.consoleDialogBound) return;
  dialog.dataset.consoleDialogBound='true';
- dialog.querySelector('[data-close]').addEventListener('click',()=>close());
+ button?.addEventListener('click',()=>close());
  dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
  let pressedBackdrop=false;
  dialog.addEventListener('pointerdown',event=>{pressedBackdrop=event.target===dialog;});

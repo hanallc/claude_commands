@@ -134,7 +134,24 @@ VERSION_BROWSER_PROBE = version_probe(br"""
  const list=()=>document.querySelector('iframe[data-console-page="studio"]');
  const frame=()=>document.querySelector('iframe[data-version-card]');
  const overlay=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-list]');
+ const closeButton=()=>notice.querySelector('[data-version-close]');
+ const clearButton=()=>notice.querySelector('li button[name="clear"]');
  const workspace=document.querySelector('.workspace');
+ const checkItemButtons=(link,card=frame())=>{
+  const row=link.closest('li');
+  const close=row.querySelector('[data-version-close]'),clear=row.querySelector('button[name="clear"]');
+  const title=row.querySelector('span').getBoundingClientRect();
+  const rowBox=row.getBoundingClientRect(),clearBox=clear.getBoundingClientRect();
+  check(close?.textContent==='Close' && close.parentElement===row && close.nextElementSibling===clear,
+        'Close is on the item line before Clear.');
+  const closeBox=close.getBoundingClientRect();
+  const tolerance=0.1;
+  check(Math.abs(closeBox.top-clearBox.top)<=tolerance && title.right<=closeBox.left+tolerance &&
+        closeBox.right<=clearBox.left+tolerance && clearBox.right<=rowBox.right+tolerance,
+        'The title, Close and Clear fit on the item line.');
+  check(!card.contentDocument.querySelector('[data-version-list-dialog] > :is(header,[data-version-fallback-close])'),
+        'The item uses only the Close on its notice row.');
+ };
  // The item shows whole under its row, above the next row, and the Studio page moves down below the notice.
  const fitted=()=>{
   const card=frame(),window=card?.contentDocument.querySelector('[data-version-list-dialog][open]');
@@ -173,17 +190,56 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(!notice.hidden && matchMedia('(prefers-color-scheme:dark)').matches &&
         innerWidth===1440 && innerHeight===900,'The notice shows in a 1440 by 900 dark console.');
   if(proof) return;
+  const legacy=document.createElement('iframe');
+  legacy.dataset.versionCard='';
+  const legacyUrl=new URL(links()[0].href);
+  legacyUrl.searchParams.set('version-card','1');
+  legacy.src=legacyUrl;
+  legacy.addEventListener('version-card-closed',()=>legacy.remove());
+  document.body.append(legacy);
+  const legacyDialog=()=>legacy.contentDocument.querySelector('[data-version-list-dialog][open]');
+  await until(legacyDialog,'The item did not open in the older console frame.');
+  const legacyClose=[...legacyDialog().querySelectorAll('button')].filter(button=>button.textContent==='Close');
+  check(legacyClose.length===1 && legacyClose[0].getClientRects().length,
+        'The item has one visible Close when the console has none.');
+  legacyClose[0].click();
+  check(!legacy.isConnected,'Close dismisses the item in the older console.');
   links()[0].click();
   check(links()[0].getAttribute('aria-expanded')==='false','The link waits for the item to open.');
   await until(()=>overlay()?.querySelector('[data-number="504"]'),'The List 504 overlay did not open.');
   const card=frame();
-  const close=card.contentDocument.querySelector('dialog[open] [data-close]');
-  check(close?.textContent==='Close','The shared List overlay shows Close.');
   check(new URL(card.src).pathname==='/console/studio.html','The overlay uses the Studio route.');
-  check(close.getBoundingClientRect().bottom<overlay().getBoundingClientRect().top,
-        'The Close button is above the List row.');
   check(links()[0].getAttribute('aria-expanded')==='true','The link is selected when the item opens.');
+  checkItemButtons(links()[0]);
+  const phone=document.createElement('iframe');
+  phone.style.cssText='width:320px;height:900px;border:0';
+  phone.src='/version-browser?page=studio&phone=1';
+  document.body.append(phone);
+  const phoneLink=()=>phone.contentDocument.querySelector('.version-notice li a');
+  await until(phoneLink,'The phone console did not show the notice.');
+  const phoneView=phone.contentWindow;
+  check(phoneView.innerWidth===320 && phoneView.matchMedia('(max-width:480px)').matches,
+        'The console uses the phone layout at 320 pixels. Found '+phoneView.innerWidth+'.');
+  phoneLink().click();
+  const phoneCard=()=>phone.contentDocument.querySelector('iframe[data-version-card]');
+  await until(()=>phoneLink().getAttribute('aria-expanded')==='true','The phone console did not open the item.');
+  checkItemButtons(phoneLink(),phoneCard());
+  phone.remove();
   await placedUnder(0);
+  const send=window.fetch;
+  const title=links()[0].nextElementSibling;
+  closeButton().focus();
+  window.fetch=async (url,options)=>{
+   const response=await send(url,options);
+   if(!url.endsWith('/version-notice') || options?.method==='POST' || !response.ok) return response;
+   const data=await response.json();
+   data.changes[0].title='The notice title has changed.';
+   return Response.json(data);
+  };
+  window.dispatchEvent(new Event('focus'));
+  await until(()=>!title.isConnected,'The notice did not replace the row after a title change.');
+  check(document.activeElement===closeButton(),'Close keeps focus when the notice replaces a row.');
+  window.fetch=send;
   const relatedReview=()=>overlay()?.querySelector('a[data-list-review-card]');
   await until(relatedReview,'The List item did not show its Review link.');
   relatedReview().click();
@@ -205,18 +261,53 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   check(frame()===listCard && overlay().querySelectorAll('[data-list-item]').length===1,
         'One overlay shows the selected item.');
   check(notice.querySelector('a[aria-expanded="true"]')===links()[1],'The replacement link is selected.');
+  checkItemButtons(links()[1]);
   await placedUnder(1);
   const dialog=listCard.contentDocument.querySelector('dialog[open]');
   const realm=listCard.contentWindow;
+  const form=dialog.querySelector('[data-feedback-form]');
+  form.querySelector('[data-later-toggle]').click();
+  form.querySelector('[data-later-choose]').click();
+  const words=form.querySelector('[data-schedule-words]');
+  words.value='Keep the recurrence edit.';
+  words.dispatchEvent(new realm.Event('input',{bubbles:true}));
+  const repeat=form.querySelector('[data-repeat]');
+  repeat.value='custom';
+  repeat.dispatchEvent(new realm.Event('change'));
+  const recurrence=listCard.contentDocument.querySelector('[data-custom-repeat]:modal');
+  check(recurrence,'The Custom recurrence window is open.');
+  const interval=recurrence.querySelector('[data-repeat-interval]');
+  interval.value='2';
+  interval.focus({preventScroll:true});
+  const sendInput=async input=>{
+   const response=await fetch('/version-input',{method:'POST',body:JSON.stringify(input)});
+   check(response.ok,'Firefox could not send the input. '+await response.text());
+  };
+  closeButton().scrollIntoView({block:'nearest'});
+  const {x,y,width,height}=closeButton().getBoundingClientRect();
+  await sendInput([Math.floor(x+width/2),Math.floor(y+height/2)]);
+  check(frame()===listCard && recurrence.open && interval.value==='2','Close keeps the unsaved recurrence edit.');
+  const activeInItem=()=>listCard.contentDocument.activeElement;
+  check(document.activeElement===listCard && activeInItem()===interval,'Clicking Close keeps focus in the modal.');
+  await sendInput('Tab');
+  check(document.activeElement===listCard && activeInItem()!==interval && recurrence.contains(activeInItem()),
+        'Tab moves to another control in the modal.');
+  links()[1].closest('li').querySelector('button[name="clear"]').focus();
+  check(document.activeElement===listCard,'Clear cannot receive focus while the modal is open.');
+  await sendInput('Escape');
+  await until(()=>!recurrence.isConnected,'The recurrence window did not close.');
+  check(frame()===listCard && interval.value==='2','Escape closes only the recurrence window.');
+  form.querySelector('[data-later-toggle]').click();
   dialog.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   await until(()=>!frame(),'Escape did not close the overlay.');
   check(list().contentDocument===page && document.activeElement===links()[1],'Escape restores the page and link.');
   check(workspace.scrollTop===0 && workspace.scrollHeight<=workspace.clientHeight,'Escape gives back the page in place.');
   links()[2].click();
   await until(()=>overlay()?.textContent.includes('The List item is closed.'),'The closed List item did not open.');
-  frame().contentDocument.querySelector('dialog[open] [data-close]').click();
+  checkItemButtons(links()[2]);
+  closeButton().click();
   await until(()=>!frame(),'Close did not close the overlay.');
-  const send=window.fetch;
+  check(!closeButton() && document.activeElement===links()[2],'Close returns focus to the item link.');
   const refuseClear=()=>{
    window.fetch=(url,options)=>{
     if(url.endsWith('/version-notice') && options?.method==='POST') options.body.set('token','bad-token');
@@ -224,12 +315,12 @@ VERSION_BROWSER_PROBE = version_probe(br"""
    };
   };
   refuseClear();
-  notice.querySelector('li button').click();
+  clearButton().click();
   const failure=notice.querySelector('[role=alert]');
   await until(()=>!failure.hidden,'The refusal did not show the failure line.');
   check(links().length===3,'A refused Clear keeps the lines.');
   window.fetch=send;
-  notice.querySelector('li button').click();
+  clearButton().click();
   await until(()=>links().length===2,'Clear did not remove the first line.');
   check(failure.hidden && links()[0].textContent==='#499','Clear removes only its line.');
   refuseClear();
@@ -247,8 +338,10 @@ VERSION_BROWSER_PROBE = version_probe(br"""
   await until(()=>notice.hidden,'The retry did not hide the empty notice.');
   await publish();
   await until(()=>!notice.hidden && links().length===3,'The notice did not show the fixture lines again.');
+  links()[0].click();
+  await until(closeButton,'The item did not open before Clear all.');
   notice.querySelector('header button').click();
-  await until(()=>notice.hidden && links().length===0,'Clear all did not remove the populated notice.');
+  await until(()=>notice.hidden && links().length===0 && !frame(),'Clear all did not remove the notice and item.');
   check(list().contentDocument===page,'Clear all leaves Studio open.');
 """)
 
@@ -8070,7 +8163,7 @@ addEventListener('DOMContentLoaded', async () => {
   check(studioStyle.scrollbarColor===colors && workspaceStyle.scrollbarColor===colors,
         'Studio and the page use dark scrollbar colors. Found '+
         studioStyle.scrollbarColor+' and '+workspaceStyle.scrollbarColor+'.');
-  banner(504).closest('li').querySelector('button').click();
+  banner(504).closest('li').querySelector('button[name="clear"]').click();
   await until(()=>!banner(504) && !frame(),'The Clear of the open item did not close it.');
   check(getComputedStyle(workspace).overflowY!=='auto','The page stops its scroll when the item closes.');
 """))
@@ -8180,7 +8273,9 @@ addEventListener('DOMContentLoaded', async () => {
   await until(()=>item(491),'The Blocked by link did not open closed List 491.');
   check(frame()===card && card.contentDocument.querySelectorAll('[data-list-item]').length===1,
         'The Blocked by link replaces the item in the same overlay.');
-  card.contentDocument.querySelector('[data-version-list-dialog] [data-close]').click();
+  const close=document.querySelector('.version-notice [data-version-close]');
+  check(close?.parentElement===banner(504).closest('li'),'Close stays on the source row for a linked item.');
+  close.click();
   await until(()=>!frame(),'Close did not close the linked item.');
   check(list().contentDocument===underlying && document.activeElement===banner(504),'Close returns focus to the notice link.');
 """), linked_items=True)
@@ -8201,7 +8296,7 @@ addEventListener('DOMContentLoaded', async () => {
   await until(()=>item(504),'The source item did not reopen.');
   check(wordsBox(504).value===words,'Reopening the source item restores its Tell draft.');
   check(!wordsBox(504).form.querySelector('[value="tell"]').disabled,'The restored draft can be sent.');
-  frame().contentDocument.querySelector('[data-version-list-dialog] [data-close]').click();
+  document.querySelector('.version-notice [data-version-close]').click();
   await until(()=>!frame(),'Close did not close the overlay.');
   banner(504).click();
   await until(()=>item(504),'The source item did not reopen after Close.');
@@ -8561,7 +8656,7 @@ addEventListener('DOMContentLoaded', async () => {
                 if route.path == "/version-browser":
                     if parse_qs(route.query).get("shot") == ["1"]:
                         atomic_file.write_text_atomic(state, json.dumps(asdict(notice)))
-                    self.html_response(200, page)
+                    self.html_response(200, shell if parse_qs(route.query).get("phone") == ["1"] else page)
                     return None
                 if route.path == "/version-publish":
                     atomic_file.write_text_atomic(state, json.dumps(asdict(notice)))
@@ -8572,6 +8667,26 @@ addEventListener('DOMContentLoaded', async () => {
             @override
             def do_POST(self) -> None:
                 nonlocal step
+                if self.path == "/version-input":
+                    payload = cast(list[int] | Literal["Tab", "Escape"],
+                                   json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                    source: dict[str, object]
+                    if isinstance(payload, list):
+                        x, y = payload
+                        source = {"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+                                  "actions": [{"type": "pointerMove", "origin": "viewport", "x": x, "y": y, "duration": 0},
+                                              {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}
+                    else:
+                        key = {"Tab": "\ue004", "Escape": "\ue00c"}[payload]
+                        source = {"type": "key", "id": "keyboard",
+                                  "actions": [{"type": "keyDown", "value": key}, {"type": "keyUp", "value": key}]}
+                    try:
+                        _ = browser.command("WebDriver:PerformActions", {"actions": [source]})
+                    except RuntimeError as error:
+                        self.json_response(500, {"reason": str(error)})
+                    else:
+                        self.json_response(200, {})
+                    return
                 if self.path in ("/version-step", "/version-results"):
                     payload = self.rfile.read(int(self.headers["Content-Length"]))
                     if self.path == "/version-step":
