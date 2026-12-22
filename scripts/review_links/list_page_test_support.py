@@ -3174,7 +3174,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);
-   return new Promise(resolve=>{finishWordsStatus=result=>resolve({ok:true,json:async()=>result});});
+   return new Promise(resolve=>{finishWordsStatus=result=>resolve({ok:true,status:200,json:async()=>result});});
   }
   if(query.has('item-state')){
    const key=query.get('keeper')+'/'+query.get('item-state');
