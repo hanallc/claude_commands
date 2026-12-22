@@ -1189,6 +1189,22 @@ def _skip_submission_list_filing(
         review_submissions.skip_list_filing(saved, reason)
 
 
+def submission_delivery_path(saved: review_submissions.SavedSubmission, status: change_page.DeliveryStatus,
+                             row: str) -> Path:
+    """Reuse a claim from before registration. Start new owner claims on the registered item."""
+    path = saved.original_path
+    if row != saved.request_id:
+        return path
+    if (isinstance(saved.record, update_registration.QuestionRecord)
+            and update_registration.list_question_path(saved.path) and path != saved.path
+            and not update_registration.list_question_path(path)
+            and not change_routing.delivery_path(status.root, path, row).is_file()):
+        path = saved.path
+    if path == saved.path and saved.owner != saved.recipient_id:
+        return status.previous_submission_source(row, path)
+    return path
+
+
 def _claim_submission_delivery(address: review_submissions.SubmissionAddress, status: change_page.DeliveryStatus,
                                claims: ExitStack, *, words: str = "", evidence_page: str = ""
                                ) -> SubmissionDeliveries:
@@ -1200,18 +1216,15 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             return SubmissionDeliveries()
         saved = located.saved()
         if not saved.awaiting_reply:
+            # A replay must leave the first message for recovery until the moved save succeeds.
+            if (review_submissions.stored_question(saved.record)
+                    and not change_routing.delivery_path(status.root, saved.original_path, saved.request_id).is_file()):
+                return SubmissionDeliveries()
             copy = save_submission_assignee_copy(saved, status)
             review_submissions.clear_initial_delivery(address)
             return SubmissionDeliveries(assignee=copy)
-        row, path = saved.request_id, saved.original_path
-        # Keep a claim from before the move. Start a new claim on the registered item.
-        if (isinstance(saved.record, update_registration.QuestionRecord)
-                and update_registration.list_question_path(saved.path) and path != saved.path
-                and not update_registration.list_question_path(path)
-                and not change_routing.delivery_path(status.root, path, row).is_file()):
-            path = saved.path
-        if path == saved.path and saved.owner != saved.recipient_id:
-            path = status.previous_submission_source(row, path)
+        row = saved.request_id
+        path = submission_delivery_path(saved, status, row)
         placeholder = change_page.ReviewPage(path, path.parent, (row,), '')
         stored = status.metadata_page(placeholder)
         slots = status.slots(placeholder, row)
@@ -1300,7 +1313,8 @@ def save_submission_assignee_copy(saved: review_submissions.SavedSubmission,
     message = f'New {saved.kind.value} {_submission_reference(saved)}. You are the assignee.'
     atomic_file.sync_folder(saved.path.parent)
     author = new_item_dialog.filing_author(new_item_dialog.command_filing(saved.details.notice))
-    return save_assignee_copy(saved.original_path, saved.details.request_id, assignment.id, message, saved.words, status,
+    source = submission_delivery_path(saved, status, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX)
+    return save_assignee_copy(source, saved.details.request_id, assignment.id, message, saved.words, status,
                               author=author)
 
 
@@ -1408,7 +1422,7 @@ def recover_submission_deliveries(status: change_page.DeliveryStatus, review_pat
                 finally:
                     copy = claim_saved_assignee_copy(deliveries.assignee, status, claims=claims)
                     change_page.deliver(copy, status)
-        except (OSError, ValueError, RuntimeError, staff.StaffRefused) as error:
+        except Exception as error:
             print(f"Review first message {pending.address.request_id}: {error}", file=sys.stderr)
 
 

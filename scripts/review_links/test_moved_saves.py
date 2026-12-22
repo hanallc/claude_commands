@@ -13,10 +13,11 @@ from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import family_move, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_page, for_you_page, list_page, new_item_dialog
-from scripts.review_links import reply_proofs, review_actions, review_items, review_page, review_submissions, save_receipts, send_hold
+from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, new_item_dialog
+from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_submissions, save_receipts, send_hold
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.test_review_submissions import PNG
 
@@ -121,7 +122,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
     def test_restart_sends_the_pending_message_once(self) -> None:
         case, key, row = self.filed_studio_team_question()
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
-        with patch.object(list_page, "deliver"):
+        with patch.object(self.server, "deliver_list_notice"):
             status, body = self.post(review_page.PAGE_PATH, case.body(key, "answer", "Use blue."))
             self.assertEqual(status, 200, body)
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
@@ -161,6 +162,109 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIn(review_page.card_url(key), item.report.words)
         self.assertEqual(path.read_bytes(), original)
 
+    def test_failed_message_enters_the_server_retry(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as failed:
+            status, body = self.post(review_page.PAGE_PATH, case.body(key, "answer", "Use blue."))
+            self.assertEqual(status, 200, body)
+            failed.assert_called_once()
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            self.server.retry_studio_notices()
+            self.server.retry_studio_notices()
+            sent.assert_called_once()
+        notice, = the_list.feedback_requests(list_records.load(row.keeper, row.item.id)).values()
+        self.assertEqual(notice.state, "sent")
+
+    def test_studio_answer_to_registered_question_after_move(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        members = staff.snapshot()
+        keeper = review_submissions.list_producer(conf.read("console"), members)
+        assert isinstance(keeper, staff.StaffRow)
+        list_settings.write_routes(list_records.folder(keeper.id), {Family.QUESTIONS: Route.MOVED})
+        scope = read_production(owner, members)
+        identities = update_registration.QuestionStaff.for_record(members)
+        title = "Which layout should the page use?"
+        parts = update_registration.QuestionParts(ask=title, context="Both choices fit the page.",
+                                                  items=[], recommend="", choices=[])
+        with patch.object(update_registration, "review_open_question",
+                          return_value=update_registration.ReviewedQuestion("Checked", "Checked")):
+            update_registration.ask(scope, title, parts, case.fixture.unit.id, update_registration.Ranking(),
+                                    identities=identities)
+        record, = update_registration.question_records(scope, identities)
+        key = review_items.question_record_key(record)
+        _ = self.enterContext(patch.object(self.server, "delivery_status", case.status))
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = self.enterContext(patch.object(self.server, "review_cache", cache))
+        form = case.refusal_answer(cache.get(), key, "Keep the draft.")
+        headers = {review_page.SAVE_ATTEMPT_HEADER: "a" * 32, review_page.DELIVERY_RESULT_HEADER: "1"}
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200, body)
+            sent.assert_called_once()
+        item = list_records.load(keeper.id, record.path.stem)
+        self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
+        assert item.conversation is not None
+        self.assertEqual(item.conversation.messages[-1].request, "review/" + "a" * 32)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+
+    def test_close_registered_refusal_after_move(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        record = case.file_refusal(case.fixture.unit)
+        key = review_items.question_record_key(record)
+        card = "close-refusal/" + key.split("/", 1)[1] + "/" + update_registration.staff_question_exchange_id(record.item)
+        form = urlencode({"card": card, "token": self.server.new_item_token})
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff") as sent:
+            status, body = self.post(for_you_page.CLEAR_PATH, form, origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual(status, 200, body)
+            sent.assert_not_called()
+        self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
+
+    @legacy_question_store()
+    def test_close_before_move_needs_no_message(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        record = case.file_refusal(case.fixture.unit)
+        key = review_items.question_record_key(record)
+        card = "close-refusal/" + key.split("/", 1)[1] + "/" + update_registration.staff_question_exchange_id(record.item)
+        form = urlencode({"card": card, "token": self.server.new_item_token})
+        request = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: request}
+        with (patch.object(review_link, "review_root", return_value=self.server.root),
+              self.server.send_holds.direct(for_you_page.CLEAR_PATH, headers, form.encode(), request) as pending):
+            assert isinstance(pending, send_hold.DirectSave)
+            for_you.clear_card(card)
+            list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+            self.assertIsInstance(save_receipts.check(for_you_page.CLEAR_PATH, headers, form.encode(), request),
+                                  save_receipts.Done)
+            later = save_receipts.decide(self.server.root, for_you_page.CLEAR_PATH, {"card": card},
+                                         key, request, "", float("inf"))
+            self.assertIsInstance(later.receipt, save_receipts.NotDone)
+            pending.result = send_hold.HeldResponse(200, "application/json", b"{}")
+
+    def test_question_alias_uses_the_planned_item(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        saved = self.staged_legacy_question(request)
+        key = update_registration.staff_question_source_key(update_registration.read_question_record(saved.path))
+        planned = family_move.PlannedRecord(key=key, path=str(saved.path), digest="", item=row.item.id,
+                                             open=True, group="history")
+        family_move.write_plan(family_move.Plan(Family.QUESTIONS, row.keeper, (planned,)))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for name in (key, "submission/question/" + saved.request_id, saved.key):
+                page = self.request(review_page.PAGE_PATH + "?" + urlencode({"filed": name}))
+                url = cast(dict[str, str], json.loads(page.body))["url"]
+                self.assertIn(row.item.id, url)
+                status, body = self.post(review_page.PAGE_PATH, case.body(name, "answer", "Use blue."))
+                self.assertEqual(status, 200, body)
+                self.assertEqual(cast(dict[str, str], json.loads(body))["studio_url"], url)
+            self.assertEqual(sent.call_count, 3)
+        self.assertEqual(len(the_list.records(row.keeper)), 1)
+
     def test_close_item_keeps_the_refusal_open(self) -> None:
         case, _, row = self.filed_studio_team_question()
         record = case.file_refusal(case.fixture.unit)
@@ -171,7 +275,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         assert isinstance(route, the_list.ExchangeDestination)
         identity = f"L{route.destination.number}"
         before = list_records.load(row.keeper, identity)
-        card = "close-refusal/" + key.split("/", 1)[1] + "/" + update_registration.staff_question_exchange_id(record.item)
+        card = "close-refusal/" + key.split("/", 1)[1] + "/" + update_registration.staff_question_episode_id("previous")
         form = urlencode({"card": card, "token": self.server.new_item_token})
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
         request = send_hold.new_hold_id()

@@ -686,15 +686,20 @@ const rowsPath=document.querySelector('[data-stops-now]').dataset.stopsPath;
 const status=document.querySelector('[data-for-you-answer-sent]');
 const fetchPage=window.fetch.bind(window);
 const partialToken='fixture-partial-read';
-let held=false,partial=false,kept=false,wordsSaved=false,cardBeforePartial;
+let held=false,partial=false,kept=false,wordsSaved=false,cardBeforePartial,itemLink;
+const studio_url='/console/studio.html#item=keeper%2FL37';
 window.fetch=async(url,options)=>{
  const response=await fetchPage(url,options);
  if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
  if(typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
     response.headers.get('X-Send-Hold')!=='pending'){
-  wordsSaved=(await response.clone().json()).words_saved===true;
+  const result=await response.clone().json();
+  wordsSaved=result.words_saved===true;
+  return Response.json({...result,studio_url});
  }
  if(wordsSaved && !partial && url===rowsPath && response.ok){
+  const link=document.querySelector('[data-report-receipt] a');
+  if(link) itemLink=[link.textContent,new URL(link.href).searchParams.get('at.studio')];
   const page=await response.clone().text();
   const card=currentCard();
   if(!partial && card?.hasAttribute('data-refusal-delivery') &&
@@ -718,7 +723,7 @@ const observer=new MutationObserver(()=>{
 const timer=setTimeout(finish,19000);
 function finish(){
  clearTimeout(timer);observer.disconnect();
- done({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
+ done({held,partial,kept,wordsSaved,itemLink,removed:!currentCard(),status:status.hidden ? null : status.textContent});
 }
 observer.observe(cards,{attributeFilter:['data-clear-token']});
 observer.observe(status,{attributeFilter:['hidden']});
@@ -728,6 +733,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
                     "held": True, "partial": True, "kept": True, "wordsSaved": True, "removed": True,
+                    "itemLink": ["List item 37", "/console/studio.html#item=keeper%2FL37"],
                     "status": "Answer sent.",
                 })
         send.assert_called_once()

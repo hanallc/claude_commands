@@ -1382,6 +1382,7 @@ async function save(row,form,outcome){
    throw new Error(reply.reason || 'The answer could not be saved. Try again.');
   }
   saved=true;
+  showMovedItem(reply);
   if(skip){
    const stillNext=navigation===skipPosition;
    rows=rows.filter(card=>card!==row);rows.push(row);

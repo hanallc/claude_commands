@@ -4466,11 +4466,32 @@ class MovedQuestion:
             if held is not None:
                 if held.question != source.question:
                     raise ListError(f"{item.id}: conflicting question in {key[0]}/{key[1]}.")
+                if isinstance(source.asked_at, list_exchange.TimeNotRecorded):
+                    source = replace(source, asked_at=held.asked_at)
                 if isinstance(held.answer, list_exchange.ExchangeAnswer):
                     if isinstance(source.answer, list_exchange.ExchangeAnswer):
                         if held.answer.text != source.answer.text:
                             raise ListError(f"{item.id}: conflicting reply in {key[0]}/{key[1]}.")
-                        source = replace(source, answer=replace(source.answer, read=held.answer.read))
+                        unknown = list_exchange.UNRECORDED_ANSWERER
+                        if held.answerer != unknown and source.answerer not in (unknown, held.answerer):
+                            raise ListError(f"{item.id}: conflicting reply author in {key[0]}/{key[1]}.")
+                        when = held.answer.time
+                        if isinstance(when, list_exchange.TimeNotRecorded):
+                            when = source.answer.time
+                        elif isinstance(source.answer.time, datetime) and when != source.answer.time:
+                            raise ListError(f"{item.id}: conflicting reply time in {key[0]}/{key[1]}.")
+                        author = source.answerer if held.answerer == unknown else held.answerer
+                        read = source.answer.read if held.answer.read is list_exchange.AnswerRead.UNKNOWN else held.answer.read
+                        source = replace(source, answerer=author, answer=replace(held.answer, time=when, read=read))
+                        if isinstance(held.binding, list_exchange.ExchangeBinding):
+                            binding = held.binding
+                            if isinstance(source.binding, list_exchange.ExchangeBinding) and source.binding.slot_id:
+                                if binding.slot_id and binding.slot_id != source.binding.slot_id:
+                                    raise ListError(f"{item.id}: conflicting slot in {key[0]}/{key[1]}.")
+                                if not binding.slot_id and not isinstance(binding.question, list_exchange.QuestionSlot):
+                                    binding = replace(binding, question=replace(binding.question, slot_id=source.binding.slot_id))
+                            source = replace(source, binding=binding,
+                                             legacy_binding=held.legacy_binding if binding == held.binding else "")
                     else:
                         source = replace(held, asked_at=source.asked_at, asker=source.asker)
             saved[key] = source
@@ -4493,7 +4514,6 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
                 raise ListError(f"{identity}: the question has no free number for its link.")
             changed = replace(changed, conversation=registration.conversation,
                               question_registration=update_registration.question_metadata(registration.record))
-            write_text_atomic(link, f"{keeper}/{identity}.md\n", new_file_mode=0o600)
         # Keep the original format of older fields and log entries.
         encoded = _item_record(changed).fields
         for name in ("filed_exchanges", "conversation", "question_registration"):
@@ -4501,6 +4521,20 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
                 stored.fields[name] = encoded[name]
         before = _folder_stamp(store.folder())
         _publish_item(store, changed, stored, first_registration=registration is not None and not item.question_registration)
+        if registration is not None:
+            write_text_atomic(update_registration.question_link(registration.record), f"{keeper}/{identity}.md\n",
+                              new_file_mode=0o600)
+        destination = list_destination.ListDestination(keeper, item.number)
+        for key in {entry.source_key for entry in moved.exchanges}:
+            receipt = _exchange_path(key).with_suffix(".saved")
+            if receipt.is_file():
+                lines = receipt.read_text().splitlines()
+                current = {entry.exchange_id: entry for entry in changed.filed_exchanges if entry.source_key == key}
+                replacements = {_exchange_receipt_line(destination, old): _exchange_receipt_line(destination, current[old.exchange_id])
+                                for old in item.filed_exchanges if old.source_key == key}
+                updated = [replacements.get(line, line) for line in lines]
+                if updated != lines:
+                    write_text_atomic(receipt, "\n".join(updated) + "\n", new_file_mode=0o600)
         _record_handoffs(store.owner, changed, before)
 
 

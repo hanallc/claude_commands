@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
+from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from scripts.list_stop import admission, list_stop
 from scripts.list_stop.proof import Proof
 from scripts.production import family_move, family_move_proof, list_exchange, list_records, list_settings
 from scripts.production import record_store, staff, the_list, update_registration
+from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 
@@ -41,6 +43,7 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual({row["key"]: row["item"] for row in plan.records},
                          {key: item.id, update_registration.staff_question_source_key(stored): family_move.STORED})
         family_move.write_plan(plan)
+        baseline = family_move.inventory(plan)
         pending = family_move.missing_words(family_move.read_plan(family))
         self.assertEqual(list(pending), [item.id])
         pending[item.id].save()
@@ -54,13 +57,19 @@ class FamilyMoveTests(ListPageFixture):
         for reason, source, held in (
                 ("open instead of closed", closed, replace(closed, answer=list_exchange.QuestionWithoutAnswer.OPEN)),
                 ("wrong direction", closed, replace(closed, direction=list_exchange.Direction.ANSWER_TO_NATE)),
-                ("missing binding", closed, replace(closed, binding=list_exchange.UnboundExchange.LEGACY)),
-                ("wrong reply author", answered, replace(answered, answerer=DWIGHT.id))):
+                ("missing binding", closed, replace(closed, binding=list_exchange.UnboundExchange.LEGACY))):
             with self.subTest(reason=reason):
                 stale = replace(after, filed_exchanges=(held,))
                 self.assertEqual(family_move.missing_history(stale, the_list.MovedQuestion((source,))), (source,))
         held_reply = replace(after, filed_exchanges=(answered,))
-        for conflict in (replace(closed, question="Another layout?"),
+        weak = replace(answered, answerer=list_exchange.UNRECORDED_ANSWERER, asked_at=list_exchange.TimeNotRecorded.ABSENT,
+                       binding=list_exchange.UnboundExchange.LEGACY,
+                       answer=list_exchange.ExchangeAnswer("Use columns.", list_exchange.TimeNotRecorded.ABSENT,
+                                                           list_exchange.AnswerRead.UNREAD))
+        self.assertEqual(the_list.MovedQuestion((weak,)).merged(held_reply), (answered,))
+        for conflict in (replace(closed, question="Another layout?"), replace(answered, answerer=DWIGHT.id),
+                         replace(answered, answer=list_exchange.ExchangeAnswer("Use columns.", NOW + timedelta(hours=1),
+                                                                               list_exchange.AnswerRead.READ)),
                          replace(answered, answer=list_exchange.ExchangeAnswer("Use rows.", NOW, list_exchange.AnswerRead.READ))):
             with self.assertRaisesRegex(list_records.ListError, f"{item.id}.*{exchange.exchange_id}"):
                 _ = family_move.missing_history(held_reply, the_list.MovedQuestion((conflict,)))
@@ -72,10 +81,94 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual((fields_after, body_after), (original, body))
         self.assertEqual(family_move.missing_words(plan), {})
         list_settings.write_routes(list_records.folder(plan.keeper), {family: Route.MOVED})
+        self.assertFalse(all(line.passed for line in family_move.check(family)))
+        _ = family_move.inventory_path(family).write_text(json.dumps(baseline))
+        current, body = store.read(item.id)
+        extra = replace(exchange, exchange_id="unexpected")
+        store.write(item.id, {**current, "filed_exchanges": list_exchange.encode((exchange, extra))}, body)
+        self.assertIn("history check", [line.name for line in family_move.check(family) if not line.passed])
+        store.write(item.id, current, body)
+        link = self.root / "state/list-question-links" / MORTY.id / "Q42"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        _ = link.write_text(f"{plan.keeper}/{item.id}.md\n")
+        self.assertIn("number link check", [line.name for line in family_move.check(family) if not line.passed])
+        link.unlink()
         for line in family_move.check(family):
             self.assertTrue(line.passed, line)
         stored.path.unlink()
         self.assertEqual([line.name for line in family_move.check(family) if not line.passed], ["source count"])
+
+    def test_two_questions_keep_their_receipts_when_the_same_item_changes(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        folder = record_store.default_question_folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        item = self.add("Choose layouts")
+        keys: list[str] = []
+        for number in range(2):
+            fields = update_registration.OutstandingItem(since="2026-11-09T10:05+07:00", text="Layout",
+                                                          question=f"Use layout {number}?", asked_by=DWIGHT.id)
+            record = update_registration.QuestionRecord(folder / f"question-{number}.md", MORTY.id, DWIGHT.id, fields, "closed")
+            update_registration.write_question_record(record)
+            keys.append(update_registration.staff_question_source_key(record))
+        _ = the_list.link(MORTY.id, item.id, tuple(keys), source="nate")
+        family = Family.QUESTIONS
+        plan = family_move.make_plan(family)
+        family_move.missing_words(plan)[item.id].save()
+        saved = list_records.load(plan.keeper, item.id)
+        opened = tuple(replace(row, answer=list_exchange.QuestionWithoutAnswer.OPEN) for row in saved.filed_exchanges)
+        self.assertEqual(len(opened), 2)
+        store = list_records.item_store(plan.keeper)
+        stored, body = store.read(item.id)
+        store.write(item.id, {**stored, "filed_exchanges": list_exchange.encode(opened)}, body)
+        for row in opened:
+            with the_list.lock_exchange_source(row.source_key) as source:
+                digest = sha256(list_exchange.encode((row,)).encode()).hexdigest()
+                _ = source.reservation.with_suffix(".saved").write_text(f"{plan.keeper}/{item.id} {digest}\n")
+        plan = family_move.make_plan(family)
+        family_move.write_plan(plan)
+        _ = family_move.inventory_path(family).write_text(json.dumps(family_move.inventory(plan)))
+        family_move.missing_words(plan)[item.id].save()
+        list_settings.write_routes(store.folder(), {family: Route.MOVED})
+        for line in family_move.check(family):
+            self.assertTrue(line.passed, line)
+        for row in saved.filed_exchanges:
+            self.assertEqual(the_list.confirmed_exchanges(row.source_key, ListDestination(plan.keeper, item.number), (row,)),
+                             frozenset({row}))
+
+    def test_release_checks_again_and_can_resume_after_the_route_write(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
+        _ = write_config_fixture(self.root / "config/list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={self.root / 'backups'}\n"
+            f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json\n"))
+        admission.prepare()
+        item = self.add("Release the move")
+        family = Family.QUESTIONS
+        approved = self.root / "approved.json"
+        family_move.write_map(family_move.make_plan(family), approved)
+        self.assertTrue(family_move.move(family, approved))
+        self.assertFalse(list_settings.is_moved(family))
+        self.assertEqual(list_stop.main(["release"]), 0)
+        self.assertFalse(list_settings.is_moved(family))
+        self.assertTrue(family_move.move(family, approved))
+        store = list_records.item_store(MORTY.id)
+        fields, body = store.read(item.id)
+        store.write(item.id, {**fields, "description": "Changed"}, body)
+        self.assertFalse(family_move.release(family))
+        self.assertFalse(list_settings.is_moved(family))
+        store.write(item.id, fields, body + "Changed")
+        self.assertFalse(family_move.release(family))
+        self.assertTrue(admission.is_stopped())
+        self.assertFalse(list_settings.is_moved(family))
+        self.assertEqual(list_stop.main(["recover"]), 0)
+        self.assertEqual(store.read(item.id).body, body)
+        self.assertTrue(family_move.move(family, approved))
+        with patch.object(list_stop.ListStop, "release", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            _ = family_move.release(family)
+        self.assertTrue(admission.is_stopped())
+        self.assertTrue(list_settings.is_moved(family))
+        self.assertEqual(family_move.main(["release", family]), 0)
+        self.assertFalse(admission.is_stopped())
+        self.assertTrue(list_settings.is_moved(family))
 
     def test_shared_file_move_restores_then_keeps_both_rows_on_one_item(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
@@ -162,7 +255,7 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual(report.stat().st_mode & 0o777, 0o600)
         self.assertIn("- Beta", report.read_text())
         self.assertTrue(all(check.passed for check in family_move.check(family)))
-        self.assertEqual(list_stop.main(["release"]), 0)
+        self.assertTrue(family_move.release(family))
         self.assertEqual(list_records.load(MORTY.id, item.id).description, "- Alpha\n- Beta")
         _ = queue.write_text(json.dumps({"items": [item.id]}))
         self.assertTrue(all(check.passed for check in family_move.check(family)))

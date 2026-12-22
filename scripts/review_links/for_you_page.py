@@ -728,6 +728,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
+   showMovedItem(result);
    card.setAttribute('data-refusal-delivery','sending');
   }catch(error){
    status.textContent=error.message || 'The answer failed.';status.hidden=false;

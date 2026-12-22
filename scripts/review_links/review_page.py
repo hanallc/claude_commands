@@ -37,7 +37,7 @@ from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
-from scripts.review_links.console_paths import console_place_url
+from scripts.review_links import family_routes
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
@@ -713,6 +713,8 @@ class ReviewSnapshot:
         if not isinstance(source := item.source, review_items.ChangeSource):
             return ""
         if source.row.get("Verdict") != change_page.change_review.WITHDRAWN or item.key in self.saved_links:
+            return ""
+        if not family_routes.is_moved(item.key):
             return ""
         number = source.row.get(change_page.change_review.ITEM, "").removeprefix("L")
         target = self.item_targets.get(int(number)) if number.isdecimal() else None
@@ -2663,7 +2665,23 @@ ACTION_LABELS = {'answer': 'Answer', 'validate': 'Ask showrunner to check',
 def submitted_button(fields: dict[str, list[str]]) -> str:
     """Use the action label for older forms that did not send the button text."""
     action = fields["outcome"][0]
-    return fields.get("button", [""])[0] or ACTION_LABELS.get(action, action.capitalize())
+    if label := fields.get("button", [""])[0]:
+        return label
+    if action == "not works":
+        return "Does not work"
+    if action == "read":
+        key = fields.get("row", [""])[0]
+        if key.startswith(new_item_dialog.KEY_PREFIX + "question/"):
+            return "Got it"
+        if key.startswith("question/"):
+            owner, _, name = key.removeprefix("question/").partition("/")
+            if name.startswith(f"question-{owner}-review-"):
+                return "Got it"
+            if re.fullmatch(r"[LQ][1-9][0-9]*[.]md", name):
+                for path in update_registration.list_question_paths(staff.StaffId(owner)):
+                    if path.name == name and "review_submission" in update_registration.read_question_record(path, owner).item:
+                        return "Got it"
+    return ACTION_LABELS.get(action, action.capitalize())
 
 
 def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, revision: str, *,
@@ -4232,6 +4250,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    if(!response.ok || (result?.outcome!=='pending' && (result?.outcome!=='saved' || typeof result.words_saved!=='boolean')))
     throw new Error(result?.reason || 'The saved delivery could not retry.');
   }catch(error){result={send_failure:error.message};}
+  showMovedItem(result);
   if(drafts.get(key)!==draft || draft.edit!==edit || draft.deliveryRetry!==body) return;
   const failure=reviewReplyDeliveryFailure(result);
   if(failure){
@@ -4263,6 +4282,10 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    if(!response.ok) return;
    const result=await response.json().catch(()=>null);
    if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) return;
+   if(result.studio_url && !report.linkShown){
+    showMovedItem(result);
+    report.linkShown=true;
+   }
    const alertPending=result.alert_pending===true;
    if(!alertPending) removeReport(attempt);
    if(report.confirmItemWords){
@@ -4658,18 +4681,6 @@ async function reviewFetch(url,options){
  const response=await fetch(url,options);
  void flushReviewSaveReports();
  return response;
-}
-function showMovedItem(result){
- if(!result?.studio_url) return;
- const address=new URL(result.studio_url,location.href);
- const key=new URLSearchParams(address.hash.slice(1)).get('item');
- const {host,toast,text}=createSendToast();
- const link=host.createElement('a');
- link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
- link.textContent='List item '+key.split('/').pop().slice(1);
- text.append(link);
- toast.dataset.reportReceipt='';
- fadeSendToast(toast,SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
 }
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,confirmedSave,saved,failed,

@@ -477,6 +477,45 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             self.assertIs(recovered.response["delivery_pending"], False)
             self.assertIs(recovered.response["detail_unavailable"], True)
 
+    def test_move_after_answer_before_delivery(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        action = review_page.PAGE_PATH
+        attempt, request = uuid4().hex, send_hold.new_hold_id()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", review_page.SAVE_ATTEMPT_HEADER: attempt,
+                   "Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}"}
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        form = case.refusal_answer(self.server.review_cache.get(), key, "Keep the draft.")
+        folder = case.root / send_hold.HOLD_FOLDER
+        replay = send_hold.replay_to(self.server.bound_address, self.port)
+        attempts = serve.ReviewSaveAttempts(case.root / serve.REVIEW_SAVE_ATTEMPTS_FOLDER)
+        _ = self.enterContext(patch.object(self.server, "review_attempts", attempts))
+        first = serve.StudioSendHolds(folder, replay, attempts=attempts)
+        path = folder / f"{request}.json"
+        with first.direct(action, headers, form.encode(), request) as pending:
+            assert isinstance(pending, send_hold.DirectSave)
+            interrupted = path.read_bytes()
+            attempts.link_direct(attempt, request, first=True)
+            _ = self.server.review_cache.save(form, case.status, request=attempt)
+            attempts.finish(attempt, serve.SavedReviewAttempt(True))
+            pending.result = send_hold.HeldResponse(200, "application/json", b"{}")
+        self.assertTrue(first.stop_if_idle())
+        list_settings.write_routes(list_records.folder(row.keeper), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        _ = path.write_bytes(interrupted)
+        self.assertEqual(save_receipts.check(action, headers, form.encode(), request), Partly("owner-message"))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            restarted = serve.StudioSendHolds(folder, replay, attempts=attempts)
+            restarted.recover()
+            result = restarted.result(request)
+            assert isinstance(result, send_hold.HeldResponse)
+            self.assertEqual(result.status, 200, result.body)
+            self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
+            sent.assert_called_once()
+        self.assertIsInstance(save_receipts.check(action, headers, form.encode(), request), Done)
+        item = list_records.load(row.keeper, row.item.id)
+        notice, = the_list.feedback_requests(item).values()
+        self.assertNotEqual(notice.action, "moved-form")
+        self.assertEqual(notice.state, "sent")
+
     def test_moved_request_after_restart(self) -> None:
         case, key, row = self.filed_studio_team_question()
         request = send_hold.new_hold_id()
@@ -499,10 +538,14 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             pending.result = send_hold.HeldResponse(200, "application/json", b"{}")
         self.assertTrue(first.stop_if_idle())
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            attempt = headers[review_page.SAVE_ATTEMPT_HEADER]
+            self.server.review_attempts.finish(attempt, serve.SavedReviewAttempt(True, studio_url=url))
+            attempts = serve.ReviewSaveAttempts(self.root / "recovered-attempts")
+            attempts.link_direct(attempt, request, first=True)
             for _ in range(2):
                 # Restore the request as it was before the server recorded the HTTP result.
                 _ = (folder / f"{request}.json").write_bytes(interrupted)
-                restarted = serve.StudioSendHolds(folder, replay)
+                restarted = serve.StudioSendHolds(folder, replay, attempts=attempts)
                 restarted.recover()
                 result = restarted.result(request)
                 assert isinstance(result, send_hold.HeldResponse)
@@ -510,6 +553,9 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 self.assertEqual(cast(dict[str, str], json.loads(result.body))["studio_url"], url)
                 self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
                 self.assertIsInstance(save_receipts.check(action, headers, body, request), Done)
+            outcome = attempts.outcome(attempt, case.status)
+            assert isinstance(outcome, serve.SavedReviewAttempt)
+            self.assertEqual(outcome.studio_url, url)
             sent.assert_called_once()
         item = list_records.load(row.keeper, row.item.id)
         notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]

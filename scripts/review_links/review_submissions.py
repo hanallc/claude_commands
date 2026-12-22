@@ -2666,6 +2666,12 @@ def refuse_scheduled_draft_reuse(
         raise SubmissionConflict(f"This draft ID is for {label}. Start a new draft for this item type.")
 
 
+def moved_task_limits(message: str) -> NewItemLimits:
+    """Allow the full text of an accepted form with its button and link."""
+    limits = new_item_dialog.read_new_item_limits()
+    return replace(limits, words_chars=max(limits.words_chars, len(message)))
+
+
 def submit(
     request: NewItemRequest | new_item_dialog.UnverifiedDraftRetry | ListDraftSend, *, members: staff.StaffSnapshot | None = None,
     limits: NewItemLimits | None = None,
@@ -3146,7 +3152,7 @@ def attach_page_screenshot(key: str, image: bytes) -> bool:
     return attach_submission_screenshot(read_submission_key(key), image) is ScreenshotAttachment.ATTACHED
 
 
-def _stored_question(record: NativeSubmittedRecord) -> bool:
+def stored_question(record: NativeSubmittedRecord) -> bool:
     return (isinstance(record, update_registration.QuestionRecord)
             and not update_registration.list_question_path(record.path)
             and list_settings.is_moved(list_settings.Family.QUESTIONS))
@@ -3168,16 +3174,19 @@ def recover_stored_question_messages(root: Path, *, stopping: Callable[[], bool]
         address = pending.address
         if address.kind != SubmissionKind.QUESTION:
             continue
-        with submission_for_delivery(address) as located:
-            if not isinstance(located, LocatedSubmission) or not _stored_question(located.record):
+        try:
+            with submission_for_delivery(address) as located:
+                if not isinstance(located, LocatedSubmission) or not stored_question(located.record):
+                    continue
+                saved = located.saved()
+            if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
                 continue
-            saved = located.saved()
-        if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
-            continue
-        assert isinstance(saved.record, update_registration.QuestionRecord)
-        key = update_registration.staff_question_source_key(saved.record)
-        _save_stored_message(root, key, saved.request_id, "New item", saved.words)
-        clear_initial_delivery(address)
+            assert isinstance(saved.record, update_registration.QuestionRecord)
+            key = update_registration.staff_question_source_key(saved.record)
+            _save_stored_message(root, key, saved.request_id, "New item", saved.words)
+            clear_initial_delivery(address)
+        except Exception as error:
+            print(f"Review stored question {address.request_id}: {error}", file=sys.stderr)
 
 
 def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new_item_dialog.PageScreenshot
@@ -3187,7 +3196,7 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
         with scoped_submission(scoped) as located:
             source = located.record
             attached = PAGE_SCREENSHOT in located.details.images
-        if isinstance(source, update_registration.QuestionRecord) and _stored_question(source):
+        if isinstance(source, update_registration.QuestionRecord) and stored_question(source):
             if attached:
                 return ScreenshotAttachment.ALREADY_ATTACHED
             # Release the submission locks before New item takes its own locks.

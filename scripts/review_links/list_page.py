@@ -322,15 +322,18 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     question_state = item.state if is_question(item) else list_records.NoQuestionItem.ORDINARY
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = list_records.NoQuestionItem.ORDINARY
-    if (membership := conversation_membership(item)) is not None:
+    # List 680. A delivered Tell still waits for the producer after a question moves.
+    membership = conversation_membership(item)
+    tell = the_list.delivered_tell(item)
+    if membership is not None and not (membership is list_exchange.ConversationMembership.ANSWERED
+                                       and tell is not None and not parked and not unread_reply):
         chip = ListChip.PARKED if parked and not unread_reply and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
         pill = ListChip.NEEDS_ME if open_ask else ListChip(membership)
         return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
-    # List 680: delivered Tell words put the item in Answering until its producer writes.
     state_reply = ListChip.CLOSED if item.state is list_records.ItemState.CLOSED else the_list.reply_chip(
-        open_question=open_question or the_list.delivered_tell(item) is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
+        open_question=open_question or tell is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
     )
     answered = unread_reply and (parked or not open_followup)

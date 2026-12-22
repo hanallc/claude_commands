@@ -72,6 +72,7 @@ class FamilyRouteTests(ReviewLinksServerFixture):
             self.assertEqual(reply["studio_url"], snapshot.saved_item_url(key))
             self.assertEqual(reply["outcome"], "saved")
             self.assertEqual(self.post(review_page.PAGE_PATH, form, headers=headers), (status, body))
+            self.assertEqual(sent.call_count, 1)
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
             held = "a" * 24
             headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: held,
@@ -126,9 +127,19 @@ class FamilyRouteTests(ReviewLinksServerFixture):
             for row in ("C1", "C2"):
                 self.assertTrue(change_review.withdraw_row(
                     path, row, "The change did not reach main.", datetime.now(UTC), production))
+        folder = list_records.folder(listed.keeper)
+        list_settings.write_routes(folder, {Family.CHANGES: Route.SOURCE})
         snapshot = review_page.build_snapshot(case.root)
-
-        for row, url in (("C1", studio_page.PAGE_PATH + page_frame.list_item_fragment(listed.keeper, listed.item.number)),
-                         ("C2", "")):
-            with self.subTest(row=row):
-                self.assertEqual(snapshot.filed_item_url(case.root, "page-owner/" + row, include_done=True), url)
+        key = "page-owner/C1"
+        self.assertEqual(snapshot.filed_item_url(case.root, key, include_done=True), "")
+        list_settings.write_routes(folder, {Family.CHANGES: Route.MOVED})
+        url = studio_page.PAGE_PATH + page_frame.list_item_fragment(listed.keeper, listed.item.number)
+        self.assertEqual(snapshot.filed_item_url(case.root, key, include_done=True), url)
+        self.assertEqual(snapshot.filed_item_url(case.root, "page-owner/C2", include_done=True), "")
+        page = self.request(review_page.PAGE_PATH + "?" + urlencode({"filed": key}))
+        self.assertEqual(cast(dict[str, str], json.loads(page.body))["url"], url)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            status, body = self.post(review_page.PAGE_PATH, case.body(key, "feedback", "Use blue."))
+            self.assertEqual(status, 200, body)
+            self.assertEqual(cast(dict[str, str], json.loads(body))["studio_url"], url)
+            sent.assert_called_once()

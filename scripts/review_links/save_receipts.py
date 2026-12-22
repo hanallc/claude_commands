@@ -17,7 +17,7 @@ from scripts.for_you.action import ActionNotFound, ActionStore
 from scripts.lib import conf
 from scripts.production import change_review, list_exchange, list_records, queue_order, staff, the_list, update_registration
 from scripts.review_links import (
-    answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
+    answer_sources, review_actions, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
     list_page, list_question_delivery, moved_saves, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
     review_submissions, send_hold, serve, studio_page, unapplied_saves,
 )
@@ -46,11 +46,24 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     if route.path == kill_action.PATH:
         result = kill_action.KillActions(root).receipt(fields["reference"], int(fields["kill_number"]))
         return NotDone() if isinstance(result, kill_action.NoStopRoute) else Done({"result": result})
+    key = fields.get("row", "")
+    if route.path == for_you_page.CLEAR_PATH and fields.get("card", "").startswith("close-refusal/"):
+        owner, filename, _ = for_you.refusal_close_parts(fields["card"])
+        key = f"question/{owner}/{filename}"
+    if (route.path in (*serve.CARD_SAVE_PATHS, for_you_page.CLEAR_PATH)
+            or re.fullmatch(change_browser.FOLDER + r"/changes\.html", route.path)) and moved_saves.is_moved(key):
+        header = review_page.SAVE_ATTEMPT_HEADER.lower()
+        attempt = next((value for name, value in headers.items() if name.lower() == header), send_hold.action_id(request_id))
+        since = 0.0
+        if route.path not in serve.CARD_SAVE_PATHS and send_hold.valid_hold_id(request_id):
+            try:
+                stored = cast(send_hold.PendingFile, json.loads((root / send_hold.HOLD_FOLDER / f"{request_id}.json").read_text()))
+                if "due" in stored:
+                    since = stored.get("received", stored["due"])
+            except FileNotFoundError:
+                pass
+        return decide(root, route.path, fields, key, request_id, fields.get("failure_attempt", attempt), since).receipt
     if re.fullmatch(change_browser.FOLDER + r"/changes\.html", route.path):
-        if moved_saves.is_moved(fields["row"]):
-            moved = moved_receipt(root, fields["row"], request_id, fields["feedback"])
-            if not isinstance(moved, NotDone):
-                return moved
         due = 0.0
         if send_hold.valid_hold_id(request_id):
             hold_path = root / send_hold.HOLD_FOLDER / f"{request_id}.json"
@@ -65,13 +78,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
         return _go(root, fields, route.path == go_ledger.GO_NO_PATH, request_id)
     if route.path == for_you_page.CLEAR_PATH:
-        card = fields["card"]
-        if card.startswith("close-refusal/"):
-            owner, filename, _ = for_you.refusal_close_parts(card)
-            key = f"question/{owner}/{filename}"
-            if moved_saves.is_moved(key):
-                return moved_receipt(root, key, request_id, "")
-        return _clear(card)
+        return _clear(fields["card"])
     if route.path == console_tune.PAGE_PATH:
         return _setting(fields)
     if route.path == images.PAGE_PATH:
@@ -87,15 +94,6 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
                 return Done({"answer": "", "delivery_pending": False, "detail_unavailable": True, **receipt.response})
             return receipt
 
-        if moved_saves.is_moved(fields.get("row", "")):
-            original = _review(root, attempt)
-            if not isinstance(original, NotDone) and not (isinstance(original, Done) and "studio_url" in original.response):
-                return page_reply(original)
-            moved = moved_receipt(root, fields["row"], request_id, fields.get("feedback", ""))
-            if isinstance(moved, Partly) or isinstance(original, NotDone) and isinstance(moved, Done):
-                return moved
-            if isinstance(original, Done):
-                return original
         if fields.get("outcome") == "done":
             try:
                 action = ActionStore().get(fields["row"])
@@ -117,13 +115,65 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     return NotDone()
 
 
+def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str,
+           attempt: str, since: float) -> moved_saves.Decision:
+    """Finish an earlier write before selecting the ordinary action or a message."""
+    action = moved_saves.Action
+    row = moved_saves.destination(key)
+    ordinary = False
+    prior: Receipt = NotDone()
+    if path == for_you_page.CLEAR_PATH:
+        owner, filename, episode = for_you.refusal_close_parts(fields["card"])
+        record = update_registration.read_filed_staff_question(owner, filename, staff.snapshot())
+        if (isinstance(record, update_registration.QuestionRecord)
+                and update_registration.staff_question_exchange_id(record.item) == episode):
+            ordinary = update_registration.list_question_path(record.path) and record.status == "open"
+            if since and record.status == "closed" and any(
+                    event.who == "nate" and event.words == "Closed in Studio." and event.time.timestamp() >= since
+                    for event in review_events.decode(record.item.get("review_log", ""))):
+                prior = Done({})
+    else:
+        if path in serve.CARD_SAVE_PATHS:
+            prior = _review(root, attempt)
+            if fields.get("outcome") == "later" and fields.get("studio_item") and fields.get("request"):
+                keeper, identity = fields["studio_item"].split("/")
+                item = list_records.load(staff.StaffId(keeper), identity)
+                notice = the_list.feedback_requests(item).get(fields["request"])
+                if notice is not None and notice.action == "park":
+                    prior = Done({"outcome": "saved"}) if notice.state == "sent" else Partly("owner-message")
+            if isinstance(row, list_records.ScannedListRow) and fields.get("outcome") in ("answer", "question"):
+                conversation = _conversation_item(root, row, attempt)
+                if isinstance(conversation, Partly) or isinstance(prior, NotDone):
+                    prior = conversation
+        elif since:
+            prior = _browser(root, fields, since)
+        if (key.startswith(("question/", "submission/question/"))
+                and isinstance(row, list_records.ScannedListRow) and row.item.question_registration):
+            registration = update_registration.read_question_metadata(row.item.id, row.item.question_registration)
+            ordinary = (registration.status == "open" and row.item.state is not list_records.ItemState.CLOSED
+                        and row.item.conversation is not None
+                        and row.item.conversation.turn is not list_exchange.ConversationTurn.CLOSED)
+    if isinstance(prior, Partly) or isinstance(prior, Done) and "studio_url" not in prior.response:
+        return moved_saves.Decision(action.ORIGINAL, prior)
+    moved = _message_receipt(root, row, request, fields.get("feedback", ""))
+    if isinstance(moved, NotDone) and isinstance(prior, Done):
+        moved = prior
+    if isinstance(moved, NotDone) and ordinary:
+        return moved_saves.Decision(action.ORDINARY, moved)
+    return moved_saves.Decision(action.MESSAGE, moved)
+
+
 def moved_message_sent(root: Path, key: str, request: str) -> bool:
     return isinstance(moved_receipt(root, key, request, ""), Done)
 
 
 def moved_receipt(root: Path, key: str, request: str, words: str) -> Receipt:
     """Only the request proves a save. The old record always reads as closed."""
-    row = moved_saves.destination(key)
+    return _message_receipt(root, moved_saves.destination(key), request, words)
+
+
+def _message_receipt(root: Path, row: list_records.ScannedListRow | moved_saves.StoredRecord,
+                     request: str, words: str) -> Receipt:
     if isinstance(row, moved_saves.StoredRecord):
         draft = moved_saves.task_draft(request)
         filing = _filing(root, draft)
@@ -153,10 +203,18 @@ def _browser(root: Path, fields: dict[str, str], due: float) -> Receipt:
         try:
             card = review_items.read_reply_target(root, key, staff.snapshot())
         except review_items.ReviewRecordMissing:
-            return NotDone()
-        if not isinstance(card.source, review_items.QuestionSource):
-            return NotDone()
-        path = card.source.record.path
+            if not key.startswith("submission/question/") or not moved_saves.is_moved(key):
+                return NotDone()
+            from scripts.production import obsolete_records
+
+            source_record = obsolete_records.old_records().sources.get(key)
+            if source_record is None:
+                return NotDone()
+            path = source_record.path
+        else:
+            if not isinstance(card.source, review_items.QuestionSource):
+                return NotDone()
+            path = card.source.record.path
         page = status.metadata_page(change_page.ReviewPage(path, path.parent, (path.stem,), ""))
         if not isinstance(page, change_page.UserQuestionPage):
             return NotDone()
@@ -214,7 +272,11 @@ def _conversation(root: Path, key: str, attempt: str) -> Receipt:
     if not isinstance(card.source, review_items.QuestionSource):
         return NotDone()
     row = answer_sources.saved_conversation_item(card.source.record)
-    if row is None or row.item.conversation is None:
+    return NotDone() if row is None else _conversation_item(root, row, attempt)
+
+
+def _conversation_item(root: Path, row: list_records.ScannedListRow, attempt: str) -> Receipt:
+    if row.item.conversation is None:
         return NotDone()
     request = "review/" + attempt
     for message in row.item.conversation.messages:
@@ -502,15 +564,15 @@ def _filing(root: Path, request: str) -> Receipt:
                      "notice_warning": saved.claim.notice_warning})
     if (folder / "first-message.json").is_file():
         return Partly("owner-message")
-    status = change_page.DeliveryStatus(root)
-    for row in (saved.request_id, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX):
-        source = saved.original_path
-        page = status.metadata_page(change_page.ReviewPage(source, source.parent, (row,), ""))
-        if isinstance(page, change_page.ReviewMessagePage) and not page.delivery_confirmed():
-            return Partly("owner-message") if row == saved.request_id else Partly("assignee-message")
     located = review_submissions.locate_native_submission(saved.address, saved, search_stores=False)
     if not isinstance(located, review_submissions.LocatedSubmission):
         return NotDone()
+    status = change_page.DeliveryStatus(root)
+    for row in (saved.request_id, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX):
+        source = review_actions.submission_delivery_path(located.saved(), status, row)
+        page = status.metadata_page(change_page.ReviewPage(source, source.parent, (row,), ""))
+        if isinstance(page, change_page.ReviewMessagePage) and not page.delivery_confirmed():
+            return Partly("owner-message") if row == saved.request_id else Partly("assignee-message")
     return Done({"id": saved.id, "key": review_items.submission_review_key(located.saved())})
 
 

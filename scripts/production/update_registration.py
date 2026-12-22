@@ -1248,6 +1248,10 @@ def question_metadata(record: QuestionRecord) -> str:
     fields = dict(record.item)
     for name in ("question", "followup", "followups"):
         _ = fields.pop(name, None)
+    # The proof store uses the same identity for the old note and the registration.
+    _ = fields.pop("request_key", None)
+    if "review_submission" in record.item:
+        fields["review_submission"], _, _ = reply_proofs.extract_submission(record.item["review_submission"])
     return json.dumps([record.owner, record.status, fields], ensure_ascii=False)
 
 
@@ -1284,30 +1288,37 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
         status = "closed"
     replies = conversation.replies()
     asks = {message.id: message for message in conversation.messages
-            if message.action is list_exchange.ConversationAction.ASK and message.recipient is not None}
+            if message.action is list_exchange.ConversationAction.ASK and message.sender is list_exchange.Nate.USER}
     pending = next((message for message in reversed(asks.values())
-                    if message.id not in replies and message.id not in conversation.cancelled), None)
+                    if message.recipient is not None and message.id not in replies and message.id not in conversation.cancelled), None)
     if pending is not None and isinstance(pending.time, datetime):
         if pending is not conversation.messages[0]:
             fields["waiting_why"] = pending.words
         fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(timespec="minutes"), "recipient": pending.recipient}
     else:
         _ = fields.pop("followup", None)
-    exchanges = [{"followup": asks[key].words, "reply": reply.words,
+    pairs = [(ask, replies[key]) for key, ask in asks.items() if key in replies]
+    exchanges = [{"followup": ask.words, "reply": reply.words,
+                  **({"replied_at": reply.time.isoformat()} if isinstance(reply.time, datetime) else {}),
                   **({"review_unavailable": reply.review_unavailable} if reply.review_unavailable else {}),
-                  **({"question_id": asks[key].source_slot} if asks[key].source_slot else {})}
-                 for key, reply in replies.items() if key in asks]
+                  **({"question_id": ask.source_slot} if ask.source_slot else {})}
+                 for ask, reply in pairs]
     if exchanges:
         fields["followups"] = exchanges
         events = list(review_events.decode(str(fields.get("review_log", ""))))
         slots: dict[str, int] = {}
-        for key, reply in replies.items():
-            if key not in asks or not isinstance(reply.time, datetime):
+        for index, (ask, reply) in enumerate(pairs):
+            if not isinstance(reply.time, datetime):
                 continue
-            event = review_events.ReviewLog(reply.time, owner, "Answer: " + reply.words)
-            if event not in events:
-                events.append(event)
-            slots[str(len(slots))] = events.index(event)
+            author = reply.sender.name if isinstance(reply.sender, list_exchange.RecordedAnswerer) else reply.sender
+            words = "Answer: " + reply.words
+            position = next((i for i, entry in enumerate(events) if i not in slots.values()
+                             and entry.time == reply.time and entry.who == author and entry.words == words
+                             and (not ask.source_slot or not entry.feedback_request_id
+                                  or entry.feedback_request_id.removeprefix("answer:") == ask.source_slot)), len(events))
+            if position == len(events):
+                events.append(review_events.ReviewLog(reply.time, author, words))
+            slots[str(index)] = position
         fields["review_log"] = review_events.encode(tuple(events))
         fields["reply_log_positions"] = slots
         latest = next(reply for key, reply in reversed(replies.items()) if key in asks)
@@ -2289,7 +2300,7 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                 if record.status == "closed":
                     committed.append(record.path)
         return
-    if list_settings.is_moved(list_settings.Family.QUESTIONS):
+    if list_settings.is_moved(list_settings.Family.QUESTIONS, writing=True):
         raise RegistrationFailure("questions", f"{record.path}: the List item holds this question. The old file is read only.")
     write = write_text_atomic if write is None else write
     with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
@@ -3033,7 +3044,8 @@ def _prefer_registered_questions(matches: list[QuestionRecord]) -> list[Question
 
 def keyed_question(production: QuestionScope, identities: QuestionStaff, key: reply_proofs.StaffQuestionRequestKey) -> QuestionRecord | None:
     records = native_question_records(production, identities, strict=True)
-    if any("request_key" in record.item for record in records):
+    if any("request_key" in record.item and (list_question_path(record.path)
+           or not list_settings.is_moved(list_settings.Family.QUESTIONS)) for record in records):
         raise RegistrationFailure("ask", "Move the question proofs before retrying a staff question.")
     matches = _prefer_registered_questions([record for record in records if question_request(record) == key])
     if len(matches) > 1:

@@ -5,6 +5,7 @@ Run ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move.py with on
 plan FAMILY    show the counts and the items that get words; change nothing
 map FAMILY --out FILE    write the map for approval
 move FAMILY --map FILE   compare the map during the stop, move the family and check the result
+release FAMILY   check again, write the route and release the stop
 check FAMILY   check the sources, destinations, history, question number links and routes
 
 A move keeps each old file as it is. The saved plan holds the checksum and the destination of each old record,
@@ -32,7 +33,7 @@ from scripts.list_stop import admission, list_stop
 from scripts.production import list_exchange, list_records, list_settings, obsolete_records, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_page
+from scripts.review_links import answer_sources, change_page, review_events
 
 STORED = ""
 """The destination of a closed old record that has no item. It stays stored and read only."""
@@ -133,6 +134,7 @@ class FamilyMove:
         join: Callable[[History, History], History], save: Callable[[staff.StaffId, str, History], None],
         describe: Callable[[History], str], change_source: Callable[[PlannedRecord], None],
         change_history: Callable[[staff.StaffId, str], None], moved_fields: frozenset[str],
+        verify: Callable[[MoveContext, list_records.ListItem], HistoryCheck] | None = None,
     ) -> None:
         self.moved_fields = moved_fields
         self.records = records
@@ -146,7 +148,9 @@ class FamilyMove:
             return compare(context, read(replace(context, item=original)))
 
         def inspect(plan: Plan, planned: PlannedRecord, item: list_records.ListItem,
-                    members: staff.StaffSnapshot, original: list_records.ListItem) -> HistoryCheck:
+                    members: staff.StaffSnapshot, original: list_records.ListItem, *, checking: bool = False) -> HistoryCheck:
+            if checking and verify is not None:
+                return verify(MoveContext(planned, item, ListDestination(plan.keeper, item.number), members), original)
             result = difference(plan, planned, item, members, original)
             return HistoryCheck(result.missing is HistoryComplete.MATCH, result.link)
 
@@ -279,7 +283,13 @@ def _read_question(context: MoveContext) -> the_list.MovedQuestion:
                     if "review_submission" in record.item else old_record_key)
     previous = tuple(row for row in original.filed_exchanges if row.source_key == exchange_key)
     raw = replace(record, status="open" if context.planned["open"] else "closed")
-    turns = answer_sources.source_messages(raw, context.members, previous)
+    history = answer_sources.source_messages(raw, context.members, previous)
+    turns = history.turns
+    replies = [row for row in moved.exchanges if isinstance(row.answer, list_exchange.ExchangeAnswer)]
+    answers = sum(row.answerer is list_exchange.Nate.USER for row in replies)
+    if (len(moved.exchanges), len(replies) - answers, answers) != (history.prompts, history.replies, history.answers):
+        raise list_records.ListError(f"{original.id}: source counts differ. Expected {history.prompts} prompts, "
+                                     + f"{history.replies} replies and {history.answers} answers.")
     rows = {row.exchange_id: row for row in moved.exchanges if row.source_key == exchange_key}
     if len(rows) != len(turns) or len(rows) != len(moved.exchanges):
         raise list_records.ListError(f"{original.id}: the exchange count differs from the source.")
@@ -293,7 +303,101 @@ def _read_question(context: MoveContext) -> the_list.MovedQuestion:
         raise list_records.ListError(f"{original.id}: the map requires a registration.")
     if moved.registration and original.conversation and original.conversation != moved.registration.conversation:
         raise list_records.ListError(f"{original.id}: the existing conversation differs.")
-    return replace(moved, exchanges=moved.merged(original))
+    return replace(moved, exchanges=tuple(row for row in moved.merged(original) if row.source_key == exchange_key))
+
+
+def _verify_registered(context: MoveContext, record: update_registration.QuestionRecord,
+                       exchanges: tuple[list_exchange.FiledExchange, ...]) -> None:
+    item = context.item
+    expected = the_list.message_conversation(replace(item, conversation=None), context.destination.keeper, source=exchanges)
+    if not expected or not item.conversation or not item.question_registration:
+        raise list_records.ListError(f"{item.id}: missing registered conversation.")
+    expected = expected.cancel_closed(exchanges)
+    if list_exchange.encode_conversation(expected) != list_exchange.encode_conversation(item.conversation):
+        raise list_records.ListError(f"{item.id}: conversation or turn differs.")
+    read = update_registration.read_question_metadata
+    if read(item.id, item.question_registration) != read(item.id, update_registration.question_metadata(record)):
+        raise list_records.ListError(f"{item.id}: registration differs.")
+    path = list_records.item_store(context.destination.keeper).path(item.id)
+    restored = update_registration.read_question_record(path)
+    if (restored.status != record.status or restored.item.get("question") != record.item.get("question", record.item["text"])
+            or restored.asker != record.asker):
+        raise list_records.ListError(f"{item.id}: the registered question differs.")
+    pairs = restored.item.get("followups", [])
+    events = review_events.decode(restored.item.get("review_log", ""))
+    positions = restored.item.get("reply_log_positions", {})
+    replies = expected.replies()
+    asks = [ask for ask in expected.messages if ask.sender is list_exchange.Nate.USER and ask.id in replies]
+    if len(pairs) != len(asks):
+        raise list_records.ListError(f"{item.id}: wrong registered pair count.")
+    for index, (ask, pair) in enumerate(zip(asks, pairs, strict=True)):
+        reply = replies[ask.id]
+        if (pair["followup"], pair["reply"], pair.get("question_id", "")) != (ask.words, reply.words, ask.source_slot):
+            raise list_records.ListError(f"{item.id}: wrong registered pair {index}.")
+        if isinstance(reply.time, list_exchange.TimeNotRecorded):
+            if "replied_at" in pair or str(index) in positions:
+                raise list_records.ListError(f"{item.id}: unexpected registered time for pair {index}.")
+            continue
+        position = positions.get(str(index), -1)
+        author = reply.sender.name if isinstance(reply.sender, list_exchange.RecordedAnswerer) else reply.sender
+        if (not 0 <= position < len(events) or events[position].who != author
+                or events[position].words != "Answer: " + reply.words or events[position].time != reply.time
+                or pair.get("replied_at") != reply.time.isoformat()):
+            raise list_records.ListError(f"{item.id}: wrong registered reply {index}.")
+
+
+def _verify_question(context: MoveContext, original: list_records.ListItem) -> HistoryCheck:
+    """Check the original evidence without the writer or its merge."""
+    item, planned = context.item, context.planned
+    record = replace(update_registration.read_question_record(Path(planned["path"])),
+                     status="open" if planned["open"] else "closed")
+    submission = "review_submission" in record.item
+    key = "submission/question/" + update_registration.review_submission(record).request_id if submission else planned["key"]
+    previous = {row.exchange_id: row for row in original.filed_exchanges if row.source_key == key}
+    actual = {row.exchange_id: row for row in item.filed_exchanges if row.source_key == key}
+    history = answer_sources.source_messages(record, context.members, tuple(previous.values()))
+    turns = {turn.identity: turn for turn in history.turns}
+    if actual.keys() != previous.keys() | turns.keys():
+        raise list_records.ListError(f"{item.id}: unexpected or missing exchange for {key}.")
+    for identity, row in actual.items():
+        old = previous.get(identity)
+        turn = turns.get(identity)
+        fault = f"{item.id}: different evidence for {key}/{identity}."
+        if not turn:
+            if not old or list_exchange.encode((old,)) != list_exchange.encode((row,)):
+                raise list_records.ListError(fault)
+            continue
+        source = list_exchange.Source.SCOPED_REPLY if submission else list_exchange.Source.STAFF_QUESTION
+        asked = old.asked_at if old and isinstance(turn.asked_at, list_exchange.TimeNotRecorded) else turn.asked_at
+        if (row.source != source or row.question != turn.question or row.asker != turn.asker
+                or row.direction != turn.direction or str(row.asked_at) != str(asked)):
+            raise list_records.ListError(fault)
+        if old and isinstance(old.answer, list_exchange.ExchangeAnswer):
+            if (not isinstance(row.answer, list_exchange.ExchangeAnswer) or row.answer.text != old.answer.text
+                    or old.answer.read is not list_exchange.AnswerRead.UNKNOWN and row.answer.read != old.answer.read
+                    or old.answerer != list_exchange.UNRECORDED_ANSWERER and row.answerer != old.answerer
+                    or not isinstance(old.answer.time, list_exchange.TimeNotRecorded) and str(row.answer.time) != str(old.answer.time)):
+                raise list_records.ListError(fault)
+            if isinstance(old.binding, list_exchange.ExchangeBinding):
+                binding = old.binding
+                if turn.binding.slot_id and not binding.slot_id and not isinstance(binding.question, list_exchange.QuestionSlot):
+                    binding = replace(binding, question=replace(binding.question, slot_id=turn.binding.slot_id))
+                if row.binding != binding:
+                    raise list_records.ListError(fault)
+            elif isinstance(turn.answer, list_exchange.ExchangeAnswer) and row.binding != turn.binding:
+                raise list_records.ListError(fault)
+            if isinstance(turn.answer, list_exchange.ExchangeAnswer) and (
+                    row.answer.text != turn.answer.text or turn.answerer != list_exchange.UNRECORDED_ANSWERER
+                    and row.answerer != turn.answerer or row.answer.time != turn.answer.time
+                    and not isinstance(turn.answer.time, list_exchange.TimeNotRecorded)
+                    or old.answer.read is list_exchange.AnswerRead.UNKNOWN and row.answer.read != turn.answer.read):
+                raise list_records.ListError(fault)
+        elif row.answer != turn.answer or row.answerer != turn.answerer or row.binding != turn.binding:
+            raise list_records.ListError(fault)
+    if planned["group"] == "registered":
+        _verify_registered(context, record, tuple(actual.values()))
+        return HistoryCheck(True, update_registration.question_link(record))
+    return HistoryCheck(True, NoRegistration.UNREGISTERED)
 
 
 def _different(item: list_records.ListItem, expected: tuple[list_exchange.FiledExchange, ...]
@@ -351,7 +455,7 @@ def _change_question_history(keeper: staff.StaffId, identity: str) -> None:
 FAMILY_MOVES = {
     Family.QUESTIONS: FamilyMove(
         moved_fields=frozenset(("filed_exchanges", "question_registration", "conversation")),
-        records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question,
+        records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question, verify=_verify_question,
         join=_join_questions, save=the_list.save_moved_history, describe=_describe_question,
         change_source=_change_question_source, change_history=_change_question_history),
 }
@@ -382,6 +486,13 @@ def inventory(plan: Plan) -> Inventory:
     for path in store.folder().glob("L*.md"):
         fields, body = store.parse_text(path.stem, path.read_bytes().decode())
         found[path.stem] = {**fields, "$body": body}
+        if plan.family is Family.QUESTIONS and path.stem in plan.writes:
+            exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
+            destination = ListDestination(plan.keeper, int(path.stem[1:]))
+            confirmed = sorted((key, row.exchange_id) for key in {entry.source_key for entry in exchanges}
+                               for row in the_list.confirmed_exchanges(key, destination,
+                                   (entry for entry in exchanges if entry.source_key == key)))
+            found[path.stem]["$confirmed"] = json.dumps(confirmed)
         if fields.get("state") == list_records.ItemState.QUEUED:
             item = list_records.read_item(store, path.stem, fields, body)
             if not isinstance(item.owner, list_records.UnassignedOwner):
@@ -407,7 +518,11 @@ def _inventory_check(plan: Plan, before: Inventory, after: Inventory) -> CheckLi
         old, new = before[identity], after[identity]
         fields = old.keys() | new.keys()
         if identity in plan.writes:
-            fields -= FAMILY_MOVES[plan.family].moved_fields
+            if plan.family is Family.QUESTIONS and not any(
+                    row["item"] == identity and row["group"] == "registered" for row in plan.records):
+                fields.discard("filed_exchanges")
+            else:
+                fields -= FAMILY_MOVES[plan.family].moved_fields
         changed = sorted(name for name in fields if old.get(name) != new.get(name))
         if changed:
             faults.append(f"{identity}: changed {', '.join(changed)}")
@@ -440,7 +555,10 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     plan = read_plan(family)
     known = obsolete_records.old_records()
     members = staff.snapshot()
-    before = cast(Inventory, json.loads(inventory_path(family).read_bytes())) if inventory_path(family).exists() else {}
+    try:
+        before = cast(Inventory, json.loads(inventory_path(family).read_bytes()))
+    except (OSError, ValueError) as error:
+        return [_line("inventory check", 1, [f"Cannot read the original inventory: {error}"])]
     store = list_records.item_store(plan.keeper)
     source_faults: list[str] = []
     destination_faults: list[str] = []
@@ -448,6 +566,12 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     link_faults: list[str] = []
     registered = 0
     route_faults: list[str] = []
+    if family is Family.QUESTIONS:
+        destinations = {f"{plan.keeper}/{row['item']}.md" for row in plan.moved() if row["group"] == "registered"}
+        mapped = {f"{plan.keeper}/{row['item']}.md" for row in plan.moved()}
+        for number in (state_root() / "list-question-links").glob("*/Q*"):
+            if number.is_file() and number.read_text().strip() in mapped - destinations:
+                link_faults.append(f"{number} names an item without a registration.")
     current = Counter(key for key, _, _ in FAMILY_MOVES[family].records())
     expected_keys = Counter(row["key"] for row in plan.records)
     for key in (current - expected_keys).elements():
@@ -470,13 +594,14 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
             history_faults.append(f"{planned['key']}: {planned['item']} is absent")
         elif path.is_file():
             saved = before.get(row.item.id)
-            original = row.item
-            if saved:
-                fields = {name: value for name, value in saved.items() if not name.startswith("$")}
-                original = list_records.read_item(store, row.item.id, fields, saved["$body"])
+            if not saved or "$body" not in saved:
+                history_faults.append(f"{planned['key']}: {row.item.id} has no original inventory entry")
+                continue
+            fields = {name: value for name, value in saved.items() if not name.startswith("$")}
+            original = list_records.read_item(store, row.item.id, fields, saved["$body"])
             try:
-                comparison = FAMILY_MOVES[family].inspect(plan, planned, row.item, members, original)
-            except list_records.ListError as error:
+                comparison = FAMILY_MOVES[family].inspect(plan, planned, row.item, members, original, checking=True)
+            except (OSError, ValueError, update_registration.RegistrationFailure) as error:
                 history_faults.append(f"{planned['key']}: {error}")
                 continue
             if not comparison.complete:
@@ -486,14 +611,20 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
                 expected = f"{plan.keeper}/{planned['item']}.md"
                 if not link.is_file() or link.read_bytes().strip() != expected.encode():
                     link_faults.append(f"{planned['key']}: {link} must name {expected}")
-    if not before_route and not route_matches(plan):
+    stop = admission.read()
+    stopped = stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED
+    active = list_settings.active_keeper()
+    if active is None or active.id != plan.keeper:
+        route_faults.append("The active keeper differs from the map.")
+    elif before_route and list_settings.is_moved(family):
+        route_faults.append("The route changed before release.")
+    elif not stopped and not route_matches(plan):
         route_faults.append(f"The active List does not use the moved route for {family}.")
     total, moved = len(plan.records), len(plan.moved())
     lines = [_line("source count", total, source_faults), _line("destination count", moved, destination_faults),
             _line("history check", moved, history_faults), _line("number link check", registered, link_faults),
             _line("route check", total, route_faults)]
-    stop = admission.read()
-    if stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED:
+    if stopped:
         after = inventory(plan)
         lines.append(_inventory_check(plan, before, after))
         if before_route:
@@ -506,7 +637,11 @@ def _line(name: str, expected: int, faults: list[str]) -> CheckLine:
 
 
 def show_check(family: Family, *, before_route: bool = False) -> bool:
-    lines = check(family, before_route=before_route)
+    try:
+        lines = check(family, before_route=before_route)
+    except (OSError, ValueError, KeyError, update_registration.RegistrationFailure) as error:
+        print(f"FAIL the check could not read the move: {error}")
+        return False
     for line in lines:
         print(line)
         for fault in line.faults:
@@ -521,7 +656,7 @@ def show_check(family: Family, *, before_route: bool = False) -> bool:
 
 
 def move(family: Family, approved_map: Path) -> bool:
-    """Move the family in one List stop. A fault gives back the old data and releases the List."""
+    """Move the family in one List stop. A failed check gives back the old data and releases the List."""
     approved = _read_map(family, approved_map)
     with list_stop.list_stop(f"move of the {family}") as stop:
         if list_settings.is_moved(family):
@@ -540,14 +675,27 @@ def move(family: Family, approved_map: Path) -> bool:
         stop.start_check()
         if not show_check(family, before_route=True):
             return False
-        list_settings.write_routes(list_records.folder(plan.keeper), {family: Route.MOVED})
+        stop.switch()
+    print(f"The List stays stopped. Release it with scripts/lib/py scripts/production/family_move.py release {family}")
+    print("Or restore the old data with scripts/lib/py scripts/list_stop/list_stop.py recover")
+    return True
+
+
+def release(family: Family) -> bool:
+    """Keep the stop on failure. A retry can finish after the route write."""
+    with list_stop.saved_stop() as stop:
+        if stop.record.name != f"move of the {family}" or stop.record.state is not admission.StopState.SWITCHED:
+            raise MoveFault(f"FAIL no completed move of the {family} awaits release.")
+        if not show_check(family):
+            return False
+        plan = read_plan(family)
+        if not list_settings.is_moved(family):
+            list_settings.write_routes(list_records.folder(plan.keeper), {family: Route.MOVED})
         if not route_matches(plan):
             print(f"FAIL the active List does not use the moved route for {family}")
             return False
-        print(f"PASS the active List uses the moved route for {family}")
-        stop.switch()
-    print("The List stays stopped. Release it: ~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/list_stop.py release")
-    print("Or give back the old data: ~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/list_stop.py recover")
+        stop.release()
+    print(f"PASS released {family} with the moved route")
     return True
 
 
@@ -562,7 +710,7 @@ def show_plan(family: Family) -> None:
 def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "map", "move", "check"):
+    for name in ("plan", "map", "move", "check", "release"):
         command = commands.add_parser(name)
         _ = command.add_argument("family", choices=[str(family) for family in FAMILY_MOVES])
         if name in ("map", "move"):
@@ -577,6 +725,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             case "map":
                 write_map(make_plan(family), cast(Path, options.path))
                 return 0
+            case "release":
+                return 0 if release(family) else 1
             case "move":
                 return 0 if move(family, cast(Path, options.path)) else 1
             case _:

@@ -451,9 +451,13 @@ No command changes these settings in this release.
 
 - `.model.json` selects old or new. The default is old.
 - `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
-  When a family is moved, the server refuses a new Review save of its records with status 410 and the Studio address of the item.
-  It saves nothing to the old record. A send that Undo already holds, and a repeated accepted save, still finish.
-  The server reads this setting again for each save.
+  The server reads the route for each save, including a send after Undo.
+  If a receipt proves an earlier save, the server completes any pending delivery and returns the original result.
+  An open List question or refusal uses its usual action if the action still applies.
+  Otherwise, the server saves nate's words, the button name and the old link as a message on the item.
+  The owner receives the message. A closed item stays closed.
+  For a closed record without an item, the server files a New item and sends it to the usual recipient.
+  The reply links to the item. A repeat with the same request ID saves and sends nothing twice.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.
@@ -762,12 +766,13 @@ The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an 
 
 ## Move old questions to List items
 
-Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts four commands for questions.
+Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts five commands for questions.
 
 - `plan questions` reads the old files and finds their items. It lists the items that need exchanges or a registration.
 - `map questions --out FILE` writes the map for approval. Each source key occurs once.
 - `move questions --map FILE` compares the approved map with a fresh map under the stop. Each difference prevents the move.
 - `check questions` compares the old files and the items with the saved plan. It reads the route and prints sample links.
+- `release questions` repeats the check, sets the route to `moved`, reads it back and releases the stop.
 
 The plan includes every `issues/question-*.md` file in hanadocs and every Markdown file in each owner's `questions` folder.
 A file without a Review number still counts. A closed question without an item stays in its old file.
@@ -793,7 +798,8 @@ It compares item fields, bodies, queue files, queue positions, marks and staff t
 Only the declared fields on planned items can change.
 The private report shows the values before and after each item write. The tool prints its path.
 The tool checks the sources, destinations, history, links and inventory before it writes the route.
-It then sets `questions` to `moved` in `.routes.json`, verifies the active route and switches the stop.
+The move leaves the stop in `switched` with the `source` route.
+Only the family release command changes `.routes.json`. A plain `list_stop.py release` leaves the original route in place.
 The history check uses the original inventory for saved times and replies.
 It compares each exchange, direction, binding, registration field and conversation message.
 A log entry that repeats a paired question or reply supplies evidence for that exchange.
@@ -801,13 +807,28 @@ The move keeps other prompts, earlier answers and closed pending questions. An u
 The number link check reads `list-question-links/<owner>/Q<n>` for each registered question in the plan.
 Each link must name the planned item as `<keeper>/L<n>.md`.
 A successful move leaves the List stopped.
-After approval, `scripts/list_stop/list_stop.py release` resumes work with the new route.
-Before release, `scripts/list_stop/list_stop.py recover` restores the backup after an interruption or a decision to restore.
+The unit that moves the family operates the stop.
+Run `scripts/lib/py scripts/list_stop/list_stop.py status` before and after each step, including each recovery attempt.
+
+1. Check that the move ends in `switched`.
+2. Run `scripts/lib/py scripts/production/family_move.py check questions`.
+3. Give the report to simone for the release or restore decision.
+4. After approval to release, run `scripts/lib/py scripts/production/family_move.py release questions`.
+5. Confirm that the state is `released`.
+
+A failed release check leaves the List stopped.
+If release stops after the route write, repeat the family release command or recover the old route.
+If the check fails or simone selects restore, run `scripts/lib/py scripts/list_stop/list_stop.py recover` instead of releasing.
+If recovery stops before it finishes, run `scripts/lib/py scripts/list_stop/list_stop.py recover` again.
+Confirm that the state is `released`. Recovery after release keeps the new data.
 
 Run `scripts/production/family_move_proof.py questions` only inside a sealed List copy.
-The proof interrupts the move after the first item, last item and route write, and before the switch.
+The proof stops the move after the first item and the last item.
+It also stops before the switch, after the route write and before release.
 It checks recovery at each point and after a failed route check. Recovery after release leaves the new data intact.
-It then runs the full move and checks that each simulated fault causes the expected check to fail.
+It checks that each simulated fault causes the expected check to fail.
+The server accepts a direct form and two forms that wait in Undo during a stop.
+The proof checks each save after release or recovery. It also answers a registered question in Studio.
 
 ### Add a record family
 
