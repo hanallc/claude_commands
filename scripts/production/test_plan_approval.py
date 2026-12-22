@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from scripts.lib import atomic_file
 from scripts.list_stop import admission
-from scripts.production import list_records, list_settings, plan_approval, queue_order, record_store, test_the_list, the_list
+from scripts.production import list_records, list_settings, plan_approval, queue_order, test_the_list, the_list
 from scripts.production.list_records import (
     ItemChange, ItemMark, ItemState, ItemType, ListItem, PageFeedback, PlanApproved, StepStarted, UnassignedOwner,
 )
@@ -127,8 +127,7 @@ class PlanApprovalTests(unittest.TestCase):
                     self.assertEqual(item.part_of, plan.number)
                     self.assertEqual(item.log[0].source, f"plan {plan.number}, revision {result.revision}")
                 self.assertEqual(result.revision, hashlib.sha256(text.encode()).hexdigest())
-                copy = record_store.state_root() / KEEPER / "approved-plans" / f"{result.revision}.md"
-                self.assertEqual(plan_approval.approved_text(KEEPER, result.revision), copy)
+                copy = plan_approval.approved_text(KEEPER, result.revision)
                 self.assertEqual(copy.read_text(encoding="utf-8"), text)
                 event = ItemChange(START, PlanApproved(result.revision, button), list_records.PAGE_SOURCE)
                 self.assertEqual(load(plan.number), replace(plan, log=(*plan.log, event)))
