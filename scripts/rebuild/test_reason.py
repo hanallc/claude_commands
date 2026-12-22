@@ -290,10 +290,8 @@ class RebuildReasonTests(unittest.TestCase):
             folder.mkdir()
             _ = (folder / "corrupt.json").write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
             damaged = assignment.read_actions(remote=False)
-        self.assertEqual(actions.value.waiting_rebuilds,
+        self.assertEqual(actions.waiting_rebuilds,
                          "rebuild natedev: Raise the builds swap limit from 4 GiB to 8 GiB for conc… +1, "
                          + "rebuild mac: Apply the Mac settings.")
-        changes = rebuild_row.changes_path(self.cache)
-        self.assertEqual(actions.sources.stamps[changes], assignment.file_stamp(changes))
-        self.assertEqual(damaged.value.other_count, "unavailable")
-        self.assertEqual(damaged.value.waiting_rebuilds, actions.value.waiting_rebuilds)
+        self.assertEqual(damaged.other_count, "unavailable")
+        self.assertEqual(damaged.waiting_rebuilds, actions.waiting_rebuilds)

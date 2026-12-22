@@ -300,7 +300,7 @@ class BranchMergeState(Enum):
 
 
 class WrapBranchProof(NamedTuple):
-    """Check against the integration tip before promotion and origin main after it."""
+    """Before promotion, accept the integration tip or origin main. After promotion, require origin main."""
 
     integration_tip: str = ""
 
@@ -341,14 +341,19 @@ def fetch_retirement_tip(run: git_merge_tree.GitRunner, fetch_url: str, ref: str
     return tip
 
 
+class UnmergedRetirementTips(NamedTuple):
+    commits: set[str]
+    main_error: str = ""
+
+
 def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips, fetch_url: str,
-                             *, settings: conf.ConfigRead) -> set[str]:
+                             *, settings: conf.ConfigRead) -> UnmergedRetirementTips:
     from scripts.agents import shutdown
     from scripts.production.merge_checkpoint import good
 
     remaining = {tip for _, tip in tips.commits()}
     if not remaining:
-        return set()
+        return UnmergedRetirementTips(set())
     run = partial(shutdown.retirement_git, unit, settings=settings)
     target_ref = f"refs/heads/{unit.production.merge_branch}"
     unmerged: set[str] = set()
@@ -357,7 +362,7 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
     def compare(target: str) -> None:
         for tip in tuple(remaining):
             try:
-                landed = merged_branch.is_ancestor(run, tip, target)
+                landed = merged_branch.is_merged(run, tip, (target,))
                 if not landed:
                     patches = good(run("cherry", target, tip), "branch")
                     landed = all(line.startswith("- ") for line in patches.splitlines())
@@ -384,12 +389,26 @@ def unmerged_retirement_tips(unit: shutdown.RetiringUnit, tips: merged_branch.Br
                 compare(origin_target.commit)
         except RETIREMENT_BRANCH_ERRORS as error:
             errors.append(str(error))
+    if remaining and fetch_url:
+        proof = merged_branch.RetirementTargets(merged_branch.main_proof_git(run), fetch_url)
+        try:
+            # A reverted cherry-pick still has a matching patch in the history of main.
+            if main := proof.main:
+                for tip in tuple(remaining):
+                    if merged_branch.is_merged(proof.run, tip, (main,), allow_unchanged=True):
+                        remaining.remove(tip)
+                    else:
+                        unmerged.add(tip)
+        except RETIREMENT_BRANCH_ERRORS as error:
+            if remaining & unmerged:
+                return UnmergedRetirementTips(remaining & unmerged, str(error))
+            raise
     if remaining & unmerged:
-        return remaining & unmerged
+        return UnmergedRetirementTips(remaining & unmerged)
     if remaining:
         reason = errors[0] if errors else f"merge branch {unit.production.merge_branch} is absent from origin and this clone"
         raise ValueError(reason)
-    return set()
+    return UnmergedRetirementTips(set())
 
 
 def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRead, *,
@@ -405,8 +424,9 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
     push_tip: merged_branch.TipState = merged_branch.AbsentTip()
     protection = origin_deletion.protected_ref(ref) if protect_origin else None
     try:
-        git_options = ("--no-replace-objects",) if wrap_proof is not None else ()
-        run = partial(shutdown.retirement_git, unit, *git_options, settings=settings)
+        run = partial(shutdown.retirement_git, unit, settings=settings)
+        if wrap_proof is not None:
+            run = merged_branch.main_proof_git(run)
         if run("check-ref-format", ref).returncode:
             raise ValueError(f"{branch!r}: invalid recorded branch")
         try:
@@ -426,10 +446,13 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
         except RETIREMENT_BRANCH_ERRORS as error:
             tips = replace(tips, origin=merged_branch.UnreadableTip(str(error)))
         if wrap_proof is None:
-            if unmerged := unmerged_retirement_tips(unit, tips, fetch_url, settings=settings):
+            unmerged = unmerged_retirement_tips(unit, tips, fetch_url, settings=settings)
+            if unmerged.commits:
                 reason = f"unmerged commits on {branch}"
-                if isinstance(tips.origin, merged_branch.PresentTip) and tips.origin.commit in unmerged:
+                if isinstance(tips.origin, merged_branch.PresentTip) and tips.origin.commit in unmerged.commits:
                     reason += f"; origin/{branch} has work absent from {unit.production.merge_branch}"
+                if unmerged.main_error:
+                    reason += f"; cannot check origin/main: {unmerged.main_error}"
                 return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, reason)
         if failures := tips.failures():
             raise ValueError(failures[0][1])
@@ -445,9 +468,8 @@ def retirement_branch_state(unit: shutdown.RetiringUnit, settings: conf.ConfigRe
                 if wrap_proof.integration_tip:
                     merged_branch.require_ancestors(run, evidence, wrap_proof.integration_tip, unit.production.merge_branch)
                 else:
-                    main_run = partial(run, "-c", "fetch.bundleURI=", "-c", "fetch.pruneTags=false")
-                    merged_branch.require_on_main(main_run, evidence)
-            except ValueError as error:
+                    merged_branch.require_on_main(run, evidence)
+            except merged_branch.NotReached as error:
                 return RetirementBranch(branch, BranchMergeState.UNMERGED, tips, f"{branch}: {error}")
         if (rebasing := shutdown.retirement_rebase(unit, settings=settings)) is not None:
             raise ValueError(f"branch {branch} is rebasing in {rebasing}")

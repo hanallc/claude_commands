@@ -360,6 +360,12 @@ def read_state(directory: Path) -> ServiceState:
     return parse_service_state((directory / "state.json").read_text())
 
 
+def read_state_without_replies(directory: Path) -> ServiceState:
+    """Read the saved state without the replies for repeated requests, which hold most of the file."""
+    raw = cast(dict[str, object], json.loads((directory / "state.json").read_text()))
+    return parse_service_state(json.dumps({**raw, "ledger": {}}))
+
+
 def _valid_current_assignments(state: ServiceState) -> dict[str, str]:
     """Keep valid index entries and retain all assignment records."""
     valid: dict[str, str] = {}

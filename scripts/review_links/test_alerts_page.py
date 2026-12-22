@@ -22,7 +22,6 @@ from scripts.review_links.setting_controls_test_support import assert_shared_swi
 REPOSITORY = Path(__file__).resolve().parents[2]
 SPEND = active.ActiveAlert("AWS spend reached the daily limit: $21 of $20.", 1_000.0, "New AWS work drains to natedev.",
                            "AWS daily limit reached.", "builds", "The day ends.", until=10_000.0)
-DEGRADED = tuple(alert.number for alert in registry.alerts() if isinstance(alert.sender, registry.Missing))
 
 
 def member(name: str, kind: staff.Kind) -> staff.StaffRow:
@@ -69,7 +68,14 @@ class AlertsPageTests(unittest.TestCase):
         assert found is not None, number
         return found.group(0)
 
-    def test_rows_show_active_degraded_and_working_states(self) -> None:
+    def test_rows_show_active_and_working_states(self) -> None:
+        quiet = alerts_page.render(5_000.0).decode()
+        self.assertNotIn('data-state="yellow"', quiet)
+        self.assertNotIn('class="dot yellow"', quiet)
+        for name in ("NixOS disk low", "Self-edit watch", "Mac floor wait"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, quiet)
+
         active.record(21, SPEND)
         active.record(73, replace(SPEND, happened="A paid Cost Explorer read failed.", sent_to=""))
         body = alerts_page.render(5_000.0).decode()
@@ -78,18 +84,12 @@ class AlertsPageTests(unittest.TestCase):
         detail = re.search(r'<tr class="detail" data-detail="73"[^>]*>.*?</tr>', body)
         assert detail is not None
         self.assertIn('<dt>Sent to</dt><dd>—</dd>', detail.group(0))
-        for number in DEGRADED:
-            with self.subTest(number=number):
-                self.assertIn('data-state="yellow"', self.row(body, number))
-                self.assertIn(f'data-open="{number}"', self.row(body, number))
-                self.assertIn(f'>{registry.Switch.LOCKED.value}</span>', self.row(body, number))
-        self.assertEqual(body.count("Locked until a sender exists."), len(DEGRADED))
         self.assertIn('data-state="green"', self.row(body, 22))
         self.assertNotIn("data-open=", self.row(body, 22))
         self.assertNotIn('data-detail="22"', body)
         self.assertRegex(body, r'<details class="alerts-group" id="alerts-aws" data-section open>')
         self.assertRegex(body, r'<details class="alerts-group" id="alerts-disk" data-section>')
-        self.assertEqual(body.count('class="chip"'), 3)
+        self.assertEqual(body.count('class="chip"'), 2)
         self.assertEqual(body.count("<table class=\"alerts\">"), len(registry.SECTIONS))
 
     def test_an_ended_record_shows_the_row_as_working(self) -> None:
@@ -162,7 +162,7 @@ class AlertsPageTests(unittest.TestCase):
                     self.assertIn('aria-checked="true"', self.row(alerts_page.render().decode(), number))
 
     def test_the_navigation_mark_names_the_worst_state(self) -> None:
-        self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "warning", "name": f"{len(DEGRADED)} alerts degraded"})
+        self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "none", "name": ""})
         active.record(21, SPEND)
         self.assertEqual(alerts_page.nav_alert(5_000.0), {"level": "urgent", "name": "1 alert active"})
 
@@ -326,11 +326,11 @@ class AlertsPageTests(unittest.TestCase):
  });
  try{
   check(q('#alerts-aws').open && !q('#alerts-disk').open,'open only the section with an active alert');
-  q('[data-filter="yellow"]').click();
-  check(shownRows().length===DEGRADED && shownRows().every(row=>row.dataset.state==='yellow'),'show only the degraded rows');
+  q('[data-filter="red"]').click();
+  check(shownRows().length===1 && shownRows().every(row=>row.dataset.state==='red'),'show only the active rows');
   check(all('[data-section]').filter(section=>!section.hidden).every(section=>section.open),'open each section with a shown row');
   check(q('#alerts-sessions').hidden,'hide a section with no shown row');
-  q('[data-filter="yellow"]').click();
+  q('[data-filter="red"]').click();
   check(shownRows().length===all('tr[data-state]').length && !q('#alerts-disk').open && q('#alerts-aws').open,
    'restore the rows and the open sections');
   q('#alerts-aws th[data-sort="name"] .sort').click();
@@ -359,7 +359,7 @@ class AlertsPageTests(unittest.TestCase):
   check(q('#alerts-disk').open,'a section link opens its section');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>""".replace("DEGRADED", str(len(DEGRADED)))
+})();</script>"""
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
 

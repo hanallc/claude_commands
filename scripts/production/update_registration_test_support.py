@@ -148,7 +148,7 @@ class RegistrationFixture(unittest.TestCase):
                     "MAC_TEST_STATE_DIR": str(self.state / "mac-test"), "NEXT_STATE_DIR": str(self.state / "next"),
                     "CLAUDE_CODE_SESSION_ID": "current-session-id", "NOTIFIER_SESSIONS_DIR": str(self.state / "sessions"),
                     "HERDR_PANE_RECORD_DIR": str(self.state / "pane-records"), "HERDR_SESSION": "agents"}
-        _ = self.enterContext(isolated_staff_file(self.state / "staff/staff.json", self.env))
+        _ = self.enterContext(isolated_staff_file(self.state / "staff/staff.json", self.env, message_root=root))
 
     def build_fixture(self) -> None:
         _ = config_environment(self.config.parent)

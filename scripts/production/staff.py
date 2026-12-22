@@ -2840,6 +2840,9 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
                     identity = fields.get("id")
                     if isinstance(identity, str) and _valid_id(identity) and _valid_id(previous):
                         _request_unread(StaffId(identity), StaffId(previous), host)
+                case _:
+                    pass
+            return fields
         return result
     except StaffUnreadable as error:
         if removes_retired_unit:
@@ -6892,13 +6895,7 @@ def settle_priority_request(key: PriorityRequestKey,
 
 
 def forget_retired_producer_state(row: StaffRow) -> None:
-    """Remove the retired producer's render cache and idle locks."""
-    render_cache_file = cast(Callable[[str], Path | None],
-                             import_module("scripts.statusline.assignment").render_cache_file)
-    for identity in dict.fromkeys((row.id, row.current_session)):
-        cache = render_cache_file(identity)
-        if cache is not None:
-            cache.unlink(missing_ok=True)
+    """Remove the retired producer's idle locks."""
     for key in (row.id, "producer-first-" + row.name, "producer-marker-" + row.name.casefold()):
         _prune_slot_file(key)
 
