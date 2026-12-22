@@ -977,7 +977,7 @@ class MessageKeyTests(unittest.TestCase):
         records = self.read()
         del cast(dict[str, object], records["one"])["once_accepted"]
         review_hold.write_message_keys(self.root, records)
-        original = cast(dict[str, object], json.loads(self.base.read_bytes()))
+        original = dict(self.read())
         self.assertEqual(original["one"], {"last": {}})
         replacement = self.root / "old-writer"
         _ = replacement.write_text(json.dumps({**original, "other": {"last": {}}}))
@@ -991,12 +991,14 @@ class MessageKeyTests(unittest.TestCase):
         records = self.read()
         records["one"] = {"last": {"reader": "first"}}
         review_hold.write_message_keys(self.root, records)
-        _ = dict(records)  # A full read requires a join.
+        _ = dict(records)
         records["one"] = {"last": {"reader": "second"}}
         self.limit(self.changes.stat().st_size + 1)
         with (mock.patch.object(Path, "unlink", side_effect=OSError("stop")),
-              self.assertRaisesRegex(OSError, "stop")):
+              redirect_stderr(io.StringIO()) as errors):
             review_hold.write_message_keys(self.root, records)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("stop", errors.getvalue())
         joined = cast(dict[str, object], json.loads(self.base.read_bytes()))
         self.assertEqual(joined["one"], records["one"])
         self.assertTrue(self.changes.exists())
