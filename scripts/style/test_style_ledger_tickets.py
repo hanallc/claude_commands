@@ -27,7 +27,7 @@ from scripts.style import _rule_request, approved_renames, rules
 from scripts.style import refill_cells, refill_facts, refill_findings, refill_inputs
 from scripts.style import style_config
 from scripts.style import style_ledger
-from scripts.style import style_reader
+from scripts.style import style_reader, style_sync
 from scripts.style import style_plan
 from scripts.style import mechanical_classes
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -791,6 +791,31 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("set-tip", "set-tip", "wait-sync", "wait-sync",
                                              "ack-sync", "ack-sync", "wait-sync", "clear-sync"), exercise)
+
+        def wake(copy: style_ledger.Ledger) -> None:
+            copy.wait_for_sync(unit)
+            wait, = copy.sync_waits()
+            route = style_config.StyleShowrunnerRoute("main", "main", self.root, self.repo)
+            config = style_config.StyleRepositoryConfig((style_config.StyleUnitAssignment(first.name, ()),), route)
+            production = style_sync.ConfiguredStyleProduction("sample", config)
+            director = style_sync.WaitingUnitDirector(first.name, "session:unit")
+            with (mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)),
+                  mock.patch.object(style_sync, "sync_productions", return_value=(production,)),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
+                for roster, reason in (((), "no live director"), ((director, director), "2 directors")):
+                    output = io.StringIO()
+                    with mock.patch.object(style_sync, "_waiting_directors", return_value=roster), redirect_stdout(output):
+                        style_sync.wake_waiters(self.repo, "1")
+                    self.assertIn(reason, output.getvalue())
+                    self.assertEqual(copy.sync_waits(), (wait,))
+                    send.assert_not_called()
+                with mock.patch.object(style_sync, "_waiting_directors", return_value=(director,)):
+                    style_sync.wake_waiters(self.repo, "1")
+                    style_sync.wake_waiters(self.repo, "1")
+                send.assert_called_once()
+                self.assertEqual(copy.sync_waits(), ())
+
+        self.compare_ticket_writers(ledger, ("wait-sync", "ack-sync"), wake)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_candidate_cli(self) -> None:
@@ -1993,6 +2018,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with (mock.patch.object(copy, "_is_ancestor", return_value=False),
                   self.assertRaisesRegex(style_ledger.LedgerError, "hand-off is not merged into main")):
                 copy.handoff_merged(tip, tip)
+            with (mock.patch.object(copy, "_is_ancestor", side_effect=[True, True, False]),
+                  self.assertRaisesRegex(style_ledger.LedgerError, "is not merge evidence on main")):
+                copy.handoff_merged(tip, tip)
+            with (mock.patch.object(copy, "_is_ancestor", side_effect=[True, self.git_read_failure()]),
+                  self.assertRaises(style_ledger.GitReadFailed)):
+                copy.handoff_merged(tip, tip)
+            self.assertEqual(copy.pending_handoffs()[0]["sent_to"], "second")
             for _ in range(2):
                 copy.handoff_merged(tip, tip)
             self.assertEqual(copy.pending_handoffs(), ())
@@ -2010,9 +2042,95 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.handoff_add(self.initial_tip)
             _ = copy.reconcile("main", "main")
             self.assertEqual(copy.pending_handoffs(), ())
-            self.assertEqual(copy.reconcile("main", "main"), ())
+            with mock.patch.object(copy, "_handoff_plan", wraps=getattr(copy, "_handoff_plan")) as plan:
+                self.assertEqual(copy.reconcile("main", "main"), ())
+                if style_config.ticket_source() is style_config.ReaderSource.RUST:
+                    plan.assert_called_once_with("open")
+
 
         self.compare_ticket_writers(ledger, ("handoff",) * 4, exercise)
+
+        def replay(copy: style_ledger.Ledger) -> None:
+            copy.handoff_add(self.initial_tip)
+            with (mock.patch.object(style_sync, "handoff_notice", side_effect=[OSError("offline"), "sent", "queued", "sent"]) as notice,
+                  redirect_stdout(io.StringIO())):
+                for parent, status, target in (("", 0, ""), ("one", 1, ""), ("one", 0, "one"),
+                                                ("one", 0, "one"), ("two", 0, "two")):
+                    self.assertEqual(style_sync.replay_handoffs(copy, "sample", parent), status)
+                    self.assertEqual(copy.pending_handoffs()[0]["sent_to"], target)
+                self.assertEqual(notice.call_count, 4)
+            with mock.patch.object(copy, "_is_ancestor", return_value=False):
+                self.assertEqual(copy.reconcile("main", "main"), ())
+            with (mock.patch.object(copy, "_is_ancestor", side_effect=self.git_read_failure()),
+                  self.assertRaisesRegex(style_ledger.LedgerError, "reconcile refs/heads/main:")):
+                _ = copy.reconcile("main", "main")
+            self.assertEqual(copy.pending_handoffs()[0]["sent_to"], "two")
+            self.assertEqual(copy.reconcile("main", "main"), (f"hand-off {self.initial_tip}: sent -> merged",))
+
+        self.compare_ticket_writers(ledger, ("handoff",) * 7, replay)
+
+        seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
+        tip = self.git("rev-parse", "HEAD")
+        _ = self.git("branch", "-f", "style/main", tip)
+        rule = seed.ticket_get("1002")["rules"][0]
+        seed.record(rule, self.sources[2], tip, self.blob(rule), "clean", ticket="1002", worker="judge")
+        seed.ticket_checkpoint("1002", tip)
+        seed.ticket_add("5001", ticket_owner_id("other"), "read", "names", "crates/beta", [self.sources[3]], [rule])
+        seed.ticket_assign("5001", "missing-branch")
+
+        def blocked(copy: style_ledger.Ledger) -> None:
+            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+            branch = "refs/heads/style/main"
+            plan = cast(Callable[[object], object], getattr(copy, "_handoff_plan"))
+            if rust:
+                rows = plan("open")
+                db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                with self.assertRaisesRegex(style_ledger.LedgerError, "^tickets changed during reconciliation$"), db:
+                    self.assertEqual(db.execute("UPDATE tickets SET branch='changed' WHERE id='5001'").rowcount, 1)
+                    _ = plan({"order": (rows, list[str]())})
+
+            # Each failed Git read must preserve the actions for all earlier tickets.
+            expected = ["ticket 5001: assigned -> dropped", "ticket 1001: checkpointed -> merged"]
+            for index, identity in enumerate(("5001", "1001", "1002")):
+                changes: list[str] = []
+                failure = self.git_read_failure()
+                missing = subprocess.CompletedProcess(["git", "show-ref"], 1, b"", b"")
+                with (mock.patch.object(style_ledger, "_git_bytes", side_effect=[failure if index == 0 else missing]),
+                      mock.patch.object(copy, "_is_ancestor", side_effect=[True, failure] if index == 2 else [failure]),
+                      mock.patch.object(copy, "ticket_drop") as drop,
+                      mock.patch.object(copy, "ticket_merge", return_value=()) as merge,
+                      self.assertRaises(style_ledger.LedgerError) as refused):
+                    if rust:
+                        reconcile = cast(Callable[[str, str, list[str]], None], getattr(copy, "_reconcile_tickets"))
+                        reconcile(branch, tip, changes)
+                    else:
+                        python = cast(Callable[[str, str, str, str, list[str]], None], getattr(copy, "_reconcile_python"))
+                        python("main", tip, branch, tip, changes)
+                self.assertEqual(str(refused.exception), f"ticket {identity} reconcile: {failure}")
+                self.assertIs(refused.exception.__cause__, failure)
+                self.assertEqual(changes, expected[:index])
+                self.assertEqual(drop.call_args_list, [mock.call("5001")] if index else [])
+                self.assertEqual(merge.call_args_list, [mock.call("1001")] if index == 2 else [])
+
+            with (mock.patch.object(copy, "_handoff_plan", wraps=plan) as requests,
+                  mock.patch.object(copy, "ticket_drop") as drop,
+                  mock.patch.object(copy, "ticket_merge", return_value=style_ledger.HeldReservationRelease("busy", True)) as merge):
+                self.assertEqual(copy.reconcile("main", "style/main"), ("ticket 5001: assigned -> dropped", "busy"))
+                drop.assert_called_once_with("5001")
+                merge.assert_called_once_with("1001")
+                if rust:
+                    self.assertEqual(requests.call_count, 5)
+            with (mock.patch.object(copy, "_handoff_plan", wraps=plan) as requests,
+                  mock.patch.object(copy, "ticket_drop") as drop,
+                  mock.patch.object(copy, "ticket_merge", return_value=()) as merge):
+                self.assertEqual(copy.reconcile("main", "style/main"), ("ticket 5001: assigned -> dropped",
+                                 "ticket 1001: checkpointed -> merged", "ticket 1002: checkpointed -> merged"))
+                drop.assert_called_once_with("5001")
+                self.assertEqual(merge.call_args_list, [mock.call("1001"), mock.call("1002")])
+                if rust:
+                    self.assertEqual(requests.call_count, 4)
+
+        self.compare_ticket_writers(seed, ("handoff", "handoff"), blocked)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_schema_errors(self) -> None:
