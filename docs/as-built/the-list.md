@@ -17,10 +17,11 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 8 entry with the current record stamp needs no record read.
-For version 6, version 7 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
-The reader can reuse a matching version 6 or 7 entry if the item is not a Plan and the record contains no `part_of:`, `Step started` or `Plan approved`.
-Version 6 also requires a record header without `design` or `later_reports`.
+A version 9 entry with the current record stamp needs no record read.
+For versions 6 to 8 or a different stamp, the reader checks the record against the saved SHA-256 revision.
+The reader reuses an older entry only if the record rules out a design, a `not_before` time and a Question.
+Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
+Version 6 also requires a header without `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
 The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
@@ -777,7 +778,19 @@ It raises `ListError` for other states. The work read calls it for Queued items.
 The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
 The function reads no file or clock and takes no lock.
 With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
-It supplies no style item numbers yet. The org chart keeps the old read.
+It supplies no style item numbers yet.
+The work read uses saved List summaries. It reads a full record for a missing or pending index entry.
+It skips unreadable records. An unreadable root or List folder stops the read.
+Each summary includes the step, Plan membership, delivery within a Plan, Plan approval, design and earliest start time.
+It identifies Questions even when an older item has no recorded type.
+One read for several owners groups items by owner and calculates the links and counted Plan states once.
+
+With the new model, the org chart uses the same rows for each count and the open queue.
+It shows Working, Queued, Scheduled and New in order. A Plan has no queue place.
+A unit with only open Questions stays visible with a work count of zero.
+If an order file is unreadable, the chart counts the rows without that order.
+Only the open queue of that owner reports the error.
+With the old model, the org chart uses the original queue and its three parts.
 
 `the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action`, `reasons` and `step`.
 The action uses lower case and hyphens. The reasons give the text of each reason in order.
@@ -785,9 +798,10 @@ The `step` field gives the current step or `null` when the item has no step.
 Without `--json`, the last three columns show the action, reasons and step.
 The last column stays empty when the item has no step.
 
-`the_list.py take <item>` reads the caller's work before it takes the List write lock.
+`the_list.py take <item>` reads the full item before it reads the saved rows.
+Under the List write lock, the start compares the saved item with the full item from the first read.
 The take uses only records in the List folder of the keeper. Two names can refer to the same folder.
-Only TAKE permits a start. The command checks the item again under the lock.
+Only TAKE permits a start.
 If the item changed or a Task dependency opened again, it releases the lock and reads the work again.
 One write saves Working, the ETA, the first step, the Working count, the caller and the time.
 The start removes the item from the queue order.

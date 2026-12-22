@@ -556,7 +556,8 @@ class TheListTests(unittest.TestCase):
             (8, "copy", 0), (6, "copy", 0), (6, "same", 0),
             (6, "design", 1), (6, "later_reports", 1), (8, "title", 1),
             (7, "same", 0), (7, "step", 1), (7, "approval", 1), (7, "part_of", 1), (7, "closed_plan", 1),
-            (8, "same", 0),
+            (8, "same", 0), (8, "design", 1), (8, "not_before", 1), (8, "keyless", 1),
+            (8, "step", 0), (9, "copy", 0), (9, "title", 1),
         ):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -564,6 +565,15 @@ class TheListTests(unittest.TestCase):
                                              "state": ItemState.WORKING if change == "step" else ItemState.NEW},
                                     mockup=list_design.MockupChoice.FIRST if change == "design"
                                     else list_records.NoDesign.ABSENT)
+                if change in ("not_before", "keyless"):
+                    if change == "not_before":
+                        item = replace(item, not_before=START + timedelta(hours=3))
+                    else:
+                        item = replace(item, item_type=list_records.NoItemType.ABSENT,
+                                       keyless_question_kind=list_records.QuestionItemKind.TO_NATE)
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
                 if change == "approval":
                     item = the_list.record_plan_approval(MORTY.id, item.id, list_records.PlanApproved("v7", "Add to queue"))
                 if change == "closed_plan":
@@ -582,10 +592,14 @@ class TheListTests(unittest.TestCase):
                     item = list_records.load(MORTY.id, item.id)
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version in (6, 7):
+                if version in (6, 7, 8):
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
-                    del data["work"]
+                    if version == 8:
+                        work = cast(dict[str, object], data["work"])
+                        del work["not_before"], work["is_question"]
+                    else:
+                        del data["work"]
                     if version == 6:
                         fields = cast(dict[str, str], data["studio_fields"])
                         _ = fields.pop("design", None)
@@ -601,6 +615,9 @@ class TheListTests(unittest.TestCase):
                         row, = (row for row in scan.rows if row.number == item.number)
                         self.assertEqual(row.summary.title, expected)
                         self.assertEqual(row.studio.display.design, item.design)
+                        self.assertEqual(row.summary.design, item.design)
+                        self.assertEqual(row.summary.not_before, item.not_before)
+                        self.assertEqual(list_records.is_question_type(row.summary), change == "keyless")
                         self.assertEqual(shown_step(row.summary), WorkStep.WRITING if change == "step" else NoStep.ABSENT)
                         self.assertEqual(row.summary.plan_approved, change in ("approval", "closed_plan"))
                         self.assertEqual(row.summary.part_of, plan.number if change == "part_of" else list_records.NoPlan.ABSENT)
@@ -612,7 +629,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 8)
+                self.assertEqual(repaired["version"], 9)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import secrets
 import threading
 from collections import Counter
 from collections.abc import Buffer
@@ -20,7 +21,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records
-from scripts.production import list_destination, list_exchange, staff, the_list, workflow
+from scripts.production import list_destination, list_exchange, list_settings, queue_order, staff, the_list, workflow
 from scripts.review_links import (
     change_page, console, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
 )
@@ -83,8 +84,13 @@ class OrgChartTests(ListPageFixture):
         return org_chart.save(self.root / "reviews", self.queue_body(item, action, words))
 
     def rows(self, owner: staff.StaffRow) -> list[tuple[str, str, int | None]]:
-        read = org_chart.queues((entry.item for entry in list_page.records()), [owner.id], staff.snapshot())[owner.id]
-        return [(row["id"], row["state"], row["place"]) for row in read["items"]]
+        markup = org_chart.fragment(self.root / "reviews", owner.id)
+        rows: list[tuple[str, str, int | None]] = []
+        for part in re.finditer(r'data-org-part="(\w+)"(.*?)</section>', markup, re.DOTALL):
+            for row in re.finditer(r'data-org-row="(L\d+)"(.*?)</li>', part[2], re.DOTALL):
+                place = re.search(r'class="org-place">(\d+)</span>', row[2])
+                rows.append((row[1], part[1], int(place[1]) if place else None))
+        return rows
 
     def test_chart_places_each_person_under_the_producer_of_the_map(self) -> None:
         counts: dict[str, int] = {ALPHA.id: 1, BETA.id: 2, DELTA.id: 3, OWNER.id: 4, SOLO.id: 1}
@@ -318,6 +324,59 @@ class OrgChartTests(ListPageFixture):
         self.assertIn(">On hold</span>", bug)
         answer = changed.split(f'data-org-row="{reply.id}"', 1)[1].split("</li>", 1)[0]
         self.assertIn('<span class="list-state state-working">New reply</span>', answer)
+
+    def test_plan_counts_work_of_another_owner_only_in_the_new_model(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        root = self.root / "reviews"
+        plan = self.add("Prepare a release", owner=ALPHA.id)
+        member = self.add("Check the release", list_records.ItemState.QUEUED, owner=BETA.id)
+        queued = self.add("Read the notes", list_records.ItemState.QUEUED, owner=ALPHA.id)
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(plan, item_type=list_records.ItemType.PLAN))
+            the_list.save_item(store, replace(member, part_of=plan.number))
+        with patch.object(secrets, "token_hex", return_value="a" * 32):
+            old = org_chart.fragment(root, ALPHA.id)
+        self.assertEqual(self.rows(ALPHA), [(plan.id, "Working", None), (queued.id, "Queued", 1)])
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        self.assertEqual(self.rows(ALPHA), [(queued.id, "Queued", 1), (plan.id, "Queued", None)])
+        self.assertEqual(self.rows(BETA), [(member.id, "Queued", 1)])
+        markup = org_chart.fragment(root, ALPHA.id)
+        self.assertIn('<span class="org-count">2</span>', markup)
+        self.assertIn("<small>2 items</small>", markup)
+        self.assertNotIn("data-org-grip", markup.split(f'data-org-row="{plan.id}"')[1].split("</li>")[0])
+        with store.locked():
+            the_list.save_item(store, replace(member, part_of=plan.number, state=list_records.ItemState.WORKING))
+        self.assertEqual(self.rows(ALPHA), [(plan.id, "Working", None), (queued.id, "Queued", 1)])
+        list_settings.write_model(folder, list_settings.Model.OLD)
+        with patch.object(secrets, "token_hex", return_value="a" * 32):
+            self.assertEqual(org_chart.fragment(root, ALPHA.id), old)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        facts = the_list.DeliveryFacts("Read the report", "Studio", "See https://example.org/report")
+        _ = the_list.deliver(MORTY.id, member.id, facts, source=BETA.name)
+        self.assertEqual(self.rows(ALPHA), [(queued.id, "Queued", 1)])
+        markup = org_chart.fragment(root, ALPHA.id)
+        self.assertIn('<span class="org-count">1</span>', markup)
+        self.assertIn("<small>1 item</small>", markup)
+
+    def test_open_queue_reports_an_unreadable_order(self) -> None:
+        _ = self.add("Check the order", list_records.ItemState.QUEUED, owner=ALPHA.id)
+        _ = self.add("Check the title", owner=ALPHA.id)
+        other = self.add("Check another queue", owner=BETA.id)
+        order = queue_order.path(ALPHA.id)
+        order.parent.mkdir(parents=True, exist_ok=True)
+        _ = order.write_text("{}")
+        for model in (list_settings.Model.OLD, list_settings.Model.NEW):
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            for person in ("", BETA.id):
+                with self.subTest(model=model, person=person):
+                    markup = org_chart.fragment(self.root / "reviews", person)
+                    for owner, count in ((ALPHA.id, 2), (BETA.id, 1)):
+                        button = markup.split(f'data-org-person="{owner}"', 1)[1].split("</button>", 1)[0]
+                        self.assertIn(f'<span class="org-count">{count}</span>', button)
+                    self.assertEqual(f'data-org-row="{other.id}"' in markup, bool(person))
+            with self.subTest(model=model), self.assertRaisesRegex(ValueError, "queue order"):
+                _ = org_chart.fragment(self.root / "reviews", ALPHA.id)
 
     def test_list_read_routes_skip_large_unneeded_sections(self) -> None:
         large = self.item("A large List item", ALPHA)
