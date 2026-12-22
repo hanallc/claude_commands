@@ -1168,7 +1168,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         self.write(path, "pub fn changed() {}\n")
         self.set_tip(self.commit("Change one judged input"))
         self.write(current, (self.repo / current).read_text() + "\n// New comment\n")
-        self.write("rustfmt.toml", '[format]\nignore = ["**/other.rs", "generated/"]\n')
+        self.write("rustfmt.toml", '[format]\nignore = ["**/other.rs", "generated/", "skip[0-9].rs"]\n')
+        self.write("skip2.rs", "fn skipped() {}\n")
         self.write("other.rs", "fn other() {}\n")
         self.write("generated/file.rs", "fn generated() {}\n")
         self.write("crates/alpha/inner/Cargo.toml", '[package]\nname = "inner"\n')
@@ -1176,13 +1177,25 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         commented = self.commit("Add a comment and inventory inputs")
         seed = self.ledger()
 
+        restored = self.sources[2]
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            for commit, verdict, generation in ((self.initial_tip, "clean", -1), (commented, "removed", 0)):
+                inserted = db.execute(
+                    'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,'
+                    + 'verdict_detail,ticket,worker,recorded_at,generation) '
+                    + 'SELECT rule,rule_blob,input_scope,input_fingerprint,?,?,?,verdict_detail,ticket,worker,recorded_at,? '
+                    + 'FROM judgments WHERE rule=? AND path=?',
+                    (restored, commit, verdict, generation, rule, current))
+                self.assertEqual(inserted.rowcount, 1)
+
         case = self
 
         class History(style_ledger.Ledger):
             def check(self) -> None:
                 definition = self._rule(rule)
                 tip = self._synced_tip()
-                for name, expected in ((path, "stale"), (current, "current")):
+                case.assertEqual([row.verdict for row in self._judgments(rule, restored)], ["removed"])
+                for name, expected in ((path, "stale"), (current, "current"), (restored, "open")):
                     case.assertEqual(self._judgment_state(definition, name, tip)[0], expected)
                 inventory = self._tip(commented)
                 case.assertEqual(inventory.crate("crates/alpha/inner/src/lib.rs"), "crates/alpha/inner")

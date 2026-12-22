@@ -2356,9 +2356,17 @@ class RepositoryTip:
     def _inventory_source(self) -> style_config.ReaderSource:
         return style_config.ticket_source()
 
+    @cached_property
+    def _crate_owners(self) -> dict[str, str]:
+        paths = (*self.rust_files, *self.crate_dirs)
+        owners = cast(list[str], _decision(_inventory_writer(), "rule-tree-owners", self.crate_dirs, paths))
+        return dict(zip(paths, owners, strict=True))
+
     def crate(self, path: str) -> str:
         """The innermost crate directory that holds path, as a decision's crate is."""
         if self._inventory_source is style_config.ReaderSource.RUST:
+            if path in self._crate_owners:
+                return self._crate_owners[path]
             return _inventory_owner(self.crate_dirs, path)
         return next((directory for directory in self.crate_dirs if _under(path, directory)), ".")
 
@@ -13564,19 +13572,20 @@ class Ledger:
         """
         if self._ticket_writer is not None:
             evidence = [(row.commit, row.verdict) for row in rows]
-            requested = cast(list[str], _decision(self._ticket_writer, "rule-removals", evidence))
             checks: list[tuple[str, bool]] = []
-            for commit in requested:
-                try:
-                    present = self._is_ancestor(commit, tip) if at_tip is None else at_tip(commit)
-                except GitReadFailed:
-                    raise
-                except LedgerError:
-                    present = False
-                checks.append((commit, present))
             known: dict[str, dict[str, bool]] = {}
             while True:
                 answer = json_object(_decision(self._ticket_writer, "rule-survivors", evidence, checks, known))
+                if "removals" in answer:
+                    for commit in cast(list[str], answer["removals"]):
+                        try:
+                            present = self._is_ancestor(commit, tip) if at_tip is None else at_tip(commit)
+                        except GitReadFailed:
+                            raise
+                        except LedgerError:
+                            present = False
+                        checks.append((commit, present))
+                    continue
                 if "retained" in answer:
                     return tuple(rows[index] for index in cast(list[int], answer["retained"]))
                 removal, target = cast(tuple[str, str], answer["ancestor"])
@@ -13614,17 +13623,23 @@ class Ledger:
     def _state_in_rust(self, writer: style_reader.TicketWriter, rule: Rule, path: str, tip: RepositoryTip,
                        reads: CellTipReads | None, at_tip: Callable[[str], bool],
                        rows: tuple[Judgment, ...]) -> tuple[CellState, str]:
-        inactive = self._connection.execute(
-            "SELECT 1 FROM judgments j WHERE j.rule=? AND j.path=? AND j.verdict!='removed' "
-            + "AND NOT EXISTS (SELECT 1 FROM active_judgments active WHERE active.id=j.id) LIMIT 1", (rule.rule_id, path),
-        ).fetchone() is not None
+        def evidence(row: Judgment) -> dict[str, object]:
+            return {"verdict": row.verdict, "policy": row.declared_scope, "pin": row.rule_blob,
+                    "scope": row.input_scope, "files": isinstance(row.reads, ReadFiles),
+                    "fingerprint": row.input_fingerprint, "facts": {}}
+
         branch = self._style_branch()
-        facts: list[dict[str, object]] = [{} for _ in rows]
-        request = {"rows": [(row.verdict, row.declared_scope) for row in rows], "inactive": inactive,
-                   "path": path, "directory": tip.crate(path),
-                   "tier": rule.tier, "scope": rule.input_scope, "facts": facts}
+        history = [evidence(row) for row in rows]
+        request = {"rows": history, "filtered": False, "rule": rule.rule_id, "pin": rule.blob,
+                   "identity": rule.judgment_identity, "path": path, "directories": tip.crate_dirs,
+                   "blob": tip.blobs.get(path), "tier": rule.tier, "scope": rule.input_scope}
         while True:
             action, index, value = json_list(_decision(writer, "rule-state", request))
+            if action == "survivors":
+                rows = self._rows_after_removals(rows, tip.commit, at_tip)
+                history = [evidence(row) for row in rows]
+                request.update(rows=history, filtered=True)
+                continue
             if action == "done":
                 return cast(CellState, index), text(value)
             position = number(index)
@@ -13642,8 +13657,10 @@ class Ledger:
                 result = self._judgment_inputs_match(row, tip, scope, path, rule.family, synced=reads is not None)
             else:
                 try:
-                    if action == "ancestor":
+                    if action in ("ancestor", "file_ancestor"):
                         result = at_tip(row.commit)
+                        if action == "file_ancestor" and result and reads is not None:
+                            reads.scopes.add(CellInputScope.FILE)
                     else:
                         if reads is not None:
                             reads.branch = True
@@ -13662,7 +13679,8 @@ class Ledger:
                         raise
                 except LedgerError:
                     pass
-            facts[position][text(action)] = result
+            key = "ancestor" if action == "file_ancestor" else text(action)
+            json_object(history[position]["facts"])[key] = result
 
     def _judgment_state(self, rule: Rule, path: str, tip: RepositoryTip,
                         reads: CellTipReads | None = None) -> tuple[CellState, str]:
@@ -13679,9 +13697,10 @@ class Ledger:
             self._judgment_reads.add(commit)
             return reads.ancestor(commit)
 
-        rows = self._rows_after_removals(self._judgments(rule.rule_id, path), tip.commit, at_tip)
+        judgments = self._judgments(rule.rule_id, path)
         if self._ticket_writer is not None:
-            return self._state_in_rust(self._ticket_writer, rule, path, tip, reads, at_tip, rows)
+            return self._state_in_rust(self._ticket_writer, rule, path, tip, reads, at_tip, judgments)
+        rows = self._rows_after_removals(judgments, tip.commit, at_tip)
         scope = _cell_scope(rule, path, tip)
         pending = ""
         # Inactive generations remain history, but never supply coverage.
