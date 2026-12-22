@@ -30,6 +30,7 @@ from scripts.production.staff_test_support import (  # noqa: E402
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.lib.test_berth_board import envelope as board_envelope
 
 HOOK = Path(__file__).with_name("pre-tool-use-berth.py")
 SHELL_HOOK = Path(__file__).with_name("post-tool-use-berth.py")
@@ -45,11 +46,11 @@ if sys.argv[1] == "hook":
 with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
     log.write(json.dumps(call) + "\n")
 if sys.argv[1] == "hook":
-    # No hook answer file: the hook says nothing, as a silent or an older cargo-berth does.
+    # No hook answer file: the hook says nothing, as cargo-berth does when a command changed no file.
     if os.path.exists(os.environ["FAKE_BERTH_ANSWER"] + ".hook"):
         with open(os.environ["FAKE_BERTH_ANSWER"] + ".hook") as source:
             sys.stdout.write(source.read())
-    sys.exit(0)
+    sys.exit(int(os.environ.get("FAKE_BERTH_HOOK_EXIT", "0")))
 board = os.environ["FAKE_BERTH_ANSWER"] + ".board"
 with open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]) as source:
     answer = json.load(source)
@@ -588,6 +589,48 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual([call["argv"] for call in self.berth_calls()][-2:],
                                  [["hook", "post-tool-use"], ["check", "src/lib.rs", "--json"]])
         self.assertEqual(self.state(), AWAITING)
+
+    def test_a_silent_success_claims_no_changed_file(self) -> None:
+        # List 5974: a read-only command in a worktree with changed files. The board read claims no path.
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for calls in ([["hook", "post-tool-use"], ["board", "--json"]], [["hook", "post-tool-use"]]):
+            with self.subTest(calls=calls):
+                before = len(self.berth_calls())
+                result = self.shell_hook()
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+                self.assertEqual([call["argv"] for call in self.berth_calls()][before:], calls)
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_silent_success_keeps_the_stop_for_a_blocked_file(self) -> None:
+        # List 5974: product-1 of another worktree holds src/module; the free src/lib.rs is not claimed.
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))
+        self.answer(envelope("blocked_by_overlap", "src/module/new.rs is held by reservation product-1"))
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / "src" / "module" / "new.rs").write_text("fn b() {}\n")
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["decision"], "block")
+                self.assertEqual([call["argv"] for call in self.berth_calls()][-3:],
+                                 [["hook", "post-tool-use"], ["board", "--json"], ["check", "src/module/new.rs", "--json"]])
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_failed_or_unreadable_answer_keeps_the_earlier_check(self) -> None:
+        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for status, output in (("1", ""), ("0", "not JSON")):
+            with self.subTest(status=status, output=output):
+                self.environment["FAKE_BERTH_HOOK_EXIT"] = status
+                _ = (self.root / "answer.json.hook").write_text(output)
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["decision"], "block")
+                self.assertEqual([call["argv"] for call in self.berth_calls()][-2:],
+                                 [["hook", "post-tool-use"], ["check", "src/lib.rs", "--json"]])
 
     def test_an_answer_with_the_stop_field_skips_the_earlier_check(self) -> None:
         line = f"cargo-berth reserved src/lib.rs for this worktree (new reservation {RESERVATION})"

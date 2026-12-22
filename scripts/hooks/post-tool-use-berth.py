@@ -13,8 +13,11 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 3. When cargo-berth sets `berth.stop` (an incursion into a path of another unit, for example), the hook
    stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
    context, and the turn continues.
-4. When the answer does not state `berth.stop` (an older cargo-berth, a silent answer or no answer), the
-   hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
+4. When cargo-berth exits 0 and prints nothing, the hook claims nothing. It reads the board, which claims no path.
+   It gives the earlier check only the changed paths that a reservation blocks, so that a refusal still stops
+   the worker's turn.
+5. When the answer does not state `berth.stop` (an older cargo-berth, a failed call or output that is not
+   readable), the hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
    checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
    The checked paths are recorded in a file in the worktree's git directory.
 
@@ -36,6 +39,7 @@ TYPE_CHECKING = False
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from subprocess import CompletedProcess
 
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
@@ -108,8 +112,26 @@ def _legacy_stop(reason: str) -> None:
     print(json.dumps({"continue": False, "stopReason": text, "decision": "block", "reason": text}))
 
 
-def _legacy_check(fields: dict[str, object], cwd: str) -> None:
-    """Today's check, for a cargo-berth that states no `berth.stop`: refuse new changed paths by `check_edit`."""
+def _blocked_paths(root: str, paths: list[str]) -> list[str] | None:
+    """Keep the paths that a reservation blocks, from the board, which claims no path; None without a board."""
+    from pathlib import Path
+
+    from scripts.lib import berth_board
+
+    board = berth_board.read_board(Path(root))
+    if isinstance(board, berth_board.BoardUnavailable):
+        return None
+    home = Path(root).resolve()
+    return [path for path in paths
+            if any(entry.blocks(path) if entry.holder_worktree_root == home else entry.blocks_foreign(path)
+                   for entry in board.reservations())]
+
+
+def _legacy_check(fields: dict[str, object], cwd: str, *, only_blocked: bool = False) -> None:
+    """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
+
+    `check_edit` claims a path that no reservation has. With `only_blocked`, it gets no such path.
+    """
     import json
     from pathlib import Path
 
@@ -126,33 +148,49 @@ def _legacy_check(fields: dict[str, object], cwd: str) -> None:
     new = sorted(changed - checked)
     if not new:
         return
-    from scripts.hooks import berth_edit_check
+    asked = _blocked_paths(root, new) if only_blocked else new
+    if asked is None:
+        return
     from scripts.lib.atomic_file import write_text_atomic
 
-    answer = berth_edit_check.check_edit(fields, root, [str(Path(root) / path) for path in new])
-    if answer.reason:
-        _legacy_stop(answer.reason)
-        return
-    if answer.ledger_unread:
-        return
+    if asked:
+        from scripts.hooks import berth_edit_check
+
+        answer = berth_edit_check.check_edit(fields, root, [str(Path(root) / path) for path in asked])
+        if answer.reason:
+            _legacy_stop(answer.reason)
+            return
+        if answer.ledger_unread:
+            return
     try:
         write_text_atomic(record, json.dumps(sorted(checked | set(new))))
     except OSError:
         pass
 
 
-
-
-def _berth_answer(payload: dict[str, object], cwd: str) -> dict[str, object] | None:
-    """Run the cargo-berth hook on the payload and read its one response object."""
+def _run_berth_hook(payload: dict[str, object], cwd: str) -> CompletedProcess[str] | None:
+    """Give the payload to the cargo-berth hook; None when it does not start."""
     import json
     import subprocess
-    from typing import cast
 
     try:
-        result = subprocess.run(BERTH_HOOK, input=json.dumps(payload), capture_output=True, check=False,
-                                text=True, cwd=cwd)
+        return subprocess.run(BERTH_HOOK, input=json.dumps(payload), capture_output=True, check=False,
+                              text=True, cwd=cwd)
     except OSError:
+        return None
+
+
+def _found_no_change(result: CompletedProcess[str] | None) -> bool:
+    """Tell if cargo-berth ended well and said nothing, its answer for a command that changed no file."""
+    return result is not None and result.returncode == 0 and not result.stdout.strip()
+
+
+def _berth_answer(result: CompletedProcess[str] | None) -> dict[str, object] | None:
+    """Read the one response object of the cargo-berth hook."""
+    import json
+    from typing import cast
+
+    if result is None:
         return None
     try:
         answer = cast(object, json.loads(result.stdout))
@@ -213,7 +251,11 @@ def decide(raw: str) -> int:
         # Codex says the command ran on another filesystem, so a local fingerprint would read the wrong files.
         return 0
     identity = os.environ.get(BERTH_SESSION_ENV)
-    answer = _berth_answer({**fields, "session_id": identity} if identity else fields, cwd)
+    result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd)
+    if _found_no_change(result):
+        _legacy_check(fields, cwd, only_blocked=True)
+        return 0
+    answer = _berth_answer(result)
     stop = _stated_stop(answer)
     if answer is not None and stop is not None:
         _respond(answer, stop)
