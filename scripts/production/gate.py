@@ -2593,6 +2593,7 @@ for path in paths:
 PROFILE_SETS = {
     "hooks/test_session_start_temp_root.py": "l643_set_a.txt",
     "hooks/test_staff_hold.py": "l643_set_b.txt",
+    "hooks/test_checkpoint_doc_gate.py": "l643_set_c.txt",
 }
 
 
@@ -2617,9 +2618,29 @@ def runner_frame(name: str) -> bool:
                 "run_module", "main", "<module>", "run_with_descendant_cleanup", "TimedRunner.run"}))
 
 
+def module_hot_spots(prefix: str, module: str, reports: list[ModuleSamples]) -> None:
+    for kind, limit in (("self", 12), ("inclusive", 45), ("scripts", 15)):
+        costs: dict[str, float] = {}
+        for report in reports:
+            if not report["samples"]:
+                continue
+            for name, count in report["counts"][kind].items():
+                if kind == "inclusive" and (
+                    not name.startswith("scripts/") or runner_frame(name)
+                    or name.startswith(("scripts/lib/session_python_startup/", "scripts/test_times/"))
+                ):
+                    continue
+                cpu = report["self_s"] * count / report["samples"]
+                costs[name] = costs.get(name, 0.0) + cpu
+        ranked = sorted((name for name in costs if costs[name] >= 0.3), key=costs.__getitem__, reverse=True)
+        for name in ranked[:limit]:
+            print(prefix, module, kind, f"{costs[name]:.6f}", name)
+
+
 def shared_samples(reports: list[ModuleSamples], *, workers: bool = False) -> None:
     from scripts.test_times.cpu_samples import CAUSES
 
+    by_worker_module: dict[str, list[ModuleSamples]] = {}
     totals = dict.fromkeys(CAUSES, 0.0)
     samples = dict.fromkeys(CAUSES, 0)
     for report in reports:
@@ -2631,8 +2652,15 @@ def shared_samples(reports: list[ModuleSamples], *, workers: bool = False) -> No
             samples[cause] += count
             totals[cause] += cpu
             fields.append(f"{cause}={cpu:.6f}")
-        if not workers:
+        if workers:
+            by_worker_module.setdefault(report["module"], []).append(report)
+        else:
             print("L643MODCAUSE", report["module"], *fields)
+            if len(reports) <= 40:
+                module_hot_spots("L643MODTOP", report["module"], [report])
+    if len(by_worker_module) <= 40:
+        for module, group in by_worker_module.items():
+            module_hot_spots("L643CHILDMODTOP", module, group)
     for cause in CAUSES:
         print("L643CHILDCAUSE" if workers else "L643CAUSE", cause, f"{totals[cause]:.6f}", samples[cause])
 
