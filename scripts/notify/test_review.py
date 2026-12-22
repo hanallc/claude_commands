@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 from scripts.console_text.test_support import ConsoleEditingReviewer
-from scripts.lib import agent_program, models_registry
+from scripts.lib import agent_program, models_registry, session_folder
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -838,6 +838,48 @@ class LocalReviewTests(unittest.TestCase):
                              review.RuleFailure(**existing), review.RuleFailure(**added),
                          )))
 
+    def test_console_revision_limits_each_unchanged_sentence_to_its_last_rules(self) -> None:
+        draft = replace(self.draft, title="", action=NoActionRequired(),
+                        body="The file is ready. Phase 1 ended.\nPhase 2 ended.\nRetry now.")
+        key = review.QuestionKey("demo", "retry", console_filing=True)
+        first = review.RuleFailureRecord(rule="console-standard-5", quote="Phase 1")
+        second = review.RuleFailureRecord(rule="console-standard-7", quote="Phase 2")
+        runner = FakeReviewer(verdict(draft, "rewrite", failed_rules=[first, second]))
+        self.assertIsInstance(review.review_question(key, draft.body, runner=runner, console_kind="reply"),
+                              review.QuestionReviewFailed)
+        revised = replace(draft, body=draft.body.replace("Retry now.", "Retry soon."))
+        changed = review.RuleFailureRecord(rule="console-standard-8", quote="soon")
+        runner.value = verdict(revised, "rewrite", failed_rules=[
+            {"rule": "console-standard-10", "quote": "The file is ready."},
+            {"rule": "console-standard-7", "quote": "Phase 1"}, first, second, changed,
+        ])
+        self.assertEqual(review.review_question(key, revised.body, runner=runner, console_kind="reply"),
+                         review.QuestionReviewFailed(revised.body, (), tuple(
+                             review.RuleFailure(**item) for item in (first, second, changed))))
+
+    def test_console_split_revision_keeps_only_the_last_hold_from_an_older_record(self) -> None:
+        key = review.QuestionKey("demo", "download")
+        body = "Retry?\n\n1. The download stopped.\n\nRecommended: Retry."
+        revised = body.replace("stopped", "failed")
+        held = review.RuleFailureRecord(rule="console-standard-2", quote="Recommended: Retry.")
+        runner = FakeReviewer(verdict(self.draft))
+
+        def judge(*_args: object, prompt: str, **_options: object) -> review.StructuredCall:
+            request = question_request(prompt)
+            if request["draft"] == body:
+                return question_batch(request, failures=[held])
+            return question_batch(request, failures=[held, {"rule": "console-standard-4", "quote": held["quote"]}])
+
+        with mock.patch.object(review, "structured_call", side_effect=judge):
+            self.assertIsInstance(review.review_question(key, body, runner=runner, console_kind="question"),
+                                  review.QuestionReviewFailed)
+            path = review.console_verdict_path(key, "question")
+            saved = review.read_console_verdicts(path)
+            _ = cast(dict[str, object], saved["line_review"]).pop("held_rules", None)
+            write_text_atomic(path, json.dumps(saved))
+            self.assertEqual(review.review_question(key, revised, runner=runner, console_kind="question"),
+                             review.QuestionReviewFailed(revised, (), (review.RuleFailure(**held),)))
+
     def test_console_revision_keeps_a_quote_that_spans_a_changed_line(self) -> None:
         title = "Retry the download?"
         draft = replace(self.draft, title="", action=NoActionRequired(), body=f"{title}\nThe file is ready.")
@@ -1171,12 +1213,14 @@ class LocalReviewTests(unittest.TestCase):
                              "In phase 4, the panel opens. Use the new view.", False)
         revised = replace(draft, body="The panel opens. Use the new view.")
         failure = review.RuleFailureRecord(rule="console-standard-5", quote="phase 4")
-        recheck_failure = review.RuleFailureRecord(rule="console-standard-8", quote="the new view")
+        recheck_failure = review.RuleFailureRecord(rule="console-standard-8", quote="The panel opens.")
+        passed = review.RuleFailureRecord(rule="console-standard-8", quote="the new view")
         original = verdict(draft, "rewrite", failed_rules=[failure])
         suggestion = {"title": "", "text": revised.body}
         real_review = review.review_question
         for label, responses in (
-            ("passes", [original, suggestion, verdict(revised) | {"preserves_original": True},
+            ("passes", [original, suggestion, verdict(revised, "rewrite", failed_rules=[passed])
+                        | {"preserves_original": True},
                         verdict(replace(revised, body="The panel opens."))]),
             ("fails", [original, suggestion, verdict(revised, "rewrite", failed_rules=[recheck_failure])
                        | {"preserves_original": True}]),
@@ -2659,6 +2703,57 @@ class LocalReviewTests(unittest.TestCase):
                                           "--user-spec", "User words"]), 0)
         texts.assert_called_once_with(["shutdown.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
 
+    def test_texts_and_show_without_a_sample_holder_name_the_command_and_review_nothing(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        for arguments in (["texts", "--id", "session.needs_go"], ["show", "session.needs_go"]):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(review.main(arguments), 2)
+                self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
+        reviewed.assert_not_called()
+
+    def test_a_typed_approval_needs_no_sample_holder(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        saved = folder / "push_texts_reviewed.json"
+        _ = saved.write_text("{}\n", encoding="utf-8")
+        _ = cast(object, self.enterContext(mock.patch.object(push_texts, "REVIEWED_FILE", saved)))
+        entry, = (entry for entry in push_texts.catalog() if entry.id == "session.needs_go")
+        typed = text_asks.Approved("session.needs_go", push_texts.fingerprint(entry), "yes", "session-1", "pane-1", "2026-12-17",
+                                 "typed")
+        _ = cast(object, self.enterContext(mock.patch.object(text_asks, "approval_for", return_value=typed)))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(review.texts(["session.needs_go"], True), 0, errors.getvalue())
+        reviewed.assert_not_called()
+        self.assertIn("session.needs_go", saved.read_text(encoding="utf-8"))
+
+    def test_a_missing_sample_holder_after_a_typed_approval_saves_the_approval_and_returns_2(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        saved = folder / "push_texts_reviewed.json"
+        _ = saved.write_text("{}\n", encoding="utf-8")
+        _ = cast(object, self.enterContext(mock.patch.object(push_texts, "REVIEWED_FILE", saved)))
+        catalog = push_texts.catalog()
+        index = next(index for index, entry in enumerate(catalog) if entry.id == "session.needs_go" and index)
+        first, second = catalog[index - 1], catalog[index]
+        typed = text_asks.Approved(first.id, push_texts.fingerprint(first), "yes", "session-1", "pane-1", "2026-12-17", "typed")
+
+        def approval(text_id: str, _fingerprint: str) -> text_asks.Approved | text_asks.NoUsableApproval:
+            return typed if text_id == first.id else text_asks.NoUsableApproval()
+
+        _ = cast(object, self.enterContext(mock.patch.object(text_asks, "approval_for", side_effect=approval)))
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(review.texts([first.id, second.id], True), 2)
+        self.assertIn(f"{first.id} approved", output.getvalue())
+        self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
+        reviewed.assert_not_called()
+        self.assertIn(first.id, cast(dict[str, object], json.loads(saved.read_text(encoding="utf-8"))))
+
     def test_list_and_show_cli_print_the_catalog(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", return_value="trunk")))
         listing = push_texts.listing(push_texts.catalog())
@@ -3151,9 +3246,8 @@ class LocalReviewTests(unittest.TestCase):
         launches = [call for call in runner.calls if Path(call.argv[0]).name == "claude"]
         self.assertTrue(launches)
         for launch in launches:
-            folder = Path(launch.environment["TMPDIR"])
-            self.assertEqual(folder.parent, session_root)
-            self.assertEqual(folder.name, launch.environment["CLAUDE_SESSION_FOLDER"])
+            folder = session_root / launch.environment["CLAUDE_SESSION_FOLDER"]
+            self.assertEqual(Path(launch.environment["TMPDIR"]), session_folder.temp_folder(folder))
             identity = launch.argv[launch.argv.index("--session-id") + 1]
             self.assertEqual(os.readlink(session_root / ".id" / identity), folder.name)
 

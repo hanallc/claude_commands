@@ -9,7 +9,7 @@ Agent launchers resolve their family, model, effort, and service tier from `conf
 Python uses `scripts/lib/models_registry.py`. Bash uses `scripts/agents/models_config.sh`.
 Consumers include unit workers, production unit directors and CLI aliases.
 The registry gives each task one source for its launch settings.
-`/default_models` changes a function's family or a task's model and effort.
+`/default_models` uses the role names in `config/models.conf` to change families, models, efforts, and tiers.
 
 ## How it works
 
@@ -76,15 +76,21 @@ The `claude_account` launch option selects the Claude account for a task.
 Use `claude_account.<subtask>` for a task override.
 The default is `workers`. A `caller` task uses the caller's account.
 
-A function names a consumer. A task has the form `<function>.<subtask>`.
-A family change keeps each role that lacks a model entry for that family.
+The resolver uses internal task IDs. Saved launcher commands keep their original arguments.
+The command accepts the role names in the first column.
+New pass records and agent files use these settings names.
+The history report calls `recorded_role_name` to group old and current names for each role.
+The report leaves old records and unknown names unchanged.
 
-| Function | Sub-tasks |
+| Role or tool | Internal task ID |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review` |
-| `cli` | `merge_branch`, `interactive` |
-| `production` | `director` |
-| `design_roles` | `designer`, `reviewer` |
+| `producer` | `producer_defaults.model` |
+| `showrunner` | `production.showrunner` |
+| `unit` | `production.director` |
+| `worker.implement` | `direct.impl` |
+| `worker.test`, `worker.fix`, `worker.review` | `direct.test`, `direct.fix`, `direct.review` |
+| `designer`, `design_reviewer` | `design_roles.designer`, `design_roles.reviewer` |
+| `cli.merge_branch`, `cli.interactive`, `message_review.reviewer` | Same as the public name |
 
 `[codex.agents]` and `[codex.families]` come from catalog synchronization.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
@@ -135,6 +141,33 @@ Local integration uses fast-forward only.
 A successful push with failed local reconciliation reports both facts.
 Catalog publication adds models and efforts and advances family targets.
 It never deletes catalog rows or moves family targets backwards.
+
+### Pilot profile rows
+
+A test unit can start with its own profile: `add_unit.py --production <test parent> <unit> --profile <family:model:effort> --account <number>`.
+Only a test unit under a test parent can publish a pilot row (`models_registry.publish_pilot_profile`). A live unit or parent is refused.
+A unique unit name uses the bare key `unit.<name>` (`models_registry.py:872-879`).
+The start saves a launch intent with the rows it expects. Publication replays the row only when those rows still match, then commits only `config/models.conf` to main.
+The start fills `profile_commit` in the launch intent from the publication receipt (`add_unit.read_pilot_approval`). While a merge holds main, publication is pending, and the same start command is run again.
+`add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
+Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
+
+Live proof, 2026-12-17 (List item L2399, item 1716 Phase 7):
+
+| Fact | Value |
+| --- | --- |
+| Pilot unit | `i1716-p7-codex`, staff `01a2837f-421d-7b62-8708-d61f273ce60c`, Codex `gpt-6.3-astra` xhigh, account codex1 |
+| Control unit | `i1716-p7-claude`, staff `ec7ba396-f182-45ae-b6ff-9ed8743b61e9`, no profile (Claude `unit` default) |
+| Merge unit | `i1716-p7-merge`, staff `2a3b6baa-9106-4fd7-b15c-16c12a6c02c8`, idle |
+| Worker | `i1716-p7-codex-review`, staff `01a28386-f9ea-79b1-b36b-bf49c30125c6` |
+| Test showrunner and producer | `i1716-pilot-showrunner` (`082c4575-3e0e-441a-bfe8-c216af1bca46`), `i1716-pilot-producer` (`1ef4167e-9eb8-4dbe-b758-e6bf8c2060ef`) |
+| Publication commit | `71976ecec6d2fc6b5937705f5fe4a0605d71131e`: adds only `unit.i1716-p7-codex=codex:astra:xhigh` |
+| Removal commit | `507803d4e5db29edeb9c3978cb3ea34a483b29a0`: deletes only that row, made by the pilot retire |
+| Assignment | `i1716-p7-a1`, dispatch `c33dbc7e-db98-4800-b01e-1644effbb7a6`, correct result, parent acknowledge exit 0 |
+| Settings lists | The resolved settings of every role were equal before the publication and after it, except the pilot key (1930 rows each) |
+| Retire | All test rows retired; staff has no test row; main has no `i1716` row |
+
+The List Go (L2399 A2) was closed in the tab, a final state, so `the_list.py go-result` does not apply. The result is recorded on L2399.
 
 ### Configuration lifetimes
 
@@ -231,8 +264,7 @@ The resolver applies these rules:
 
 An empty effort uses the native client default.
 
-Codex tiers are `fast`, `flex`, `default`, or `pace`.
-`pace` uses the recent `codex_pacer.py` value and defaults to `default` when unavailable or older than ten minutes.
+Codex tiers are `fast`, `flex`, or `default`.
 An absent tier inherits `service_tier` from the Codex config.
 Claude rows have no service tier.
 
@@ -250,9 +282,9 @@ Sourcing the file defines functions without reading or synchronizing the registr
 |---|---|
 | `models_config_trim <value>` | Removes surrounding whitespace. |
 | `agents_resolve <task>` | Sets the four resolved launch values. |
-| `agents_resolve_print <task>` | Prints task, family, agent, effort, and tier. |
-| `agents_list_assignments [filter]` | Lists each active task once and reports invalid rows. |
-| `agents_list_function <function>` | Lists both family sets and marks active rows. |
+| `agents_resolve_print <task>` | Prints the role or tool name in `task=`, then family, agent, effort, and tier. |
+| `agents_list_assignments [filter]` | Lists each active role or tool once and reports invalid rows. |
+| `agents_list_function <function>` | Lists the entries for an internal function or task ID and marks active rows. |
 | `agents_set_assignment <function> <family>` | Selects an existing family entry for each role in the function. For `cli`, saves eligible tool families in `cli.conf`. |
 | `agents_set_all_assignments <family>` | Selects existing family entries across roles and leaves CLI choices in effect. |
 | `agents_set_model <agent> [function]` | Changes role models and preserves valid efforts. |
@@ -312,11 +344,10 @@ Live roles keep their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 
-`design_roles.py` uses `worker.py add`, `assign`, and `end` for held Astra roles.
-These roles keep their staff row and current session in a pane.
-Held roles receive messages through `send.py`.
-An ad hoc Astra review starts through `assign.sh --target consultation-pane --operation astra-review`.
-An enrolled live showrunner uses this route for an unheld document, even without a recorded run.
+Producers, showrunners and unit directors start fresh document jobs through `assign.sh --role designer` or `assign.sh --role reviewer`.
+`/astra_review` starts a fresh read-only review for these callers.
+The caller can recover the result with `/astra_review --retry <run folder>`.
+An unregistered caller can use a standalone consultation.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
@@ -328,29 +359,33 @@ If the row wait times out, the launcher names the row and its holder when availa
 Both locks release before dispatch.
 Each reviewer uses its own worker lock through submission.
 Reviews can run in parallel after submission.
-The reviewer's role hold stays active until completion. After a failed close, the staff row remains the record of the reviewer.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 
-Synchronization adds Codex models and efforts and advances family aliases.
-It preserves existing catalog entries and unrelated rows.
-It requires `jq` and reads the selected model from the Codex config.
-It reads visible models and supported reasoning efforts from the Codex model cache.
-A selected model absent from the visible list is included with its available cache efforts.
+The shell entry starts one Python process through `scripts/lib/py`.
+The process reads the selected model from the top level of the Codex config.
+It reads one complete cache snapshot for visible models, reasoning efforts and family targets.
+It also includes the selected model with its available efforts when the visible list omits it.
 
-The synchronizer skips slugs that do not match `^[[:alnum:]][[:alnum:]./_-]*$` and prints a warning.
-Parsed task assignments identify models that a refresh would remove.
-The synchronizer preserves each assigned model's previous catalog row and warns with an editor command.
-An assigned missing model without a previous row produces an error.
-Missing Claude aliases produce warnings without automatic edits.
-Unavailable Claude help produces no alias warning.
+The sync warns about slugs outside `^[[:alnum:]][[:alnum:]./_-]*$` and skips them.
+A visible model without efforts keeps its previous efforts if available.
+Otherwise the sync omits that model.
+Each family uses the latest visible release with known efforts.
+The sync compares numeric version components and resolves ties by slug order.
 
-Synchronization takes `sync.lock` before its registry snapshot and parses that snapshot once.
-Transformations use `MODELS_REGISTRY_BASE`.
-Both generated sections use one parse of the temporary result.
-Publication uses `store_registry` with additive replay.
-A complete successful synchronization updates `CODEX_CATALOG_SYNC_STATE_FILE`. An incomplete catalog leaves the freshness gate open for the next synchronization.
-`--check` reports stale data with exit 1 and publishes nothing.
+The sync warns about missing assigned models and gives a correction command for each assignment.
+It preserves the previous row or reports an error if that row does not exist.
+It checks Claude aliases in `claude --help` and warns about missing aliases without changing them.
+Unavailable help produces no warning.
+
+The writer takes `sync.lock` before it reads the registry and CLI settings.
+A second writer skips the sync. The writer removes an empty lock after five minutes.
+The sync uses the same registry snapshot for assignments and the catalog merge.
+It compares catalog rows in memory and calls `store_registry` even for a current catalog to recover unpublished changes.
+Additive replay preserves peer models, efforts, newer family targets and unrelated rows.
+Only a complete successful sync updates `CODEX_CATALOG_SYNC_STATE_FILE`.
+`--check` skips the lock and writes nothing. It returns 1 for stale catalog data.
+`--registry PATH` selects the registry for a write.
 
 The launchd job `com.natemccoy.codex-agent-catalog-sync.plist` runs at login and every 300 seconds.
 Fresh `launch_configuration` and `edit_base` reads also check catalog freshness before taking their snapshot.
@@ -374,22 +409,27 @@ No-mode `shell` reads and `store` bypass the gate, so synchronization cannot cal
 | Arguments | Operation |
 |---|---|
 | None | Lists active assignments and usage. |
-| `skills` | Lists function names. |
-| `<function>` | Lists both family sets. |
+| `skills` | Lists role names, `worker`, `cli`, and `message_review`. |
+| `<role>` | Lists the entries for that role and marks the active entry. |
+| `worker` | Lists all four worker roles. |
 | `<family>` | Selects the family for roles with a matching entry. |
 | `<agent>` | Changes supported model rows and keeps their efforts. |
-| `<function> <family or agent>` | Changes one function. |
-| `<function>.<subtask> <agent>[:<effort>]` | Changes one task row. |
-| A tier, alone or after a function or task | Changes the matching service-tier override. |
+| `<role> <family>` | Selects a family for one role. |
+| `<role> <agent>[:<effort>]` | Changes one role. An omitted effort selects the client default. |
+| `worker <agent>` | Changes all four worker models and keeps each effort. |
+| A tier alone or after a role or tool | Sets the Codex tier. Use `inherit` to clear it. |
 
-The output lists roles that keep their family and marks inactive entries.
-Invalid argument counts print usage and return 1.
-`commands/default_models.md` relays the script output and renders resolved rows as a table.
+Use `/default_models unit opus:high` for the unit director.
+Use `/default_models worker.review sol:high` for the review worker.
+Use `/default_models worker.test flex` for the test worker tier.
+A change for all roles excludes the producer.
+A family change reports each role that lacks an entry for the new family or must stay on Claude.
+The command refuses internal task IDs and lists the public names.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
 `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
-With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
-The command reports each session that it cannot update.
+The next designer or reviewer job uses the selected profile.
+An active job keeps its launch profile.
 
 `--dry-run` prints a preview without changes.
 Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
@@ -428,6 +468,9 @@ It waits for the requested model after `/model`.
 It waits for the requested model and effort after `/effort`.
 Both checks use the same pane deadline.
 The command reports an unconfirmed change if the footer does not match by the deadline.
+A failed update fails only its own session. The command then checks that session again.
+A session that is proved stopped is not a failure. It uses the new default at its next start.
+A live or unknown session keeps its failure.
 The command prints `100 percent` only after the default save and all required pane updates succeed.
 
 ### Consumers

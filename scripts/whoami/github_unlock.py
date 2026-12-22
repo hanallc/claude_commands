@@ -20,6 +20,8 @@ from scripts.lib import atomic_file, conf, file_lock, user_zone
 HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 COMMAND_TIMEOUT_SECONDS = 2
 SSH_TIMEOUT_SECONDS = 6
+SHORT_INTERVAL = timedelta(minutes=5)
+LATE_INTERVALS = 3
 CLOCK_SKEW = timedelta(seconds=60)
 GPG_ERR_NO_PIN_ENTRY = 85
 UNLOCK_DAYS_KEY = "github_unlock_days"
@@ -239,6 +241,17 @@ def _machine_names() -> tuple[str, str]:
     return local, peer
 
 
+def request_check(machine: str) -> None:
+    """Let the next timer pass check the machine for a GitHub access step."""
+    try:
+        _, peer = _machine_names()
+        if machine.casefold() == peer.casefold():
+            (_state_dir() / f"{peer}.attempt").unlink(missing_ok=True)
+    except (OSError, ValueError):
+        # A failed request must not prevent the user from receiving the step.
+        pass
+
+
 def publish() -> PublishResult | PeerReadFailed:
     """Save the local observation and read the peer when its interval ends."""
     folder = _state_dir()
@@ -251,7 +264,12 @@ def publish() -> PublishResult | PeerReadFailed:
         atomic_file.write_text_atomic(folder / f"{machine}.json", local.json_line())
         attempt = folder / f"{peer}.attempt"
         now = datetime.now(timezone.utc)
-        if not _peer_read_due(attempt, now, _remote_read_interval()):
+        interval = _remote_read_interval()
+        if interval > SHORT_INTERVAL:
+            saved = _read(folder, peer, now, LATE_INTERVALS * interval, _unlock_days())
+            if not isinstance(saved.state, Warm):
+                interval = SHORT_INTERVAL
+        if not _peer_read_due(attempt, now, interval):
             return PublishResult.COMPLETE
         atomic_file.write_text_atomic(attempt, now.isoformat() + "\n")
         observation = _read_peer(peer)
@@ -292,34 +310,33 @@ def _state(observation: UnlockObservation, now: datetime, days: int | None) -> W
     return Warm(ends_at) if observation.ssh_key_cached is SshCache.WARM else Unknown()
 
 
-def _observation_max_age() -> timedelta:
-    return 3 * _remote_read_interval()
+def _observation_limits(local: str, peer: str) -> dict[str, timedelta]:
+    return {local: LATE_INTERVALS * SHORT_INTERVAL, peer: LATE_INTERVALS * _remote_read_interval()}
 
 
 def read_all(now: datetime, *, include_stale: bool = False) -> tuple[MachineUnlock, ...]:
-    """Read the saved checks and their times. Mark checks late after three peer intervals."""
+    """Read the saved checks with the age limit for each machine."""
     try:
         machines = _machine_names()
     except (OSError, ValueError):
         return ()
     try:
         folder = _state_dir()
-        max_age = _observation_max_age()
+        limits = _observation_limits(*machines)
     except (OSError, ValueError):
         return tuple(MachineUnlock(machine, Unknown()) for machine in machines)
     days = _unlock_days()
-    return tuple(_read(folder, machine, now, max_age, days, include_stale=include_stale) for machine in machines)
+    return tuple(_read(folder, machine, now, limits[machine], days, include_stale=include_stale) for machine in machines)
 
 
 def has_warm_observation_after(machine: str, checked_after: datetime, *, now: datetime) -> bool:
     """Check for a saved warm observation after the supplied time."""
     try:
-        names = _machine_names()
+        limits = _observation_limits(*_machine_names())
         folder = _state_dir()
-        max_age = _observation_max_age()
     except (OSError, ValueError):
         return False
-    for name in names:
+    for name, max_age in limits.items():
         if name.casefold() == machine.casefold():
             reading = _read(folder, name, now, max_age, _unlock_days(), checked_after=checked_after)
             return isinstance(reading.state, Warm)

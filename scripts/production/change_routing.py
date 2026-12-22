@@ -100,6 +100,11 @@ class ShowrunnerOwnChange:
 
 
 @dataclass(frozen=True)
+class ProducerOwnChange(ShowrunnerOwnChange):
+    """The producer receives the change through the list's production document."""
+
+
+@dataclass(frozen=True)
 class UnroutedChange:
     note: str
     tab: str = "unrouted"
@@ -113,15 +118,15 @@ ChangeOwner = StaffRoutedChange | ShowrunnerOwnChange | UnroutedChange
 
 
 def producer_row(record: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | UnroutedChange:
-    """Find the unit or showrunner that a Producer cell names.
+    """Find the staff member that a Producer cell names.
 
     An old row with a removed worktree still gives its parent.
     """
     producer = record.by_id(identity)
     if producer is None:
         return UnroutedChange(f"No staff record for {identity}")
-    if base_kind(producer.kind) not in ("showrunner", "unit"):
-        return UnroutedChange(f"Producer {identity} is not a staff unit or showrunner")
+    if base_kind(producer.kind) not in ("producer", "showrunner", "unit"):
+        return UnroutedChange(f"Staff member {identity} cannot own a change")
     return producer
 
 
@@ -129,6 +134,12 @@ def _route_producer(record: staff.StaffSnapshot, identity: staff.StaffId) -> Cha
     producer = producer_row(record, identity)
     if isinstance(producer, UnroutedChange):
         return producer
+    if base_kind(producer.kind) == "producer":
+        owner = staff.resolve_owner(record, identity)
+        if (not isinstance(owner, (staff.LegacyOwner, staff.StaffOwner)) or not producer.current_session
+                or isinstance(producer.exited, staff.Exited)):
+            return UnroutedChange(f"No current session for producer {identity}")
+        return ProducerOwnChange(producer.id, producer.name)
     if base_kind(producer.kind) == "showrunner":
         return ShowrunnerOwnChange(producer.id, producer.name)
     parent = producer
@@ -393,8 +404,9 @@ class StaffRouting:
         """Read the producer and its showrunner's current production document."""
         name = self.list_owner(review_list)
         owner = self._staff_owner(row, review_list)
-        production_name = (name if isinstance(owner, UnroutedChange) or isinstance(owner.showrunner_id, MissingShowrunner)
-                           else owner.tab)
+        use_list = (isinstance(owner, (UnroutedChange, ProducerOwnChange))
+                    or isinstance(owner.showrunner_id, MissingShowrunner))
+        production_name = name if use_list else owner.tab
         document = self.production(production_name)
         missing_owner = isinstance(owner, ShowrunnerOwnChange) and isinstance(owner.showrunner_id, MissingShowrunner)
         route = self._document_route(production_name)
@@ -405,7 +417,7 @@ class StaffRouting:
                 # Assign the change to the root using the root's own local document.
                 root_document = record_store.local_document(root)
                 if root_document is not None and self.production(root.name) == root_document:
-                    return ChangeAssignment(owner if isinstance(owner, UnroutedChange)
+                    return ChangeAssignment(owner if isinstance(owner, (UnroutedChange, ProducerOwnChange))
                                             else ShowrunnerOwnChange(root.id, root.name), root_document)
         return ChangeAssignment(owner, document if document is not None else UnavailableProduction(review_list))
 
@@ -577,6 +589,7 @@ def _remap_unrouted_alerts(folder: Path, names: ListRowRemap, report: list[str])
         for row, producer in names.producers[source].items():
             moved = rows[row]
             for reason in (f"No staff record for {producer}", f"Producer {producer} is not a staff unit or showrunner",
+                           f"Staff member {producer} cannot own a change", f"No current session for producer {producer}",
                            f"No staff showrunner for {producer}"):
                 current = hashlib.sha256(json.dumps([owner, row, reason]).encode()).hexdigest() + ".json"
                 if current not in entries:

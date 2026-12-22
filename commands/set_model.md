@@ -9,8 +9,9 @@ Run `agents set-model $ARGUMENTS`. Relay its output.
 Use a model name from `models.conf`.
 The command saves `family:model:effort` under `role` or `role.name` in `[roles]`.
 A staff worker uses `worker.staff-id`. The command puts the requested family first and keeps the other family entry.
-`/set_model astra-designer astra xhigh` saves the design default and updates live design sessions.
-`astra-reviewer` saves the review default and updates live review sessions.
+`/set_model astra-designer astra xhigh` saves the design default.
+`astra-reviewer` saves the review default.
+The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
 The command reports each session that it cannot update.
 
 Use `--member NAME` for a test role or a named test profile for design or review.

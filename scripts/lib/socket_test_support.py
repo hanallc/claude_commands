@@ -1,10 +1,12 @@
 """Private Unix socket paths whose length does not depend on TMPDIR."""
 from __future__ import annotations
 
+import atexit
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 import os
 import socket
+import tempfile
 from types import TracebackType
 
 from scripts.lib import build_folders, conf
@@ -25,6 +27,8 @@ PROOF_CHROME_PREFIX = "memory-proof-chrome-"
 PROOF_CHROME_TEMP = "tmp"
 # Each process sweeps a parent once: parallel test runs hold many folders there.
 _swept: set[Path] = set()
+# The folder that each process holds below a parent for its shared_socket_directory calls.
+_held: dict[tuple[int, Path], ShortSocketDirectory] = {}
 
 
 def socket_address(parent: Path, leaf: str | Path) -> Path:
@@ -94,6 +98,27 @@ class ShortSocketDirectory:
 def short_socket_directory(prefix: str = SHORT_SOCKET_PREFIX) -> ShortSocketDirectory:
     """Own a private socket folder; use its context or register cleanup."""
     return ShortSocketDirectory(prefix)
+
+
+@contextmanager
+def shared_socket_directory() -> Generator[str]:
+    """Give a private subfolder of one protected folder that this process holds until it ends.
+
+    A protected folder needs a lock, a lease and a staged removal. A subfolder needs none of them.
+    """
+    key = (os.getpid(), socket_parent())
+    held = _held.get(key)
+    if held is None or not Path(held.name).is_dir():
+        held = _held[key] = short_socket_directory()
+        _ = atexit.register(_release_held, os.getpid(), held)
+    with tempfile.TemporaryDirectory(dir=held.name) as folder:
+        yield folder
+
+
+def _release_held(maker: int, held: ShortSocketDirectory) -> None:
+    """Remove the folder in the process that made it; a forked child leaves it."""
+    if maker == os.getpid():
+        held.cleanup()
 
 
 def descriptor_socket_path(directory: int, leaf: str) -> str:

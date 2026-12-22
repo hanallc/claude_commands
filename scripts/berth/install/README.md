@@ -21,13 +21,30 @@ For a non-unit Claude session, the Python hook passes the original request to `c
 The native hook uses the session ID from that request.
 `scripts/hooks/codex_hooks.py install` registers and trusts the Codex pre-edit hook.
 
-`scripts/hooks/post-tool-use-berth.py` checks a unit worker's Bash commands after they run.
-It uses `git status` to find changed paths.
-It skips paths the same Codex session already checked clear.
-It calls the same check as the pre-edit hook.
-A refusal stops the turn and leaves the path unchecked for the next command.
-If the ledger is unreadable, the next command checks the path again.
-The shell hook needs separate registration.
+`scripts/hooks/post-tool-use-berth.py` reports a unit worker's Bash commands after they run.
+It gives the payload to `cargo-berth hook post-tool-use`, with the worker's work name as the session.
+cargo-berth compares the worktree with its saved fingerprint, so a command that changed no file claims nothing.
+cargo-berth widens or claims a changed path itself.
+When the response sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
+Any other response goes to the worker as context.
+When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read.
+The earlier check gets each new changed path and applies the refusals that need no claim.
+The hook reads `cargo-berth board`, and only two kinds of path go to `cargo-berth check`.
+The first kind is a path that a reservation of another worktree blocks.
+The second kind is a path that this worktree released and then wrote again; the check claims it.
+A plain, a kept (`--keep-work`) and an abandoned release all count.
+The hook records the content of a released path, so a `touch` or a `chmod` that Git does not record makes no claim.
+The first check of a Codex session has no recorded content, so there the change time decides.
+When a claim after a silent answer needs an order with another holder, the hook records nothing and does not stop the worker. It names the paths and the holders.
+The hook ends its steps after 25 seconds, before Codex ends it, and the next command does the check again.
+When the board is not readable, each new changed path goes to `cargo-berth check`.
+When the response has no `berth.stop` (an older cargo-berth, a failed call or output that is not readable), the hook runs the earlier check.
+That check gives the changed paths from `git status` to `berth_edit_check.check_edit`, and a refusal stops the turn.
+The hook runs in a director session and in each unit worker pane; a worker pane has `CARGO_BERTH_SESSION_ID` and no `CLAUDE_CODE_SESSION_ID`.
+
+Known gap: Codex sends no `PostToolUse` after a shell command that fails (Codex 0.179 `core/src/tools/registry.rs`, the post-hook payload needs a successful result).
+A change that such a command leaves in the worktree is found at the next successful command, because both checks read the worktree, not the command.
+`scripts/hooks/codex_hooks.py install` registers and trusts it as a Codex `PostToolUse` hook on `Bash`.
 
 Each wrapper checks for `cargo-berth` on PATH.
 The pre-edit wrapper honors `CARGO_BERTH_BYPASS=1` before it checks for the binary.
@@ -48,8 +65,10 @@ The command builds `cargo-berth`, installs it in
 `${CARGO_HOME:-$HOME/.cargo}/bin`, and restores the preceding engine if
 publication fails.
 
-After an install, run `cd ~/.claude/scripts && python3 -m unittest berth.tests.check_installed_hooks`.
-
+As its last step, the command runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` (5 tests), from the checkout root.
+The check gets its own test folder in `/tmp`, so the command also works in a detached run and in an agent session.
+The output shows each failed test.
+A failed check makes the command exit 1. The new engine stays installed.
 ## Registration
 
 Register the three absolute paths once, in `~/.claude/settings.json`:

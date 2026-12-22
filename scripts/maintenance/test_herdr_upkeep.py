@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -11,21 +12,23 @@ from datetime import UTC, datetime, timedelta
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
-from typing import Literal, override
+from typing import Literal, cast, override
 from unittest.mock import Mock, call, patch
 
 from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.maintenance import herdr_upkeep as job
-from scripts.herdr import herdr, detection_rules, herdr_types
+from scripts.hooks import staff_session_identity
+from scripts.herdr import herdr, detection_rules, herdr_types, pane_end
+from scripts.herdr.test_detection_rules import REMOTE
 from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import sessions
+from scripts.message import repeat_guard, session_send, sessions
 from scripts.message.codex_test_support import write_codex_account
-from scripts.production import gate, showrunners, staff, the_list
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file, private_publication_peer
+from scripts.production import duty_alert, gate, showrunners, staff, the_list
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file, private_publication_peer
 from scripts.whoami import account
 
 
@@ -100,6 +103,28 @@ class UpkeepTests(unittest.TestCase):
         with patch.object(job, "__file__", str(script)):
             self.assertEqual(job.run_job(), 0)
 
+    def test_copy_check_reads_the_panes_once_and_checks_only_stale_units_and_showrunners(self) -> None:
+        parent = staff.ReportsTo(staff.StaffId("parent"))
+        members: tuple[tuple[str, staff.Kind], ...] = (
+            ("alpha", "unit"), ("beta", "unit"), ("gamma", "unit"),
+            ("director", "showrunner"), ("producer", "producer"), ("worker", "worker"))
+        rows = tuple(staff.StaffRow(staff.StaffId(name), kind, name, parent, current_session=staff.StaffId(name))
+                     for name, kind in members)
+        launches = {row.name: {"staff_id": row.id, "pane_id": row.name, "written_at": "2026-12-20"} for row in rows}
+        reports = {row.name: f"old-{row.name}" for row in rows}
+        reports["beta"] = "beta"
+        panes = [{"pane_id": pane, "session_id": value} for pane, value in reports.items()]
+        read_panes = Mock(return_value=panes)
+        with (patch.object(pane_record, "read_strict", return_value=launches) as read,
+              patch.object(herdr, "Herdr", return_value=Mock(panes=read_panes)),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(rows)),
+              patch.object(staff_session_identity, "rebind_copy") as repair):
+            self.assertEqual(job._copy_panes("agents"), (launches, reports))  # pyright: ignore[reportPrivateUsage]
+        read.assert_called_once_with("agents")
+        read_panes.assert_called_once_with()
+        self.assertEqual(repair.call_args_list, [
+            call(row, entries={row.name: launches[row.name]}, reports=reports) for row in (rows[0], rows[2], rows[3])])
+
     def test_layout_and_rule_refresh_share_the_current_running_sessions(self) -> None:
         current = herdr.SessionEntry(name="shared", running=True, default=False,
             session_dir="/tmp/shared", socket_path="/tmp/shared.sock")
@@ -113,19 +138,120 @@ class UpkeepTests(unittest.TestCase):
         rules.assert_called_once_with({"shared"}, herdr.reload_agent_rules)
         self.assertEqual(self.scheduled_starts, [timedelta(seconds=120)])
 
+    def test_rules_notice_follows_the_download_and_retries_a_failed_send(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.UNIT_ANOMALIES)
+        for name in ("send", "postmaster", "codex_daemon", "send_repeat_guard"):
+            _ = write_config_fixture(self.root / f"{name}.conf")
+        limits = repeat_guard.configuration()
+        assert isinstance(limits, repeat_guard.Limits), limits
+        state = repeat_guard.SenderState("herdr-upkeep", "fixture", 0)
+        sender = self.root / "sender.py"
+        _ = sender.write_text(r"""
+import json, sys
+from pathlib import Path
+with Path(__file__).with_suffix(".calls").open("a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+if Path(__file__).with_suffix(".fail").is_file():
+    sys.exit("sender unavailable\ntry later")
+print("SENT: fixture")
+""")
+        with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root / "config")}),
+              staff.supplied_snapshot(staff.StaffSnapshot((holder,))),
+              patch.object(session_send, "SEND_SCRIPT", sender),
+              patch.object(herdr, "restore_server"), patch.object(herdr, "refresh_pane_shell", return_value=""),
+              patch.object(herdr, "live_sessions", return_value=[]), patch.object(herdr, "save_shared_layout"),
+              patch.object(pane_end, "sweep", return_value=[]),
+              patch.object(accounts, "producer_upkeep_members", return_value=()) as producers,
+              patch.object(gate, "check_nightly_assignments")):
+            remote = detection_rules.remote_path()
+            remote.parent.mkdir(parents=True)
+            _ = remote.write_text(REMOTE)
+            job.upkeep()
+            target = detection_rules.override_path()
+            receipt = target.with_suffix(".loaded")
+            before = target.read_bytes()
+            loaded = receipt.read_bytes()
+            changed = REMOTE.replace("❯", ">")
+            other = changed + "\n# new download\n"
+            keys: dict[str, str] = {}
+            for label, download, fail in (("first", changed, False), ("same", changed, False),
+                                          ("changed", other, True), ("retry", other, False),
+                                          ("third", changed + "\n# third download\n", False)):
+                with self.subTest(label=label):
+                    _ = remote.write_text(download)
+                    failure = sender.with_suffix(".fail")
+                    if fail:
+                        failure.touch()
+                    else:
+                        failure.unlink(missing_ok=True)
+                    with redirect_stderr(io.StringIO()) as errors:
+                        job.upkeep()
+                    calls = sender.with_suffix(".calls").read_text().splitlines()
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual(receipt.read_bytes(), loaded)
+                    self.assertEqual(len(self.scheduled_starts), len(calls) + 1)
+                    self.assertIn("kept the old override", errors.getvalue())
+                    self.assertEqual(len(errors.getvalue().splitlines()), 2 if fail else 1, errors.getvalue())
+                    self.assertEqual("sender unavailable try later" in errors.getvalue(), fail)
+                    args = cast(list[str], json.loads(calls[-1]))
+                    self.assertEqual(args[args.index("--to") + 1], f"staff:{holder.id}")
+                    self.assertNotIn("--urgent", args)
+                    self.assertIn("--once-per-key", args)
+                    text = args[args.index("--text") + 1]
+                    self.assertIn("live_prompt_box changed its prompt-line match", text)
+                    self.assertIn("permission dialog still shows as blocked", text)
+                    self.assertIn("scripts/herdr/detection_rules.py", text)
+                    key = args[args.index("--key") + 1]
+                    self.assertIn("download " + key.split(":")[-1][:12], text)
+                    if download in keys:
+                        self.assertEqual(key, keys[download])
+                    else:
+                        self.assertNotIn(key, keys.values())
+                        keys[download] = key
+                        attempt = repeat_guard.Attempt(state.sender, holder.id, text, state.host, time.time())
+                        self.assertFalse(repeat_guard.transition(state, attempt, limits).held)
+
+            log = sender.with_suffix(".calls")
+            previous = log.read_bytes()
+            clock = ProducerRestoreClock(0)
+
+            def use_remaining_time() -> tuple[()]:
+                clock.advance(operation_deadline.remaining())
+                return ()
+
+            with self.subTest(label="no time after producers"), patch.object(job, "time", clock), \
+                    patch.object(operation_deadline, "time", clock), redirect_stderr(io.StringIO()) as errors:
+                producers.side_effect = use_remaining_time
+                job.upkeep()
+                producers.side_effect = None
+                self.assertEqual(log.read_bytes(), previous)
+                self.assertEqual(len(errors.getvalue().splitlines()), 2)
+                self.assertIn("deadline passed", errors.getvalue())
+            with self.subTest(label="one platform"), patch.object(duty_alert, "recipient", side_effect=StopIteration), \
+                    redirect_stderr(io.StringIO()) as errors:
+                job.upkeep()
+                self.assertEqual(log.read_bytes(), previous)
+                self.assertIn("no other platform", errors.getvalue())
+            with self.subTest(label="no override"), patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root / "new")}), \
+                    redirect_stderr(io.StringIO()) as errors:
+                _ = remote.write_text(changed + "\n# first installation\n")
+                job.upkeep()
+                self.assertIn("no local override", errors.getvalue())
+                args = cast(list[str], json.loads(log.read_text().splitlines()[-1]))
+                text = args[args.index("--text") + 1]
+                self.assertIn("Herdr has no rules of ours", text)
+                self.assertIn("permission dialog may not show as blocked", text)
+                self.assertNotIn("still uses the old rules", text)
+
     def test_nightly_check_runs_last_and_retries_all_due_alerts_when_the_owner_returns(self) -> None:
         _ = write_config_fixture(self.root / "gate.conf", "nightly_result_push=off\nnightly_assign_minutes=30\n")
         state = self.root / "merge-gate"
         main = state / "main-red"
-        nightly = state / "nightly-red"
         main.mkdir(parents=True)
-        nightly.mkdir()
         finished = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         for number in range(26):
             gate.save_main_red(main, gate.MainRedResult(f"main-{number}", "example/test_case.py",
                 "commit", "tree", "commit", finished, "quiet", ()))
-            gate.save_nightly_red(nightly, gate.NightlyRedResult(f"nightly-{number}", "main", "tree",
-                finished, (), "failed", "not part of this check", origin=gate.NightlyResultOrigin.NIGHTLY))
         steps = Mock()
         with (patch.object(herdr, "restore_server") as restore,
               patch.object(herdr, "refresh_pane_shell", return_value=""),
@@ -133,7 +259,6 @@ class UpkeepTests(unittest.TestCase):
               patch.object(herdr, "save_shared_layout") as scan,
               patch.object(detection_rules, "refresh") as rules,
               patch.object(accounts, "producer_upkeep_members", return_value=()) as producers,
-              patch.object(gate, "nightly_owner_name", return_value="quiet") as owner,
               patch.object(showrunners, "registered_showrunners",
                            return_value=showrunners.ShowrunnerDiscovery()) as lookup,
               patch.object(showrunners, "send_to_address",
@@ -144,29 +269,23 @@ class UpkeepTests(unittest.TestCase):
                 steps.attach_mock(action, name)
             job.upkeep()
             lookup.assert_called_once_with()
-            owner.assert_called_once()
             send.assert_not_called()
             self.assertEqual([action[0] for action in steps.mock_calls],
                              ["restore", "scan", "rules", "producers", "lookup"])
             self.assertEqual(output.getvalue().count("quiet is not running"), 1)
             self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertUnsent)
                                  for path in main.glob("*.json")), 26)
-            self.assertEqual(sum(isinstance(gate.read_nightly_red(path).alerted, gate.NightlyAlertUnsent)
-                                 for path in nightly.glob("*.json")), 26)
 
             lookup.return_value = showrunners.ShowrunnerDiscovery([
-                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])
+                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock",
+                                         address="session:quiet", zone="", doc="")])
             job.upkeep()
         self.assertEqual(lookup.call_args_list, [call(), call()])
-        self.assertEqual(owner.call_count, 2)
-        self.assertEqual(send.call_count, 52)
+        self.assertEqual(send.call_count, 26)
         self.assertEqual({args.args[1] for args in send.call_args_list},
-                         {*(f"main-red-unassigned:main-{number}" for number in range(26)),
-                          *(f"gate-nightly-unassigned:nightly-{number}" for number in range(26))})
+                         {f"main-red-unassigned:main-{number}" for number in range(26)})
         self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertSent)
                              for path in main.glob("*.json")), 26)
-        self.assertEqual(sum(isinstance(gate.read_nightly_red(path).alerted, gate.NightlyAlertSent)
-                             for path in nightly.glob("*.json")), 26)
 
     def test_restore_failure_runs_the_nightly_check_and_fails_the_job(self) -> None:
         with (patch.object(herdr, "restore_server", side_effect=OSError("restore failed")) as restore,

@@ -52,11 +52,13 @@ Outside this repo, `/etc/nixos/modules/common/shell.nix` defines `herdr-claude` 
 - Pane scopes (Linux, transient unit only). The unit holds only the server process. Each pane shell runs in its own scope under `app-agents.slice` (`PANE_SLICE`). Reason: 54 claude, 18 codex and cargo shared one cgroup with the server, and 80% of the server was in swap (typing lag, builds). The properties give the server CPU first and keep its memory out of swap.
   - Before each start, `agent_scope.agent_scope_prefix()` runs the scope command with `true` (5 s limit) to check that scopes work. Then the wrapper is written to `$XDG_STATE_HOME/herdr/pane-shell` (default `~/.local/state`). The path is the same for every worktree. The write is a temp file, mode 0755, then a replace.
   - herdr 0.9.5 runs `$SHELL` with no arguments for a pane. A systemd-run service gets the user manager's environment, so the start sets both values: `SHELL` is the wrapper, and `HERDR_PANE_SHELL` is the caller's `SHELL` when it is an absolute, executable file that is not the wrapper, else `/bin/sh`.
-  - The wrapper (`_PANE_SHELL_SCRIPT`) removes `HERDR_PANE_SHELL`, sets `SHELL` back to the real shell, and execs `systemd-run --user --scope --quiet --collect --slice=app-agents.slice <memory properties> -- <shell>`. The systemd-run path is absolute when it resolves. The scope runs in place, so the shell pid does not change and the scope is `run-p<pid>`. `SHELL` is reset because Claude's Bash tool reads it: the wrapper there would start a scope on each command.
+  - The wrapper (`_PANE_SHELL_SCRIPT`) removes `HERDR_PANE_SHELL`, sets `SHELL` back to the real shell, and execs `systemd-run --user --scope --quiet --collect --slice=app-agents.slice <memory properties> -- <shell>`. The systemd-run path is absolute when it resolves. The shell keeps its PID when systemd starts or replaces the scope. `SHELL` is reset because Claude's Bash tool reads it: the wrapper there would start a scope on each command.
   - When the probe or the write fails, one stderr line says so, and the server starts without the two values. Then panes run the plain shell inside the unit.
-  - Pane memory limit (List 890). `agent_scope.agent_memory_properties()` reads `agent_memory.high_gib`, `agent_memory.max_gib` and `agent_memory.swap_max_gib` in `codex_daemon.conf` (10, 10 and 2). Each scope gets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and `OOMPolicy=continue`. With high equal to max, the kernel does not slow the pane before the stop. Above 10 GiB plus 2 GiB swap it stops the largest process in the pane, and the other processes continue. Claude and Codex panes take the same limit. Builds and tests in `builds.slice` do not take it.
+  - Pane memory limit (List 890). `agent_scope.agent_memory_properties()` reads `agent_memory.high_gib`, `agent_memory.max_gib` and `agent_memory.swap_max_gib` in `codex_daemon.conf` (10, 10 and 2). Each new scope gets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and `OOMPolicy=continue`. With high equal to max, the kernel does not slow the pane before the stop. With `OOMPolicy=continue`, systemd leaves the other processes running after the kernel kills a process. Claude and Codex panes take the same limit. Builds and tests in `builds.slice` do not take it.
   - herdr upkeep calls `refresh_pane_shell()` each run. If the wrapper exists and the settings change its text, upkeep probes and writes the wrapper again. New panes use the changed limits without a server restart.
-  - A live change to an `agent_memory` key starts the `agent-scopes` reader. On Linux, `agent_scope.py apply` updates the three memory limits at once for running scopes directly in `agents_slice`. A scope with `memory.high` set to `max` keeps its limits.
+  - A live change to an `agent_memory` key starts the `agent-scopes` reader. On Linux, `agent_scope.py apply` updates the three memory limits at once for running scopes directly in `agents_slice`. A scope with `memory.high` set to `max` keeps its limits. A limit change leaves older scopes with `OOMPolicy=stop`.
+  - Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/agent_scope.py migrate-oom --dry-run` to list affected scopes. Add `--scope <name>` to check only one pane. For example, `migrate-oom --dry-run --scope run-p123-i4.scope` lists only that pane if it qualifies. Omit `--dry-run` to move it. The command leaves all other panes unchanged, including frozen panes. It reports the reason for a skip and exits 0 after a skip or a successful move. An unknown name, a non-pane scope, a busy lock or a failed move causes exit 1.
+  - Both modes hold an exclusive lock on `$XDG_RUNTIME_DIR/agent-scope-migrate-oom.lock` from startup through cleanup. A second command names the lock and exits immediately. Only pane names of the form `run-p<pid>-i<n>.scope` qualify. The dry run lists other scope names on stderr. Both modes skip the caller’s scope and name it on stderr. Before a move, the command reports and thaws each selected frozen pane, even if it has no timer. It freezes each eligible pane and attempts one move with PID file descriptors. It checks that the old scope is empty and thaws it. A failure or timeout can leave processes in both scopes. The command reports the failure without a second move. A systemd timer thaws the scope after 12 seconds if the command stops. Each replacement uses the current limits and `OOMPolicy=continue`.
   - On Linux, each managed agent launch applies the current limits from inside the destination pane. This includes restarts, resumes, account moves, worker restores, and clones. The launch changes only its own agent scope. A refusal prints one line and the launch continues.
   - A second Hana, or another large program, in a pane starts in its own scope: `~/.claude/scripts/lib/py ~/.claude/scripts/lib/agent_scope.py run -- <command> [args...]`. The program does not count against the pane limit, and it has its own limit of the same size. Do not use `systemd-run --user --pty`: it starts a service that the pane does not own and that the pane cannot stop.
   - A container (List 2431) does not stay in the scope of its launcher: podman makes its own scope. Its launcher gives the same limit to the container: `--memory=10g --memory-swap=12g --cgroup-conf=memory.high=<6 GiB in bytes>`, with the values from the same three keys. natedev has no container program today.
@@ -152,18 +154,18 @@ Every Claude launch writes trust before starting Claude. The target account does
   The writer sets `projects[key].hasTrustDialogAccepted` in the target account's `.claude.json`.
   It holds `accounts.claude_config_lock` across the read and atomic replacement.
   It preserves other settings and writes the file with private permissions.
-  `claude_config_file` selects the account file. The legacy home uses `~/.claude.json`; named accounts use their config directory.
+  An explicit `CLAUDE_CONFIG_DIR` selects its own `.claude.json`. Otherwise Claude uses `$HOME/.claude.json`.
 - `repository_trust_key(folder)` gives the exact repository key from `git rev-parse --git-common-dir`.
   A folder outside Git uses its own resolved path.
   The Git call removes inherited `GIT_*` overrides and disables global and system configuration.
-- `launch_agent`, `restart.start_row`, `add_unit`, and `add_showrunner` use `launch_prepared_agent` for the trust write.
-  The direct `stop_resume` path calls the same trust helper before running its pane command.
+- Herdr launches, restarts and direct resumes use `accounts._exec_program` for the trust write.
+  It uses the current folder and final account home immediately before exec.
   Preflight does not refuse a folder because the account lacks trust.
 - A failed write returns the existing launch failure result and starts no Claude process.
   One anomaly line names the folder, account file, and error.
   The line excludes account settings and file contents.
 - `claude_trust` remains a reader with `Trusted`, `Untrusted`, and `UnreadableTrustFile` results.
-  `copy_claude_trust` retains its source-account behavior and uses the same JSON writer.
+  The launcher writes trust directly to the selected account. It reads no source account.
 
 ### Pane access
 
@@ -270,7 +272,34 @@ On the Mac, Herdr supplies both the PID and argv.
 
 Claude processes use their Claude session id.
 Codex processes use their Codex thread id.
-A fresh Codex uses its pane session report before it has a resume argument.
+The launchers pass `--no-daemon` once for local interactive Codex starts, resumes and forks.
+The builder leaves a remote connection unchanged.
+The builder preserves noninteractive commands such as `exec` and `mcp list`.
+A fresh Codex process with `--no-daemon` uses its pane session report.
+The reader ignores the Herdr session report for daemon clients.
+The daemon can send the report to the pane where the daemon started.
+Herdr can retain that report after the client exits.
+
+The reader checks each Codex home separately.
+
+1. Count live interactive clients. Exclude app servers, `exec` commands and processes with `--no-daemon`.
+2. Count loaded user threads. Exclude ephemeral threads and threads with a parent.
+3. Require equal counts. A client with `resume X` claims X only if X is a loaded user thread.
+4. Require equal counts of unclaimed threads and clients without claims.
+5. Accept each unique claim. Match a client without a claim only if one client and one thread remain and their working folders match.
+
+An existing client or a client of the plain Codex program can have a loaded user thread before the first prompt.
+The reader counts an interactive process with `-c` as a possible client unless its arguments include `--no-daemon`.
+Codex can run a process with `-c` without the daemon.
+If the counts differ, end that session.
+Start it again with `codex resume <thread>`.
+Run the command again.
+
+Restart can confirm the expected thread without a pane report.
+If the reader cannot prove the thread, it reports the home, candidate PIDs and thread IDs with this instruction.
+
+> Close the other Codex session of <home>, or wait until it ends, then run the command again.
+
 The identity reader excludes only `scripts/herdr/turn_end.py` from the foreground process count.
 Every other foreground process prevents the pane report from proving a sole Codex process.
 Copied `STAFF_ID` values, folders, names, and retired pane marks do not select rows.
@@ -313,7 +342,7 @@ A new unit waits for Remote Control readiness.
 The launcher prints the unit's attach hint after launch.
 `AgentNotReady` and other failures exit 1; a refusal exits 2.
 
-`--attach <id> --cwd <dir>` accepts a running session with `--plan`, `--standby` or `--permanent`. It checks the row, worktree and source account, calls `stop_resume.stop`, and requires the old process to be gone. It then writes the unit, resumes the same conversation once with session labels, checks prompt submission, and proves one new registered pid. Unknown liveness or account, a surviving old process, or an ambiguous final process count refuses. Plain `--resume` refuses a running session and directs the caller to `--attach`.
+`--attach <id> --cwd <dir>` accepts a running session with a plan path remit or no remit. It checks the row, worktree and source account, calls `stop_resume.stop`, and requires the old process to be gone. It then writes the unit, resumes the same conversation once with session labels, checks prompt submission, and proves one new registered pid. Unknown liveness or account, a surviving old process, or an ambiguous final process count refuses. Plain `--resume` refuses a running session and directs the caller to `--attach`.
 
 **Lower showrunners.** `add_showrunner.launch` starts the selected model and effort through `herdr.launch_agent`.
 It uses the production workspace and selected account environment.
@@ -494,13 +523,13 @@ Every pane keeps its shell when its agent ends.
 **herdr behavior.**
 
 - herdr 0.9.5 on natedev carries a local input patch (`herdr-mouse.patch`, overlay in `/etc/nixos`, commit 7755470). Over ssh a mouse wheel report can stop right after `ESC [`. herdr's timeout then sent Alt+[, and the rest (`<65;80;73M`) reached the pane as typed text. The patch sets `csi_introducer_recently_flushed` when a timeout flushes `ESC [`, and the next input drops a complete SGR mouse tail or holds a partial one, as herdr already did after a lone ESC. The test is `sgr_wheel_report_split_at_any_byte_after_timeout_never_reaches_the_pane`. The input parser runs in the `herdr session attach` client, so a new attach after the rebuild has the fix and no server restart is needed. It does not reach a program run in a plain ssh shell outside herdr.
-- herdr's downloaded Claude detection rules read a permission dialog as idle when the screen above it holds a stray `─` rule and a `❯` line. The idle rule (`live_prompt_box`, priority 950) takes the text between the last two rules as the input box, and while a dialog is open the last rule is the dialog's top border. Idle then outranks the dialog's blocked rule (`bash_permission_prompt`, 850). Seen 2026-10-21: cargo-liner-style-types sat at a Bash permission dialog from 10:54 to 16:21 AST and herdr showed it idle. `scripts/herdr/detection_rules.py` builds a local override, `~/.config/herdr/agent-detection/claude.toml`, from the downloaded rules (`~/.local/state/herdr/agent-detection/remote/claude.toml`) with two edits. `live_prompt_box` matches only a box that opens with its `❯` line, and a new rule, `live_permission_prompt` (blocked, 980, region `after_last_horizontal_rule`), reads a dialog at the bottom of the screen. The version gets an added `.1` segment (herdr takes only dotted numeric versions). Herdr uses the override for the full rule set. Each upkeep pass calls `detection_rules.refresh` with the running herdr sessions and `herdr.reload_agent_rules`. The upkeep pass reads its interval and time limit from `config/herdr_upkeep.conf`. An upstream rules update gets the edits again within one pass. If upstream changes either edited rule, refresh keeps the old override and writes `kept the old override` on stderr. With no downloaded rules file, refresh does nothing. `herdr agent explain <pane>` (or `--file <screen> --agent claude`) names the rule that set a pane's state and the rules file in use. The upstream issue is a draft, `docs/herdr-issue-draft.md`; nothing is filed until the user approves it.
+- herdr's downloaded Claude detection rules read a permission dialog as idle when the screen above it holds a stray `─` rule and a `❯` line. The idle rule (`live_prompt_box`, priority 950) takes the text between the last two rules as the input box, and while a dialog is open the last rule is the dialog's top border. Idle then outranks the dialog's blocked rule (`bash_permission_prompt`, 850). Seen 2026-10-21: cargo-liner-style-types sat at a Bash permission dialog from 10:54 to 16:21 AST and herdr showed it idle. `scripts/herdr/detection_rules.py` builds a local override, `~/.config/herdr/agent-detection/claude.toml`, from the downloaded rules (`~/.local/state/herdr/agent-detection/remote/claude.toml`) with two edits. `live_prompt_box` matches only a box that opens with its `❯` line, and a new rule, `live_permission_prompt` (blocked, 980, region `after_last_horizontal_rule`), reads a dialog at the bottom of the screen. The version gets an added `.1` segment (herdr takes only dotted numeric versions). Herdr uses the override for the full rule set. Each upkeep pass calls `detection_rules.refresh` with the running herdr sessions and `herdr.reload_agent_rules`. The upkeep pass reads its interval and time limit from `config/herdr_upkeep.conf`. Each pass applies both edits to the current download. If the edits no longer fit, refresh preserves any existing override and reload receipt. It logs the reason and whether it kept an override. After the pane sweep, scheduled List check and producer upkeep, the job uses the remaining time to notify the `unit-anomalies` duty holder. If nobody holds the duty, the default console owner receives the notice. The notice gives the first 12 characters of the download hash, the reason and the file to repair. Without a local override, it warns that a permission dialog may not show as blocked. The sender accepts one notice per SHA-256 hash of the downloaded text while it retains the key. If time expires or delivery fails, upkeep logs the failure and tries again on the next pass. With no downloaded rules file, refresh does nothing. `herdr agent explain <pane>` (or `--file <screen> --agent claude`) names the rule that set a pane's state and the rules file in use. The upstream issue is a draft, `docs/herdr-issue-draft.md`; nothing is filed until the user approves it.
   - **The reload receipt.** A reload resets herdr's per-pane detection: a pane marked `done` (finished, not yet seen) reads `idle` after it. So refresh reloads a session only when that session has not loaded the current override. Beside the override it keeps a receipt, `claude.loaded`. Line 1 is the SHA-256 of the built override, and each next line names a session that reloaded that version.
   - When the override file and the receipt hash both match the build, refresh reloads only the running sessions that are not in the receipt. When no session is missing, refresh changes nothing.
   - When the build differs from the override file, refresh writes the file and reloads every running session. A missing receipt, or a receipt with an old hash, also reloads every running session, also when the override file already matches.
   - Before refresh replaces the override or starts a reload, it deletes the old receipt. It writes the override and the new receipt each to a staged file and renames that file into place. A stop or an exception before the receipt rename makes the next refresh reload every running session.
   - Each reload is `herdr.reload_agent_rules(name: str) -> bool`, which runs `herdr --session <name> server reload-agent-manifests`. It returns True after a reload. On a `HerdrFailure` it writes `herdr <name>: detection rules not reloaded: <error>` to stderr and returns False. A failed reload stays out of the receipt, so the next pass tries that session again. Upkeep finishes and the next scheduled refresh can retry.
-  - Refresh returns True only when it writes the override file. The upkeep job does not use the result.
+  - Refresh returns True only when it writes the override file. Upkeep uses the `KeptOverride` result to report a rejected download.
   - The `reload` callback must return True only for a confirmed reload. A callback that catches the error and returns True puts a failed session in the receipt, and that session never tries again.
   - herdr reads only its own rule files in `~/.config/herdr/agent-detection/`, so the receipt there does not change detection.
 - `herdr agent start --kind <kind>` adds the binary itself. An `agent_arguments` starting with it would reach Claude as a stray first prompt.

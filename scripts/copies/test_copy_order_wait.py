@@ -32,7 +32,7 @@ class CopyOrderTests(CopyOrderFixture):
         started, release = self.pause_cargo_check(tools)
         gate = self.root / "gate.py"
         _ = gate.write_text(GATE_COMMAND)
-        verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        verify = str(tools.verify_script)
         environment.update(machine_pin(("--local", "fixture"))[1])
         with locked_environment({**os.environ, **environment}, self.queue.loop_access):
             gate_process = self.start((sys.executable, str(gate), "--tests-only"))

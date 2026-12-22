@@ -3,7 +3,7 @@ from __future__ import annotations
 from scripts.review_links import review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
-    list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
+    list_destination, list_records, list_settings, list_exchange, change_review, change_routing, investigation, record_store,
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration, waiting_why,
 )
 from scripts.lint.memory_test_support import write_config_fixture
@@ -12,6 +12,7 @@ import base64
 import hashlib
 import html
 import io
+from itertools import product
 import json
 import gzip
 import os
@@ -37,7 +38,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
-from typing import cast, override
+from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from scripts.aws_target import aws_page, machines_page
@@ -53,8 +54,8 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links import (
     console_tune, for_you_page, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
-    investigations_page, list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
-    serve, settings_page, studio_page,
+    list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
+    serve, settings_page, studio_page, workflow_page,
 )
 from scripts.lib import atomic_file, conf, live_settings, user_zone, zone
 from scripts.lib.process_group import run_process_group
@@ -337,6 +338,41 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual({entry["id"] for entry in cast(list[dict[str, str]], fields["assignees"])},
                                  {owner.id, unit.id})
 
+    def test_each_new_item_asks_its_producer_for_a_summary_title(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        producer = fixture_member("producer", name="dwight")
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\npage.review.owner={owner.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        words = "The console page server uses 647 MB after 20 days of run time and it must use much less than that now."
+        kinds: tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, ...] = (
+            new_item_dialog.SubmissionKind.BUG, "enhancement", new_item_dialog.SubmissionKind.INVESTIGATION, "task",
+            new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL)
+        for kind, from_command in product(kinds, (False, True)):
+            with (self.subTest(kind=kind, from_command=from_command), patch.object(self.server, "review_cache", cache),
+                  patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
+                request = new_item_dialog.NewItemRequest(
+                    "r6-" + uuid4().hex, kind, producer.id, words, new_item_dialog.NoEvidence(), page="list",
+                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ProducerAssigns())
+                body = cast(dict[str, object], json.loads(self.new_item_body(request)))
+                if from_command:
+                    # /new_item sends the List window fields with a command notice.
+                    body["notice"] = new_item_dialog.SubmissionNotice(kind, from_command=True).fields()
+                reply = self.new_item_http(json.dumps(body).encode(), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                saved = cast(dict[str, str], json.loads(reply.body))
+                row = list_records.load(morty.id, f"L{saved['list_number']}")
+                self.assertEqual(row.producer, producer.id)
+                send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+                message = cast(str, send.call_args.args[2])
+                self.assertIn(f"List item {row.number}", message.splitlines()[0])
+                self.assertNotIn(saved["id"], message.splitlines()[0])
+                self.assertIn(the_list.summary_title_request(row.id, row.item_type), message)
+                fix = row.item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT)
+                self.assertEqual('Start with "Fix:"' in message, fix)
+
     def test_new_item_route_files_for_the_producer_and_tracks_its_assignee(self) -> None:
         case = self.review_fixture()
         owner = case.ready_submission_recipient()
@@ -398,6 +434,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertIn(f"{assignee.name} is the assignee.", cast(str, primary.args[2]))
                         self.assertEqual(copy.args[0], f"session:{assignee.current_session}")
                         message = cast(str, copy.args[2])
+                        self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
                         self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
                         self.assertNotIn("Answer with", message)
 
@@ -941,14 +978,15 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as deliver):
             with patch.object(review_actions, "prepare_submission_deliveries", side_effect=OSError("Delivery setup stopped.")):
-                failed = self.new_item_http(body, finished=True)
-            self.assertEqual(failed.status, 503, failed.body)
+                filed = self.new_item_http(body, finished=True)
+            self.assertEqual(filed.status, 200, filed.body)
             original, = investigation.records(owner.id)
             self.assertEqual(the_list.records(owner.id), [])
             deliver.assert_not_called()
             with patch.object(server, "page_captures", serve.PageCaptures(self.root / ".review-link-empty-captures")):
                 retry = self.new_item_http(body, finished=True)
                 self.assertEqual(retry.status, 200, retry.body)
+                self.assertEqual(json.loads(retry.body)["list_number"], json.loads(filed.body)["list_number"])
                 saved = cast(dict[str, str], json.loads(retry.body))
                 self.assertEqual(self.new_item_http(body, finished=True).status, 200)
                 replacement = server.page_captures.start(capture, limit=FIXTURE_CAPTURE_LIMIT)
@@ -1003,7 +1041,7 @@ addEventListener('DOMContentLoaded', async () => {
                       capture_sender("send_message") as send):
                     with patch.object(review_actions, "prepare_submission_deliveries",
                                       side_effect=OSError("Delivery setup stopped.")):
-                        self.assertEqual(self.new_item_http(body, finished=True).status, 503)
+                        self.assertEqual(self.new_item_http(body, finished=True).status, 200 if page == "list" else 503)
                     filed, = (record for record in investigation.records(owner.id) if record.question == draft.words)
                     if old_receipt:
                         folder = self.submission_draft_folder(draft.request_id)
@@ -1037,10 +1075,36 @@ addEventListener('DOMContentLoaded', async () => {
                             send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_a_page_can_save_after_the_server_restarts(self) -> None:
+        token = self.server.new_item_token
+        path = self.server.store_folder / serve.PAGE_TOKEN_FILE
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.request("/" + serve.PAGE_TOKEN_FILE).status, 404)
+        journal = StringIO()
+        with redirect_stderr(journal):
+            self.assertEqual(serve.page_token(self.server.store_folder), token)
+            self.assertEqual(journal.getvalue(), "")
+            for damage in ("open to others", "cut"):
+                with self.subTest(damage=damage):
+                    if damage == "cut":
+                        _ = path.write_text(token[:20], encoding="ascii")
+                    else:
+                        path.chmod(0o644)
+                    changed = serve.page_token(self.server.store_folder)
+                    self.assertNotEqual(changed, token)
+                    self.assertEqual(path.read_text(encoding="ascii"), changed)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    token = changed
+            path.unlink()
+            path.mkdir()
+            self.assertNotEqual(serve.page_token(self.server.store_folder), token)
+        self.assertNotIn(token, journal.getvalue())
+
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
+        _ = write_config_fixture(conf.path("workflow"))
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
@@ -1073,6 +1137,7 @@ addEventListener('DOMContentLoaded', async () => {
             "review": review_page.PAGE_PATH,
             "settings": settings_page.PAGE_PATH,
             "studio": studio_page.PAGE_PATH,
+            "workflow": workflow_page.PAGE_PATH,
         }
         probe = b"""<script>
 (async ()=>{
@@ -1093,7 +1158,6 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 </script>"""
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
-        pages["for-you"] = for_you_page.PAGE_PATH
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1286,6 +1350,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
+        _ = write_config_fixture(conf.path("workflow"))
         shared = set(page_frame.OWNER_PAGES)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         member = fixture_member("test_producer", name=f"{prefix}-before")
@@ -1314,11 +1379,13 @@ addEventListener('DOMContentLoaded', async () => {
         routes = {**serve.CONSOLE_DOCUMENTS, **{f"/published/{leaf}": page for leaf, page in static_routes.items()}}
         routes[list_page.PAGE_PATH] = "studio"
         routes[studio_page.PAGE_PATH] = "studio"
+        # A window that opens the old For you page changes to the Studio.
+        del routes[for_you_page.PAGE_PATH]
         redirects = {
             list_page.PAGE_PATH: studio_page.PAGE_PATH,
             "/console/changes.html": review_page.PAGE_PATH,
             "/console/questions.html": review_page.PAGE_PATH,
-            investigations_page.PAGE_PATH: review_page.PAGE_PATH,
+            "/console/investigations.html": review_page.PAGE_PATH,
         }
         self.assertEqual(set(routes.values()) | {"list"}, shared)
         browser = shared_chrome(self)
@@ -1455,6 +1522,138 @@ addEventListener('DOMContentLoaded', async () => {
                         and call.args[2].request.place == settings_page.PAGE_PATH]
             self.assertEqual(len(captures), 1, screenshot.call_args_list)
             self.assertIn("<title>Settings</title>", captures[0].document)
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "new_item.max_capture_bytes=262144\nnew_item.max_capture_document_bytes=1048576\n")
+        image = subprocess.check_output(
+            ["magick", "-size", "2200x1400", "-seed", "1231", "xc:gray", "+noise", "Random",
+             "-colorspace", "sRGB", "-fill", "#22a588", "-draw", "rectangle 850,500 1350,900",
+             "-quality", "95", "jpeg:-"],
+            timeout=TEST_HANG_GUARD_SECS,
+        )
+        render_settings = settings_page.render
+
+        def settings_with_image(root: Path, settings: conf.ConfigRead, token: str) -> bytes:
+            source = review_page.ATTACHMENT_PATH
+            picture = (f'<a data-image-zoom href="{source}"><img src="{source}" width="160" alt="Fixture image"></a>')
+            return page_frame.with_zoom(
+                render_settings(root, settings, token).replace(b"</main>", picture.encode() + b"</main>", 1))
+
+        def attachment(handler: serve.ReviewLinksHandler, _query: str) -> BinaryIO:
+            return handler.attachment_response(image, "image/jpeg")
+
+        browser = shared_chrome(self)
+        session = browser.session
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "read_pages", return_value=()),
+              patch.object(console, "read_rebuilds", return_value=console.UnavailablePage()),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}),
+              patch.object(settings_page, "render", side_effect=settings_with_image),
+              patch.object(serve.ReviewLinksHandler, "review_attachment", autospec=True, side_effect=attachment)):
+            for width, zoom, fallback in ((1440, False, None), (4200, False, "viewport"), (1440, True, None),
+                                          (1440, False, "document"), (1440, False, "compressed")):
+                with self.subTest(width=width, zoom=zoom, fallback=fallback):
+                    _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+                    browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+                    expression = r"""
+    (async (zoom, fallback) => {
+     const check = (ok, message) => { if (!ok) throw new Error(message); };
+     const frame = document.querySelector('iframe[data-console-page="settings"]');
+     const launcher = () => frame?.contentDocument.querySelector('[data-owner-new]');
+     if (!launcher() || frame.contentDocument.readyState !== 'complete') await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Settings did not load.')), 5000);
+      frame?.addEventListener('load', () => { clearTimeout(timeout); resolve(); }, {once: true});
+     });
+     check(launcher(), 'Settings has a New item button.');
+     const doc = frame.contentDocument, view = frame.contentWindow;
+     if (fallback === 'document' || fallback === 'compressed') {
+      const padding = document.createElement('div');
+      padding.hidden = true;
+      if (fallback === 'document') padding.textContent = 'x'.repeat(1048577);
+      else {
+       for (let index = 0; index < 6; index++) {
+        const bytes = crypto.getRandomValues(new Uint8Array(65536));
+        padding.textContent += btoa(String.fromCharCode(...bytes));
+       }
+      }
+      document.body.append(padding);
+     }
+     // List 3193 removed the console popover. Reproduce the open window in the outer document.
+     const overlay = document.createElement('aside');
+     overlay.id = 'action-popover';
+     overlay.textContent = 'For you';
+     overlay.style.cssText = 'position:fixed;left:256px;bottom:24px;width:300px;padding:24px;background:rgb(65,93,141);z-index:9999';
+     document.body.append(overlay);
+     const panel = document.querySelector('#action-popover');
+     check(!panel.hidden, 'For you opens before New item.');
+     const {left, top} = panel.getBoundingClientRect();
+     const background = getComputedStyle(panel).backgroundColor.match(/\d+/g).slice(0, 3).map(Number);
+     let button = launcher(), zoomCenter;
+     if (zoom) {
+      doc.querySelector('[data-image-zoom]').click();
+      const dialog = doc.querySelector('[data-image-zoom-dialog]');
+      const image = dialog.querySelector('img');
+      await image.decode();
+      check(image.naturalWidth === 2200 && image.naturalHeight === 1400, 'Zoom loads the large JPEG.');
+      await new Promise(resolve => view.requestAnimationFrame(() => view.requestAnimationFrame(resolve)));
+      const box = image.getBoundingClientRect();
+      const offset = frame.getBoundingClientRect();
+      zoomCenter = [offset.left + box.left + box.width / 2, offset.top + box.top + box.height / 2];
+      button = dialog.querySelector('[data-owner-new]');
+     }
+     button.focus({preventScroll: true});
+     button.click();
+     check(!panel.hidden, 'For you stays open when New item opens.');
+     const dialog = doc.querySelector('#review-new-item[open]');
+     const shot = dialog.querySelector('[data-shot]');
+     await new Promise((resolve, reject) => {
+      const observer = new MutationObserver(checkPreview);
+      const timeout = setTimeout(() => {
+       observer.disconnect();
+       reject(new Error('The preview did not load.'));
+      }, 16000);
+      function checkPreview() {
+       if (shot.hidden) return;
+       clearTimeout(timeout);
+       observer.disconnect();
+       resolve();
+      }
+      observer.observe(shot, {attributes: true});
+      checkPreview();
+     });
+     const image = shot.querySelector('img');
+     await image.decode();
+     const canvas = doc.createElement('canvas');
+     canvas.width = image.naturalWidth;
+     canvas.height = image.naturalHeight;
+     const pixels = canvas.getContext('2d');
+     pixels.drawImage(image, 0, 0);
+     check(canvas.width === (fallback ? view.innerWidth : innerWidth) &&
+           canvas.height === (fallback ? view.innerHeight : innerHeight), 'The PNG has the selected viewport size.');
+     if (!fallback) {
+      const color = pixels.getImageData(Math.round(left + 20), Math.round(top + 8), 1, 1).data;
+      check(background.every((channel, index) => Math.abs(channel - color[index]) <= 1),
+       'The PNG shows the For you panel.');
+     }
+     if (zoom) {
+      const color = pixels.getImageData(...zoomCenter.map(Math.round), 1, 1).data;
+      check([34, 165, 136].every((channel, index) => Math.abs(channel - color[index]) < 10),
+       'The PNG shows the center of the zoom image. Pixel: ' + [...color]);
+     }
+     dialog.querySelector('[data-cancel]').click();
+    })
+    """
+                    arguments = json.dumps([zoom, fallback])
+                    result = browser.command("Runtime.evaluate",
+                                             {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
+                    self.assertNotIn("exceptionDetails", result, result)
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -2070,7 +2269,7 @@ addEventListener('DOMContentLoaded', async () => {
  const toast=document.querySelector('[data-send-undo]');
  settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
   'The shared Saved. message offers Undo.');
- settingsCheck(document.querySelector('[data-page=for-you]').hidden,'Zero actions keep For you hidden.');
+ settingsCheck(document.querySelector('[data-page=studio] [data-studio-count]').hidden,'Zero actions keep the Needs me count hidden.');
 })();
 """)
             if proof := os.environ.get("SETTINGS_PROOF"):
@@ -2079,7 +2278,10 @@ addEventListener('DOMContentLoaded', async () => {
             evaluate(r"""
 (async()=>{
  document.querySelector('[data-send-undo] button').click();
- await settingsWhen(settingsDocument.body,()=>settingsNow.textContent==='Now 10 s');
+ settingsCheck(settingsNow.textContent==='Now 10 s','Undo restores the slider before the server replies.');
+ settingsCheck(!document.querySelector('[data-send-undo] button'),'Undo removes the button at the press.');
+ await settingsWhen(document.body,()=>!document.querySelector('[data-send-undo]'));
+ settingsCheck(settingsNow.textContent==='Now 10 s','The confirmed time stays at 10 s.');
  settingsCheck(settingsNow.hidden && settingsTick.hidden,'Undo restores the saved time and keeps the tick and caption hidden.');
  settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
 })();
@@ -2140,6 +2342,10 @@ addEventListener('DOMContentLoaded', async () => {
             if proof := os.environ.get("THEME_PROOF"):
                 picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
                 _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            # The page changes at the press and the save runs after it (List 3134), so wait for the saved file.
+            deadline = time.monotonic() + 5
+            while settings_page.theme(self.root) is not settings_page.Theme.CONTRAST and time.monotonic() < deadline:
+                time.sleep(0.05)
             self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
 
     def test_a_held_new_item_waits_for_undo_time_then_files_once(self) -> None:
@@ -2291,6 +2497,12 @@ addEventListener('DOMContentLoaded', async () => {
  sessionStorage.removeItem('console.list.pending-send.state.' + {json.dumps(draft["request"])});
  sessionStorage.setItem('console.list.pending-send', {json.dumps(draft["request"])});
 }})()""")
+                    else:
+                        _ = evaluate("""(async () => {
+ while (sessionStorage.getItem('console.new-item.submitted') !== null)
+  await new Promise(resolve => setTimeout(resolve, 20));
+})()""")
+                    lookups = [] if storage == "submitted" else [draft["request"]]
                     restored = evaluate(r"""
 (async () => {
  const requestId = __ID__;
@@ -2318,7 +2530,7 @@ addEventListener('DOMContentLoaded', async () => {
 })()
 """.replace("__ID__", json.dumps(draft["request"])))
                     self.assertEqual(restored, {"button": "Send", "words": "", "separate": False, "submitted": False,
-                                                "pointer": False, "lookups": [draft["request"]]})
+                                                "pointer": False, "lookups": lookups})
             self.finish_new_item_posts()
             self.assertEqual(the_list.records(keeper.id), saved_rows)
             self.assertEqual(send.call_count, send_count)
@@ -2789,6 +3001,14 @@ addEventListener('DOMContentLoaded', async () => {
             kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
             words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
             prefix="Enhancement: ")
+
+    def test_feature_command_files_a_feature_and_prefixes_the_list_title(self) -> None:
+        first_line = "Add a button that opens the run log."
+        item = self.check_new_item_command(
+            kind=new_item.ItemType.FEATURE, review_type=review_items.ReviewType.INVESTIGATION,
+            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            prefix="Feature: ")
+        self.assertIs(list_records.item_type(item), list_records.ItemType.FEATURE)
 
     def test_enhancement_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         words = "Show the next check in the row."
@@ -3854,8 +4074,6 @@ addEventListener('DOMContentLoaded', async () => {
     def test_f024_question_retry_after_lost_response_reuses_one_sender_record(self) -> None:
         case = self.review_fixture()
         _ = self.enterContext(patch.object(change_page, "send_to_staff"))
-        tries = 3
-        _ = write_config_fixture(conf.path("review_links"), f"delivery_tries={tries}\ndelivery_pause_seconds=0\n")
         owner = fixture_member("producer", name="item-producer")
         remote_owner = replace(owner, doc=staff.LiveDoc("natedev", case.fixture.temporary / "remote.md"))
         members = replace(staff.local_snapshot(), rows=(remote_owner,))
@@ -3946,7 +4164,7 @@ addEventListener('DOMContentLoaded', async () => {
                                side_effect=change_page.FinalSendFailure(transport_error)) as send,
                   patch.object(case.status, "record_result_locked", side_effect=OSError("Cannot save delivery result."))):
                 check_receipt(self.new_item_http(body, finished=True))
-                self.assertEqual(send.call_count, tries)
+                send.assert_called_once()
             self.assertIsInstance(case.status.failed_delivery(first.page, first.row), change_page.NoFailedDelivery)
 
             def refuse_notice(recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
@@ -3959,12 +4177,12 @@ addEventListener('DOMContentLoaded', async () => {
             with (patch.object(change_page, "review_alert_showrunners", return_value=(showrunner,)),
                   patch.object(change_page, "send_to_staff", side_effect=refuse_notice) as send):
                 check_receipt(self.new_item_http(body, finished=True))
-            self.assertEqual(order, ["receipt"] + [owner.id] * tries + [showrunner])
+            self.assertEqual(order, ["receipt", owner.id, showrunner])
             key = change_page.review_delivery_key(first.page.review_list, first.row, first.attempt)
-            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key)] * tries)
+            self.assertEqual(send.call_args_list[:-1], [call(owner.id, change_page.SENDER, outbound.text, key=key)])
             alert = cast(str, send.call_args.args[2])
             self.assertIn(f"Recipient: {owner.id}", alert)
-            self.assertIn(f"Tries: {tries}", alert)
+            self.assertIn("Tries: 1", alert)
             self.assertIn(f"Last error: {transport_error}", alert)
 
             def lose_key_before_delivery(pending: change_page.MessageDelivery,
@@ -4130,12 +4348,14 @@ addEventListener('DOMContentLoaded', async () => {
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         place = "/console/review.html?show=all#owner=builds"
         url = f"http://127.0.0.1:{self.port}{place}"
+        render_url = f"http://127.0.0.1:{self.port}/console/capture-render/?token=fixture-render-token"
         image = base64.b64decode(PNG)
         report_folder = case.root / "page-states"
         with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), patch.object(change_page, "send_to_staff") as send,
               patch.object(review_submissions, "this_machine", return_value="natedev"),
               patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(secrets, "token_urlsafe", return_value="fixture-render-token"),
               patch.object(serve, "page_screenshot", return_value=image) as capture,
               redirect_stderr(StringIO()) as log):
             for checked in (False, True):
@@ -4197,7 +4417,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(self.request("/page-states/" + path.name).status, 404)
                     self.assertEqual(capture.call_count, int(checked))
             capture.assert_called_once_with(
-                "/test/firefox", f"http://127.0.0.1:{self.port}{urlsplit(place).path}",
+                "/test/firefox", render_url,
                 live_capture(new_item_dialog.PageCaptureRequest(place, 1280, 800, True)))
         self.assertEqual(len(list(report_folder.glob("*.json"))), 2)
         self.assertEqual(len(investigation.records(owner.id)), 2)
@@ -4274,20 +4494,39 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn("AWS%20reports", place)
         data = new_item_dialog.PageDataEvidence("AWS", (("AWS reports",),))
         request = replace(request, page="aws", evidence=data, page_state=replace(state, url=url))
-        with (patch.object(shutil, "which", side_effect=fake_firefox),
-              patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)) as capture,
+        image = base64.b64decode(PNG)
+        rendered: list[tuple[HttpReply, HttpReply]] = []
+        log = StringIO()
+        render_path = "/console/capture-render/"
+        render_target = f"{render_path}?token=fixture-render-token"
+
+        def render(_firefox: str, render_url: str, _capture: new_item_dialog.LivePageCapture) -> bytes:
+            address = urlsplit(render_url)
+            rendered.append((self.request(address.path + "?" + address.query), self.request(address.path)))
+            return image
+
+        with (redirect_stderr(log), patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(secrets, "token_urlsafe", return_value="fixture-render-token"),
+              patch.object(serve, "page_screenshot", side_effect=render) as capture,
               patch.object(change_page, "send_to_staff") as deliver):
             self.assertEqual(self.request(place).status, 200)
             capture_key = self.start_page_capture(place, 1280, 800)
-            self.assertEqual(self.page_capture_preview(capture_key).body, base64.b64decode(PNG))
+            self.assertEqual(self.page_capture_preview(capture_key).body, image)
             fields = {**asdict(request), "token": self.server.new_item_token,
                       "capture_key": capture_key}
             response = self.new_item_http(json.dumps(fields).encode(), finished=True)
         self.assertEqual(response.status, 200, response.body)
         deliver.assert_called_once()
         capture.assert_called_once_with(
-            "/test/firefox", f"http://127.0.0.1:{self.port}{urlsplit(place).path}",
+            "/test/firefox", f"http://127.0.0.1:{self.port}{render_target}",
             live_capture(new_item_dialog.PageCaptureRequest(place, 1280, 800, True)))
+        (authorized, logged), = rendered
+        self.assertEqual(authorized.status, 200)
+        self.assertIn(f"const source={json.dumps(url)}".encode(), authorized.body)
+        self.assertIn(f'"GET {render_path} HTTP/1.1" 200', log.getvalue())
+        self.assertNotIn("fixture-render-token", log.getvalue())
+        self.assertEqual(logged.status, 404)
+        self.assertEqual(self.request(render_target).status, 404)
         key = cast(dict[str, str], json.loads(response.body))["key"]
         self.assertIn(b"Screenshot of AWS", cache.get().body(key))
         path, = folder.glob("*.json")
@@ -4546,7 +4785,9 @@ addEventListener('DOMContentLoaded', async () => {
         _, cache, request = self.page_bug_fixture()
         server = self.server
         image = base64.b64decode(PNG)
+        render_url = f"http://127.0.0.1:{self.port}/console/capture-render/?token=fixture-render-token"
         with (patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(secrets, "token_urlsafe", return_value="fixture-render-token"),
               patch.object(serve, "page_screenshot", return_value=image) as screenshot,
               patch.object(change_page, "send_to_staff") as deliver):
             ready = self.start_page_capture()
@@ -4566,8 +4807,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(screenshot.call_count, 1)
                 self.assertEqual(self.page_capture_preview(pending), HttpReply(200, "image/png", image))
                 self.assertEqual(screenshot.call_count, 2)
-                screenshot.assert_called_with(
-                    "/test/firefox", f"http://127.0.0.1:{self.port}{FIXTURE_CAPTURE.place}", live_capture())
+                screenshot.assert_called_with("/test/firefox", render_url, live_capture())
                 attempt = replace(request, request_id="r6-" + uuid4().hex)
                 body = json.dumps({**asdict(attempt), "token": server.new_item_token, "capture_key": pending}).encode()
                 filed = self.new_item_http(body, finished=True)
@@ -5399,7 +5639,6 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_native_new_item_retries_the_saved_notice_after_delivery_failure(self) -> None:
         _folder, _cache, request = self.page_bug_fixture()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         request = replace(request, request_id="r6-" + uuid4().hex)
         with patch.object(change_page, "send_to_staff", side_effect=OSError("Delivery interrupted.")) as send:
             failed = self.new_item_http(self.new_item_body(request), finished=True)
@@ -6142,19 +6381,43 @@ addEventListener('DOMContentLoaded', async () => {
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
     def test_browser_saves_a_scheduled_new_item(self) -> None:
         question = self.review_fixture(changes=1).question()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
-        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+        session = browser.session
+        proof = os.environ.get("LIST_SCHEDULE_PROOF")
+
+        def width(pixels: int) -> None:
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": pixels, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+
+        def evaluate(expression: str) -> None:
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "userGesture": True,
+                                     "returnByValue": True, "expression": expression}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+        def picture(name: str) -> None:
+            if proof:
+                evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))")
+                result = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = (Path(proof) / (name + ".png")).write_bytes(base64.b64decode(result["data"]))
+
+        width(1440)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+        with (patch.dict(os.environ, USER_ZONE="Asia/Bangkok"),
+              patch.object(the_list, "now", return_value=datetime(2026, 12, 22, 8, tzinfo=timezone.utc)),
+              patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
             browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
-            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True, "expression": r"""
+            evaluate(r"""
 (async () => {
  const until = async (test, message) => {
-  for (let count = 0; count < 300; count++) {
+  for (const end = performance.now() + __GUARD_MS__; performance.now() < end;) {
    const value = test();
    if (value) return value;
    await new Promise(resolve => requestAnimationFrame(resolve));
@@ -6187,60 +6450,200 @@ addEventListener('DOMContentLoaded', async () => {
   observer.observe(recipients, {childList:true});
  });
  producer().click();
+ dialog.ownerDocument.defaultView.Date.now=()=>Date.parse('2026-12-22T08:00:00Z');
  dialog.querySelector('[name="kind"][value="scheduled"]').click();
  const words = dialog.querySelector('[name="words"]');
- words.value = 'Check the Scheduled item. Start 2099-11-30T09:00Z.';
- words.dispatchEvent(new InputEvent('input', {bubbles:true}));
  const send = dialog.querySelector('[type="submit"]');
- if (send.disabled) throw new Error('The dialog disabled Scheduled Send.');
- const form = send.form;
- const finished = new Promise(resolve => {
-  const observer = new MutationObserver(() => {
-   if (form.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
-  });
-  observer.observe(form, {attributes:true, attributeFilter:['aria-busy']});
- });
- send.click();
- await finished;
- const confirmation = dialog.querySelector('[data-saved-confirmation]');
- if (confirmation.hidden || !confirmation.textContent.includes('Saved List item 1.'))
-  throw new Error(dialog.querySelector('.new-item-error').textContent || confirmation.textContent);
- const receipt = confirmation.querySelector('a');
- const link = new URL(receipt.href);
- const place = new URL(link.searchParams.get('at.studio'), link);
- for (const host of [studio.ownerDocument, document]) {
-  // The confirmation lives in the frame. Shared receipt toasts live in the console.
-  const anchor = host === document ? host.body.appendChild(receipt.cloneNode(true)) : receipt;
-  let leavesConsole = false;
-  host.addEventListener('click', event => {
-   if (!event.defaultPrevented) { leavesConsole = true; event.preventDefault(); }
-  }, {once:true});
-  anchor.click();
-  if (anchor !== receipt) anchor.remove();
-  if (leavesConsole || !nav.isConnected || location.pathname !== '/console/')
-   throw new Error('The receipt leaves the console.');
-  if (place.pathname !== '/console/studio.html' ||
-      new URLSearchParams(place.hash.slice(1)).get('item') !== __ITEM__)
-   throw new Error('The receipt must open the saved Studio item.');
-  await until(() => {
-   const doc = frame('studio').contentDocument;
-   const row = doc?.querySelector('[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]');
-   return row && !row.hidden && row.querySelector('.list-toggle[aria-expanded="true"]') &&
-    row.querySelector('[data-detail]:not([hidden]) .list-panel');
-  }, 'The Studio frame did not show the saved item.');
-  if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
-      draft.value !== 'Keep this unsent Review draft.')
-   throw new Error('The receipt lost the Review draft.');
-  if (host === studio.ownerDocument) document.querySelector('[data-page="review"]').click();
+ function submit(text) {
+  words.value = text;
+  words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+  if (send.disabled) throw new Error('The dialog disabled Scheduled Send.');
+  send.click();
+  if (dialog.open) throw new Error('Send did not close the dialog.');
  }
- return link.pathname + link.search + link.hash;
+ const find = selector => dialog.querySelector(selector);
+ const date = find('[data-schedule-date]'), time = find('[data-later-time]'), repeat = find('[data-repeat]');
+ const check = (ok,message) => {if (!ok) throw new Error(message);};
+ const choose = value => {repeat.value=value;repeat.dispatchEvent(new Event('change'));};
+ const day = n => {date.click();find('[data-date="2026-12-'+n+'"]').click();};
+ check(date.textContent==='Dec 23, 2026' && time.value==='09:00' && find('[data-schedule-zone]').textContent==='GMT+07',
+       'The first start must use tomorrow morning in the server zone.');
+ check([time,repeat].every(control=>getComputedStyle(control).fontSize===getComputedStyle(date).fontSize),
+       'The New item date, time and repeat controls use the same font size.');
+ words.value='Check the disk space of the build machine and tell me the result.';
+ words.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ day(22);
+ check(send.disabled && find('[data-schedule-status]').textContent==='Select a time in the future.',
+       'The form must refuse a past time.');
+ day(24);
+ time.value='1';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ check(send.disabled && find('[data-schedule-status]').textContent==='Type a 24-hour time, for example 09:00.',
+       'An incomplete time must say which time to type.');
+ time.value='09:00';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ check(!send.disabled,'The new start must enable Send.');
+ const done=async()=>{
+  const editor=find('[data-custom-repeat]');
+  const closed=new Promise(resolve=>editor.addEventListener('close',resolve,{once:true}));
+  editor.querySelector('[data-done]').click();
+  await closed;
+ };
+ const savedRule=()=>JSON.parse(sessionStorage.getItem('console.new-item.edit.page:studio')).schedule.repeat;
+ window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,reviewDocument,draft,savedRule};
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1")).replace(
-                "__QUESTION__", json.dumps(question))}, browser.session)
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__QUESTION__", json.dumps(question)).replace(
+                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
+            picture("scheduled")
+            width(390)
+            evaluate("""{
+ const {dialog,check,repeat}=scheduleProof;
+ const box=repeat.getBoundingClientRect();
+ check(box.left>=0 && box.right<=390 && dialog.scrollWidth<=dialog.clientWidth,'The controls must fit the phone.');
+}""")
+            picture("phone")
+            width(1440)
+            evaluate("scheduleProof.date.click()")
+            picture("calendar")
+            evaluate("""{
+ const {find,check}=scheduleProof;
+ const last=find('[data-date="2026-12-31"]');
+ last.focus();
+ last.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+ const calendar=find('[data-calendar]').getBoundingClientRect();
+ check(find('[data-date="2027-01-01"]').matches(':focus') && calendar.top>=0 &&
+       calendar.bottom<=last.ownerDocument.defaultView.innerHeight,'January must fit after ArrowRight.');
+}""")
+            picture("january")
+            evaluate("""{
+ const {find,time,check}=scheduleProof;
+ find('[data-later-month-step="-1"]').click();
+ check(find('[data-date="2026-12-21"]').disabled,'Earlier dates must stay disabled.');
+ find('[data-date="2026-12-24"]').click();
+ time.focus();time.click();
+}""")
+            picture("time")
+            evaluate("""{
+ const {find,time,check}=scheduleProof;
+ find('[data-later-times] [aria-selected=true]').nextElementSibling.click();
+ check(time.value==='09:15','Select the next time.');
+ time.value='0900';time.dispatchEvent(new Event('input',{bubbles:true}));time.blur();
+ check(time.value==='09:00','Use the typed time.');
+}""")
+            if proof:
+                evaluate("scheduleProof.repeat.showPicker()")
+                picture("repeat")
+                for event in ("keyDown", "keyUp"):
+                    _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Escape",
+                                        "code": "Escape", "windowsVirtualKeyCode": 27}, session)
+            evaluate("""{
+ const {choose,day,repeat,check,find}=scheduleProof;
+ for(const [key,label] of [['daily','Daily'],['weekly','Weekly on Friday'],
+  ['monthly','Monthly on the last Friday'],['yearly','Annually on December 25'],
+  ['weekdays','Every weekday (Monday to Friday)']]){
+  choose(key);day(25);
+  check(repeat.selectedOptions[0].textContent===label,'The date must give '+label);
+  day(24);
+ }
+ choose('none');choose('custom');
+ const every=find('[data-repeat-interval]');
+ every.value='2';every.dispatchEvent(new Event('input',{bubbles:true}));
+ find('[data-weekday=MO]').click();
+ check(find('[data-repeat-end-date]').value==='2027-03-25' && find('[data-repeat-end-date]').disabled &&
+  find('[data-repeat-count]').disabled,'An open series shows the end choices.');
+}""")
+            picture("weeks")
+            evaluate("""(async()=>{
+ const {choose,day,repeat,check,find,send,done}=scheduleProof;
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH','Keep both weekdays in the draft.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 weeks on Monday and Thursday','Show the saved days.');
+ day(25);check(send.disabled,'A custom rule must keep its days.');day(24);
+ choose('custom');
+ check(find('[data-repeat-interval]').value==='2' && find('[data-weekday=MO]').ariaPressed==='true','Restore Custom.');
+ const unit=find('[data-repeat-frequency]');
+ unit.value='MONTHLY';unit.dispatchEvent(new Event('change',{bubbles:true}));
+})();""")
+            picture("months")
+            evaluate(r"""
+(async()=>{
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ find('[data-custom-repeat] [value=count]').click();
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 months on day 24 for 13 occurrences','Show the day and count.');
+ choose('custom');
+ find('[data-repeat-month-day]').value='weekday';
+ find('[data-custom-repeat] [value=date][type=radio]').click();
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYDAY=4TH;UNTIL=20270325T165959Z',
+       'Keep the fourth Thursday and the end of the local day.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 months on the fourth Thursday until Mar 25, 2027',
+       'Show the monthly day and end date.');
+ choose('custom');
+ find('[data-custom-repeat] [value=count]').click();
+ find('[data-repeat-count]').value='731';
+ await done();
+ const instruction='Check the long series.';
+ submit(instruction);
+ // The dialog reads the user zone again before it enables Send.
+ await until(()=>dialog.open && find('.new-item-error').textContent && !send.disabled,'The server did not explain the refusal.');
+ check(find('.new-item-error').textContent.includes('The repeat exceeds the series limit of 730 runs.') &&
+       find('[name=words]').value===instruction && scheduleProof.date.textContent==='Dec 24, 2026' &&
+       scheduleProof.time.value==='09:00' &&
+       repeat.selectedOptions[0].textContent==='Every 2 months on the fourth Thursday for 731 occurrences',
+       'Restore the instruction and schedule after the server refuses the series.');
+ choose('none');
+ submit('Check the Scheduled item.');
+ await until(() => document.querySelector('[data-send-undo] button'), 'The Undo button did not appear.');
+ const toast = await until(() => document.querySelector('[data-report-receipt]'), 'The receipt did not appear.');
+ if (dialog.open || toast.querySelector('button') || !toast.textContent.includes('List item 1.\nStarts: ') ||
+     !toast.textContent.includes('\nDoes not repeat')) throw new Error(toast.textContent);
+ if (toast.querySelector('a')) throw new Error('The Scheduled receipt must use plain text.');
+ await until(() => frame('studio').contentDocument?.querySelector(
+  '[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]'), 'Studio did not show the saved item.');
+ if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
+     draft.value !== 'Keep this unsent Review draft.')
+  throw new Error('The receipt lost the Review draft.');
+})();
+""".replace("__ITEM__", json.dumps(f"{keeper.id}/L1")))
+            evaluate("""
+(async()=>{
+ const {frame,until,check}=scheduleProof;
+ const studio=frame('studio');
+ const reload=async()=>{
+  const loaded=new Promise(resolve=>studio.addEventListener('load',resolve,{once:true}));
+  studio.contentWindow.location.reload();
+  await loaded;
+  return until(()=>studio.contentDocument.querySelector('dialog[open] [data-schedule]:not([hidden])')
+   ?.closest('dialog'),'The draft did not open.');
+ };
+ studio.contentDocument.querySelector('[data-owner-new]').click();
+ const dialog=await until(()=>studio.contentDocument.querySelector('dialog[open] [data-kind=scheduled] input:enabled')
+   ?.closest('dialog'),'The next draft did not open.');
+ dialog.querySelector('[data-kind=scheduled] input').click();
+ const type=(field,text)=>{field.value=text;field.dispatchEvent(new Event('input',{bubbles:true}));};
+ type(dialog.querySelector('[name=words]'),'Keep the unfinished start.');
+ dialog.querySelector('[data-schedule-date]').click();
+ for(let i=0;i<2;i++) dialog.querySelector('[data-later-month-step="1"]').click();
+ dialog.querySelector('[data-date="2027-02-15"]').click();
+ const time=dialog.querySelector('[data-later-time]');
+ type(time,'16:00');type(time,'1');
+ const resumed=await reload();
+ check(resumed.querySelector('[data-schedule-date]').textContent==='Feb 15, 2027' &&
+       resumed.querySelector('[data-later-time]').value==='1' && resumed.querySelector('[type=submit]').disabled,
+       'Reload must keep the date and incomplete time.');
+ resumed.querySelector('[data-cancel]').click();
+ const words='Check the old item. Start 2000-11-30T09:00Z.';
+ sessionStorage.setItem('console.new-item.submitted',JSON.stringify({payload:{
+  request_id:'s1-'+crypto.randomUUID().replaceAll('-',''),page:'studio',page_recipient:'producer',
+  recipient_id:__PRODUCER__,kind:'scheduled',words}}));
+ const refused=await reload();
+ await until(()=>refused.querySelector('.new-item-error').textContent.includes('future'),'The old start needs a refusal.');
+ check(refused.querySelector('[name=words]').value===words && !refused.querySelector('[data-schedule-date]').textContent &&
+       !refused.querySelector('[data-later-time]').value && refused.querySelector('[type=submit]').disabled,
+       'The old instruction needs a new date and time.');
+})();
+""".replace("__PRODUCER__", json.dumps(producer.id)))
             self.finish_new_item_posts()
-        self.assertNotIn("exceptionDetails", result, result)
-        url = cast(str, cast(dict[str, object], result["result"])["value"])
-        self.assert_studio_receipt_opens_item(browser, url, f"{keeper.id}/L1")
         item, = the_list.records(keeper.id)
         self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
         self.assertIsNotNone(item.schedule)
@@ -6248,6 +6651,100 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(draft, review_submissions.NewItemDraft)
         filed = self.new_item_http(query=f"?request_id={draft.id.value}", headers={"X-New-Item-Route": "producer"})
         self.assertEqual((filed.status, json.loads(filed.body)), (200, {"filed": True}))
+
+    def test_scheduled_hold_checks_start_and_repeat_and_recovers_a_filed_draft(self) -> None:
+        _ = self.review_fixture()
+        keeper = self.configure_list_keeper()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
+                   "page_recipient": "producer", "recipient_id": keeper.id, "request_id": "s1-" + uuid4().hex}
+        headers = {send_hold.HOLD_HEADER: "1"}
+        for words in ("Check. Start 2000-01-01T12:00Z.", "Check. Start 2099-01-01T12:00Z. Repeat hourly."):
+            body = json.dumps({**request, "words": words}).encode()
+            direct = self.new_item_http(body, finished=True)
+            self.assertEqual(direct.status, 400, direct.body)
+            for path in (review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH):
+                status, _, fields = self.held_http("POST", path, body, headers=headers)
+                self.assertEqual((status, fields), (400, {"reason": json.loads(direct.body)["error"]}))
+        self.assertEqual(self.hold_states(), [])
+        body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
+        saved = self.new_item_http(body, finished=True)
+        self.assertEqual(saved.status, 200, saved.body)
+        with patch.object(the_list, "now", return_value=datetime(2100, 1, 1, tzinfo=timezone.utc)):
+            status, _, fields = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
+            self.assertEqual(status, 202, fields)
+            hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+            self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
+            status, _, replay = self.held_http("GET", hold)
+            self.assertEqual((status, replay), (200, json.loads(saved.body)))
+        self.assertEqual(len(the_list.records(keeper.id)), 1)
+
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        instruction = "Start Monday and read the Repeat report."
+        selected = {**request, "words": instruction, "zone": "Asia/Bangkok", "start": "2099-11-30T09:00", "repeat": ""}
+        self.enterContext(patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
+        old_zone = json.dumps({**selected, "zone": "UTC", "request_id": "s1-" + uuid4().hex}).encode()
+        reply = self.new_item_http(old_zone, finished=True)
+        self.assertEqual((reply.status, json.loads(reply.body)),
+                         (400, {"error": "The time zone is now Asia/Bangkok. Check the start time. Then select Send."}))
+        for change in ({"zone": "Unknown/Here"}, {"repeat": "FREQ=BAD"}, {"start": "2000-01-01T09:00"},
+                       {"start": "2099-02-30T09:00"}, {"repeat": "FREQ=DAILY;COUNT=731"},
+                       {"repeat": "FREQ=MONTHLY;BYMONTHDAY=1"}):
+            with self.subTest(change=change):
+                body = json.dumps({**selected, **change, "request_id": "s1-" + uuid4().hex}).encode()
+                reply = self.new_item_http(body, finished=True)
+                self.assertEqual(reply.status, 400, reply.body)
+        for rule in ("", "FREQ=DAILY;COUNT=13"):
+            with self.subTest(rule=rule):
+                fields = {**selected, "repeat": rule, "request_id": "s1-" + uuid4().hex}
+                body = json.dumps(fields).encode()
+                saved = self.new_item_http(body, finished=True)
+                self.assertEqual(saved.status, 200, saved.body)
+                retry = self.new_item_http(body, finished=True)
+                self.assertEqual((retry.status, json.loads(retry.body)), (200, json.loads(saved.body)))
+                item = list_records.load(keeper.id, cast(dict[str, str], json.loads(saved.body))["id"])
+                self.assertEqual(item.title, instruction)
+                self.assertIsInstance(item.schedule, list_records.ScheduledSeries if rule else list_records.ScheduledRun)
+                start = item.schedule.first if isinstance(item.schedule, list_records.ScheduledSeries) else item.schedule
+                assert isinstance(start, list_records.ScheduledRun)
+                self.assertEqual(start.start.isoformat(), "2099-11-30T09:00:00+07:00")
+                for change in ({"zone": "UTC"}, {"start": "2099-12-01T09:00"}, {"repeat": "FREQ=YEARLY"}):
+                    conflict = self.new_item_http(json.dumps({**fields, **change}).encode(), finished=True)
+                    self.assertEqual(conflict.status, 409, conflict.body)
+        self.assertEqual(len(the_list.records(keeper.id)), 3)
+
+    def test_task_and_scheduled_choices_by_model(self) -> None:
+        case = self.review_fixture()
+        producer = fixture_member("producer", name="dwight")
+        morty = fixture_member("producer", name="morty")
+        unit = case.fixture.unit
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        for model, task_state, scheduled_type in ((list_settings.Model.OLD, "New", "Task"),
+                                                  (list_settings.Model.NEW, "Working", "Scheduled")):
+            list_settings.write_model(list_records.folder(morty.id), model)
+            with (self.subTest(model=model), patch.object(self.server, "review_cache", cache),
+                  patch.object(self.server, "delivery_status", case.status), capture_sender("send_message"),
+                  patch.object(unrouted_alert, "message_outcome", return_value=(sent, ""))):
+                task = new_item_dialog.NewItemRequest(
+                    "r6-" + uuid4().hex, "task", producer.id, "Read the page.", new_item_dialog.NoEvidence(), page="list",
+                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ChosenAssignee(unit.id))
+                reply = self.new_item_http(self.new_item_body(task), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                row = list_records.load(morty.id, f"L{json.loads(reply.body)['list_number']}")
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), ("Task", task_state, unit.id))
+                request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
+                           "page_recipient": "producer", "request_id": "s1-" + uuid4().hex,
+                           "recipient_id": producer.id, "assignee_id": unit.id,
+                           "words": "Check the page. Start 2099-11-30T09:00Z."}
+                reply = self.new_item_http(json.dumps(request).encode(), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                saved = cast(dict[str, str], json.loads(reply.body))
+                row = list_records.load(morty.id, saved["id"])
+                self.assertEqual((list_records.item_type(row), row.state, row.owner), (scheduled_type, "Scheduled", unit.id))
 
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()
@@ -6267,6 +6764,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(response.status, 200, response.body)
             saved = cast(dict[str, str], json.loads(response.body))
             item = list_records.load(morty.id, saved["id"])
+            self.assertTrue(saved["receipt"].endswith(f" Producer: dwight. List item {item.number}."), saved["receipt"])
             self.assertEqual((item.producer, item.owner, item.unit), (producer.id, case.fixture.unit.id, case.fixture.unit.name))
             repeated = cast(dict[str, str], json.loads(self.new_item_http(body, finished=True).body))
             self.assertEqual(repeated["id"], saved["id"])
@@ -6302,7 +6800,7 @@ addEventListener('DOMContentLoaded', async () => {
                 release.set()
                 self.finish_new_item_posts()
 
-    def test_scheduled_notice_retries_and_alerts_after_the_receipt(self) -> None:
+    def test_scheduled_notice_sends_once_per_recipient_and_alerts_after_the_receipt(self) -> None:
         body, producer, showrunner, receipt = self.scheduled_notice_fixture()
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
         attempts: list[tuple[str, str]] = []
@@ -6320,10 +6818,28 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(unrouted_alert, "send_message") as alert):
             reply = self.new_item_http(body, finished=True)
         self.assertEqual(reply.status, 200, reply.body)
-        self.assertEqual([recipient for recipient, _ in attempts], [producer, showrunner, producer, producer])
+        self.assertEqual([recipient for recipient, _ in attempts], [producer, showrunner])
         self.assertEqual(len({key for recipient, key in attempts if recipient == producer}), 1)
         saved = cast(dict[str, object], json.loads(receipt.read_text()))
         self.assertEqual(saved["confirmed"], [showrunner])
+        alert.assert_called_once()
+        self.assertIn(producer, cast(str, alert.call_args.args[2]))
+
+    def test_exhausted_notice_alerts_and_sends_the_other_notice(self) -> None:
+        from scripts.message.send import RELAY_FAILED
+        from scripts.review_links import delivery_stops
+
+        body, producer, showrunner, receipt = self.scheduled_notice_fixture()
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", RELAY_FAILED, ""))
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=[(failed, RELAY_FAILED), (sent, "")]) as send,
+              patch.object(delivery_stops, "record") as stop,
+              patch.object(unrouted_alert, "send_message") as alert):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual([attempt.args[0] for attempt in send.call_args_list], [producer, showrunner])
+        self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"], [showrunner])
+        stop.assert_called_once_with(1, ANY, 1)
         alert.assert_called_once()
         self.assertIn(producer, cast(str, alert.call_args.args[2]))
 
@@ -6338,7 +6854,7 @@ addEventListener('DOMContentLoaded', async () => {
                     body = json.dumps({**fields, "request_id": draft}).encode()
                     receipt = self.submission_draft_folder(draft) / "receipt.json"
                 rejected = (send_result.UnconfirmedSendOutcome(), "The notice failed.")
-                with (patch.object(unrouted_alert, "message_outcome", side_effect=[rejected, (sent, ""), rejected, rejected])
+                with (patch.object(unrouted_alert, "message_outcome", side_effect=[rejected, (sent, "")])
                       as first, patch.object(unrouted_alert, "send_message")):
                     saved = self.new_item_http(body, finished=True)
                 self.assertEqual(saved.status, 200, saved.body)
@@ -6354,7 +6870,8 @@ addEventListener('DOMContentLoaded', async () => {
                             recover_list.assert_called_once_with(
                                 restarted.store_folder, send_notice=restarted.deliver_list_notice,
                                 stopping=ANY)
-                    retry.assert_called_once_with(*first.call_args.args)
+                    self.assertEqual([call.args[0] for call in first.call_args_list], [producer, showrunner])
+                    retry.assert_called_once_with(*first.call_args_list[0].args)
                     self.assertEqual(retry.call_args.args[0], producer)
                 self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"],
                                  [showrunner, producer])
@@ -6387,7 +6904,6 @@ addEventListener('DOMContentLoaded', async () => {
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
@@ -6429,7 +6945,6 @@ addEventListener('DOMContentLoaded', async () => {
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         draft = "s1-" + uuid4().hex
         words = "Check the Scheduled item. Start 2099-11-30T09:00Z."
         assignee = case.fixture.unit.id
@@ -6473,7 +6988,6 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\npage.review.owner={showrunner.id}\nowner.default={showrunner.id}\n")
         _ = write_config_fixture(conf.path("producer_map"), f"{showrunner.id}={producer.id}\n")
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         notices: list[staff.StaffId] = []
@@ -6557,7 +7071,8 @@ addEventListener('DOMContentLoaded', async () => {
                                 continue
                             request = new_item_dialog.NewItemRequest(
                                 "r6-" + uuid4().hex,
-                                "enhancement" if kind == "enhancement" else "task" if kind == "task" else new_item_dialog.SubmissionKind(kind), owner,
+                                "enhancement" if kind == "enhancement" else "feature" if kind == "feature" else "task" if kind == "task"
+                                else new_item_dialog.SubmissionKind(kind), owner,
                                 f"Check the {kind} record.", new_item_dialog.NoEvidence(), page=page,
                                 page_recipient=new_item_dialog.PageRecipient.PRODUCER)
                             response = self.new_item_http(self.new_item_body(request), finished=True)

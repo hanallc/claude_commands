@@ -1,8 +1,9 @@
 """Run one AWS gate controller in the shared fork server. Import no scripts modules.
 
-The unit runs this file with python -I -S, so the waiter stays near 12 MB. It sends its standard
-streams, its environment, its folder and its cgroup to the fork server. The server forks the
-controller into this unit's cgroup. A stop signal reaches the controller through the cgroup.
+The unit runs this file with python -I -S. It sends its standard streams, its environment, its
+folder and its cgroup to the fork server. The server forks the controller into this unit's cgroup.
+A stop signal reaches the controller through the cgroup. After the server accepts the request,
+the waiter replaces itself with gate_fork_wait.sh, so the wait keeps to the wait memory limit.
 If the server cannot start the controller, the waiter runs the controller itself.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ import sys
 from typing import cast
 
 SERVER_MODULE = 'scripts.aws_target.gate_fork_server'
+WAIT_SCRIPT = Path(__file__).resolve().with_name('gate_fork_wait.sh')
 STARTED = b'S'
 
 
@@ -77,6 +79,16 @@ def wait_for_controller(reader: int) -> int | None:
     return code[0] if code else 1
 
 
+def wait_in_shell(reader: int, module: str, arguments: list[str]) -> None:
+    """Replace this process with the shell wait. Return only when bash cannot start."""
+    os.set_inheritable(reader, True)
+    try:
+        os.execvp('bash', ['bash', str(WAIT_SCRIPT), str(reader), sys.executable, module, *arguments])
+    except OSError as error:
+        os.set_inheritable(reader, False)
+        print(f'Cloud gate wait: bash did not start ({error}); the wait stays in Python.', file=sys.stderr, flush=True)
+
+
 def run_here(module: str, arguments: list[str]) -> None:
     print(f'Cloud gate fork server did not start the controller; the unit runs {module} itself.',
           file=sys.stderr, flush=True)
@@ -107,6 +119,7 @@ def main() -> int:
             # The cgroup gives a stop signal to the controller. Wait for its status.
             _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
             _ = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            wait_in_shell(reader, module, arguments)
             status = wait_for_controller(reader)
             os.close(reader)
             if status is not None:

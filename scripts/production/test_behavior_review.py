@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import pwd
 from tempfile import mkdtemp
-from threading import Barrier, Event
+from threading import Barrier
 from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
@@ -19,7 +19,10 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.production.question_test_support import legacy_question_store
+from scripts.accounts import role_map
 from scripts.production import list_records
+from scripts.lib.test_models_registry import write_registry
+from scripts.production.staff_test_support import unit_membership
 from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history
 from scripts.lib import file_lock, process_start, prompt_ledger, transcripts, unit_runs
@@ -36,7 +39,6 @@ from scripts.review_links import answer_sources, list_draft, question_record, re
 
 
 CLEAR_REPLY = '[{"test":"test_fixture.py::test_move","finding":"none"}]'
-REVIEWER = "fixture-reviewer"
 MOVE_QUOTE = "Move at once. Use scripts/direct/assign.py to restart the work."
 MOVE_REQUEST = "Wait for the running step."
 MOVE_REASON = "The change makes the move wait for the current step."
@@ -77,7 +79,6 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.environment["SHOWRUNNER_STATE_DIR"] = str(self.root / "showrunner")
-        self.environment["ASTRA_ROLES_STATE"] = str(self.root / "astra-roles")
         config = self.root / "config"
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
         _ = (config / "prompt_ledger.conf").write_text(
@@ -271,6 +272,40 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("no valid proof", self.cli("check", *args)[1])
         self.assertEqual(self.cli("status", "--key", key), refusal)
 
+    def test_evidence_reads_newest_transcripts_until_the_byte_limit(self) -> None:
+        args, _ = self.changed_range()
+        change = behavior_check.GitRange(self.repo, args[3], args[5])
+        tests = behavior_check.changed_tests(change)
+        assert isinstance(tests, behavior_check.ChangedTests)
+        part = behavior_review.ReviewPart(tests.tests, "", b"")
+        _ = self.write(self.root / "config/production.conf", "# whole: 1..\nreview_part_bytes=512\n")
+        old = self.write(self.home / ".claude/projects/a.jsonl", "")
+        new = self.write(self.home / ".claude/projects/z.jsonl", "")
+        os.utime(old, (1, 1))
+        words = nate_turns.NateWords("move " + "é" * 512, datetime.now(timezone.utc))
+        with (mock.patch.object(transcripts, "config_dirs", return_value=[self.home / ".claude"]),
+              mock.patch.object(behavior_request, "source_words", return_value=[words]) as read):
+            _ = behavior_review.prepare_review_evidence(change, part, self.folder, part.instructions)
+        read.assert_called_once_with(new.resolve())
+        evidence = (self.folder / "user-transcripts.txt").read_bytes()
+        self.assertIn(str(new).encode(), evidence)
+        self.assertIn(len(evidence), (511, 512))
+        self.assertIn("move", evidence.decode())
+
+    def test_review_skips_a_transcript_that_disappears_before_sorting(self) -> None:
+        args, _ = self.changed_range()
+        change = behavior_check.GitRange(self.repo, args[3], args[5])
+        tests = behavior_check.changed_tests(change)
+        assert isinstance(tests, behavior_check.ChangedTests)
+        part = behavior_review.ReviewPart(tests.tests, "", b"")
+        saved = self.transcript(self.typed_turn("Move at once."))
+        missing = saved.with_name("missing.jsonl")
+        with mock.patch.object(transcripts, "distinct_files", return_value=[missing, saved]):
+            _ = behavior_review.prepare_review_evidence(change, part, self.folder, part.instructions)
+        evidence = (self.folder / "user-transcripts.txt").read_text()
+        self.assertIn("Move at once.", evidence)
+        self.assertNotIn(str(missing), evidence)
+
     def split_range(self, shared_text: str) -> tuple[list[str], str]:
         config = self.root / "config"
         _ = self.write(config / "production.conf", "# whole: 1..\nreview_part_bytes=2400\n")
@@ -295,51 +330,47 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         rows = cast(list[dict[str, str]], json.loads((folder / "tests.json").read_text()))
         return [row["test"] for row in rows]
 
-    def test_split_review_serializes_staff_opens_before_replies(self) -> None:
+    def test_split_review_opens_a_fresh_job_for_each_part_and_waits_for_both(self) -> None:
         args, key = self.split_range("VALUE = 'new'\n")
-        director = replace(self.producer, kind="unit")
-        start = Barrier(2, timeout=5)
-        collision = Event()
+        director = unit_membership("fixture-show", "fixture-unit")
+        _ = write_registry(self.root / "config/models.conf")
+        _ = self.write(self.home / ".local/state/accounts/accounts.json", '{"workers":"codex1"}')
         opened: list[Path] = []
+        ready = Barrier(2, timeout=5)
 
-        def write_prompt(path: Path, prompt: str) -> None:
-            _ = self.write(path, prompt)
-            _ = start.wait()
+        def part_folder() -> Path:
+            _ = ready.wait()
+            return Path(mkdtemp(dir=self.root))
 
-        def open_part(reply: Path, log: Path, target: str, _cwd: Path, _lock: file_lock.ExclusiveLock) -> int:
-            self.assertEqual(target, "staff-worker")
-            with file_lock.exclusive(self.root / "caller-row.lock", wait=False) as held:
-                if held is file_lock.LockResult.BUSY:
-                    _ = self.write(log, "another operation holds this row\n")
-                    collision.set()
-                    return 2
-                opened.append(reply)
-                if len(opened) == 1:
-                    _ = collision.wait(2)
-                return worker.DispatchSubmission.SUBMITTED
+        def start(folder: Path, caller: staff.StaffRow) -> astra_work.DocumentJob:
+            job = astra_work.read_document_job(folder)
+            self.assertEqual(caller.id, director.id)
+            self.assertIn(str(folder / "tests.json"), [item.path for item in job.brief.documents])
+            opened.append(folder)
+            return job
 
-        with (mock.patch.object(astra_review, "review_attempt_folder", side_effect=lambda: Path(mkdtemp(dir=self.root))),
-              mock.patch.object(staff, "runtime_id", return_value=director.current_session),
-              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
-              mock.patch.object(astra_review, "write_text_atomic", side_effect=write_prompt),
-              mock.patch.object(astra_review, "_managed_review", side_effect=open_part)):
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": director.current_session}),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              mock.patch.object(astra_review, "review_attempt_folder", side_effect=part_folder),
+              mock.patch.object(document_job, "start_document_job", side_effect=start)):
             code, output = self.cli("run", *args)
 
+        self.assertNotIn("another operation holds this row", output)
         self.assertEqual(code, 1, output)
         self.assertNotIn("The reviewer exited", output)
-        self.assertFalse(collision.is_set())
-        self.assertEqual(len(opened), 2)
-        for reply in opened:
-            self.assertIn(f"The land waits for the independent review in {reply.parent}.", output)
-            self.assertFalse(reply.exists())
+        self.assertEqual(len(opened), 2, output)
+        self.assertNotEqual(opened[0], opened[1])
+        record = behavior_check.record_path(key)
+        parts = [behavior_review.part_pointer(record, number) for number in (1, 2)]
+        self.assertCountEqual(opened, [behavior_review.review_folder(pointer) for pointer in parts])
+        for folder in opened:
+            self.assertIn(f"The land waits for the independent review in {folder}.", output)
+            self.assertFalse((folder / "completed-reply.txt").exists())
         self.assertIs(behavior_check.read_record(key), behavior_check.NoReview.MISSING)
 
     def test_split_review_reopens_only_the_part_whose_open_failed(self) -> None:
         args, key = self.split_range("VALUE = 'new'\n")
         attempts: dict[str, list[Path]] = {}
-        running = process_start.process_start(os.getpid())
-        assert isinstance(running, process_start.Started)
-        self.reviewer_process(running.start)
 
         def review_part(reply: Path, _prompt: str, _log: Path, **_options: object) -> int:
             folder = reply.parent
@@ -348,8 +379,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             part_attempts.append(folder)
             if test_file == "test_second.py" and len(part_attempts) == 1:
                 return 2
-            record = {"status": "active", "delivery": {"actions": {"held_role": REVIEWER}}}
-            _ = self.write(pass_record.state_path(folder), json.dumps({"pass": {"review": record}}))
+            self.pass_status("active", folder)
             return worker.DispatchSubmission.SUBMITTED
 
         with (mock.patch.object(astra_review, "review_attempt_folder", side_effect=lambda: Path(mkdtemp(dir=self.root))),
@@ -805,9 +835,6 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             code, output = self.cli("run", *args)
             self.assertEqual(code, 1, output)
             self.assertEqual(behavior_check.read_record(key), behavior_check.NoReview.MISSING)
-            running = process_start.process_start(os.getpid())
-            assert isinstance(running, process_start.Started)
-            self.reviewer_process(running.start)
             self.pass_status("active")
             self.assertIn("waits for the independent review", self.cli("run", *args)[1])
             self.pass_status("completed")
@@ -888,28 +915,27 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertEqual(behavior_check.read_record(key), behavior_check.Clear(self.folder / "completed-reply.txt"))
         self.assertEqual((self.folder / "completed-reply.txt").read_text(), reply)
 
-    def pass_status(self, status: str) -> None:
-        record = {"status": status, "delivery": {"actions": {"held_role": REVIEWER}}}
-        _ = self.write(pass_record.state_path(self.folder), json.dumps({"pass": {"review": record}}))
-
-    def reviewer_process(self, start: str) -> None:
-        path = Path(self.environment["ASTRA_ROLES_STATE"]) / f"{REVIEWER}.json"
-        _ = self.write(path, json.dumps({"staff_id": REVIEWER, "pid": os.getpid(), "pid_start": start}))
+    def pass_status(self, status: str, folder: Path | None = None) -> None:
+        folder = folder or self.folder
+        if status == "active":
+            running = process_start.process_start(os.getpid())
+            assert isinstance(running, process_start.Started)
+            _ = self.write(folder / "reviewer-process", f"{os.getpid()} {running.start}\n")
+        record = {"status": status}
+        _ = self.write(pass_record.state_path(folder), json.dumps({"pass": {"review": record}}))
 
     def test_a_dead_reviewer_or_reused_pid_allows_a_new_dispatch(self) -> None:
         args, key = self.changed_range()
         pointer = behavior_check.record_path(key).with_suffix(".run")
         prior = self.root / "prior-review"
         normal_folder = self.folder
-        self.reviewer_process("original-start")
+        self.pass_status("active", prior)
+        _ = self.write(prior / "reviewer-process", f"{os.getpid()} original-start\n")
         self.reply(CLEAR_REPLY)
         for observed in (process_start.Gone(), process_start.Zombie("original-start"),
                          process_start.Started("different-start")):
             with self.subTest(observed=type(observed).__name__):
                 _ = self.write(pointer, f"{prior}\n")
-                self.folder = prior
-                self.pass_status("active")
-                self.folder = normal_folder
                 with (mock.patch.object(process_start, "process_start", return_value=observed) as process,
                       mock.patch.object(astra_review, "run_review", return_value=0) as runner):
                     self.assertEqual(self.cli("run", *args), (0, f"{key} clear\n"))

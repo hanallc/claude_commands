@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from typing import cast, override
 from unittest import mock
 
@@ -64,6 +65,8 @@ class TestRunFolderTests(unittest.TestCase):
 
     def start(self, *options: str, shim: Path = SHIM) -> tuple[subprocess.Popen[str], Path, Path, int]:
         environment = without_user_test_manager(self.root, self.environment())
+        # Each concurrent fixture represents a separate caller.
+        environment["CODEX_THREAD_ID"] = str(uuid.uuid4())
         process = subprocess.Popen([str(shim), *options, "-B", "-c", DISCOVER_STANDALONE, "discover", "-s", str(self.root),
                                     "-p", "test_fixture.py"],
                                    cwd=self.root, env=environment, text=True,
@@ -322,6 +325,25 @@ class Child(unittest.TestCase):
     def test_this_test_process_cannot_see_the_live_showrunner_state_root(self) -> None:
         live = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/showrunner"
         self.assertNotEqual(showrunner_state.state_root().absolute(), live)
+
+    def test_a_run_without_a_state_override_uses_only_private_records(self) -> None:
+        run = self.root / "run"
+        login = self.root / "login"
+        alias = self.root / "alias"
+        login.mkdir()
+        alias.symlink_to(login, target_is_directory=True)
+        separate = self.root / "separate"
+        with (testing_marker.mark_test_run_folder(run),
+              mock.patch.object(pwd, "getpwuid", return_value=mock.Mock(pw_dir=str(login))),
+              mock.patch.dict(os.environ, SHOWRUNNER_STATE_DIR="")):
+            for home, root, scope in (
+                (alias, run / "showrunner-state", run),
+                (run / "home", run / "home/.local/state/showrunner", run),
+                (separate, separate / ".local/state/showrunner", separate / ".local/state/showrunner"),
+            ):
+                with self.subTest(home=home), mock.patch.dict(os.environ, HOME=str(home)):
+                    self.assertEqual(showrunner_state.state_root(), root)
+                    self.assertEqual(showrunner_state.record_scope(), scope)
 
     def test_a_run_uses_a_private_stop_record_and_restores_the_callers_state(self) -> None:
         caller = str(self.root / "caller-state")

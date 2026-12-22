@@ -187,7 +187,8 @@ GO_PROBE = r"""<script>
   let post=nextPost();
   confirm.click();
   const controls=[send,confirm,cancel,slider.input,amount];
-  check(controls.every(control=>control.disabled),'All controls are disabled during the post.');
+  check(line.hidden && controls.every(control=>!control.disabled) && now.textContent==='Now 1.50',
+   'Confirm moves the live mark at the press and keeps the controls on during the post.');
   await post;
   check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='aws_machines' && posted.get('key')==='faster_box_max_cost_ratio'
    && posted.get('value')==='1.5','Confirm sends the current choice once.');
@@ -206,6 +207,7 @@ GO_PROBE = r"""<script>
   post=nextPost();
   confirm.click();
   await post;
+  check(now.textContent==='Now 2.00','The live mark shows the choice during the post.');
   finish({ok:false,json:async()=>({reason:'The setting is held.',live_value:'1.50'})});
   await new Promise(resolve=>requestAnimationFrame(resolve));
   check(root.querySelector('[data-setting-error]').textContent==='The setting is held.',
@@ -312,6 +314,7 @@ class SettingControlsTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("memory_feed"), f"output_folder={builds_folder}\n")
         _ = write_config_fixture(conf.path("disks"), f"output_folder={disks_folder}\n")
         _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={root / 'rebuilds'}\n")
+        _ = write_config_fixture(conf.path("workflow"))
         _ = shutil.copyfile(testdata / "aws-machines.html", aws_folder / aws_machines_page.PAGE_NAME)
 
         def render_switches(render: Callable[[], bytes]) -> tuple[bytes, int]:

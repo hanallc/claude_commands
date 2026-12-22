@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.message import review_hold, send, sessions
+from scripts.message import codex_daemon
 from scripts.message.codex_test_support import write_codex_account
 from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
@@ -37,7 +38,7 @@ from scripts.production.rename_rerun_test_support import file_versions, saved_fi
 # RenameDisplays keeps the real Herdr.panes. Import it before setUpModule patches that method.
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import (
-    create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_unit_saved_name, fixture_worker,
+    use_direct_git_locks, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_unit_saved_name, fixture_worker,
 )
 from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
@@ -52,6 +53,7 @@ from scripts.worktree import worktree_links, worktrees
 
 
 def setUpModule() -> None:
+    use_direct_git_locks()
     # Session fixtures have no panes unless a test supplies pane evidence.
     _ = unittest.enterModuleContext(mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[]))
 
@@ -481,7 +483,7 @@ class AddUnitResumeFolderTests(AddUnitTestCase):
                   client.empty_shell(shell_pid, old),
                   mock.patch.object(client, "run", side_effect=close),
                   mock.patch.object(herdr, "Herdr", return_value=client)):
-                resumed = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", owner.current_session,
+                resumed = self.cli("alpha", "docs/plans/given.md", "--resume", owner.current_session,
                                    "--cwd", str(old), "--model", "opus")
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / str(shell_pid))
             shutil.rmtree(Path(self.env["HERDR_PROC"]) / "102")
@@ -713,6 +715,41 @@ print(finished_output.staff_home_output_use(path, root))
             ):
                 self.assertEqual(unit_move.move_processes_inside(self.owner, self.source, preserved_workers=[worker]), list(extra))
 
+    def test_move_processes_inside_skips_only_idle_retained_pane_shells(self) -> None:
+        # List 777: the bare zsh of a stopped worker's pane blocked a postmaster rename.
+        shell = 998060
+        cases: tuple[tuple[str, bool, bool, dict[str, str], list[int]], ...] = (
+            ("idle retained", True, False, {}, []),
+            ("busy retained", True, True, {}, [shell]),
+            ("idle other pane", False, False, {}, [shell]),
+            ("idle director", False, False, {"staff_id": self.owner.id}, []),
+            ("idle director session", False, False, {"session_id": self.owner.current_session}, []),
+            ("busy director", False, True, {"staff_id": self.owner.id}, [shell]),
+            ("other session", False, False, {"session_id": "other"}, [shell]),
+        )
+        for label, retained, children, launch, expected in cases:
+            with (
+                self.subTest(label),
+                mock.patch.object(unit_move, "processes_inside", return_value=[shell]),
+                mock.patch.object(pane_record, "process_parent", return_value=1),
+                mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2:p1")),
+                mock.patch.object(pane_record, "read", return_value={"w2:p1": launch} if launch else {}),
+                mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
+                mock.patch.object(unit_move, "_has_children", return_value=children),
+                mock.patch.object(unit_move, "_retained_worker_panes",
+                                  return_value=frozenset({"w2:p1"} if retained else {"w2:p9"})),
+            ):
+                self.assertEqual(unit_move.move_processes_inside(self.owner, self.source), expected)
+
+    def test_running_work_names_the_pane_of_a_blocking_process(self) -> None:
+        runs = unit_move.FolderMoveRuns((), (), (), ())
+        record = staff.StaffSnapshot((self.owner,))
+        places = {998070: herdr.HerdrPlace("agents", "w2:p1"), 998071: pane_reader.NotInHerdr()}
+        with mock.patch.object(pane_reader, "herdr_place_of", side_effect=places.__getitem__):
+            self.assertEqual(unit_move.running_work(self.owner, record, self.source, runs, (998070, 998071)),
+                             ("process 998070 in pane w2:p1", "process 998071"))
+
     def test_managed_move_reuses_the_git_entry_after_a_partial_move(self) -> None:
         root = self.root / "worktrees"
         _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "build_folders.conf",
@@ -748,6 +785,53 @@ print(finished_output.staff_home_output_use(path, root))
         resolve.assert_called_once_with(old)
         supervises.assert_called_once_with(123, supervisor)
 
+    def test_pending_managed_rename_finishes_with_a_live_or_stopped_director(self) -> None:
+        old = self.managed_destination()
+        new = old.parent.with_name(self.new_name) / old.name
+        old.parent.mkdir(parents=True)
+        _ = self.git("worktree", "move", str(self.source), str(old))
+        owner = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), old),
+                                   expected=self.owner.worktree)
+        project = self.home / ".claude/projects" / worktree_links.project_folder(old)
+        project.mkdir(parents=True)
+        _ = (project / "conversation.jsonl").write_text("history")
+        shell, pid = 998040, 998041
+        place = herdr.HerdrPlace("agents", "w1:p1")
+        native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(owner.current_session), "fixture-start", {})
+
+        def parent(child: int) -> int:
+            return shell if child == pid else 1
+
+        with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}):
+            pending = unit_move.prepare_rename(owner, new, self.new_name, self.new_name)
+            renamed = staff.rename(owner.id, self.new_name)
+            for live in (True, False):
+                session = herdr.LiveConversation("claude", (pid,)) if live else herdr.StoppedConversation()
+                starts = (worktree_links.SessionStart("director", pid, (old,)),) if live else ()
+                with (self.subTest(live=live), saved_fixture(self.root) as restore, ExitStack() as scope,
+                      mock.patch.object(herdr, "read_conversation", return_value=session),
+                      mock.patch.object(pane_reader, "native_process", return_value=native),
+                      mock.patch.object(pane_reader, "herdr_place_of", return_value=place),
+                      mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
+                      mock.patch.object(pane_record, "read", return_value={place.pane: {"staff_id": owner.id}}),
+                      mock.patch.object(pane_record, "process_parent", side_effect=parent),
+                      mock.patch.object(unit_move, "_has_children", return_value=live),
+                      mock.patch.object(unit_move, "_retained_worker_panes", return_value=frozenset()),
+                      mock.patch.object(unit_move, "processes_inside", return_value=[shell, pid] if live else [shell]),
+                      mock.patch.object(worktree_links, "live_session_starts", return_value=worktree_links.SessionStarts(starts, ()))):
+                    _ = scope.callback(restore)
+                    self.assertEqual(unit_move.pending_rename(owner.id), pending)
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertTrue(unit_move.continue_rename(renamed, pending))
+                    line = f"{renamed.name}: the folder moved while its session runs; when it is idle, run agents restart --all --only {owner.id}"
+                    self.assertEqual(output.getvalue().splitlines().count(line), int(live))
+                    self.assertFalse(os.path.lexists(old))
+                    self.assertEqual(self.git("branch", "--show-current", cwd=new), self.new_name)
+                    self.assertEqual(staff.by_id(owner.id), replace(renamed, worktree=staff.PresentWorktree(remote.local_machine(), new)))
+                    self.assertIsNone(unit_move.pending_rename(owner.id))
+                    current = project if live else project.with_name(worktree_links.project_folder(new))
+                    self.assertEqual((current / "conversation.jsonl").read_text(), "history")
+
     def test_managed_rename_moves_the_existing_output_with_the_unit(self) -> None:
         workspace = self.root / "worktrees"
         build = self.root / "build"
@@ -767,7 +851,8 @@ print(finished_output.staff_home_output_use(path, root))
         _ = (output / "artifact").write_text("cached")
         saved_entry = unit_move.checkout_folders(old).git_dir
 
-        def finish() -> None:
+        def finish(*, director_pids: frozenset[int]) -> None:
+            self.assertFalse(director_pids)
             self.assertTrue(output.is_dir())
             self.assertFalse(new_build.exists())
             _ = old_build.rename(new_build)
@@ -816,6 +901,22 @@ print(finished_output.staff_home_output_use(path, root))
         with (mock.patch.dict(os.environ, {"HERDR_PROC": str(process_root)}),
               mock.patch.object(sys, "platform", "linux")):
             self.assertEqual(unit_move.processes_inside(self.source), [23, 31, 41])
+
+    def test_folder_move_carries_the_pending_branch_rename(self) -> None:
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                if interrupted:
+                    _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
+                    _ = self.git("worktree", "move", "--force", "--force", str(self.source), str(self.destination))
+                backend = FolderSessionFixture(self.owner, live=False)
+                with backend.installed():
+                    result = self.move_folder()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_moved(backend)
+                self.assertEqual(unit_move.pending_rename(self.owner.id),
+                                 pending._replace(source=self.destination, destination=self.destination))
 
     def test_running_unit_stops_moves_and_resumes_current_session(self) -> None:
         from scripts.agents import detached_run_process
@@ -1113,7 +1214,6 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions
         from scripts.accounts import accounts
-        from scripts.agents import stop_resume
 
         kinds: tuple[Literal["claude", "codex"], ...] = ("claude", "codex")
         for kind in kinds:
@@ -1125,6 +1225,12 @@ print(finished_output.staff_home_output_use(path, root))
                 panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1",
                     "terminal_id": "kept-terminal", "label": self.owner.name, "session_id": self.owner.current_session}]
                 resumed: list[tuple[str, list[str]]] = []
+                def loaded_sessions(path: Path, **_options: object) -> list[codex_daemon.DaemonSession]:
+                    if kind != "codex" or not backend.live or path.parent.parent != self.home / ".codex":
+                        return []
+                    folder = self.destination if resumed else self.source
+                    return [codex_daemon.DaemonSession(self.owner.current_session, str(folder), "idle", user_thread=True)]
+
                 def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
                     self.assertEqual(identity, self.owner.current_session)
                     return sessions.LiveSessionProcess(998041) if backend.live and kind == "claude" else sessions.SessionNotLive()
@@ -1173,12 +1279,13 @@ print(finished_output.staff_home_output_use(path, root))
                         "foreground_processes": [{"pid": pid, "name": kind if backend.live else "zsh", "argv": argv}]}}
                 configured = self.configured_backend(kind)
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=real_start),
+                      mock.patch.object(codex_daemon, "loaded_sessions", side_effect=loaded_sessions),
                       mock.patch.object(member_launch, "configured_launch", return_value=configured),
                       mock.patch.object(herdr, "read_conversation", side_effect=conversation),
                       mock.patch.object(restart, "stop_row", side_effect=stop),
                       mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
                       mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
-                      mock.patch.object(stop_resume, "heal_account_trust"),
+                      mock.patch.object(herdr, "trust_claude_launch"),
                       mock.patch.object(sessions, "session_liveness", side_effect=liveness),
                       mock.patch.object(herdr, "prepare_session_environment", side_effect=prepare),
                       mock.patch.object(herdr, "launch_prepared_agent", side_effect=launch),
@@ -1322,13 +1429,12 @@ print(finished_output.staff_home_output_use(path, root))
                         former_names=(self.owner.name,) if operation == "rename" else (),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
-                                     f"cargo-liner-{expected_name}")
+                                     expected_name if operation == "rename" else f"cargo-liner-{expected_name}")
 
     def test_unsafe_resume_sends_no_keystroke_or_second_session(self) -> None:
         from scripts.herdr import pane_reader, herdr
         from scripts.message import sessions as native_sessions
         from scripts.accounts import accounts
-        from scripts.agents import stop_resume
 
         client = herdr.Herdr("agents")
         proc = Path(os.environ["HERDR_PROC"])
@@ -1336,7 +1442,7 @@ print(finished_output.staff_home_output_use(path, root))
                                           "terminal_id": "kept-terminal", "workspace_id": "w1", "label": self.owner.name}]
         with (mock.patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude1", self.home / ".claude")),
               mock.patch.object(accounts, "account_dir", return_value=self.home / ".claude"),
-              mock.patch.object(stop_resume, "heal_account_trust"),
+              mock.patch.object(herdr, "trust_claude_launch"),
               mock.patch.object(client, "saved_row_tab", return_value=herdr.NewTab("w1", self.owner.name)),
               mock.patch.object(client, "panes", return_value=panes),
               mock.patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("editor",))),
@@ -2105,7 +2211,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         self.assertEqual(staff.by_id(row.id), replace(row, name="startup", former_names=(*row.former_names, row.name)))
         self.assertTrue(source.is_dir())
         self.assertFalse(destination.exists())
-        self.assertEqual(self.git("branch", "--show-current", cwd=source), "tool-based-ui-startup")
+        self.assertEqual(self.git("branch", "--show-current", cwd=source), "startup")
         self.assertEqual(result.stderr.splitlines(), [])
         self.assertEqual((backend.starts, backend.stops), ([], []))
         self.assertTrue(backend.live)
@@ -2156,7 +2262,8 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 destination = self.source.with_name(f"cargo-liner-{name}")
                 self.assertTrue(destination.is_dir())
                 self.assertFalse(self.destination.exists())
-                self.assertEqual(self.git("branch", "--show-current", cwd=destination), f"cargo-liner-{name}")
+                self.assertEqual(self.git("branch", "--show-current", cwd=destination),
+                                 name if name != self.owner.name else f"cargo-liner-{name}")
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
                     former_names=(self.owner.name,) if name != self.owner.name else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), destination)))
@@ -2188,6 +2295,10 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
 
         backend = FolderSessionFixture(self.owner, live=True)
         real_git = moving.git
+        recipients = [str(self.owner.id)]
+        if step in {"deferred", "worker"}:
+            recipients.append(str(fixture_worker("idle", self.owner.id).id))
+        line = f"{self.new_name}: the folder moved while its session runs; when it is idle, run agents restart --all --only {self.owner.id}"
         real_publish = staff.set_worktree
         real_prepare = shutdown.rename_prepare_notice
         real_notify = shutdown.rename_notify_unit
@@ -2196,7 +2307,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             if arguments[:2] == ("branch", "-m"):
                 self.assertTrue(backend.live)
             value = real_git(checkout, *arguments)
-            if ((step == "move" and arguments[:2] == ("worktree", "move"))
+            if step in {"notice error", "notice write"} and arguments[:2] == ("worktree", "move"):
+                raise OSError("fixture move failure")
+            if ((step in {"move", "deferred", "stopped", "restarted", "worker", "incomplete"} and arguments[:2] == ("worktree", "move"))
                     or (step == "branch" and arguments[:2] == ("branch", "-m"))):
                 raise InterruptedMove()
             return value
@@ -2204,7 +2317,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         def publish(identity: staff.StaffId, value: staff.PresentWorktree | staff.RemovedWorktree, *,
                     expected: staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled) -> staff.StaffRow:
             result = real_publish(identity, value, expected=expected)
-            if step == "publish":
+            if step in {"publish", "recreated"}:
                 raise InterruptedMove()
             return result
 
@@ -2214,24 +2327,136 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 raise InterruptedMove()
 
         def notify(row: staff.StaffRow) -> bool:
+            if step == "notice error":
+                raise OSError("fixture notice failure")
             result = real_notify(row)
             if step == "notices":
                 raise InterruptedMove()
             return result
 
-        with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
+        attempts: list[tuple[str, str, str]] = []
+
+        def deliver(recipient: str, key: str, text: str) -> None:
+            attempts.append((recipient, key, text))
+            if step == "move" and len(attempts) == 1:
+                raise OSError("fixture delivery failed")
+
+        with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
+              mock.patch.object(shutdown, "rename_send_notice", side_effect=deliver)):
             with ExitStack() as interruptions:
                 _ = interruptions.enter_context(mock.patch.object(moving, "git", side_effect=git))
                 _ = interruptions.enter_context(mock.patch.object(staff, "set_worktree", side_effect=publish))
                 _ = interruptions.enter_context(mock.patch.object(shutdown, "rename_prepare_notice", side_effect=prepare))
                 _ = interruptions.enter_context(mock.patch.object(shutdown, "rename_notify_unit", side_effect=notify))
+                if step in {"unknown", "push"}:
+                    if step == "unknown":
+                        def observe(rows: Iterable[staff.StaffRow], _record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+                            return list(rows) if self.source.exists() else []
+
+                        _ = interruptions.enter_context(mock.patch.object(restart, "live_members", side_effect=observe))
+                        _ = interruptions.enter_context(mock.patch.object(
+                            herdr, "read_conversation", return_value=herdr.UnknownConversation("unreadable")))
+                    else:
+                        _ = interruptions.enter_context(mock.patch.object(
+                            moving, "_push_moved_branch", side_effect=OSError("fixture push failed")))
+                    result = self.command()
+                    if step == "push":
+                        self.assertIn("fixture push failed", result.stderr)
+                        self.assertNotEqual(result.returncode, 0)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines().count(line), 1, result.stdout)
+                    self.assertEqual(len(attempts), 1)
+                    self.assertIn(str(self.destination), attempts[0][2])
+                    self.assertIn("Do not create the old folder again.", attempts[0][2])
+                    self.assertIn("Continue your work in the new folder.", attempts[0][2])
+                    self.assertIn(f"Only the director needs a restart, one time: agents restart --all --only {self.owner.id}.", attempts[0][2])
+                    self.assertIn("the director asks its showrunner to run that command.", attempts[0][2])
+                    return
+                if step == "notice write":
+                    save = moving.write_json
+
+                    def write(path: Path, value: object) -> None:
+                        if path == moving.rename_notice_path(self.owner.id) and "moved_text" in moving.json_object(value):
+                            raise OSError("fixture notice write failed")
+                        save(path, value)
+
+                    _ = interruptions.enter_context(mock.patch.object(moving, "write_json", side_effect=write))
+                    failed = self.command()
+                    self.assertEqual(failed.returncode, 1)
+                    self.assertEqual(failed.stdout.splitlines().count(line), 1)
+                    self.assertIn("rename: fixture move failure", failed.stderr)
+                    self.assertEqual(failed.stderr.splitlines().count("anomaly: rename notice: fixture notice write failed"), 1)
+                    return
+                if step == "notice error":
+                    failed = self.command()
+                    self.assertEqual(failed.returncode, 1)
+                    self.assertIn("rename: fixture move failure", failed.stderr)
+                    self.assertIn("anomaly: rename notice: fixture notice failure", failed.stderr)
+                    return
                 with self.assertRaises(InterruptedMove):
                     _ = self.command()
+            if step in {"stopped", "restarted", "worker", "incomplete"}:
+                backend.live = step in {"restarted", "worker"}
+                session = (herdr.LiveConversation("claude", (998041,)) if backend.live else
+                           herdr.UnknownConversation("incomplete") if step == "incomplete" else herdr.StoppedConversation())
+                start = worktree_links.SessionStart(str(self.owner.current_session), 998041, (self.destination,))
+                with (mock.patch.object(herdr, "read_conversation", return_value=session),
+                      mock.patch.object(worktree_links, "live_session_starts",
+                                        return_value=worktree_links.SessionStarts((start,), ()))):
+                    result = self.command()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if step == "worker":
+                    self.assertNotIn(line, result.stdout)
+                    self.assertEqual([recipient for recipient, _, _ in attempts], recipients[1:])
+                else:
+                    self.assertEqual(result.stdout.count("agents restart "), int(step == "incomplete"))
+                    self.assertEqual(len(attempts), int(step == "incomplete"))
+                if step == "incomplete":
+                    self.assertEqual(result.stdout.splitlines().count(line), 1)
+                if step in {"worker", "incomplete"}:
+                    self.assertIn(str(self.source), attempts[0][2])
+                    self.assertIn(str(self.destination), attempts[0][2])
+                return
+            if step == "move":
+                self.assertEqual(attempts, [])
+            if step == "deferred":
+                with mock.patch.object(moving, "worktree_busy", return_value=True):
+                    deferred = self.command()
+                self.assertEqual(deferred.returncode, 0, deferred.stderr)
+                self.assertIn("folder and branch kept", deferred.stdout)
+                self.assertEqual(len(attempts), len(recipients))
+            if step == "recreated":
+                self.source.mkdir()
+                _ = (self.source / "session.log").write_text("director output")
             result = self.command()
+            if step in {"deferred", "recreated"}:
+                self.assertCountEqual([recipient for recipient, _, _ in attempts], recipients)
+                for _, _, text in attempts:
+                    self.assertIn(str(self.source), text)
+                    self.assertIn(str(self.destination), text)
+                    self.assertIn("restart", text)
+                    self.assertNotIn("Continue the current work", text)
+                self.assertIn(f"agents restart --all --only {self.owner.id}", result.stdout)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNone(moving.pending_rename(self.owner.id))
+                if step == "recreated":
+                    self.assertEqual((self.source / "session.log").read_text(), "director output")
+                return
+            if step == "move":
+                line = f"{self.new_name}: the folder moved while its session runs; when it is idle, run agents restart --all --only {self.owner.id}"
+                self.assertEqual(result.stdout.splitlines().count(line), 1)
+                self.assertEqual(len(attempts), 1)
+                first = attempts[0]
+                self.assertIn(str(self.destination), first[2])
+                retry = self.command()
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertNotIn("agents restart", retry.stdout)
+                self.assertEqual(attempts, [first, first])
             self.assertEqual(result.returncode, 0, result.stderr)
             # Nate: "i don't want links at the old path".
             self.assertFalse(os.path.lexists(self.source))
-            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
+            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "destination")
             self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual((backend.starts, backend.stops), ([], []))
@@ -2249,6 +2474,12 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         for origin in ("normal", "absent", "no push", "legacy absent"):
             with self.subTest(origin=origin), saved_fixture(self.root) as restore, ExitStack() as scope:
                 _ = scope.callback(restore)
+                delivered: dict[tuple[str, str], str] = {}
+
+                def deliver(recipient: str, key: str, text: str) -> None:
+                    _ = delivered.setdefault((recipient, key), text)
+
+                _ = scope.enter_context(mock.patch.object(shutdown, "rename_send_notice", side_effect=deliver))
                 pushes: list[tuple[str, ...]] = []
                 if origin in {"absent", "legacy absent"}:
                     _ = self.git("remote", "remove", "origin")
@@ -2267,11 +2498,10 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 backend = FolderSessionFixture(self.owner, live=True)
                 with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
                       mock.patch.object(unit_move, "worktree_busy", side_effect=[True, False, False])):
-                    arguments = ["rename", str(self.owner.id), self.new_name]
+                    arguments = ["rename", str(self.owner.id), self.new_name, "--to-branch", "feature"]
                     result = invoke_cli(shutdown, lambda: shutdown.main(arguments), arguments,
                                         dict(os.environ), self.checkout)
-                    self.assertEqual((result.returncode, result.stderr),
-                                     (0, f"anomaly: branch feature does not end with -{self.old_name}\n"))
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name, former_names=(self.owner.name,)))
                     self.assertEqual(unit_move.pending_rename(self.owner.id), unit_move.PendingRename(
                         self.source, self.destination, "feature", "feature", self.new_name))
@@ -2282,8 +2512,10 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                         unit_move.write_json(unit_move.rename_move_path(self.owner.id), movement)
                     fields = unit_move.json_object(unit_move.read_json(shutdown.rename_notice_path(self.owner.id)))
                     self.assertEqual(set(fields), {"key", "pending"})
+                    self.assertEqual(list(delivered.values()),
+                                     [f"The unit director is now named {self.new_name}. Continue the current work."])
                     self.assertTrue(self.source.is_dir())
-                    other = ["rename", str(self.owner.id), "omega"]
+                    other = ["rename", str(self.owner.id), "omega", "--to-branch", "feature"]
                     _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
                     before = file_versions(self.root)
                     refused = invoke_cli(shutdown, lambda: shutdown.main(other), other, dict(os.environ), self.checkout)
@@ -2295,9 +2527,13 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                         dict(os.environ), self.checkout)
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(result.stdout.splitlines()[-1], "done")
+                    self.assertEqual([recipient for recipient, _ in delivered], [str(self.owner.id)] * 2)
+                    message = list(delivered.values())[1]
+                    self.assertIn(str(self.source), message)
+                    self.assertIn(str(self.destination), message)
+                    self.assertNotIn("Continue the current work", message)
                     result = invoke_cli(shutdown, lambda: shutdown.main(other), other, dict(os.environ), self.checkout)
-                    self.assertEqual((result.returncode, result.stderr),
-                                     (0, f"anomaly: branch feature does not end with -{self.new_name}\n"))
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="omega", former_names=(self.owner.name, self.new_name),
                         worktree=staff.PresentWorktree(remote.local_machine(), destination)))
                     self.assertEqual(self.git("branch", "--show-current", cwd=destination), "feature")
@@ -2395,6 +2631,28 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                            dict(os.environ), self.checkout)
                         self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
                         self.assertEqual(file_versions(self.root), before)
+
+    def test_rename_recovers_the_branch_at_the_current_staff_path(self) -> None:
+        from scripts.agents import shutdown
+
+        for target in ("requested", "replacement", "completed"):
+            with self.subTest(target=target), saved_fixture(self.root) as restore, ExitStack() as scope:
+                _ = scope.callback(restore)
+                pending = unit_move.prepare_rename(self.owner, self.source, "requested", self.owner.name)
+                _ = self.git("worktree", "move", str(self.source), str(self.destination))
+                row = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), self.destination),
+                                         expected=self.owner.worktree)
+                if target == "completed":
+                    _ = self.git("branch", "-m", pending.branch, cwd=self.destination)
+                branch = pending.branch if target == "completed" else target
+                plan = shutdown.rename_plan(str(row.id), row.name, to_branch=branch)
+                self.assertEqual(unit_move.pending_rename(row.id), pending)
+                backend = FolderSessionFixture(row, live=False)
+                with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
+                    _ = shutdown.rename_apply_unit(plan)
+                self.assertIsNone(unit_move.pending_rename(row.id))
+                self.assertEqual(unit_move.checked_out_branch(self.destination), branch)
+                self.assertFalse(self.source.exists())
 
     def test_pending_rename_refuses_an_unrecorded_path_or_branch(self) -> None:
         from scripts.agents import shutdown
@@ -2496,7 +2754,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
     def test_failed_push_recovers_after_the_checkout_is_removed(self) -> None:
         from scripts.agents import shutdown
 
-        target_branch = "cargo-liner-destination"
+        target_branch = "destination"
         for removed_location in (False, True):
             with self.subTest(removed=removed_location), saved_fixture(self.root) as restore, ExitStack() as scope:
                 _ = scope.callback(restore)
@@ -2585,10 +2843,19 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         self.assert_recovery("request")
 
     def test_rerun_finishes_after_move(self) -> None:
-        self.assert_recovery("move")
+        with saved_fixture(self.root) as restore:
+            for step in ("move", "deferred", "notice error", "notice write", "unknown", "push",
+                         "stopped", "restarted", "worker", "incomplete"):
+                with self.subTest(step=step):
+                    restore()
+                    self.assert_recovery(step)
 
     def test_rerun_finishes_after_publish(self) -> None:
-        self.assert_recovery("publish")
+        with saved_fixture(self.root) as restore:
+            for step in ("publish", "recreated"):
+                with self.subTest(step=step):
+                    restore()
+                    self.assert_recovery(step)
 
     def test_rerun_finishes_after_branch(self) -> None:
         self.assert_recovery("branch")
@@ -2686,7 +2953,6 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         script = run / "detached_runs.py"
         _ = script.write_text("import sys\nsys.stdin.buffer.read()\n")
         backend = FolderSessionFixture(self.owner, live=True)
-        branch = self.git("branch", "--show-current", cwd=self.source)
         tip = self.git("rev-parse", "HEAD", cwd=self.source)
         queue_root = self.root / "admission"
         queue_root.mkdir()
@@ -2727,8 +2993,7 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                                  (self.new_name, staff.PresentWorktree(remote.local_machine(), self.destination),
                                   staff.OpenRun(run)))
                 self.assertFalse(os.path.lexists(self.source))
-                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
-                                 branch.removesuffix(self.old_name) + self.new_name)
+                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), self.new_name)
                 self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.destination), tip)
                 self.assertEqual((backend.starts, backend.stops), ([], []))
                 self.assertEqual({path: path.read_bytes() for path in saved}, saved)
@@ -2787,9 +3052,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             self.assertFalse(backend.live)
             self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
-            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
-            self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "cargo-liner-destination").splitlines(),
-                             [f"{old_tip}\trefs/heads/cargo-liner-destination", f"{old_tip}\trefs/heads/{old_branch}"])
+            self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "destination")
+            self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "destination").splitlines(),
+                             [f"{old_tip}\trefs/heads/{old_branch}", f"{old_tip}\trefs/heads/destination"])
             before = file_versions(self.root)
             rerun = self.command()
             self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
@@ -2986,7 +3251,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 if step in ("move", "publish"):
                     _ = self.git("worktree", "move", "--force", "--force", str(self.source), str(self.destination))
                 if step == "publish":
-                    _ = self.git("branch", "-m", "cargo-liner-destination", cwd=self.destination)
+                    _ = self.git("branch", "-m", explicit_branch or "destination", cwd=self.destination)
                     _ = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), self.destination),
                                            expected=self.owner.worktree)
                 backend = FolderSessionFixture(self.owner, live=False)
@@ -2995,7 +3260,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     # Nate: "i don't want links at the old path".
                     self.assertFalse(os.path.lexists(self.source))
-                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), explicit_branch or "cargo-liner-destination")
+                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), explicit_branch or "destination")
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
                     self.assertEqual(staff.by_id(worker.id), worker)
@@ -3050,14 +3315,30 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     _ = scope.enter_context(mock.patch.object(pane_record, "process_parent", side_effect=parent))
                     _ = scope.enter_context(mock.patch.object(herdr, "read_conversation", side_effect=conversation))
                     _ = scope.enter_context(mock.patch.object(pane_reader, "native_process", side_effect=native))
+                messages: list[str] = []
+
+                def deliver(recipient: str, key: str, text: str) -> None:
+                    del key
+                    if recipient == str(self.owner.id):
+                        messages.append(text)
+
                 with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
+                      mock.patch.object(shutdown, "rename_send_notice", side_effect=deliver),
                       mock.patch.object(restart, "start_row", side_effect=OSError("fixture launch failure")) as start):
                     result = self.command()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 start.assert_not_called()
-                command = f"agents restart --only {self.owner.id}"
+                command = f"agents restart --all --only {self.owner.id}"
                 lines = [line for line in (result.stdout + result.stderr).splitlines() if command in line]
-                self.assertEqual(lines, [])
+                notice = f"{self.new_name}: the folder moved while its session runs; when it is idle, run {command}"
+                self.assertEqual(lines, [] if workers else [notice])
+                self.assertEqual(len(messages), 1)
+                if workers:
+                    self.assertEqual(messages[0], f"The unit director is now named {self.new_name}. Continue the current work.")
+                else:
+                    for part in (self.new_name, str(self.source), str(self.destination), "gone", "each command", "each file", "restart"):
+                        self.assertIn(part, messages[0])
+                    self.assertNotIn("Continue the current work", messages[0])
                 self.assertTrue(backend.live)
                 self.assertEqual(backend.starts, [])
                 self.assertEqual(backend.stops, [])
@@ -3072,7 +3353,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     # Nate: "i don't want links at the old path".
                     self.assertFalse(os.path.lexists(self.source))
                     self.assertTrue(self.destination.is_dir())
-                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
+                    self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "destination")
                     self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination", former_names=(self.owner.name,),
                         worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
 
@@ -3191,7 +3472,8 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
                     former_names=(self.owner.name,) if operation == "rename" else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
-                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), f"cargo-liner-{name}")
+                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
+                                 name if operation == "rename" else "cargo-liner-source")
                 self.assertEqual((displays.pane, displays.tab), (name, name))
                 self.assertEqual((self.destination / "kept.txt").read_text(), "Keep this work.\n")
                 self.assertEqual((backend.starts, backend.stops), ([], []))

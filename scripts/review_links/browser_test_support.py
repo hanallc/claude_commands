@@ -28,6 +28,7 @@ from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_records, workflow
 from scripts.review_links import console, page_frame
 
 
@@ -121,7 +122,7 @@ class _ChromeCommandError(RuntimeError):
 
 
 class Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
+    """Share the Chrome process and isolate each test."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
@@ -133,6 +134,7 @@ class Chrome(Browser):
         self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
+        self.page_scripts: set[str] = set()
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
@@ -187,8 +189,8 @@ class Chrome(Browser):
                     self.close_tab(opened["targetId"])
             if not self.blank:
                 self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
+            if self.session_storage_written or self.page_scripts:
+                # The new tab has no session storage or page scripts.
                 old_target = self.target
                 self.open_fixture_tab()
                 self.close_tab(old_target)
@@ -203,6 +205,7 @@ class Chrome(Browser):
             self.origins.clear()
             self.loaded.clear()
             self.session_storage_written = False
+            self.page_scripts.clear()
 
     def stall_text(self) -> str:
         message = chrome_stall_text(self.process, self.last_method, self.last_started)
@@ -275,7 +278,12 @@ class Chrome(Browser):
             if reply.get("id") == self.sequence:
                 if "error" in reply:
                     raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
+                result = cast(dict[str, object], reply["result"])
+                if method == "Page.addScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.add(cast(str, result["identifier"]))
+                elif method == "Page.removeScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.discard(cast(str, parameters["identifier"]))
+                return result
 
     def navigate(self, destination: str) -> None:
         self.blank = False
@@ -291,6 +299,7 @@ class Chrome(Browser):
 
     def dom(self, page: Path | str, marker: str, *, reduced_motion: bool,
             window_size: tuple[int, int] | None, keep_storage: bool = False) -> subprocess.CompletedProcess[str]:
+        """Return the marker element’s outer HTML in stdout."""
         with self.stop_on_error():
             session = self.session
             if window_size is not None:
@@ -312,7 +321,7 @@ class Chrome(Browser):
                 "globalThis.fixtureDOM = new Promise(resolve => {"
                 "const observer = new MutationObserver(() => {"
                 f"const result = document.getElementById({marker_literal});"
-                "if (result) { observer.disconnect(); resolve(document.documentElement.outerHTML); }"
+                "if (result) { observer.disconnect(); resolve(result.outerHTML); }"
                 "});"
                 "observer.observe(document, {childList: true, subtree: true});"
                 "});"
@@ -358,103 +367,6 @@ def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float)
     return int(text)
 
 
-class Firefox(Browser):
-    """Keep Firefox open and control its private profile through Marionette."""
-
-    def __init__(self, root: Path, *, timeout: float | None = None) -> None:
-        profile = root / "firefox"
-        profile.mkdir()
-        _ = (profile / "user.js").write_text(
-            FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
-            process = launch(
-                ["firefox", "--headless", "--no-remote", "--profile", str(profile),
-                 "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=firefox_test_environment(profile, os.environ))
-        super().__init__(process)
-        with self.stop_on_error():
-            startup_timeout = TEST_HANG_GUARD_SECS if timeout is None else timeout
-            deadline = time.monotonic() + startup_timeout
-            address = ("127.0.0.1", marionette_port(root, process, deadline))
-            self.connection: socket.socket = self.resources.enter_context(
-                socket.create_connection(address, timeout=startup_timeout))
-            self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
-            _ = self.read()
-            self.sequence: int = 0
-            capabilities: dict[str, object] = {"pageLoadStrategy": "none"}
-            if timeout is not None:
-                capabilities["timeouts"] = {"script": int(timeout * 1000)}
-            _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": capabilities}})
-            initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
-            self.initial: str = initial["value"]
-            self.connection.settimeout(45 if timeout is None else timeout)
-
-    def read(self) -> object:
-        size = bytearray()
-        while (byte := self.stream.read(1)) != b":":
-            if not byte or not byte.isdigit():
-                raise RuntimeError("Firefox closed the Marionette connection")
-            size.extend(byte)
-        return cast(object, json.loads(self.stream.read(int(size))))
-
-    def command(self, method: str, parameters: dict[str, object] | None = None) -> object:
-        self.sequence += 1
-        message = json.dumps([0, self.sequence, method, parameters or {}]).encode()
-        self.connection.sendall(str(len(message)).encode() + b":" + message)
-        kind, sequence, error, result = cast(list[object], self.read())
-        if kind != 1 or sequence != self.sequence or error is not None:
-            raise RuntimeError(f"{method}: {error}")
-        return result
-
-    def script(self, source: str, arguments: list[object]) -> object:
-        result = cast(dict[str, object], self.command("WebDriver:ExecuteScript", {"script": source, "args": arguments}))
-        return result["value"]
-
-    @contextmanager
-    def page(self, destination: str, width: int, height: int, *, dark: bool = False,
-             reduced_motion: bool = False) -> Generator[None]:
-        with self.stop_on_error():
-            _ = self.command("Marionette:SetContext", {"value": "chrome"})
-            cleared = cast(dict[str, object], self.command("WebDriver:ExecuteAsyncScript", {
-                "script": """
-Services.prefs.setIntPref("ui.systemUsesDarkTheme", arguments[0]);
-Services.prefs.setIntPref("ui.prefersReducedMotion", arguments[1]);
-const flags = Ci.nsIClearDataService;
-Services.clearData.deleteData(
-    flags.CLEAR_COOKIES | flags.CLEAR_DOM_STORAGES | flags.CLEAR_ALL_CACHES | flags.CLEAR_HISTORY,
-    arguments[2]);
-""", "args": [int(dark), int(reduced_motion)],
-            }))
-            if cleared["value"] != 0:
-                raise RuntimeError(f"Firefox could not clear profile data: {cleared['value']}")
-            _ = self.command("Marionette:SetContext", {"value": "content"})
-            window = cast(dict[str, str], self.command("WebDriver:NewWindow", {"type": "tab", "focus": True}))
-            # If the switch fails, close the group to close the new tab.
-            _ = self.command("WebDriver:SwitchToWindow", {"handle": window["handle"]})
-            dimensions = cast(list[int], self.script("return [outerWidth - innerWidth, outerHeight - innerHeight];", []))
-            _ = self.command("WebDriver:SetWindowRect", {"width": width + dimensions[0], "height": height + dimensions[1]})
-            _ = self.command("WebDriver:Navigate", {"url": destination})
-            yield
-            _ = self.command("WebDriver:CloseWindow")
-            _ = self.command("WebDriver:SwitchToWindow", {"handle": self.initial})
-
-    def screenshot(self, path: Path) -> None:
-        result = cast(dict[str, str], self.command("WebDriver:TakeScreenshot", {"full": False}))
-        _ = path.write_bytes(base64.b64decode(result["value"]))
-
-    def wait_for_load(self, destination: str) -> None:
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            if self.script("""
-// The console can change the query with history.replaceState.
-const navigation = performance.getEntriesByType('navigation')[0];
-return navigation?.name.split('#', 1)[0] === arguments[0] && document.readyState === 'complete';
-""", [destination.partition("#")[0]]) is True:
-                return
-            time.sleep(0.02)
-        raise TimeoutError(f"Firefox did not load {destination}")
-
-
 NO_DATA_FILE: dict[str, object] = {}
 # A shared browser outlives the test that starts it. A test can patch these folders into os.environ and remove them
 # at its end, while the browser still writes there. So the browser takes the values that the process had at import.
@@ -464,10 +376,39 @@ FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
 # Each tab of a site-isolated Firefox starts its own content process, and a spare process starts after it.
 # All test pages come from 127.0.0.1, so one content process serves every tab of a test Firefox.
+# These preferences stop updates, telemetry, Safe Browsing, add-on services and network checks.
+# Firefox keeps extensions and privileged pages in processes that already run.
 FIREFOX_TEST_PREFS = ('user_pref("marionette.port", 0);\n'
                       'user_pref("fission.autostart", false);\n'
                       'user_pref("dom.ipc.processCount", 1);\n'
-                      'user_pref("dom.ipc.processPrelaunch.enabled", false);\n')
+                      'user_pref("dom.ipc.processPrelaunch.enabled", false);\n'
+                      'user_pref("toolkit.telemetry.enabled", false);\n'
+                      'user_pref("toolkit.telemetry.unified", false);\n'
+                      'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+                      'user_pref("datareporting.healthreport.uploadEnabled", false);\n'
+                      'user_pref("app.update.auto", false);\n'
+                      'user_pref("app.update.checkInstallTime", false);\n'
+                      'user_pref("app.normandy.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.malware.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.phishing.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.downloads.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.blockedURIs.enabled", false);\n'
+                      'user_pref("extensions.update.enabled", false);\n'
+                      'user_pref("extensions.getAddons.cache.enabled", false);\n'
+                      'user_pref("extensions.blocklist.enabled", false);\n'
+                      'user_pref("extensions.webextensions.remote", false);\n'
+                      'user_pref("browser.tabs.remote.separatePrivilegedContentProcess", false);\n'
+                      'user_pref("browser.newtabpage.enabled", false);\n'
+                      'user_pref("browser.startup.page", 0);\n'
+                      'user_pref("network.captive-portal-service.enabled", false);\n'
+                      'user_pref("network.connectivity-service.enabled", false);\n'
+                      'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+                      'user_pref("browser.search.update", false);\n'
+                      'user_pref("browser.discovery.enabled", false);\n'
+                      'user_pref("media.gmp-manager.updateEnabled", false);\n'
+                      'user_pref("browser.sessionstore.resume_from_crash", false);\n'
+                      'user_pref("geo.provider.network.url", "");\n'
+                      'user_pref("browser.region.network.url", "");\n')
 
 
 def private_firefox_command(profile: Path, width: int, height: int, *, dark: bool) -> tuple[list[str], dict[str, str]]:
@@ -486,6 +427,85 @@ def shared_browser_environment() -> dict[str, str]:
     return environment | {name: value for name, value in PROCESS_BROWSER_FOLDERS.items() if value is not None}
 
 
+def wait_for_firefox_load(command: Callable[..., object], destination: str, *, previous_origin_ms: float = 0) -> None:
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        result = command("WebDriver:ExecuteScript", script="""
+// The console can change the query with history.replaceState.
+const address = location.protocol === 'file:' ? location.href : performance.getEntriesByType('navigation')[0]?.name;
+return performance.timeOrigin !== arguments[1] &&
+       address?.split('#', 1)[0] === arguments[0] && document.readyState === 'complete';
+""", args=[destination.partition("#")[0], previous_origin_ms])
+        if result == {"value": True}:
+            return
+        time.sleep(0.02)
+    raise TimeoutError(f"Firefox did not load {destination}")
+
+
+USE_SESSION_TIMEOUT = 0
+
+
+@contextmanager
+def marionette_limit(connection: socket.socket, timeout: float) -> Generator[None]:
+    if timeout == USE_SESSION_TIMEOUT:
+        yield
+        return
+
+    # A socket timeout starts again for each part of a reply. Stop the whole command at one deadline.
+    def interrupt() -> None:
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, interrupt)
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
+@contextmanager
+def marionette_command(process: ManagedProcess[bytes], method: str) -> Generator[None]:
+    started = time.monotonic()
+    try:
+        yield
+    except TimeoutError as error:
+        status = process.poll()
+        state = "alive" if status is None else f"exited {status}"
+        raise TimeoutError(browser_stall_text("Firefox did not answer", method, time.monotonic() - started,
+                                             f"Firefox pid {process.pid} {state}")) from error
+
+
+def firefox_probe_failure(problem: str, command: Callable[..., object], log: Path | None = None) -> str:
+    """Collect the page state before the tab closes. Keep the original failure if Firefox stalls."""
+    try:
+        result = command("WebDriver:ExecuteAsyncScript", timeout=3, args=[], script="""
+const done = arguments[0];
+const state = {title: document.title, readyState: document.readyState,
+    visibilityState: document.visibilityState, hasFocus: document.hasFocus(),
+    frameReadyState: document.querySelector('iframe,frame')?.contentDocument?.readyState ?? null};
+const timer = setTimeout(() => done({...state, requestAnimationFrame: false}), 1000);
+requestAnimationFrame(() => {
+    clearTimeout(timer);
+    done({...state, requestAnimationFrame: true});
+});
+""")
+        state = str(result)
+    except Exception as error:
+        state = f"unavailable ({error})"
+    details = f"{problem} Page state {state}. {pressure_text()}"
+    if log is not None:
+        try:
+            with log.open("rb") as stream:
+                _ = stream.seek(max(0, os.fstat(stream.fileno()).st_size - 2048))
+                details += "\nFirefox log: " + stream.read(2048).decode(errors="replace")
+        except OSError as error:
+            details += f" Firefox log unavailable ({error})"
+    return details
+
+
 class MarionetteFirefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
@@ -494,7 +514,8 @@ class MarionetteFirefox(Browser):
         profile.mkdir()
         _ = (profile / "user.js").write_text(
             FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
+        self.log: Path = root / "firefox.log"
+        with self.log.open("wb") as log:
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
@@ -508,7 +529,9 @@ class MarionetteFirefox(Browser):
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
-            _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
+            # Marionette ignores capabilities nested under alwaysMatch.
+            session = cast(dict[str, dict[str, str]], self.command("WebDriver:NewSession", {"pageLoadStrategy": "none"}))
+            self.page_load_strategy: str = session["capabilities"]["pageLoadStrategy"]
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
             self.connection.settimeout(45)
@@ -524,8 +547,9 @@ class MarionetteFirefox(Browser):
     def command(self, method: str, parameters: dict[str, object] | None = None) -> object:
         self.sequence += 1
         message = json.dumps([0, self.sequence, method, parameters or {}]).encode()
-        self.connection.sendall(str(len(message)).encode() + b":" + message)
-        kind, sequence, error, result = cast(list[object], self.read())
+        with marionette_command(self.process, method):
+            self.connection.sendall(str(len(message)).encode() + b":" + message)
+            kind, sequence, error, result = cast(list[object], self.read())
         if kind != 1 or sequence != self.sequence or error is not None:
             raise RuntimeError(f"{method}: {error}")
         return result
@@ -602,16 +626,20 @@ if (origin) {
         _ = path.write_bytes(base64.b64decode(result["value"]))
 
     def wait_for_load(self, destination: str) -> None:
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            if self.script("""
-// The console can change the query with history.replaceState.
-const navigation = performance.getEntriesByType('navigation')[0];
-return navigation?.name.split('#', 1)[0] === arguments[0] && document.readyState === 'complete';
-""", [destination.partition("#")[0]]) is True:
-                return
-            time.sleep(0.02)
-        raise TimeoutError(f"Firefox did not load {destination}")
+        wait_for_firefox_load(self.send, destination)
+
+    def refresh(self, destination: str) -> None:
+        # The old document already has the requested URL and a complete ready state.
+        previous = cast(float, self.script("return performance.timeOrigin;", []))
+        _ = self.command("WebDriver:Refresh")
+        wait_for_firefox_load(self.send, destination, previous_origin_ms=previous)
+
+    def send(self, name: str, *, timeout: float = USE_SESSION_TIMEOUT, **parameters: object) -> object:
+        with marionette_limit(self.connection, timeout):
+            return self.command(name, parameters)
+
+    def probe_failure(self, problem: str) -> str:
+        return firefox_probe_failure(problem, self.send, self.log)
 
 
 class _SharedFirefox:
@@ -793,15 +821,28 @@ def _close_shared_chrome(browser: Chrome) -> None:
 
 def firefox_until_complete(destination: str, complete: threading.Event, *,
                            window_size: tuple[int, int] = FIREFOX_DEFAULT_SIZE, dark: bool = False,
-                           timeout: float = 45) -> bool:
-    """Show the page in a clean tab of the shared Firefox until its probe sets complete; return whether it did.
+                           timeout: float = 45) -> None:
+    """Show the page in a clean tab of the shared Firefox until its probe sets complete.
 
     Each page gets cleared cookies, storage, caches and history, so a page sees no state of an earlier page.
     """
     width, height = window_size
     browser = shared_firefox()
     with browser.page(destination, width, height, dark=dark):
-        return complete.wait(timeout)
+        if not complete.wait(timeout):
+            raise AssertionError(browser.probe_failure("Firefox did not post the probe result."))
+
+
+UNTIL_SCRIPT = r"""
+ const until=async(test,label)=>{
+  const end=performance.now()+8000;
+  while(!test()){
+   if(performance.now()>end) throw new Error(label);
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+"""
+
 UNDO_ACTION_SCRIPT = r"""
 function fixtureUndo(){
  const realFetch=window.fetch.bind(window),posts=[];
@@ -812,13 +853,7 @@ function fixtureUndo(){
   posts.push(new URLSearchParams(options.body));
   return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
  };
- const until=async(test,label)=>{
-  const end=performance.now()+8000;
-  while(!test()){
-   if(performance.now()>end) throw new Error(label);
-   await new Promise(resolve=>requestAnimationFrame(resolve));
-  }
- };
+""" + UNTIL_SCRIPT + r"""
  const toast=()=>window.top.document.querySelector('[data-send-undo]');
  async function undo(expected='Saved.'){
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
@@ -833,6 +868,28 @@ function fixtureUndo(){
 }
 """
 
+def source_retry_results(markup: str) -> list[list[str]]:
+    probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ try{
+  const button=document.querySelector('[data-retry-review-read]');
+  const notice=document.querySelector('[data-review-source-notices]') || button.parentElement;
+  let rejectRead;
+  window.fetch=()=>new Promise((resolve,reject)=>{rejectRead=reject;});
+  button.click();
+  if(!notice.hidden) failures.push('Retry must hide the old failure at the press.');
+  await until(()=>rejectRead,'Retry did not request the source.');
+  rejectRead(new Error('Offline.'));
+  await until(()=>!button.disabled,'Retry stayed disabled.');
+  if(notice.hidden || !notice.textContent.includes('Source unavailable.') || button.hidden)
+   failures.push('A failed read must restore the reason and Retry.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+    return firefox_probe_results(markup.replace('</body>', probe+'</body>').encode())
+
+
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),
@@ -844,6 +901,14 @@ STATUS_PAGES = (
     ("list", "List", "list-checks", "The List", 45),
     ("review", "Review", "inbox", "Review", 45),
 )
+
+
+def write_workflow_fixture(folder: Path) -> None:
+    """Write the fixed words. The tests expect them, and the saved word can have any value."""
+    _ = write_config_fixture(folder / "workflow.conf", "".join(
+        f"{section}.{member.name.lower()}.shown={workflow.FIXED.word(member)}\n"
+        for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
+                                 ("types", list_records.ItemType)) for member in members))
 
 
 @contextmanager
@@ -864,11 +929,16 @@ def status_configuration() -> Generator[None]:
             "# range: 5..300\npage_refresh_seconds=15\n"
             + "# range: 0.5..60\nframe_retry_seconds=2\n"
             + "# whole: 1..300\npage_request_timeout_seconds=15\n")
+        write_workflow_fixture(root)
         with patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "America/New_York"}):
             yield
 
 
-def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
+PROBE_SAVE_NOTICE = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
+"""The notice that a probe page receives for a failed save report (List 587)."""
+
+
+def firefox_probe_results(page: bytes, *, timeout: float = 45, window_size: tuple[int, int] | None = None,
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
     """Load the page in a headless Firefox frame and return the failure lists its probe posts."""
@@ -891,6 +961,13 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                # A failed save sends its fault report here; the probe sees the receiver's notice.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                return
             if self.path == "/accounts" and post_page is not None:
                 status, body = post_page(payload)
                 self.send_response(status)
@@ -920,8 +997,8 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
             width, height = window_size or FIREFOX_DEFAULT_SIZE
             browser = shared_firefox()
             with browser.page(destination, width, height, dark=dark):
-                if not complete.wait(45):
-                    raise AssertionError("Firefox did not post the probe result.")
+                if not complete.wait(timeout):
+                    raise AssertionError(browser.probe_failure("Firefox did not post the probe result."))
                 if screenshot is not None:
                     browser.screenshot(screenshot)
         finally:
@@ -1256,7 +1333,8 @@ window.fetch=async(url,options={})=>{
                 browser = shared_firefox()
                 open_tab = browser.page if failed_markup else browser.single_origin_page
                 with open_tab(destination, 1600, 900):
-                    case.assertTrue(complete.wait(45), 'Firefox did not post the status result.')
+                    if not complete.wait(45):
+                        case.fail(browser.probe_failure("Firefox did not post the status result."))
             finally:
                 complete.set()
                 server.shutdown()

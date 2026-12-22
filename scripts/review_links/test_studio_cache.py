@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import cast
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
@@ -28,7 +27,7 @@ class Inputs:
     """Hold the non-List inputs that a test changes."""
 
     def __init__(self) -> None:
-        self.members: staff.StaffSnapshot = cast(staff.StaffSnapshot, object())
+        self.members: staff.StaffSnapshot = staff.StaffSnapshot(())
         self.zone: ZoneInfo = ZONE
         self.reviews: str = "first version"
 
@@ -101,6 +100,17 @@ class StudioPageCacheTests(unittest.TestCase):
         self.addCleanup(made.cache.close)
         return made
 
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "This system has no O_PATH.")
+    def test_only_a_content_read_records_the_source_after_an_o_path_open(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "item.md"
+            _ = path.write_bytes(b"first")
+            with studio_cache.recorded_reads() as sources:
+                os.close(os.open(path, os.O_PATH))
+                self.assertNotIn(path, sources)
+                self.assertEqual(path.read_bytes(), b"first")
+                self.assertEqual(sources[path], record_store.file_stamp(path))
+
     def test_a_second_read_serves_the_kept_page_and_its_gzip_copy(self) -> None:
         case = self.fixture()
         with periods(60):
@@ -138,6 +148,18 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertIsNot(fresh, first)
             self.assertIs(fresh.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
             self.assertIs(case.cache.read(""), fresh)
+
+        with patch.object(studio_cache, "render_byte_limit", return_value=limit + 2 * len(first.body)):
+            pages = [fresh]
+            for generation in range(3):
+                with self.subTest(generation=generation):
+                    write(case.record, "first")
+                    current = case.cache.read("")
+                    expected = tuple(studio_cache.PreviousStudioRender(page.etag, page.body)
+                                     for page in reversed(pages[-2:]))
+                    pages.append(current)
+                    self.assertEqual(current.history, expected)
+                    self.assertIs(case.cache.read(""), current)
 
     def test_refresh_stops_when_the_cache_drops_the_page_then_its_slot(self) -> None:
         case = self.fixture()
@@ -686,7 +708,9 @@ class StudioPageCacheTests(unittest.TestCase):
 
     def test_a_staff_zone_or_review_change_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
-        changes = (lambda: setattr(case.inputs, "members", object()),
+        member = staff.StaffRow(staff.StaffId("keeper"), "producer", "morty", staff.StaffRoot(),
+                                current_session=staff.StaffId("session"))
+        changes = (lambda: setattr(case.inputs, "members", staff.StaffSnapshot((member,))),
                    lambda: setattr(case.inputs, "zone", ZoneInfo("Europe/Berlin")),
                    lambda: setattr(case.inputs, "reviews", "second version"))
         with periods(60):
@@ -749,6 +773,73 @@ class StudioPageCacheTests(unittest.TestCase):
             renewed = case.cache.read("show=answered")
         self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
         self.assertNotEqual(renewed.etag, kept.etag)
+
+    def test_a_page_load_gets_the_kept_page_at_once_while_its_new_version_renders(self) -> None:
+        case = self.fixture()
+        with periods(60), patch.object(case.cache, "wake_worker") as wake:
+            first = case.cache.load("")
+            self.assertEqual(self.loaded(first), (":first:1", "current"))
+            self.assertIs(case.cache.load(""), first)
+            write(case.record, "second")
+            case.renderer.go.clear()
+            case.renderer.started.clear()
+            refresh = threading.Thread(target=case.cache.read, args=("",))
+            wake.reset_mock()
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            wake.assert_called_once_with()
+            refresh.start()
+            self.assertTrue(case.renderer.started.wait(10))
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            case.renderer.go.set()
+            refresh.join(10)
+            self.assertEqual(self.loaded(case.cache.load("")), (":second:2", "current"))
+
+    def test_a_page_load_after_a_save_waits_for_a_page_that_has_it(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            _ = case.cache.read("")
+            with case.cache.saving():
+                write(case.record, "second")
+                self.assertEqual(self.loaded(case.cache.load("")), (":second:2", "current"))
+                write(case.record, "third")
+            self.assertEqual(self.loaded(case.cache.load("")), (":third:3", "current"))
+            write(case.record, "changed by a unit")
+            self.assertEqual(self.loaded(case.cache.load("")), (":third:3", "old"))
+            # A new hold or a linked Review answer reaches the page through its inputs.
+            case.inputs.reviews = "second version"
+            self.assertEqual(self.loaded(case.cache.load("")), (":changed by a unit:4", "current"))
+
+    def test_a_save_during_a_render_does_not_leave_an_old_page_for_a_load(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            _ = case.cache.read("")
+            write(case.record, "second")
+            case.renderer.go.clear()
+            case.renderer.started.clear()
+            render = threading.Thread(target=case.cache.read, args=("",))
+            render.start()
+            self.assertTrue(case.renderer.started.wait(10))
+            with case.cache.saving():
+                write(case.record, "answered")
+            case.renderer.go.set()
+            render.join(10)
+            page, state = self.loaded(case.cache.load(""))
+        self.assertEqual((page.split(":")[1], state), ("answered", "current"))
+
+    def test_a_tab_finds_the_version_that_it_shows(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            first = case.cache.read("")
+            write(case.record, "second")
+            self.assertIs(case.cache.kept_version(first.etag), first)
+            _ = case.cache.read("")
+            self.assertIsNone(case.cache.kept_version(first.etag))
+
+    @staticmethod
+    def loaded(page: studio_cache.StudioPage | studio_cache.OldStudioPage) -> tuple[str, str]:
+        if isinstance(page, studio_cache.OldStudioPage):
+            return page.page.body.decode(), "old"
+        return page.body.decode(), "current"
 
     def test_a_failed_render_keeps_no_page_and_the_next_read_tries_again(self) -> None:
         case = self.fixture()

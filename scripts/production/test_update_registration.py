@@ -27,7 +27,7 @@ from scripts.agents import shutdown
 from scripts.agents import remote
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.cli_fixture import production_paths
-from scripts.production.staff_test_support import fixture_member, showrunner_relationship
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, showrunner_relationship
 from scripts.production.update_registration_test_support import RegistrationFixture, review, registration
 from scripts.console_text.test_support import ConsoleEditingReviewer, real_review_question, rewriting_reader, using_console_reviewer
 
@@ -55,7 +55,7 @@ class ProducerQuestionTests(RegistrationFixture):
         config = self.root / "config"
         _ = copy_config_fixture(Path(__file__).parents[2] / 'config', config)
         settings = config / "review_links.conf"
-        _ = write_config_fixture(settings, "delivery_pause_seconds=0\ndelivery_tries=3\n")
+        _ = write_config_fixture(settings)
         self.env.update({"CLAUDE_CODE_SESSION_ID": self.producer.current_session, "CODEX_THREAD_ID": "",
                          "CHANGE_REVIEW_DIR": str(self.root / "reviews"), "REVIEW_LINKS_ROOT": str(self.root / "links"),
                          "CONF_DIR": str(config)})
@@ -200,10 +200,11 @@ class ProducerQuestionTests(RegistrationFixture):
         question = prepared.questions[0].record
         self.assertIn(question.path, sources)
         self.assertIn("Choose the next project?", next_item.show("question", urgency.URGENT, None))
+        _ = fixture_list_producer()
         _ = staff.rename(self.producer.id, "renamed-dwight")
         self.assertEqual([question.tab for question in change_browser.prepare(browser, status).questions], ["renamed-dwight"])
 
-    def test_producer_answers_retry_the_current_session_and_recover_after_restart(self) -> None:
+    def test_producer_answers_use_the_current_session_and_recover_after_restart(self) -> None:
         for recovery in (False, True):
             with self.subTest(recovery=recovery):
                 title = f"Project choice {recovery}"
@@ -226,15 +227,13 @@ class ProducerQuestionTests(RegistrationFixture):
                     del name
                     self.assertEqual((key, recipient_key), (delivery_key, self.producer.id))
                     calls.append((recipient, message))
-                    if len(calls) == 1:
-                        raise RuntimeError("fixture sender unavailable")
 
                 with mock.patch.object(change_page, "send_message", side_effect=sender):
                     if recovery:
                         change_page.recover_question_answers(change_page.DeliveryStatus(self.root / "links"))
                     else:
                         change_page.deliver(delivery, status)
-                self.assertEqual([recipient for recipient, _ in calls], [f"session:{replacement}"] * 2)
+                self.assertEqual([recipient for recipient, _ in calls], [f"session:{replacement}"])
                 self.assertTrue(all("Choose the first project." in message for _, message in calls))
                 self.assertEqual(status.slots(delivery.page, delivery.row).intents(), ())
                 self.assertEqual(registration.question_records_for_document(self.producer, registration.QuestionStaff.read())[-1].status,
@@ -266,10 +265,9 @@ class ProducerQuestionTests(RegistrationFixture):
 
         with mock.patch.object(change_page, "send_message", side_effect=sender):
             change_page.deliver(delivery, status)
-        self.assertEqual(len(calls), 4)
-        self.assertEqual(len(set(keys[:3])), 1)
+        self.assertEqual(len(calls), 2)
         self.assertNotEqual(keys[0], keys[-1])
-        self.assertIn("Tries: 3", calls[-1])
+        self.assertIn("Tries: 1", calls[-1])
         self.assertIn("Choose the first project.", calls[-1])
 
 
@@ -570,13 +568,15 @@ class QuestionIdentityTests(RegistrationFixture):
         row = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), removed),
                                  expected=row.worktree)
         displays = RenameDisplays(row, live=False)
-        with (self.forbid_legacy_question_access(),
-              displays.installed(), redirect_stdout(io.StringIO())):
+        # A real send starts a detached delivery that writes under the fixture home after the test ends.
+        with (self.forbid_legacy_question_access(), displays.installed(), redirect_stdout(io.StringIO()),
+              mock.patch.object(shutdown, "rename_send_notice") as notice):
             _ = shutdown.rename_apply(str(self.asker_id), "renamed")
             renamed = staff.by_id(self.asker_id)
             assert renamed is not None
             self.assertEqual((renamed.id, renamed.name), (self.asker_id, "renamed"))
             _ = shutdown.rename_apply(str(self.asker_id), "renamed")
+        notice.assert_called_once()
         self.assertEqual({path: path.read_bytes() for path in self.issues.glob("*.md")}, before)
         self.assertEqual(self.question_rows()[0]["asked_by"], self.asker_id)
 

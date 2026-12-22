@@ -31,6 +31,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_box, 
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.test_aws_trial import unpack_boot_script as unpack_boot_script
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.build_queue import queue_view
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_stat import process_fields
@@ -60,6 +61,17 @@ class GateBoxTests(unittest.TestCase):
         result = subprocess.run(['perl', '-e', gate_box.GATE_RECORD_FILTER, str(secrets), str(log), '-'],
                                 input=queries[-1][8:], stdout=subprocess.PIPE, check=True, timeout=3)
         self.assertEqual(sha256(result.stdout).digest(), sha256(expected).digest())
+
+    def test_the_process_list_keeps_60_rows_and_the_filter_writes_its_whole_input(self) -> None:
+        secrets = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'transfer-secrets'
+        _ = secrets.write_text('')
+        # The box ignores SIGPIPE, so a reader that stops early makes the filter report a write error.
+        script = "trap '' PIPE; perl -e \"$1\" \"$2\" - | awk \"$3\""
+        result = subprocess.run(['bash', '-c', script, 'log-push', gate_box.GATE_RECORD_FILTER, str(secrets),
+                                 gate_box.PROCESS_LIST_AWK], input='process row\n' * 20000, capture_output=True,
+                                text=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.splitlines(), ['process row'] * 60)
+        self.assertEqual(result.stderr, '')
 
     def test_boot_carries_the_controller_source_and_guest_payload_identity(self) -> None:
         links = {"step": "size", "production": "1", "expires": "2000000000"}
@@ -564,6 +576,11 @@ curl() {
             script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertLessEqual(len(script.encode()), 16384)
         _, script = unpack_boot_script(script)
+        cargo = gate_box.user_data({**links, 'cargo_source': 'https://fixture.invalid/source/cargo.pack',
+                                    'source_sha256': 'a' * 64, 'cargo_sha256': 'b' * 64, 'image_tools': 'true'},
+                                   'fixture-revision', 20, 5, 1800)
+        self.assertLessEqual(len(cargo.encode()), 16384)
+        self.assertIn('ln -sf "$(command -v id)" /usr/bin/id', unpack_boot_script(cargo)[1])
         self.assertIn('--on-calendar=@1800000000', script)
         self.assertIn('shutdown -h now', script)
         self.assertRegex(script, r'while sleep 5(?:;| &&)')
@@ -731,6 +748,7 @@ curl() {
             gate_source.archive(repo, root, (candidate, main))
             archive = root / gate_source.SOURCE_ARCHIVE
             links = {'commit': candidate, 'tree': gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'),
+                     'origin': 'https://example.invalid/team/project.git',
                      'source_sha256': gate_source.archive_sha256(archive)}
             request: dict[str, object] = {'origin_main': main,
                 'origin_main_tree': gate_source.git(repo, 'rev-parse', main + '^{tree}')}
@@ -751,6 +769,36 @@ curl() {
                 input=f'{previous}\n{historical_blob}\n', text=True, capture_output=True, check=True)
             self.assertEqual(lookup.stdout.splitlines(), [f'{previous} missing', f'{historical_blob} missing'])
             self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
+
+            paired = root / 'paired'
+            paired.mkdir()
+            paired_request: dict[str, object] = {
+                **request, 'task': 'paired',
+                'base': {'commit': main, 'tree': request['origin_main_tree']},
+                'changed': {'commit': candidate, 'tree': links['tree']},
+            }
+            changed = gate_box.restore_current_files(paired, links, paired_request, get)
+            # Load the queue reader without starting the Mac process scan.
+            reader: dict[str, object] = {}
+            script = queue_view.mac_build_script().partition('\n')[2]
+            exec(script.partition('print(json.dumps(read_reading()))')[0], reader)
+            repository_name = cast(Callable[[str], str], reader['repository_name'])
+            for worktree in (checkout, paired / 'base', changed):
+                with self.subTest(checkout=worktree.name, reader='queue'):
+                    self.assertEqual(repository_name(str(worktree)), 'project')
+                with self.subTest(checkout=worktree.name, reader='git'):
+                    self.assertEqual(gate_source.git(worktree, 'remote', 'get-url', 'origin'), links['origin'])
+
+            relative = root / 'relative'
+            relative.mkdir()
+            origin = '--cache/project.git'
+            local = gate_box.restore_current_files(relative, {**links, 'origin': origin}, request, get)
+            self.assertEqual(gate_source.git(local, 'remote', 'get-url', 'origin'), origin)
+
+            missing = root / 'missing'
+            missing.mkdir()
+            with self.assertRaises(gate_box.GuestSourceRejected):
+                _ = gate_box.restore_current_files(missing, {k: v for k, v in links.items() if k != 'origin'}, request, get)
 
             for field, diagnostic in (('source_sha256', 'source checksum'),
                                       ('tree', 'commit or tree'), ('origin_main_tree', 'commit or tree')):
@@ -782,6 +830,10 @@ curl() {
                                     'overlap version start', 'overlap copy exited', 'overlap signal',
                                     'overlap timing 503', 'saved guest', 'old summary',
                                     'image tools', 'image bwrap unavailable', 'image overlap'))
+
+    def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
+        self.production_boot_stubs(('', 'final log upload'), compressed=True)
+        self.production_boot_stubs(('',), candidate_change='old transfer', compressed=True)
 
     def test_transfer_failures_remove_signed_urls_from_boot_and_result(self) -> None:
         self.production_boot_stubs(('source download', 'timings download', 'final log upload',
@@ -858,7 +910,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '') -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '',
+                              compressed: bool = False) -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -1073,7 +1126,12 @@ if name == 'curl':
             body = pathlib.Path(source).read_text()
         else:
             source = args[args.index('--data-binary') + 1]
-            body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
+            if destination.endswith('/result.json') and os.environ['EXPECT_GZIP'] == '1':
+                import gzip
+                assert source == '@-'
+                body = gzip.decompress(sys.stdin.buffer.read()).decode()
+            else:
+                body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
         if destination.endswith('/boot-error.json') and os.environ['FAIL_STAGE'] == 'source rejection upload':
             box = root / 'box'
             assert json.loads(body)['error'] in (box / 'gate.log').read_text()
@@ -1202,6 +1260,8 @@ esac
                          'log': 'https://fixture.invalid/artifacts/attempt/gate.log',
                          'result': 'https://fixture.invalid/artifacts/attempt/result.json',
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
+                if compressed:
+                    links['transfer_version'] = '2'
                 if failure == 'paired request download':
                     links['paired'] = 'true'
                 if failure == 'transient result upload' or deadline_stop == 'request lifetime':
@@ -1264,7 +1324,15 @@ esac
                 boot_script = root / 'boot.sh'
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
-                _ = environment.pop('PYTHONPATH', None)
+                # The guest selects the candidate checkout after the clone. Load only the guard before that step.
+                startup = root / 'startup'
+                startup.mkdir()
+                guard = ROOT / 'scripts/lib/python_startup/message_guard_test_support.py'
+                _ = (startup / 'sitecustomize.py').write_text(
+                    'import runpy\ntry:\n'
+                    + f'    runpy.run_path({str(guard)!r})["install"]()\n'
+                    + 'except Exception as error:\n    raise SystemExit(str(error)) from error\n')
+                environment['PYTHONPATH'] = str(startup)
                 # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
                 # The bash folder holds few tools, so the loop runs with few links.
                 bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent
@@ -1286,6 +1354,7 @@ esac
                             link.symlink_to(tool)
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
+                    'EXPECT_GZIP': '1' if compressed else '0',
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
                     'PATH': os.pathsep.join([str(tools), *inherited_path, *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
@@ -1307,6 +1376,7 @@ esac
                     self.assertIn('box_start cpu_work_load_before=', final_log)
                     self.assertIn('box_start cpu_work_load_after=', final_log)
                     self.assertIn('box_end cpu_ticks=', final_log)
+                    self.assertIn('\nCloud gate: uploading\n\nUTC: ', final_log)
                     self.assertIn('box_end swap_total_kib=', final_log)
                 if image_tools:
                     self.assertNotIn('nix', trace)
@@ -1536,6 +1606,12 @@ esac
                     run, "attempt", "commit", "tree", "remote-host", 9, 15, mode, split=True)
                 self.assertEqual(record["selection"], "subset")
 
+        for jobs in (16, 24, 32):
+            with self.subTest(jobs=jobs), mock.patch.object(os, "cpu_count", return_value=16):
+                suite = gate.GateSuiteRun((job,), 2, 0, max_jobs=jobs)
+                record = gate_box.completion_record(suite, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
+                self.assertEqual((record["vcpus"], record["max_jobs"]), (16, jobs))
+
     def test_controller_reclassifies_an_older_guest_record_before_import(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -1655,6 +1731,18 @@ esac
         self.assertEqual(waited.stdout, '41.27\n')
         self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
         loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('processes=%s cpu_mhz=%s io_some_avg10=%s', loop)
+        self.assertEqual(loop.count('/proc/cpuinfo'), 1)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.CPU_MHZ_AWK)} /proc/cpuinfo 2>/dev/null || echo unavailable)"', loop)
+        for cpuinfo, expected in (
+            ('cpu MHz\t\t: 2800.500\ncpu MHz : 2600.250\n', 'min=2600.250 median=2700.375'),
+            ('cpu MHz : 3100\ncpu MHz : 2500\ncpu MHz : 2700\n', 'min=2500.000 median=2700.000'),
+            ('processor : 0\ncpu MHz : unknown\n', 'unavailable'),
+            ('cpu MHz : 2700 invalid\n', 'unavailable'),
+        ):
+            with self.subTest(cpuinfo=cpuinfo):
+                clock = subprocess.run(['awk', gate_box.CPU_MHZ_AWK], input=cpuinfo, capture_output=True, text=True, check=True)
+                self.assertEqual(clock.stdout.strip(), expected)
         self.assertIn('io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)"', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)

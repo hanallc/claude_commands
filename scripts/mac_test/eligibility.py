@@ -580,13 +580,13 @@ def linux_only_applies(kind: str) -> bool:
 
 
 def has_linux_only(repo_root: Path, package: str, excluded: set[str]) -> bool:
-    """Check a named package alone, or the whole workspace when no package is named.
+    """Check the named packages. Check the workspace if the command names no package.
 
     linux_only keeps a package's own steps off the Mac. A package that depends on
     one still builds there, because each linux_only crate has macOS dependencies.
     """
     if package:
-        return package in excluded
+        return not excluded.isdisjoint(package.split(","))
     return workspace_has_linux_only(repo_root, excluded)
 
 

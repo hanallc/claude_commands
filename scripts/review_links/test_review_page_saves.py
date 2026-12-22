@@ -288,11 +288,6 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
    form.querySelector('[data-later-toggle]').click();
    form.querySelector('[data-later-preset="soon"]').click();
   }else form.requestSubmit(form.querySelector('button[value="'+action+'"]'));
-  if(action==='question' || action==='feedback'){
-   check(posts[0]===action && row.isConnected && recordIsOpen(row),'The action posts and keeps the row open for the reply.');
-   await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-   return;
-  }
   check(posts[0]===action && !row.isConnected,'The action posts and removes the record.');
   const motion=()=>document.querySelector('[data-record-motion]');
   if(REDUCED){
@@ -869,7 +864,9 @@ window.fetch=async(url,options)=>{
   words.dispatchEvent(new Event('input',{bubbles:true}));
   await until(()=>retry() && !document.querySelector('[data-record-motion]'),'The card did not settle.');
   retry().click();
-  await until(()=>posts.length===2 && !form.dataset.sending,'Retry did not finish.');
+  if(row.isConnected) failures.push('Retry did not remove the row at once.');
+  await until(()=>posts.length===2 && !form.dataset.sending && !document.querySelector('[data-record-motion]'),
+   'Retry did not finish.');
   if(posts[1].get('feedback_retry')!=='1') failures.push('Retry did not use the words delivery path.');
   if(posts[1].get('feedback')!=='Send these words.') failures.push('Retry changed the original words.');
   if(words.value!=='Keep these new words.') failures.push('Retry cleared the newer words.');
@@ -893,19 +890,22 @@ window.fetch=async(url,options)=>{
         self.assertNotEqual(linked.producer, keeper.id)
         setup = r"""<script>
 const realFetch=fetch,posts=[];
+let confirmUndo,finishVerdict;
 window.setInterval=()=>0;
 window.fetch=async(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
- if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
+ if(String(url).endsWith('/undo')) return new Promise(resolve=>{confirmUndo=resolve;});
  posts.push(new URLSearchParams(options.body));
- if(posts.length===1)
-  return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
- return Response.json({answer:'works',words_saved:true,state:'Done',later:0});
+ return Response.json({hold:(posts.length===1?'a':'b').repeat(24),seconds:30},
+  {status:202,headers:{'X-Send-Hold':'held'}});
 };
 </script>"""
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const fetchPage=window.fetch;
+ window.fetch=(url,options)=>String(url).startsWith('/send-hold/') && options?.method!=='POST'
+  ? new Promise(resolve=>{finishVerdict=resolve;}) : fetchPage(url,options);
  const host=window.top.document,words='Keep these words.';
  let sentTo='';
  const until=async(test,label)=>{
@@ -935,6 +935,8 @@ window.fetch=async(url,options)=>{
         'The Works button and toast name the same receivers.');
   check(!row()?.getClientRects().length,'The verdict card is gone when the Undo toast shows.');
   host.querySelector('[data-send-undo] button').click();
+  check(row()?.getClientRects().length,'Undo must show the Review row before the reply.');
+  confirmUndo(Response.json({outcome:'undone'}));
   const cardForm=()=>row()?.isConnected && !row().hidden ? recordDetails(row())?.querySelector('[data-review-form]') : null;
   const undone=()=>cardForm()?.querySelector('[data-send-status]').textContent==='Undone. Edit and send again.';
   await until(()=>undone() || (row()?.isConnected && !row().hidden && !cardForm()),'Undo did not return the item.');
@@ -957,6 +959,17 @@ window.fetch=async(url,options)=>{
   },'The second Send did not post.');
   check(posts.every(post=>post.get('outcome')==='works' && post.get('feedback')===words),
    'The second Send posts the same words again.');
+  await until(()=>host.querySelector('[data-send-undo] button'),'The second Undo did not show.');
+  host.querySelector('[data-send-undo] button').click();
+  check(row()?.getClientRects().length,'The second Undo must show the row at the press.');
+  confirmUndo(Response.json({outcome:'already sent'},{status:409}));
+  await until(()=>finishVerdict,'The page did not request the verdict.');
+  check(!row()?.getClientRects().length,'A late Undo must hide the row again before the verdict.');
+  check(host.querySelector('[data-send-undo]')?.textContent==='Too late to undo. Checking the result…',
+   'A late Undo must show the reason.');
+  check(form.dataset.sending,'The save must stay pending until the verdict.');
+  finishVerdict(Response.json({answer:'works',words_saved:true,state:'Done',later:0}));
+  await until(()=>!form.dataset.sending,'The verdict stayed pending after a late Undo.');
  }catch(error){failures.push(String(error));}
  failures.push(JSON.stringify([sentTo,posts.at(-1)?.toString() || '']));
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -994,6 +1007,7 @@ window.fetch=async(url,options)=>{
    const form=await readyReviewCard(row());
    form.elements.feedback.value=words;
    form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
+   check(!row(),outcome+' removes the row before the hold reply.');
    const toast=()=>host.querySelector('[data-send-undo]:has(button)');
    await until(toast,'The Undo toast did not show.');
    const motion=document.querySelector('[data-record-motion-key="'+CSS.escape(key)+'"]');
@@ -1960,9 +1974,9 @@ window.fetch=async(_url,options={})=>{
   const initialCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
   const questionResponse=holdPost();
   pendingForm.requestSubmit(pendingForm.querySelector('[value="question"]'));
-  check(window.posts.at(-1).get('outcome')==='question' && recordIsOpen(pending) &&
+  check(window.posts.at(-1).get('outcome')==='question' && !pending.isConnected &&
     Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent)===initialCount-1,
-    'Ask question keeps the row open and updates the count before the response');
+    'Ask question removes the row and updates the count before the response');
   const heldRefresh=showReview().then(()=>false,error=>error.message==='The requested Review refresh did not apply.');
   refreshed=nextSaveRefresh();questionResponse.save();await refreshed;
   check(await heldRefresh,'A later save refresh does not satisfy the refresh that the pending save held.');

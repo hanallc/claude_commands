@@ -68,7 +68,7 @@ def run_gate(path: Path) -> int:
                     frozenset(record["flakes"]), frozenset(record["flaky_tests"]), Path(record["log"]),
                 )
         if complete_gate(path, record, "green", detail, tests_started=True):
-            release_red_fix_holds(record["checkpoint"])
+            release_red_fix_holds(record.get("destination", record["name"]), record["checkpoint"])
         return 0
     except (Stop, copies.CopyError, OSError, ValueError, KeyError, TypeError) as error:
         detail = f"{error.step}: {error.detail}" if isinstance(error, Stop) else f"{FAILED_BEFORE_COMPLETION}{error}"
@@ -79,12 +79,12 @@ def run_gate(path: Path) -> int:
         return 1
 
 
-def release_red_fix_holds(checkpoint: str) -> None:
+def release_red_fix_holds(destination: str, checkpoint: str) -> None:
     """Free the rows held on the item of a red fix whose bump gate is green. A failure prints one line."""
     from scripts.production import land_queue
 
     try:
-        if item := land_queue.release_red_fix_holds(checkpoint):
+        if item := land_queue.release_red_fix_holds(destination, checkpoint):
             print(f"bump gate green: rows held on {item} released", flush=True)
     except (land_queue.Refusal, OSError, ValueError) as error:
         print(f"bump gate green: hold release failed: {error}", flush=True)

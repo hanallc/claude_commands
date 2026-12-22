@@ -1,24 +1,50 @@
 """Land ordered checkpoint batches against private Git repositories."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import final
 from unittest.mock import call, patch
 import os
 import shlex
 import subprocess
+import tempfile
 import unittest
+import zoneinfo
 
 from scripts.build_queue.admission_records import ItemRecord
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.production import (
-    change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint,
-    merge_group_record,
+    change_review, checkpoint_gate, checkpoint_run_test_support, delivery_store, land_queue, land_runs,
+    merge_bisect, merge_checkpoint, merge_group_record,
 )
 from scripts.production.checkpoint_run_test_support import (
-    GROUP_X, GROUP_Y, GroupGateCall, MergeGroupBatchFixture, is_checkpoint_merge, seed_legacy_batch,
+    GROUP_X, GROUP_Y, GroupGateCall, GroupRow, MergeGroupBatchFixture, is_checkpoint_merge, seed_legacy_batch,
     setUpModule as setUpModule,
 )
 from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, TRIAL, invoke_checkpoint
+
+
+@final
+class PublisherEnvironmentTests(unittest.TestCase):
+    def test_publisher_reads_the_child_zone_file_even_when_the_parent_cached_the_zone(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "UTC").write_bytes(b"invalid zone file")
+
+            cached = zoneinfo.ZoneInfo("UTC")
+
+            def check_zone() -> int:
+                self.assertIs(zoneinfo.ZoneInfo("UTC"), cached)
+                os.environ["PYTHONTZPATH"] = folder
+                checkpoint_run_test_support._reset_publisher()  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(zoneinfo.TZPATH, (folder,))
+                with self.assertRaises(ValueError):
+                    _ = zoneinfo.ZoneInfo("UTC")
+                return 0
+
+            with ForkChildren() as children:
+                result = children.start(check_zone).result()
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @final
@@ -433,29 +459,6 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.assertEqual(self.git("rev-parse", "--revs-only", "MERGE_HEAD", cwd=self.gate_checkout), "")
         self.assert_group_entries(alpha, beta)
 
-    def test_search_limit_gets_a_new_subset_budget_after_main_moves(self) -> None:
-        rows = tuple(self.row(unit, index) for index, unit in enumerate(("alpha", "beta", "delta"), 1))
-        fixed = "src/new-main.txt"
-        self.extra_markers.add(fixed)
-
-        def gate(call: GroupGateCall) -> tuple[int, str]:
-            members = call.present - {fixed}
-            if not members or fixed in call.present and members == frozenset({"alpha", "delta"}):
-                return self.red()
-            return self.red(GROUP_X)
-
-        with self.gate(gate), patch.object(merge_checkpoint, "_subset_run_limit", return_value=1):
-            _ = self.batch(*rows)
-            previous = self.group()
-            assert previous.hold is not None
-            self.assertIs(previous.hold.reason, merge_group_record.HoldReason.SEARCH_LIMIT)
-            main = self.push_main_change(fixed, "New main.\n")
-            _ = self.batch(*rows)
-        current = self.group()
-        self.assertEqual(current.group_id, previous.group_id)
-        self.assertTrue(any(run.purpose is merge_bisect.Purpose.SUBSET and run.base_commit == main
-                            for run in current.evidence), self.last_batch_output)
-
     def test_a_main_move_returns_a_row_that_no_longer_merges_before_any_gate(self) -> None:
         # List 2467 (group 7, Dec 11): after each main move the group ran only a main check, which has no rows, so a row
         # that no longer merged on main never went back. The move now checks each pending row and returns it at once.
@@ -515,6 +518,68 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.assertEqual(self.reload_part.call_args_list, [call(self.group().group_id)] * 2)
         self.assert_group_entries(alpha, beta)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+
+    def gates_after_main_move(self, move: Callable[[], str], alpha: GroupRow, beta: GroupRow) -> str:
+        """Run a green group while main moves during its first gate, and return the new main commit."""
+        moved: list[str] = []
+
+        def gate(_: GroupGateCall) -> tuple[int, str]:
+            if not moved:
+                moved.append(move())
+            return self.red()
+
+        with self.gate(gate):
+            result = self.batch(alpha, beta)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.MERGED)
+        for commit in (moved[0], alpha.commit, beta.commit):
+            self.assertEqual(self.git("merge-base", "--is-ancestor", commit, self.origin_tip()), "")
+        self.assert_group_entries(alpha, beta)
+        return self.last_batch_output
+
+    def push_empty_main_commit(self) -> str:
+        writer = self.root / "empty-main-writer"
+        _ = self.git("clone", "-b", "main", str(self.origin), str(writer), cwd=self.root)
+        _ = self.git("-c", "user.name=Checkpoint Test", "-c", "user.email=checkpoint@example.invalid",
+                     "commit", "--allow-empty", "-m", "an empty commit", cwd=writer)
+        _ = self.git("push", "origin", "main", cwd=writer)
+        return self.git("rev-parse", "HEAD", cwd=writer)
+
+    def test_a_document_move_publishes_the_green_group_with_no_retest(self) -> None:
+        output = self.gates_after_main_move(lambda: self.push_main_change("docs/guide.md", "Guide\n"),
+                                            self.row("alpha", 1), self.row("beta", 2))
+        self.assertIn("main moved only by documents", output)
+        self.assertEqual(len(self.gates), 1)
+
+    def test_a_settings_move_publishes_the_green_group_with_no_retest(self) -> None:
+        output = self.gates_after_main_move(
+            lambda: self.push_main_change("config/alpha.conf", "limit=2\n", "tune(alpha): limit=2"),
+            self.row("alpha", 1), self.row("beta", 2))
+        self.assertIn("main moved only by settings commits", output)
+        self.assertEqual(len(self.gates), 1)
+
+    def test_an_empty_main_commit_publishes_the_green_group_with_no_retest(self) -> None:
+        output = self.gates_after_main_move(self.push_empty_main_commit, self.row("alpha", 1), self.row("beta", 2))
+        self.assertIn("main moved with no file change", output)
+        self.assertEqual(len(self.gates), 1)
+
+    def test_a_move_of_a_document_that_a_row_test_names_tests_the_group_again(self) -> None:
+        beta = self.row("beta", 2, path="scripts/test_guide.py", content='GUIDE = "docs/guide.md"\n')
+        _ = self.gates_after_main_move(lambda: self.push_main_change("docs/guide.md", "Guide\n"), self.row("alpha", 1), beta)
+        self.assertEqual(len(self.gates), 2)
+
+    def test_a_move_with_one_code_commit_tests_the_group_once_more(self) -> None:
+        def move() -> str:
+            _ = self.push_main_change("docs/guide.md", "Guide\n")
+            writer = self.root / "main-fix-writer"
+            self.write(writer, "src/fix.txt", "Fix\n")
+            _ = self.git("add", "src/fix.txt", cwd=writer)
+            _ = self.git("commit", "-m", "a code change", cwd=writer)
+            _ = self.git("push", "origin", "main", cwd=writer)
+            return self.git("rev-parse", "HEAD", cwd=writer)
+
+        _ = self.gates_after_main_move(move, self.row("alpha", 1), self.row("beta", 2))
+        self.assertEqual(len(self.gates), 2)
 
     def test_docs_only_group_skips_missing_merge_test_program(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `missing-checkpoint-gate`", change_review=self.review)

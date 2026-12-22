@@ -39,7 +39,8 @@ class NoEnvrc(NamedTuple):
 class AgentExecGate(Protocol):
     def exec_prepared_agent(self, tool: Literal["claude", "codex"], program: str, arguments: list[str],
                             environment: dict[str, str], *,
-                            member: session_folder.Member | session_folder.FolderOwner = ...) -> int: ...
+                            member: session_folder.Member | session_folder.FolderOwner = ...,
+                            prepared_pane: bool = ...) -> int: ...
 
 
 class Refused(NamedTuple):
@@ -200,7 +201,7 @@ def generated_source(root: Path) -> bool:
         folder = root.resolve(strict=True)
         from scripts.lib import build_folders, copy_record
 
-        if folder.parent != copy_record.root().resolve():
+        if folder.parent != copy_record.root().resolve() and not copy_record.is_build_clone(folder):
             return False
         numbered = build_folders.numbered_copy_envrc(folder / ".envrc", trusted_source=trusted_root)
         if numbered is not build_folders.NumberedCopyEnvrc.OUTSIDE_COPY:
@@ -265,32 +266,46 @@ def ensure(directory: Path, base_env: Mapping[str, str] = os.environ) -> Loaded 
 def _load_envrc(directory: Path, envrc: Path, environment: dict[str, str], command_env: Mapping[str, str], *,
                 pass_fds: tuple[int, ...] = ()) -> Loaded | Refused:
     """Prove the selected envrc and apply direnv's export."""
+    # Pay JSON's startup cost only when decoding direnv status or an export.
+    import json
     import subprocess
 
     timeout = _settings().number("command_timeout_seconds")
-    trusted = trusted_envrc(envrc)
-    commands = (["direnv", "allow", str(envrc)], ["direnv", "export", "json"]) if trusted else (
-        ["direnv", "export", "json"],)
-    exported = ""
-    try:
-        for command in commands:
-            result = subprocess.run(command, cwd=directory, env=command_env, capture_output=True,
-                                    text=True, timeout=_remaining_timeout(timeout), check=False, pass_fds=pass_fds)
-            if result.returncode:
-                reason = last_line(result.stderr, f"direnv exit {result.returncode}")
-                if not trusted and any(word in result.stderr.lower() for word in ("not allowed", "blocked", "denied")):
-                    # Pay shlex's startup cost only for an explicit approval hint.
-                    import shlex
 
-                    reason += "; run " + shlex.join(["direnv", "allow", str(envrc)])
-                return Refused(f"nix_env: {directory}: {reason}")
-            exported = result.stdout
+    def run(*args: str) -> str:
+        return subprocess.run(["direnv", *args], cwd=directory, env=command_env, capture_output=True,
+                              text=True, timeout=_remaining_timeout(timeout), check=True, pass_fds=pass_fds).stdout
+
+    def already_allowed() -> bool:
+        try:
+            match cast(object, json.loads(run("status", "--json"))):
+                case {"state": {"foundRC": {"path": str(found), "allowed": int(allowed)}}}:
+                    return type(allowed) is int and allowed == 0 and Path(found).resolve() == envrc.resolve()
+                case _:
+                    return False
+        except (subprocess.CalledProcessError, ValueError, OSError, RuntimeError):
+            return False
+
+    trusted = trusted_envrc(envrc)
+    try:
+        # Repeated approval changes the timestamp that nix-direnv uses to validate its cache.
+        if trusted and not already_allowed():
+            _ = run("allow", str(envrc))
+        exported = run("export", "json")
+    except subprocess.CalledProcessError as error:
+        detail = cast(object, error.stderr)
+        stderr = detail if isinstance(detail, str) else ""
+        reason = last_line(stderr, f"direnv exit {error.returncode}")
+        if not trusted and any(word in stderr.lower() for word in ("not allowed", "blocked", "denied")):
+            # Pay shlex's startup cost only for an explicit approval hint.
+            import shlex
+
+            reason += "; run " + shlex.join(["direnv", "allow", str(envrc)])
+        return Refused(f"nix_env: {directory}: {reason}")
     except subprocess.TimeoutExpired as error:
         detail = error.stderr
         stderr = detail.decode(errors="replace") if isinstance(detail, bytes) else detail or ""
         return Refused(f"nix_env: {directory}: " + last_line(stderr, f"direnv timed out after {timeout:g} s"))
-    # Pay JSON's startup cost only when decoding an envrc export.
-    import json
 
     # direnv's no-update path succeeds without emitting an export object.
     diff: object = json.loads(exported) if exported.strip() else {}
@@ -421,14 +436,19 @@ def _exec_in_environment(arguments: list[str]) -> int:
 
 
 def _exec_claude(options: list[str]) -> int:
+    from scripts.herdr.herdr_types import HerdrFailure
     from scripts.lib import session_folder
     from scripts.lib.agent_program import resolve_program
     from scripts.lib.operation_environment import agent_environment
 
     member: session_folder.Member | session_folder.FolderOwner = session_folder.FolderOwner.LOOK_UP_SESSION
+    trust_error: Path | None = None
     prepared = options[0] == "--prepared"
     if prepared:
         options = options[1:]
+        if len(options) >= 2 and options[0] == "--trust-error":
+            trust_error = Path(options[1])
+            options = options[2:]
         if len(options) >= 3 and options[0] == "--member":
             member = session_folder.Member(options[1], options[2])
             options = options[3:]
@@ -454,8 +474,16 @@ def _exec_claude(options: list[str]) -> int:
         environment = agent_environment(environment)
         if program == "claude":
             program = resolve_program(program, environment=environment)
-        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member)
+        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member,
+                                                     prepared_pane=prepared)
     except (OSError, ValueError) as error:
+        cause = error.__cause__
+        if trust_error is not None and isinstance(cause, HerdrFailure) and cause.code == "claude_trust":
+            try:
+                with trust_error.open("x") as report:
+                    _ = report.write(str(cause))
+            except OSError as write_error:
+                print(f"nix_env: cannot report the trust error: {write_error}", file=sys.stderr)
         detail = error.__cause__ if isinstance(error.__cause__, OSError) else error
         print("nix_env: " + last_line(str(detail), type(detail).__name__), file=sys.stderr)
         return 1

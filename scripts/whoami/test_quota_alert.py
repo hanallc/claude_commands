@@ -33,7 +33,7 @@ from scripts.herdr import pane_reader, herdr
 from scripts.herdr import worker_panes
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
-from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
@@ -53,6 +53,16 @@ setUpModule = support.setUpModule
 
 
 class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
+    def test_mac_reports_weekly_zero_without_stopping_codex(self) -> None:
+        _ = self.note(1, "off")
+        with (mock.patch.object(quota_alert, "sys", platform="darwin"),
+              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())) as stop):
+            _ = self.alert()
+        self.assertEqual([push.id for push in self.zero_pushes()], ["quota.codex_workers_stay"])
+        stop.assert_not_called()
+        with quota_alert.state_file() as state:
+            self.assertFalse(state.get("weekly_zero_stop_accounts"))
+
     def assert_quota_state_unlocked(self) -> None:
         with quota_alert.STATE.with_name(f".{quota_alert.STATE.name}.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -238,43 +248,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         capacity.assert_called_once()
         self.assertEqual(signals, [7, 8])
 
-    def test_weekly_zero_stops_the_same_login_on_the_mac(self) -> None:
+    def test_a_failed_stop_with_a_stale_reading_is_tried_again(self) -> None:
         _ = self.note(1, "off")
-        requests: list[codex_hard_stop.MacCodexStopRequest] = []
-
-        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
-            self.assertEqual(machine, "mac")
-            self.assertGreater(lease.seconds, 0)
-            action, payload = arguments
-            self.assertEqual(action, "codex-stop-local")
-            requests.append(codex_hard_stop.MacCodexStopRequest.decode(payload))
-            return '{"killed":[41],"failures":[],"awaiting_exit":[],"unverified":[]}'
-
-        output = StringIO()
-        with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
-              mock.patch.object(accounts, "is_mac_stop_authority", return_value=True),
-              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
-              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())),
-              redirect_stdout(output)):
-            _ = self.alert()
-        login = agent_accounts.codex_email_on_disk(self.root / ".codex1")
-        self.assertEqual([(request.weekly_zero.tool, request.weekly_zero.login) for request in requests],
-                         [("Codex", login)])
-        self.assertIn("codex1 on mac", output.getvalue())
-
-    def test_a_failed_mac_stop_with_a_stale_reading_is_tried_again(self) -> None:
-        _ = self.note(1, "off")
-        replies: list[str | None] = [None, '{"killed":[41],"failures":[],"awaiting_exit":[],"unverified":[]}']
-        calls: list[str] = []
         stored_reading = refusals.stored_reading
-
-        def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
-            del arguments, machine, lease
-            reply = replies.pop(0)
-            calls.append("mac")
-            if reply is None:
-                raise role_map.RemoteCommandRefused("fixture: Mac refused")
-            return reply
 
         def stale(tool: Literal["claude", "codex"], login: str, now: datetime) -> refusals.StaleReading | refusals.NoReading:
             reading = stored_reading(tool, login, now)
@@ -287,17 +263,16 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 return list(state.get("weekly_zero_stop_accounts", {}))
 
         with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
-              mock.patch.object(accounts, "is_mac_stop_authority", return_value=True),
-              mock.patch.object(role_map, "ssh_role_map", side_effect=mac),
-              mock.patch.object(codex_hard_stop, "stop_live", return_value=codex_hard_stop.HardStopReport((), ())),
+              mock.patch.object(codex_hard_stop, "stop_live", side_effect=[
+                  OSError("fixture"), codex_hard_stop.HardStopReport((), ())]) as stop,
               redirect_stdout(StringIO())):
             _ = self.alert()
-            self.assertEqual((calls, tracked()), (["mac"], [str(self.root / ".codex1")]))
+            self.assertEqual((stop.call_count, tracked()), (1, [str(self.root / ".codex1")]))
             with mock.patch.object(refusals, "stored_reading", side_effect=stale):
                 _ = self.alert()
-                self.assertEqual((calls, tracked()), (["mac", "mac"], []))
+                self.assertEqual((stop.call_count, tracked()), (2, []))
                 _ = self.alert()
-        self.assertEqual(calls, ["mac", "mac"])
+        self.assertEqual(stop.call_count, 2)
 
     def test_weekly_zero_stop_rechecks_time_and_usage_after_the_state_lock(self) -> None:
         _ = self.note(1, "off")
@@ -366,7 +341,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(signals, [])
         self.assertIsNone(report)
 
-    def test_weekly_zero_kills_all_accounts_before_owner_lookup_with_the_state_unlocked(self) -> None:
+    def test_weekly_zero_looks_up_each_owner_before_its_kill_and_closes_an_exited_unknown_owner(self) -> None:
         first, second = self.root / ".codex1", self.root / ".codex"
         for number in (1, 2):
             _ = self.note(number, "off")
@@ -386,7 +361,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             member = codex_hard_stop.AccountProcess(lifetime, "/opt/codex", ("/opt/codex",))
             matches = (codex_hard_stop.CodexTreeProcess(member, lifetime),)
             before_signal(matches)
-            self.assertEqual(looked_up, [])
+            self.assertEqual(looked_up[-1], home)
             killed.append(home)
             after_signals((lifetime,))
             return codex_hard_stop.HardStopReport((pid,), ())
@@ -394,21 +369,26 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(kind, "codex")
             home = homes[pid]
-            self.assertCountEqual(killed, homes.values())
+            self.assertTrue(home not in killed or home == first)
             self.assert_quota_state_unlocked()
             looked_up.append(home)
             if home == first:
                 raise ValueError("fixture cannot prove the first process owner")
             return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(workers[home].current_session), str(pid), {})
 
+        def running(processes: set[ProcessLifetime]) -> tuple[ProcessLifetime, ...]:
+            return tuple(process for process in processes if process.pid == 34001)
+
         with (mock.patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": ""}),
               mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
               mock.patch.object(worker_panes, "parent_run_roots", return_value=()),
               mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
+              mock.patch.object(codex_hard_stop, "unconfirmed_exits", side_effect=running),
               mock.patch.object(pane_reader, "native_process", side_effect=native_process)):
             _ = self.alert()
 
-        self.assertCountEqual(looked_up, homes.values())
+        # The first owner stays unknown after the kill, so the lookup repeats only for it.
+        self.assertEqual(sorted(map(str, looked_up)), sorted(map(str, (first, second, first))))
         self.assertEqual([home for home, _ in self.broadcasts.account_cleanups], [second])
         with quota_alert.state_file() as state:
             request = next(item for item in state.get("weekly_zero_stop_cleanups", {}).values()
@@ -419,6 +399,58 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             target, = state.get("weekly_zero_stop_cleanups", {})[token]["workers"]
             self.assertEqual(target["worker"], workers[second].id)
             self.assertTrue(target.get("killed"))
+
+        output = StringIO()
+        with (mock.patch.object(codex_hard_stop, "unconfirmed_exits", return_value=()),
+              mock.patch.object(pane_reader, "native_process", side_effect=native_process),
+              redirect_stdout(output)):
+            quota_alert._resolve_worker_owners()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn("leader pid 34001 exited with no known owner.", output.getvalue())
+        with quota_alert.state_file() as state:
+            self.assertFalse([item for item in state.get("weekly_zero_stop_cleanups", {}).values()
+                              if item["home"] == str(first)])
+        self.assertEqual([home for home, _ in self.broadcasts.account_cleanups], [second])
+
+    def test_weekly_zero_daemon_leader_names_its_thread_workers_before_the_kill(self) -> None:
+        home = self.root / ".codex1"
+        _ = self.note(1, "off")
+        parent = fixture_member("showrunner", name="daemon-owner-parent")
+        hosted = fixture_worker("daemon-thread-worker", parent.id, backend=staff.CodexBackend(home))
+        _ = fixture_worker("daemon-other-worker", parent.id, backend=staff.CodexBackend(home))
+        read: list[ProcessLifetime] = []
+
+        def stop_live(account: Path, *, before_signal: codex_hard_stop.AccountCleanupStep,
+                      after_signals: codex_hard_stop.AccountSignalStep, recovery: tuple[ProcessLifetime, ...],
+                      ) -> codex_hard_stop.HardStopReport:
+            self.assertEqual((account, recovery), (home, ()))
+            lifetime = ProcessLifetime(34001, "34001")
+            member = codex_hard_stop.AccountProcess(lifetime, "/opt/codex", ("/opt/codex", "app-server", "--managed-daemon"))
+            before_signal((codex_hard_stop.CodexTreeProcess(member, lifetime),))
+            self.assertEqual(read, [lifetime])
+            after_signals((lifetime,))
+            return codex_hard_stop.HardStopReport((34001,), ())
+
+        def daemon_threads(account: Path, leader: ProcessLifetime) -> codex_hard_stop.DaemonThreads:
+            self.assertEqual(account, home)
+            self.assert_quota_state_unlocked()
+            read.append(leader)
+            return codex_hard_stop.DaemonThreads(frozenset({hosted.current_session}))
+
+        with (mock.patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": ""}),
+              mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
+              mock.patch.object(worker_panes, "parent_run_roots", return_value=()),
+              mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
+              mock.patch.object(codex_hard_stop, "daemon_threads", side_effect=daemon_threads),
+              mock.patch.object(codex_hard_stop, "unconfirmed_exits", return_value=()),
+              mock.patch.object(pane_reader, "native_process", side_effect=ValueError("a daemon has no pane"))):
+            _ = self.alert()
+
+        (account, token), = self.broadcasts.account_cleanups
+        self.assertEqual(account, home)
+        with quota_alert.state_file() as state:
+            target, = state.get("weekly_zero_stop_cleanups", {})[token]["workers"]
+        self.assertEqual(target["worker"], hosted.id)
+        self.assertTrue(target.get("killed"))
 
     def write_rollout_descriptor(self, proc: Path, pid: int, home: Path, session: str) -> None:
         entry = proc / str(pid)
@@ -559,6 +591,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
                 def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
                     self.assertEqual(kind, "codex")
+                    if not signalled:
+                        # This matrix covers the owner lookup after the signal.
+                        raise ValueError("fixture shows no pane owner before the signal")
                     if leader_disappears:
                         self.assertFalse((proc / str(pid)).is_dir())
                         raise FileNotFoundError("the leader exited")
@@ -566,7 +601,6 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                         raise ValueError("fixture cannot identify the owner without the rollout")
                     if minute and lookup_times_out and (not lookup_recovers or pid == peer_process.pid):
                         raise FileNotFoundError("the leader exited")
-                    self.assertTrue(signalled)
                     if lookup_times_out and minute == 0:
                         _ = herdr.Herdr("fixture").result("pane", "process-info", "--pane", "fixture")
                         self.fail("the pane query must time out")
@@ -672,6 +706,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                       mock.patch.object(quota_alert, "edit_registry", new=edit_fixture_worker),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
                       mock.patch.object(pane_reader, "native_process", side_effect=native_process),
+                      # A separate test covers the daemon thread read before the signal.
+                      mock.patch.object(codex_hard_stop, "daemon_threads", return_value=codex_hard_stop.CodexSessionUnreadable.CURRENT),
                       mock.patch.object(progress_history, "active_dispatch", side_effect=active_dispatch),
                       mock.patch.object(quota_alert, "_write_state", side_effect=interrupt_after_recording_kills),
                       mock.patch.object(self.broadcasts, "record_command", side_effect=launch_cleanup) as launched):
@@ -703,12 +739,13 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                             if timeout_pane:
                                 self.assertEqual(pane_queries, [["pane", "process-info", "--pane", "fixture"]])
                             if cleanup_failed == "daemon exits on signal":
-                                request, = records.values()
-                                self.assertEqual(request.get("unreadable_owner"), {"pid": process.pid, "start": process.start})
-                                self.assertEqual(request["workers"], [])
+                                # The leader exited with no known owner, so its record closes with a log line.
+                                self.assertFalse(records)
                             if lookup_times_out:
                                 unknown = [item for item in records.values() if "unreadable_owner" in item]
-                                expected_unknown = (process, peer_process) if not lookup_recovers or minute == 0 else (peer_process,)
+                                # A record closes once its leader exits with no known owner.
+                                expected_unknown = ((process, peer_process) if minute == 0
+                                                    else (peer_process,) if lookup_recovers and minute == 2 else ())
                                 self.assertCountEqual([item.get("unreadable_owner") for item in unknown],
                                     [{"pid": item.pid, "start": item.start} for item in expected_unknown])
                                 for item in unknown:
@@ -1100,6 +1137,7 @@ always=quota-notices
                              [str(row.id) for row in members[1:]])
 
     def test_recipient_identity_merges_ids_names_and_the_here_exclusion(self) -> None:
+        _ = fixture_list_producer()
         from scripts.message import sessions
         from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 
@@ -1179,6 +1217,7 @@ always=quota-notices
         self.assertEqual(self.sent, [])
 
     def test_current_session_is_found_up_the_process_tree(self) -> None:
+        _ = fixture_list_producer()
         from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member
 

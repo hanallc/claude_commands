@@ -368,7 +368,7 @@ source_check_seconds=1
 
     def _detached_item_run(self, run: Path, *command: str) -> Path:
         path = Path(self.copy_environment["CONF_DIR"]) / "detached_runs.conf"
-        _ = write_config_fixture(path, "live_run_limit=4\n")
+        _ = write_config_fixture(path)
         with (mock.patch.dict(os.environ, {admission_client.ITEM_ENV: ""}),
               mock.patch.object(detached_runs, "caller_from_environment",
                                 return_value=detached_runs.DirectorCaller("fixture", staff.StaffId(self.owner_id))),

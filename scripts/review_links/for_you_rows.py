@@ -1,15 +1,21 @@
 """Describe For you cards and their displayed requests."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import re
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime, tzinfo
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import parse_qs, urlsplit
 
-from scripts.for_you.action import ActionListItem, NoActionListItem, WordDecision
+from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem, NoActionListItem, WordDecision
+from scripts.lib import conf
 from scripts.production import staff
 from scripts.rebuild import need
+from scripts.review_links import item_links, page_frame
 
 if TYPE_CHECKING:
+    from scripts.production.producer_map import ProducerMapSnapshot
     from scripts.production.update_registration import RefusalCard, StudioFilingReason
     from scripts.review_links.refusal_answer_index import RefusalAnswerDelivery
 
@@ -59,6 +65,78 @@ class ActionRequesterName:
     name: str
 
 
+def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
+                    producers: ProducerMapSnapshot | None = None) -> tuple[ActionRequesterName, ...]:
+    """Start a worker's action card at its unit."""
+    holder = requester
+    if requester.kind == "worker":
+        from scripts.production import investigation
+
+        unit = next((member for identity in investigation.owner_chain(requester.id, members)
+                     if (member := members.by_id(identity)) is not None and member.kind == "unit"), None)
+        if unit is None:
+            return ()
+        holder = unit
+    chain = [holder]
+    if holder.kind in ("unit", "showrunner"):
+        from scripts.production import producer_map
+
+        showrunner = producer_map.showrunner_of(holder, members)
+        if showrunner.id != holder.id:
+            chain.append(showrunner)
+        try:
+            snapshot = producer_map.read_rows() if producers is None else producers
+            producer = snapshot.producer_for(holder.id, members)
+        except (OSError, conf.Unusable):
+            pass
+        else:
+            if isinstance(producer, producer_map.MappedProducer):
+                chain.append(producer.producer)
+    return tuple(ActionRequesterName(member.id, member.kind, member.name) for member in chain)
+
+
+@dataclass(frozen=True)
+class Requesters:
+    """Share the staff snapshot and one producer map across the page."""
+
+    members: staff.StaffSnapshot
+
+    @cached_property
+    def producers(self) -> ProducerMapSnapshot:
+        from scripts.production import producer_map
+
+        try:
+            return producer_map.read_rows()
+        except (OSError, conf.Unusable):
+            return producer_map.ProducerMapSnapshot({})
+
+    def resolve(self, reference: str, label: str) -> tuple[ActionRequesterName | str, ...]:
+        if reference not in SERVICE_REQUESTER_KEYS:
+            member = self.members.resolve_member_reference(reference)
+            if isinstance(member, staff.StaffRow):
+                chain = requester_chain(member, self.members, producers=self.producers)
+                if chain:
+                    return chain
+        return (label or "Not recorded",)
+
+
+def _question_target(row: ForYouRow) -> item_links.ItemLinkTarget | None:
+    """Use the same Studio destination for the controls and the item number."""
+    address = urlsplit(row.question_href)
+    if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
+        item = parse_qs(address.fragment).get("item", [""])[0]
+        keeper, separator, number = item.partition("/")
+        if not separator:
+            parts = row.key.split("/", 3)
+            if len(parts) == 4 and parts[0] == "list-go" and parts[2] == item:
+                keeper, number = parts[1:3]
+            else:
+                keeper = ""
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", keeper) and re.fullmatch(r"L[1-9][0-9]*", number):
+            return item_links.ItemLinkTarget(keeper, int(number[1:]), row.title, closed=False)
+    return None
+
+
 @dataclass(frozen=True)
 class NoRefusalAnswerDelivery:
     """The card has no active Studio answer delivery."""
@@ -90,7 +168,9 @@ class ForYouRow:
     decision: WordDecision | None = None
     tab: str = ""
     item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
-    requester_chain: tuple[ActionRequesterName, ...] = ()
+    requesters: InitVar[Requesters | None] = None
+    requester_chain: tuple[ActionRequesterName | str, ...] = field(init=False)
+    question_target: item_links.ItemLinkTarget | None = field(init=False)
     question_href: str = ""
     refusal_episode: str = ""
     filing_failures: int = 0
@@ -98,6 +178,24 @@ class ForYouRow:
     refusal: RefusalCard | None = field(default=None, kw_only=True)
     refusal_delivery: RefusalAnswerDelivery | NoRefusalAnswerDelivery = field(
         default=NoRefusalAnswerDelivery(), kw_only=True)
+
+    def __post_init__(self, requesters: Requesters | None) -> None:
+        """Resolve the sender and item for all sources. Counts need no staff lookup."""
+        target = _question_target(self) if self.question_href else None
+        object.__setattr__(self, "question_target", target)
+        if target is not None:
+            object.__setattr__(self, "item", ActionListItem(target.number))
+        elif match := re.fullmatch(r"question/[^/]+/L([1-9][0-9]*)[.]md", self.key):
+            object.__setattr__(self, "item", ActionListItem(int(match[1])))
+        references = {request.requester_reference or request.requested_by: request.requested_by for request in self.requests}
+        if not references:
+            label = self.requested_by or ("Found by the system check" if self.kind == "rebuild" else "")
+            references[self.requester_reference or self.requested_by] = label
+        senders: list[ActionRequesterName | str] = []
+        if requesters is not None:
+            for reference, label in references.items():
+                senders.extend(requesters.resolve(reference, label))
+        object.__setattr__(self, "requester_chain", tuple(senders))
 
     @property
     def is_question_card(self) -> bool:

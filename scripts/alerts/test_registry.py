@@ -57,7 +57,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_an_unreadable_key_or_file_shows_a_dash(self) -> None:
         configs = registry.Configs()
-        self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
+        self.assertEqual(registry.setting_text(registry.Setting("lint", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
 
     def test_cost_read_rows_show_their_threshold_and_repeat(self) -> None:
@@ -96,7 +96,6 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Per region and type streak")
         self.assertEqual(launch_problem.clears, "A confirmed launch in that region and type")
         self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
-        self.assertIsInstance(launch_problem.sender, registry.Built)
         self.assertIs(launch_problem.switch, registry.Switch.ON)
 
     def test_aws_failure_alerts_route_to_the_aws_notices_duty(self) -> None:
@@ -127,9 +126,10 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
         self.assertIs(alert.switch, registry.Switch.ON)
 
-    def test_save_fault_has_no_hold_and_uses_the_accounts_repeat(self) -> None:
+    def test_save_fault_has_no_hold_and_uses_its_own_repeat(self) -> None:
         alert, = (row for row in registry.alerts() if row.number == 79)
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "fault_bug.repeat_minutes=45\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "review_links.conf", "save_fault.repeat_minutes=45\n")
+        self.assertEqual(registry.parts_source(alert.repeats), "review_links.conf save_fault.repeat_minutes")
         self.assertEqual((alert.name, alert.goes_to), ("Save failed", "save-faults duty"))
         self.assertEqual(alert.clears, "A save succeeds on that page or all failed sources load, disappear or leave Review")
         self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")
@@ -148,9 +148,6 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(len(numbers), len(set(numbers)))
         for alert in registry.alerts():
             with self.subTest(alert=alert.number):
-                if isinstance(alert.sender, registry.Missing):
-                    self.assertIs(alert.switch, registry.Switch.LOCKED)
-                    continue
                 self.assertEqual(alert.switch is registry.Switch.LOCKED, bool(alert.locked))
                 for program in alert.program.split(", "):
                     if not program.startswith("/etc/"):

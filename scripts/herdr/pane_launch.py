@@ -75,7 +75,7 @@ class ImplicitClaudeHome:
         return self.home / ".claude.json"
 
     def environment(self, base: Mapping[str, str]) -> dict[str, str]:
-        environment = {**base, "HOME": str(self.home)}
+        environment = {**base, "HOME": str(self.home), "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
         _ = environment.pop("CLAUDE_CONFIG_DIR", None)
         return environment
 
@@ -119,6 +119,12 @@ class ProducerOwnerFromStaff(Enum):
     CURRENT = "the start uses the current staff binding"
 
 
+class ProducerProfileCheck(Enum):
+    LAUNCH_ARGUMENTS = "launch_arguments"
+    LIVE_TRANSFER = "live_transfer"
+    LIVE_ADOPTION = "live_adoption"
+
+
 @dataclass(frozen=True)
 class ProducerLaunchRequest:
     """The parent operation's selected conversation, backend, folder, and account."""
@@ -132,7 +138,7 @@ class ProducerLaunchRequest:
     revision: str = ""
     fork: ProducerForkReceipt | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
     owner_generation: int | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
-    live_transfer: bool = False
+    profile_check: ProducerProfileCheck = ProducerProfileCheck.LAUNCH_ARGUMENTS
 
     @property
     def environment_key(self) -> str:
@@ -151,8 +157,8 @@ class ProducerLaunchRequest:
             fields["fork"] = vars(self.fork)
         if isinstance(self.owner_generation, int):
             fields["owner_generation"] = self.owner_generation
-        if self.live_transfer:
-            fields["live_transfer"] = True
+        if self.profile_check is not ProducerProfileCheck.LAUNCH_ARGUMENTS:
+            fields["profile_check"] = self.profile_check.value
         return {**base, self.environment_key: json.dumps(fields)}
 
     def expected_launch(self, entry: NativePaneLaunch) -> CurrentLaunch:
@@ -178,7 +184,7 @@ def process_producer_launch_request(member: staff.StaffId) -> ProducerLaunchRequ
         settings=models_registry.LaunchSettings(*settings) if settings is not None else ProducerOwnerFromStaff.CURRENT,
         revision=request.get("revision", ""), fork=ProducerForkReceipt(**fork) if fork is not None else ProducerOwnerFromStaff.CURRENT,
         owner_generation=request.get("owner_generation", ProducerOwnerFromStaff.CURRENT),
-        live_transfer=request.get("live_transfer", False))
+        profile_check=ProducerProfileCheck(request.get("profile_check", ProducerProfileCheck.LAUNCH_ARGUMENTS.value)))
 
 
 def producer_launch_request_key(member: staff.StaffId) -> str:
@@ -205,7 +211,7 @@ class ProducerLaunchRequestFields(TypedDict):
     revision: NotRequired[str]
     fork: NotRequired[ProducerForkFields]
     owner_generation: NotRequired[int]
-    live_transfer: NotRequired[bool]
+    profile_check: NotRequired[str]
 
 
 @contextmanager
@@ -886,6 +892,7 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
     expected["session_id"] = owner.id
     expected["kind"] = (request.kind if test_role and isinstance(request, ProducerLaunchRequest) else
                         models_registry.producer_launch_settings(
+                            name=owner.name, staff_id=owner.id, kind=owner.kind,
                             configuration=_producer_publication_configuration.get()).kind)
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:
@@ -900,7 +907,12 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         if test_role and isinstance(request.settings, models_registry.LaunchSettings):
             if not request.revision or request.settings.kind != request.kind:
                 raise ValueError("producer publication has no bound profile revision")
-            if request.live_transfer:
+            if request.profile_check is ProducerProfileCheck.LIVE_ADOPTION:
+                client = cast(Callable[[str], NativePaneServer], import_module("scripts.herdr.herdr").Herdr)(path.stem)
+                verify_adoption = cast(Callable[[NativePaneServer, CurrentLaunch, models_registry.LaunchSettings, Path], None],
+                                       import_module("scripts.agents.stop_resume").verify_producer_conversation)
+                verify_adoption(client, observed_launch, request.settings, request.home)
+            elif request.profile_check is ProducerProfileCheck.LIVE_TRANSFER:
                 client = cast(Callable[[str], NativePaneServer], import_module("scripts.herdr.herdr").Herdr)(path.stem)
                 verify = cast(Callable[[NativePaneServer, str, str, models_registry.LaunchSettings], None],
                               import_module("scripts.agents.set_model").verify_live_pane_profile)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
 from scripts.lib.checkout_test_support import copy_runtime
 
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -159,7 +159,7 @@ def prepare_launcher_runtime(root: Path) -> tuple[Path, Path, Path]:
     home_lib.mkdir(parents=True, exist_ok=True)
     _ = shutil.copy2(source / "lib/process_group.py", home_lib / "process_group.py")
     for checkout in (root, root / ".claude"):
-        for relative in STARTUP_FILES:
+        for relative in TEST_STARTUP_FILES:
             destination = checkout / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             _ = shutil.copy2(source.parent / relative, destination)

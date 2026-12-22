@@ -10,7 +10,10 @@
 # live scene, keymap or window state. That also avoids the persisted-window-size
 # OIT crash. Linux only: on macOS Hana's config path ignores XDG_CONFIG_HOME.
 #
-# With --scene, scripts/hana_shot/strip_scene.py removes screens, cameras and Output tools.
+# With --scene, strip_scene.py removes cameras and the entire outermost assembly that owns each camera.
+# It keeps other Screens, even those without Capture or Output members.
+# It disconnects Screen Capture and Output members before switching them off and clearing their devices and targets.
+# It removes Screen Capture and Output tools outside Screens with their descendants and cables.
 # The scratch config receives the stripped scene and its toolbox.
 # Without it, Hana boots the reset scene, which makes a Screen.
 # A --scene run fails when the log shows a new Screen or dropped saved references.
@@ -106,7 +109,7 @@ mkdir -p "$SCRATCH/xdg/Hana"
 if [[ -n "$SCENE" ]]; then
     "$LIB/py" "$STRIP_SCENE" "$SCENE" "$SCRATCH/xdg/Hana/scene.hana.ron" >>"$LOG" 2>&1 || fail "strip_scene.py $SCENE"
     cp "$TOOLBOX" "$SCRATCH/xdg/Hana/toolbox.hana.ron" || fail "copy $TOOLBOX"
-    log "scene: $SCENE without screens, with its toolbox"
+    log "scene: $SCENE with its toolbox, cameras removed and Screen Capture and Output disconnected"
 fi
 
 # setsid gives the app its own process group, so cleanup reaches every child.

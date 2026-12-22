@@ -33,13 +33,13 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
-                                staff, the_list, update_registration)
+                                staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
-from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
+from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.statusline import rebuild_row
@@ -111,14 +111,14 @@ def rows_with_fixture_cards[**P](
         item = entry.item
         links = fields["links"]
         schedule = fields["schedule"]
-        parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""
+        parking_label = list_page.field_html("parked_until", item.parked_until, today, names, definition=workflow.FIXED) if fields["parked"] else ""
         body = list_page.details(
             entry, today, secret, reviews, names, fields["visibility"], fields["replies"],
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
-            change_keys=fields.get("change_keys", frozenset()), links=links,
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret, definition=workflow.FIXED),
+            change_keys=fields.get("change_keys", frozenset()), links=links, definition=workflow.FIXED,
         )
         revision = list_page.detail_revision(item, body, secret)
         start, end, _ = row.rpartition("</td></tr></tbody>")
@@ -285,12 +285,12 @@ class ListPageFixture(unittest.TestCase):
         config.mkdir()
         _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
+        write_workflow_fixture(config)
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
             + "role.producer=#90fe42\nrole.worker=#ff0404\n")
         _ = write_config_fixture(config / "review_links.conf",
-            "# whole: 1..20\ndelivery_tries=3\n# range: 0..300\ndelivery_pause_seconds=0\n"
-            + "# whole: 1..20\nfeedback_rows=5\n# whole: 1..20\nreview_words_rows=4\n"
+            "# whole: 1..20\nfeedback_rows=5\n# whole: 1..20\nreview_words_rows=4\n"
             + "# whole: 1..1440\nlater_soon_minutes=60\n"
             + "later_morning=09:00\n"
             + "later_week_day=Monday\nlater_week_time=09:00\n"
@@ -374,21 +374,29 @@ class ListPageFixture(unittest.TestCase):
  const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const fetchPage=window.fetch;
  const titlePosts=[];
- let responseType,etag,requestedTag,requestedDelta,change;
+ let responseType,etag,requestedTag,requestedDelta,change,reportFirst;
+ const firstResponse=new Promise(resolve=>reportFirst=resolve);
  window.fetch=async(path,options)=>{
   if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
   const response=await fetchPage(path,options);
-  if(path===location.pathname && options?.method!=='POST'){
+  if(path===location.pathname && options?.method!=='POST' && !options?.headers?.['X-Studio-Rows']){
    responseType=response.headers.get('Content-Type');
    etag=response.headers.get('ETag');
    const headers=new Headers(options.headers);
    requestedTag=headers.get('If-None-Match');
    requestedDelta=headers.get(DELTA_HEADER);
    change=responseType===DELTA_MEDIA ? await response.clone().json() : null;
+   reportFirst(response.clone());
   }
   return response;
  };
  try{
+  check(!row(24),'The first response omits the last row.');
+  const bug=document.querySelector('[data-filter-row="type"] [data-filter-value="bug"]');
+  check(bug.dataset.filterCount==='1' && document.querySelector('[data-list-count]').textContent.startsWith('24 of 24'),
+   'The filters count all items before the other rows arrive.');
+  await wait(()=>row(24));
+  check(document.querySelectorAll('[data-list-item]').length===24,'All 24 rows arrive once.');
   const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
   card().querySelector('.list-toggle').click();
   await wait(words);
@@ -400,12 +408,24 @@ class ListPageFixture(unittest.TestCase):
   const top=headTop();
   check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
   const initial=document.querySelector('[data-list]');
+  const kept=row(4),original=row(3);
+  const nodes=()=>document.querySelectorAll('[data-list-item] *').length;
+  const initialNodes=nodes();
+  const initialTag=document.querySelector('[data-page-status]').dataset.studioEtag;
   refreshPage();
-  await wait(()=>!initial.isConnected);
+  const first=await firstResponse;
   await paint();
-  check(responseType.startsWith('text/html') && !requestedDelta && !requestedTag && etag,
-   'The first refresh reads a full page without a validator.');
+  check(first.status===304 && (await first.text())==='' && requestedDelta==='1' && requestedTag===initialTag && etag===initialTag,
+   'The first refresh validates the page without a body.');
+  check(initial.isConnected && original===row(3),'The unchanged response keeps the page.');
+  check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('?counts=1')),
+   'The first render needs no counts request.');
   const {titleRequest,titleToken}=card().dataset;
+  const tasks=[];
+  const observer=PerformanceObserver.supportedEntryTypes.includes('longtask') ?
+   new PerformanceObserver(list=>tasks.push(...list.getEntries())) : null;
+  observer?.observe({type:'longtask'});
+  const table=original.parentNode;
   let shown=etag;
   for(const [step,applied,number] of [
    ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
@@ -419,6 +439,9 @@ class ListPageFixture(unittest.TestCase):
    await paint();
    check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
     step+' receives a delta from the displayed ETag.');
+   const timing=document.querySelector('[data-status-render]');
+   check(timing.textContent==='render 0.07 s' && timing.title==='Median 5.15 s of the last 6 renders.',
+    step+' uses the delta header time and build history.');
    if(step==='remove') check(change?.removed.length===1 && change.removed[0].endsWith('/L'+number) && change.rows==='',
     'The removed row is the only change.');
    else check(change?.rows.match(/<tbody data-list-item/g)?.length===1 && change.rows.includes('data-number="'+number+'"'),
@@ -428,6 +451,14 @@ class ListPageFixture(unittest.TestCase):
    check(recordIsOpen(card()) && words()?.value==='Keep this Studio draft.' && document.activeElement===words(),
     step+' keeps the open card, draft and focus.');
    check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
+   check(row(4)===kept && !original.isConnected,step+' replaces only the changed rows.');
+   if(step==='change'){
+    tasks.push(...(observer?.takeRecords() ?? []));
+    observer?.disconnect();
+    check(tasks.every(task=>task.duration<=100),'No changed refresh task exceeds 100 ms.');
+    check(table===row(3).parentNode && initial.isConnected,'A title change keeps the table and the list in place.');
+    check(nodes()===initialNodes,'A title change keeps the node count stable.');
+   }
    shown=etag;
   }
   const filter=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
@@ -479,19 +510,23 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool, seen: str) -> None:
+            def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
+                                request_started: float, *, conditional: bool, seen: str) -> None:
+                page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, conditional=conditional, seen=seen)
+                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if content_type == studio_page.DELTA_MEDIA:
+                    headers[studio_page.RENDER_HEADER] = "0.07,5.15,6"
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
-                        and self.headers.get("Sec-Fetch-Mode") == "navigate"):
+                        and self.is_page_load()):
                     content = content.replace(b'</body>', probe + b'</body>')
                     prepared = b''
                 super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
@@ -535,7 +570,8 @@ class ListPageFixture(unittest.TestCase):
         with (patch.object(serve, "ReviewLinksHandler", Handler),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(serve.ReviewLinksServer, "list_review_version", return_value=""),
+              patch.object(serve.ReviewLinksServer, "list_review_records",
+                           return_value=list_page.LinkedReviewRead.FROM_DISK),
               patch.object(list_page, "recover_pending"),
               # The fixture controls when the background worker publishes a clock refresh.
               patch.object(studio_cache.StudioPageCache, "_warm_once", warm_clock),
@@ -553,8 +589,10 @@ class ListPageFixture(unittest.TestCase):
                     finally:
                         chrome.navigate("about:blank")
                 else:
-                    with self.firefox().single_origin_page(destination, 1440, 960, reduced_motion=True):
-                        self.assertTrue(complete.wait(20), "Firefox did not report the Studio refresh.")
+                    firefox = self.firefox()
+                    with firefox.single_origin_page(destination, 1440, 960, reduced_motion=True):
+                        if not complete.wait(20):
+                            self.fail(firefox.probe_failure("Firefox did not report the Studio refresh."))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -577,11 +615,11 @@ class ListPageFixture(unittest.TestCase):
                 if complete is None:
                     browser.wait_for_load(destination)
                 elif not complete.wait(45):
-                    raise TimeoutError("Firefox did not report the page result")
+                    raise TimeoutError(browser.probe_failure("Firefox did not report the page result."))
                 if path is not None:
                     browser.screenshot(path)
         except (OSError, RuntimeError) as error:
-            raise RuntimeError(f"Firefox could not show {destination}") from error
+            raise RuntimeError(f"Firefox could not show {destination}. {error}") from error
         return subprocess.CompletedProcess(destination, 0, "", "")
 
     def firefox_probe(self, page: bytes, *, window_size: tuple[int, int] | None = None) -> list[list[str]]:
@@ -648,12 +686,11 @@ class ListPageFixture(unittest.TestCase):
   const settled=()=>filed || dialog.open && !error.hidden && !send.disabled;
   send.click();
   if(dialog.open) throw new Error('Send did not close the window.');
-  await until(document.body,settled,'First send');
   if(__RETRY__){
-   if(!dialog.open) throw new Error('The lost reply did not reopen the window.');
-   send.click();
-   await until(document.body,settled,'Retry');
+   await until(document.body,()=>filed || dialog.open && send.disabled,'The lost reply');
+   if(filed || !dialog.open || !error.hidden) throw new Error('The lost reply did not reopen the window without an error.');
   }
+  await until(document.body,settled,'Send');
   if(!filed || dialog.open) throw new Error(error.textContent || 'The List did not confirm the item.');
   const receipt = document.querySelector('[data-report-receipt]')?.textContent;
   if(__KIND__==='bug' && receipt !== 'List item 1. Owner morty. Producer morty.')
@@ -931,7 +968,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   form().querySelector('[value="remove"]').click();
   if(testCase==='scoped' || closed){
    const scope=closed ? 'this' : 'all';
-   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   const dialog=document.querySelector('.schedule-dialog[open]');
    dialog.querySelector('[value="'+scope+'"]').click();
    dialog.querySelector('[data-done]').click();
    await studioUntil(()=>post,'Remove sends the chosen scope.');
@@ -1567,6 +1604,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = browser.command("Emulation.setEmulatedMedia",
             {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}, browser.session)
         browser.navigate(origin + studio_page.PAGE_PATH + fragment)
+        # A page load can show a kept page first. Wait for the current version.
+        loaded = browser.command("Runtime.evaluate", {"expression": """(async()=>{
+ while(document.querySelector('[data-studio-old]')) await new Promise(resolve=>setTimeout(resolve,25));
+})()""", "awaitPromise": True, "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", loaded, loaded)
 
     def studio_review_check(self, steps: str) -> None:
         browser = self.chrome()
@@ -1649,9 +1691,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         loads = "const linkedChangeLoads=new WeakMap();"
         loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
         change_key = "const key=card.dataset.studioChange;"
-        saving = "    card.dataset.changeSaving='true';"
+        saving = "    pendingChangeVerdicts.set(key,action);"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
-        finish = "    quick.forEach(control=>control.disabled=false);\n    refreshAfterListSave(refresh);"
+        finish = "     form.syncSendLabels?.();\n    }\n    refreshAfterListSave(refresh);"
         refresh_ready = "restorePictureDeletes();"
         for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
             self.assertIn(original, list_page.SCRIPT)
@@ -1671,7 +1713,8 @@ document.addEventListener('click',()=>delete window.fixturePendingChange,true);
     if(action) fixtureUnconfirmedVerdict={key,action,view};
     showNotice(reason);
    },undone:showNotice,""", 1)
-                  .replace(finish, r"""    quick.forEach(control=>control.disabled=false);
+                  .replace(finish, r"""     form.syncSendLabels?.();
+    }
     const refreshed=refreshAfterListSave(refresh);
     const finishChange=()=>{
      if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
@@ -1752,12 +1795,14 @@ window.fixtureRefreshList=async()=>{
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
- const ready=(condition,label,pending=window.fixturePendingChange)=>{
-  if(condition()) return Promise.resolve();
-  const complete=pending ? new Promise(resolve=>{
-   pending.addEventListener('fixture-change-finished',()=>resolve('The change finished without '+label+'.'),{once:true});
-  }) : new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
-  return until(condition,complete);
+ const ready=async(condition,label,pending=window.fixturePendingChange)=>{
+  // A verdict shows at the press, so a wait for the saved result starts after the change finishes.
+  if(pending){
+   await new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
+   if(!condition()) throw new Error('The change finished without '+label+'.');
+  }
+  if(condition()) return;
+  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000)));
  };
  const press=(number,action,text)=>{
   const control=button(number,action);
@@ -1808,6 +1853,30 @@ window.fixtureRefreshList=async()=>{
         action = review_page.submit_linked_change(status.root, browser, fields, status)
         assert isinstance(action.delivery, change_page.MessageDelivery)
         status.record(action.delivery)
+
+    def seed_old_change_ask(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
+                            row: str, words: str) -> None:
+        """Keep the phase 4 migration tests on the previous record format."""
+        question = change_page.OpenQuestion("list-" + uuid4().hex[:8], words, change_page.NoDelivery())
+        with status.locked():
+            slots = status.slots(page, row)
+            change_page.retain_linked_exchange(status, page, change_page.answer_row(replace(page, rows=(row,)), row),
+                                               slots, page.production)
+            status.write_slots(page, row, replace(slots, question=question))
+        change_review.record_review_log(page.review_list, row, "question: " + words, page.production,
+                                        feedback_request_id=question.question_id)
+
+    def open_work_question(self, item: list_records.ListItem, row: str) -> question_record.Question:
+        saved = list_records.load(MORTY.id, item.id)
+        question, = [entry for entry in list_question_delivery.work_questions(saved, "sdlc/" + row)
+                     if entry.answer is None]
+        return question
+
+    def reply_to_work_question(self, item: list_records.ListItem, row: str, words: str) -> None:
+        question = self.open_work_question(item, row)
+        with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
+                                            "--question", question.question_id, "--text", words]), 0)
 
     def seed_linked_change_question(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus) -> None:
         words = 'Does the window stay open?'
@@ -2265,7 +2334,7 @@ window.fixtureRefreshList=async()=>{
                                 schedule: list_page.DisplayedSchedule = list_records.NoSchedule.UNSET) -> str:
         progress = list_page.item_progress(entry.item, names, schedule)
         return list_page.detail_panel(entry, sections, today, names, list_page.UnreadItemReplies({identity: today for identity in unread_answers}),
-                                      progress, schedule=schedule)
+                                      progress, schedule=schedule, definition=workflow.FIXED)
 
     def legacy_log(self, *lines: str) -> str:
         item = self.add("Keep the original log")
@@ -2311,6 +2380,7 @@ window.fixtureRefreshList=async()=>{
         _ = self.enterContext(patch.object(the_list, "now", return_value=NOW))
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
         _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
+        _ = self.enterContext(patch.object(the_list, "_list_producer_check_wait_seconds", return_value=TEST_HANG_GUARD_SECS))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
         # The tests of the Closed rows run with the Settings switch on; StudioClosedSwitchTests turn it off.
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))
@@ -2760,7 +2830,8 @@ window.fixtureRefreshList=async()=>{
  };
  repairButton().click();
 """)
-                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().hasAttribute('data-send-held')")
+                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().dataset.state==='Working' && "
+                                 + "!repairRow().hasAttribute('data-send-held')")
                 _ = self.studio_evaluate("document.querySelector('[data-send-undo] button').click()")
                 self.studio_wait("document.querySelector('[data-send-undo]').textContent.includes('Checking the result')")
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
@@ -2784,7 +2855,7 @@ window.fixtureRefreshList=async()=>{
         lose_hold_result = scenario == "lost hold result"
         tell_after_failure = scenario == "tell"
         tell_words = "A separate Tell before the retry."
-        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={int(lose_hold_result)}\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={int(lose_hold_result)}\n")
         posted: list[dict[str, list[str]]] = []
         tells: list[str] = []
         accepted: set[tuple[staff.StaffId, str]] = set()
@@ -3199,7 +3270,6 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
         item = self.add("Keep the original priority request", number=1)
         second = self.add("Set a different priority", number=2)
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         complete = threading.Event()
         write_started = threading.Event()
         release_write = threading.Event()
@@ -3263,11 +3333,15 @@ function until(condition,message,handled){
   let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
-  if(mode==='early' || beforePost) frame.contentDocument.querySelector('[data-list]').dataset.requestTimeoutSeconds='1';
+  const {dataset}=frame.contentDocument.querySelector('[data-list]');
+  const requestTimeout=dataset.requestTimeoutSeconds;
+  if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
   const intercept=async(path,options={})=>{
    const url=new URL(path,win.location.href),data=options.body;
    if(data?.get?.('action')==='top'){
     topRequests.push(data.get('request'));
+    // Only the first priority POST uses the short timeout. Its timer runs now.
+    dataset.requestTimeoutSeconds=requestTimeout;
     firstTop ??= new URLSearchParams(data);
     reportProgress();
     if(beforePost && topRequests.length===1){
@@ -3593,7 +3667,7 @@ async function applyActionWords(""", 1)
                 browser = self.firefox()
                 with browser.page(f"http://127.0.0.1:{server.server_port}/proof", 1440, 900):
                     if not complete.wait(45):
-                        self.fail(f"Firefox did not report the result. {browser.script('return document.title;', [])}")
+                        self.fail(browser.probe_failure("Firefox did not report the result."))
                 self.assertEqual(results, [[]])
             finally:
                 release_write.set()
@@ -3629,7 +3703,8 @@ async function applyActionWords(""", 1)
 const nativeFetch=fetch, nativeTimeout=setTimeout, errors=[], reads=[],posts=[];
 let original=MARKUP,holdPost=false,finishPost,failRefresh=false,realFeedback=false,lostReplies=0;
 window.setInterval=()=>0;window.clearInterval=()=>{};
-window.fetch=withDeliveredSeenResponse(async(_path,options={})=>{
+window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
+ if(path==='/console/for-you.html') return new Promise(()=>{});
  if(options.method==='POST'){
   const fields=new URLSearchParams(options.body);posts.push(fields);
   if(realFeedback){

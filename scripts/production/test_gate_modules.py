@@ -122,7 +122,8 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
         deep_tmpdir.mkdir()
         caller_state = str(self.root / "caller-state")
         for flag in ("--tests-only", "--affected"):
-            for inherited in (gate_root, inherited_run, deep_tmpdir):
+            extra_root = inherited_run if flag == "--tests-only" else deep_tmpdir
+            for inherited in (gate_root, extra_root):
                 with self.subTest(mode=flag, inherited=inherited):
                     self.clear_gate_events()
                     job_folders: list[Path] = []

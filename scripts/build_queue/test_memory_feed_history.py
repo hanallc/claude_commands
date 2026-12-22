@@ -7,7 +7,10 @@ from scripts.build_queue import (
 )
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
+import ctypes
 import functools
+import gc
+from hashlib import sha256
 import json
 import io
 import os
@@ -27,6 +30,7 @@ import sys
 import textwrap
 import tempfile
 import time
+import weakref
 from types import SimpleNamespace
 from typing import Literal, cast, override
 from unittest import mock
@@ -161,6 +165,30 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(page["read_at"], 200_000)
         self.assertEqual(page["read_error"], "queue unavailable")
 
+    def test_cost_read_failures_keep_the_feed_alive_and_preserve_the_last_costs(self) -> None:
+        saved = aws_costs.empty_costs(AWS_COST_TIME)
+        saved["read_at"] = AWS_COST_TIME
+        reports: list[dict[str, object]] = []
+        errors = io.StringIO()
+
+        def advance(_seconds: float) -> None:
+            report = (self.output / memory_feed.REPORT_NAME).read_text()
+            reports.append(cast(dict[str, object], json.loads(report)))
+            if len(reports) == 3:
+                raise FeedStopped
+            self.assertEqual(memory_feed.main(["refresh-report"]), 0)
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(aws_costs, "read_saved_costs", side_effect=[
+                  ledger.LedgerUnavailable("first read"), saved, ledger.LedgerUnavailable("later read")]) as costs,
+              mock.patch.object(time, "sleep", side_effect=advance), redirect_stderr(errors),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+        first = cast(int, costs.call_args_list[0].args[0])
+        self.assertEqual([report["aws_costs"] for report in reports], [aws_costs.empty_costs(first), saved, saved])
+        self.assertEqual(errors.getvalue().count("cannot read AWS costs"), 2)
+
     def test_missing_pressure_has_a_named_state(self) -> None:
         pressure = memory_feed.read_stalls()
         self.assertIsInstance(pressure["some"], memory_feed.PressureNotRecorded)
@@ -174,6 +202,37 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(configuration.history_days, 11)
         self.assertEqual(configuration.swap_rows, 4)
         self.assertEqual(configuration.report_refresh_seconds, 600)
+
+    def test_refresh_releases_chart_rows_and_keeps_the_published_report(self) -> None:
+        sections: list[weakref.ReferenceType[memory_feed.ReportSections]] = []
+
+        def report(days: int) -> memory_feed.ReportSections:
+            result = memory_feed.ReportSections(days, (), "start", "end", 1, "UTC")
+            sections.append(weakref.ref(result))
+            return result
+
+        def first_sleep(_seconds: float) -> None:
+            self.assertIsNone(sections[0]())
+            raise FeedStopped
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(memory_feed, "report_reading", new=report),
+              mock.patch.object(memory_feed, "release_refresh_memory", wraps=memory_feed.release_refresh_memory) as trim,
+              mock.patch.object(time, "sleep", side_effect=first_sleep),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+        trim.assert_called_once()
+        self.assertIsNone(sections[0]())
+        text = (self.output / memory_feed.REPORT_NAME).read_bytes()
+        page = cast(dict[str, object], json.loads((self.output / "memory.json").read_bytes()))
+        self.assertEqual(page["report_version"], sha256(text).hexdigest()[:memory_feed.REPORT_VERSION_LENGTH])
+
+    def test_refresh_without_malloc_trim_still_collects_cycles(self) -> None:
+        with (mock.patch.object(ctypes, "CDLL", return_value=object()),
+              mock.patch.object(gc, "collect") as collect):
+            memory_feed.release_refresh_memory()
+        collect.assert_called_once()
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
         for request_refresh, expected in ((False, [1, 1, 2]), (True, [1, 2, 2])):
@@ -927,6 +986,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             ("scripts/herdr/pane_reader.py", True),
             ("scripts/mac_test/command_capture.py", True),
             ("scripts/mac_test/offload.py", True),
+            ("scripts/mac_test/offload_folder_record.py", True),
             ("scripts/buildlog/charts.py", True),
             ("scripts/buildlog/holds.py", True),
             ("scripts/production/hold_words.py", True),
@@ -978,14 +1038,23 @@ class MemoryFeedTests(MemoryFeedFixture):
 
     def test_each_wait_state_keeps_its_reason_and_the_other_readings(self) -> None:
         words = fixture_hold_words()
-        with mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
-            _ = build_hold.write_hold(fixture.root / "holders", build_hold.HolderIdentity("research", "research"),
-                "a disk walk", build_hold.NoReleaseEta(), datetime.fromtimestamp(fixture.clock.now(), UTC), words=words)
-            request = fixture.service_request()
-            waiting, = fixture.server.handle_request(request)
-            assert isinstance(waiting, wire.Wait)
-            held_step, = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.waiting
-        assert isinstance(held_step.reason, admission_records.HomeHeld)
+        held_reasons: list[admission_records.HomeHeld] = []
+        for has_saved_words in (False, True):
+            with mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
+                holders = fixture.root / "holders"
+                _ = build_hold.write_hold(holders, build_hold.HolderIdentity("research", "research"),
+                    "a disk walk", build_hold.NoReleaseEta(), datetime.fromtimestamp(fixture.clock.now(), UTC))
+                if has_saved_words:
+                    path = build_hold.holder_path(holders, "research")
+                    record = cast(dict[str, object], json.loads(path.read_text()))
+                    _ = path.write_text(json.dumps({**record, "words": hold_words.words_record(words)}) + "\n")
+                request = fixture.service_request()
+                waiting, = fixture.server.handle_request(request)
+                assert isinstance(waiting, wire.Wait)
+                held_step, = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.waiting
+            assert isinstance(held_step.reason, admission_records.HomeHeld)
+            held_reasons.append(held_step.reason)
+        held_without_words, held_with_words = held_reasons
         hold_reason = "natedev is held by research for a disk walk; waiting for release"
         reasons = (
             (admission_records.PressureUnavailable("cannot read /private/proc/pressure/memory"), "/private/proc/pressure/memory", False),
@@ -993,7 +1062,8 @@ class MemoryFeedTests(MemoryFeedFixture):
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
             (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for memory on natedev", True),
-            (held_step.reason, hold_reason + " | " + hold_words.words_line(words), False),
+            (held_without_words, hold_reason, False),
+            (held_with_words, hold_reason + " | " + hold_words.words_line(words), False),
         )
         for reason, expected, has_blocker in reasons:
             with self.subTest(reason=reason):
@@ -1010,6 +1080,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 row = page["waiters"][-1 if has_blocker else 0]
                 self.assertIn(expected, row["reason"])
                 if isinstance(reason, admission_records.HomeHeld):
+                    self.assertEqual(row["reason"], expected)
                     self.assertEqual(row.get("why"), "build hold")
                 if isinstance(reason, placement.CargoFolderWait):
                     self.assertEqual(row["name"], "fixture: nextest")
@@ -1295,7 +1366,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         accepted = re.search(r'^case "\$CMD" in\n    ([\w|-]+)\) ;;', script.read_text(), re.MULTILINE)
         assert accepted is not None
         verbs = set(accepted[1].split("|"))
-        jobs = (("gate.py",), ("gate.py", "--tests-only"), ("gate.py", "--nightly"),
+        jobs = (("gate.py",), ("gate.py", "--tests-only"), ("gate.py", "--types-only"),
                 ("gate.py", "--promote-only"), ("gate.py", "--affected"), ("gate.py", "--affected", "--module", "test_sample"))
         recorded_jobs: list[str] = []
         for command in jobs:
@@ -1406,6 +1477,64 @@ class MemoryFeedTests(MemoryFeedFixture):
                     with self.subTest(pid=row["pid"]):
                         self.assertTrue(row["name"].strip())
                         self.assertNotIn(row["name"], {"run", "Build step", "Between steps", "Unknown program"})
+
+    def test_move_progress_uses_only_the_top_level_bump_record(self) -> None:
+        fixture = self.bump_fixture()
+        expected = person_actions.bump_progress(fixture.state_dir)
+        state = fixture.state_dir / "state.json"
+        data = cast(dict[str, object], json.loads(state.read_bytes()))
+        data["ledger"] = {"unrelated": "large" * 100000, "bumps": {}}
+        _ = state.write_text(json.dumps(data, separators=(",", ":")))
+        self.assertTrue(expected.refusals)
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
+
+    def test_move_progress_rejects_a_null_last_duplicate_move_time(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        data = cast(dict[str, object], json.loads(path.read_bytes()))
+        bumps = cast(dict[str, object], data["bumps"])
+        move = person_actions.AppliedBump("step", fixture.fixture_owner(200, "200"), 1.0, "user", 2, 1, 3.0)
+        bumps["moves"] = {"step": codec.snapshot_value(move)}
+        valid = json.dumps(data, separators=(",", ":"))
+        self.assertIn('"at":3.0', valid)
+        _ = path.write_text(valid.replace('"at":3.0', '"at":3,"at":null'))
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+
+    def test_move_progress_rejects_a_5000_digit_ledger_integer(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        valid = path.read_bytes()
+        self.assertTrue(valid.startswith(b"{"))
+        _ = path.write_bytes(b'{"large":' + b"9" * 5000 + b"," + valid[1:])
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+
+    def test_move_progress_accepts_utf16_state(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        expected = person_actions.bump_progress(fixture.state_dir)
+        self.assertTrue(expected.refusals)
+        _ = path.write_bytes(path.read_text().encode("utf-16"))
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
+
+    def test_move_progress_rejects_corrupt_json_outside_bumps(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        valid = path.read_bytes()
+        self.assertTrue(memory_feed.move_progress(fixture.state_dir).refusals)
+        _ = path.write_bytes(valid.replace(b'"ledger":', b'"ledger":!,', 1))
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+
+    def test_move_progress_discards_large_move_history(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        data = cast(dict[str, object], json.loads(path.read_bytes()))
+        bumps = cast(dict[str, object], data["bumps"])
+        expected = person_actions.bump_progress(fixture.state_dir)
+        move = person_actions.AppliedBump("step", fixture.fixture_owner(200, "200"), 1.0, "user", 2, 1, 3.0)
+        bumps["moves"] = dict.fromkeys(map(str, range(10000)), codec.snapshot_value(move))
+        _ = path.write_text(json.dumps(data, separators=(",", ":")))
+        self.assertEqual(len(person_actions.bump_progress(fixture.state_dir).moves), 10000)
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
 
     def test_bump_notices_show_saved_time_and_refusal_until_the_pass(self) -> None:
         fixture = self.bump_fixture()
@@ -1683,6 +1812,37 @@ class MemoryFeedTests(MemoryFeedFixture):
             with self.subTest(display="caller"):
                 self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
 
+    def test_all_targets_excluded_names_each_target_in_the_row_and_tooltip(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, mac_linux_candidate, placement_request,
+        )
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=0\nlanes.mac.hana=0\n")
+            step = placement_request(fixture)
+            guest = replace(mac_linux_candidate(), eligibility=placement.FixedExclusion("command"))
+            candidates = (*step.constraints.candidates, guest, local_candidate(fixture))
+            request = replace(step, constraints=replace(step.constraints, candidates=candidates),
+                identity=replace(step.identity, verify=admission_records.VerifyCall("test", "verify test", 1, 1)))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            waiter, = view.reading.view.waiting
+            self.assertIsInstance(waiter.reason, placement.AllTargetsExcluded)
+            self.assertEqual(waiter.reason, placement.all_targets_excluded(reply.eligibility))
+            expected = ("all targets excluded · mac: repository lane is closed · "
+                        "mac-linux: the target does not support this command · natedev: the fixture lane on natedev is 0")
+            self.assertEqual(limits_view.wait_words(waiter.reason).one, "1 run waits · " + expected)
+            with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)):
+                page = memory_feed.reading()
+            row, = page["waiters"]
+            self.assertEqual(row["reason"], expected)
+            self.assertEqual(row.get("candidate_reasons"), expected)
+            tips, table = self.render_assignment_table(cast(dict[str, object], json.loads(memory_feed.page_json(page))))
+            self.assertIn(expected, "\n".join(tips["waiters"][0]))
+            self.assertIn("all targets excluded", table)
+
     def test_verify_wait_with_a_closed_natedev_lane_lists_the_mac(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
@@ -1713,6 +1873,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(row["pid"], request.owner.pid)
             self.assertEqual(row.get("runs_on"), "mac")
             self.assertEqual(row.get("targets"), ["mac"])
+            self.assertEqual(row["reason"], "waiting for mac")
 
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
@@ -1933,14 +2094,13 @@ class MemoryFeedTests(MemoryFeedFixture):
                          ["natedev or mac", "natedev",
                           "natedev"])
 
-        legacy_words = " | nate's words: not recorded"
-        hold = "build hold by fixture owner until released — fixture hold" + legacy_words
+        hold = "build hold by fixture owner until released — fixture hold"
         disk = "the target needs more disk space"
         cases: tuple[tuple[Literal["claim", "hold", "outage", "free", "staging hold", "two holds"],
                            bool, bool, str, str, str, bool], ...] = (
             ("claim", True, False, "", "Mac: busy with nextest hana_catalyst", "busy with nextest hana_catalyst", False),
             ("claim", False, False, "", "Mac: busy with nextest hana_catalyst", "—", False),
-            ("hold", False, False, "", "Mac: blocked by fixture owner until released" + legacy_words, hold, False),
+            ("hold", False, False, "", "Mac: blocked by fixture owner until released", hold, False),
             ("hold", False, True, "", "", hold, False),
             ("hold", False, False, "blocked", "", hold, False),
             ("staging hold", False, False, "blocked", "", "blocked", False),
@@ -1964,7 +2124,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 self.assertEqual(rows[0]["machine_waits"], [*waits,
                     memory_feed.MachineWait(machine="mac", place=1, reason=mac_reason)])
 
-        staging_hold = "build hold by staging owner until released — fixture hold" + legacy_words
+        staging_hold = "build hold by staging owner until released — fixture hold"
         pinned_cases: tuple[tuple[Literal["hold", "two holds", "staging only", "staging second"],
                                   bool, str, str, str], ...] = (
             ("two holds", False, "mac-staging", "", staging_hold),
@@ -2224,7 +2384,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                    + "idle 10 min; /build:mac unblock clears it.")
         cases = (
             ("idle", 0, words, blocked + " | " + hold_words.words_line(words)),
-            ("idle", 0, UNRECORDED_WORDS, blocked + " | nate's words: not recorded"),
+            ("idle", 0, UNRECORDED_WORDS, blocked),
             ("busy", 0, UNRECORDED_WORDS, ""),
             ("unreachable", 0, UNRECORDED_WORDS, "MAC UNREACHABLE until 07:38: 7 steps wait for the Mac."),
             ("unreadable", 0, UNRECORDED_WORDS, "MAC IDLE WATCH: Mac state unreadable: P15 F11 L0 run."),
@@ -2514,7 +2674,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             cases = (("--affected",), ("--affected", "--full"), ("--affected", "--module", "test_sample")) if mode == SuiteMode.TARGETED.value else (
                 ("--unit", "devtools", "--merge-branch", "sdlc"),
                 ("--tests-only", "--full"), ("--tests-only", "--module", "test_sample"),
-                ("--nightly", "--merge-branch", "sdlc"), ("--promote-only",))
+                ("--types-only", "--merge-branch", "sdlc"), ("--promote-only",))
             for arguments in (*cases, memory_feed.CommandUnreadable("missing cmdline"), admission_records.PidNotRecorded()):
                 with self.subTest(mode=mode, arguments=arguments):
                     argv = ("python3", "gate.py", *arguments) if isinstance(arguments, tuple) else ()
@@ -2855,14 +3015,14 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(list(stops), [group.group_id])
         view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([
-            state(group, view, running=True, line=line({}, "", 0)),
-            state(held, view, running=False, line=line(stops, "", 0)),
-            state(group, view, running=False, line=line(stops, "linus x", 63)),
-            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
-            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
-            state(group, view, running=False, line=line({}, "linus x", 63)),
-            state(group, view, running=False, line=line({}, "", 63)),
-            state(group, view, running=False, line=line({}, "", 0))], [
+            state(group, view, running=True, line=line({}, {}, 0)),
+            state(held, view, running=False, line=line(stops, {}, 0)),
+            state(group, view, running=False, line=line(stops, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, {}, 0)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, {}, 0)),
+            state(group, view, running=False, line=line({}, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({}, {"other": "other x"}, 63)),
+            state(group, view, running=False, line=line({}, {}, 0))], [
             f"The merge unit prepares test run {group.run_count + 1}.",
             "held, because a test run gave no result. Waits for the merge unit to send the merge group again",
             "stopped, because the copy to the Mac failed at the last step",
@@ -4304,6 +4464,33 @@ class MemoryFeedTests(MemoryFeedFixture):
         # fixture-1 keeps a gate_job that says the job is not recorded, so its mode does not name a job.
         self.assertEqual([(run["id"], run["job"]) for run in billed["runs_list"]],
                          [("fixture-0", "test all"), ("fixture-1", None), ("fixture-2", "test affected")])
+
+    def test_builds_reads_all_days_when_cost_files_change_on_both_attempts(self) -> None:
+        book = write_aws_cost_fixture(self.root)
+        bill, = book.bill_paths()
+        check = ledger.CostLedger.require_current_report_inputs
+        checks = 0
+
+        def change_bill(source: ledger.CostLedger, inputs: ledger.ReportDayInputs) -> None:
+            nonlocal checks
+            checks += 1
+            with bill.open("a") as stream:
+                _ = stream.write(" ")
+            check(source, inputs)
+
+        with mock.patch.object(ledger.CostLedger, "require_current_report_inputs", new=change_bill):
+            actual = aws_costs.read_saved_costs(AWS_COST_TIME)
+        self.assertEqual(checks, 2)
+        self.assertEqual(actual["days"], aws_costs.read_saved_costs(AWS_COST_TIME)["days"])
+        self.assertEqual(actual["days"][1]["amount_usd"], "12.00")
+
+    def test_builds_reads_all_days_when_the_kept_report_is_unavailable(self) -> None:
+        _ = write_aws_cost_fixture(self.root)
+        with mock.patch.object(ledger.CostLedger, "kept_build_report",
+                               side_effect=ledger.LedgerUnavailable("unavailable")) as kept:
+            actual = aws_costs.read_saved_costs(AWS_COST_TIME)
+        kept.assert_called_once()
+        self.assertEqual(actual["days"], aws_costs.read_saved_costs(AWS_COST_TIME)["days"])
 
     def test_aws_cost_feed_uses_the_same_day_amount_as_the_guard(self) -> None:
         book = write_aws_cost_fixture(self.root)

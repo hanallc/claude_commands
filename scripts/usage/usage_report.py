@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Report named usage metrics from the ledger without reading logs or changing it."""
+"""Collect new usage and report named metrics from the ledger."""
 
 from __future__ import annotations
 try:
@@ -924,7 +924,7 @@ class DefaultGrouping:
 
 class ReportArguments(argparse.Namespace):
     metric: str
-    db: Path
+    db: Path | collect.DefaultStore
     production_docs: outcomes.ProductionScope
     by: str | DefaultGrouping
     since: str
@@ -935,7 +935,7 @@ class ReportArguments(argparse.Namespace):
     def __init__(self) -> None:
         super().__init__()
         self.metric = ""
-        self.db = collect.store_path()
+        self.db = collect.DefaultStore()
         self.production_docs = outcomes.default_sources().production_docs
         self.by = DefaultGrouping()
         self.since = ""
@@ -999,7 +999,8 @@ def main(argv: Sequence[str] = ()) -> int:
             print("\n".join(f"{metric.name} — {metric.description}" for metric in METRICS.values()))
             return 0
         request = report_request(args)
-        with closing(open_read_store(args.db)) as db:
+        path = args.db.for_report() if isinstance(args.db, collect.DefaultStore) else args.db
+        with closing(open_read_store(path)) as db:
             check_store_version(db)
             resolver = session_staff.RowResolver(staff.snapshot())
             register_report_functions(db, unit_worktrees(args.production_docs, resolver=resolver), resolver=resolver)

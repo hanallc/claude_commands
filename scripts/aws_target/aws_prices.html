@@ -1458,21 +1458,30 @@ function showImageReadStatus(text) {
 imageReadButton.addEventListener("click", async () => {
   const focused = imageReadButton === document.activeElement;
   imageReadButton.disabled = true;
-  showImageReadStatus("Reading images…");
+  imageReadButton.textContent = "Reading";
+  showImageReadStatus("");
   updates.abandon();
   try {
-    const response = await fetch("/console/aws/image-read", {method: "POST",
+    const path = "/console/aws/image-read";
+    const response = await fetch(path, {method: "POST",
       headers: {"Content-Type": "application/x-www-form-urlencoded"},
       body: new URLSearchParams({read_images: "now"})});
-    if (!response.ok) {
-      const result = await response.json().catch(() => ({}));
-      throw new Error(result.reason || "Image storage could not be read. Try again.");
+    let result = await response.json();
+    const failure = "Image storage could not be read. Try again.";
+    if (!response.ok) throw new Error(result.reason || failure);
+    while (result.state === "reading") {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const status = await fetch(path + "?status=1", {cache: "no-store"});
+      if (!status.ok) throw new Error(failure);
+      result = await status.json();
     }
+    if (!result.last_read_at) throw new Error(failure);
     await updates.refresh(true);
-    showImageReadStatus("");
+    if (result.state === "failed") showImageReadStatus("Read failed in " + result.failed_regions.join(", ") + ".");
   } catch (error) {
     showImageReadStatus(error.message || "Image storage could not be read. Try again.");
   } finally {
+    imageReadButton.textContent = "Read now";
     imageReadButton.disabled = false;
     if (focused && document.activeElement === document.body) imageReadButton.focus({preventScroll: true});
   }

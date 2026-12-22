@@ -25,6 +25,8 @@ from scripts.maintenance.settings import Schedule, schedule
 
 
 if TYPE_CHECKING:
+    from scripts.agents import pane_record
+    from scripts.herdr import detection_rules
     from scripts.production import staff
 
 
@@ -45,14 +47,58 @@ def upkeep() -> None:
             print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
 
 
-def _already_running(row: staff.StaffRow) -> bool:
+def _copy_panes(host: str) -> tuple[dict[str, pane_record.PaneLaunch], dict[str, str | None]]:
+    """Share the pane records and reports across the copy checks."""
+    from scripts.agents import pane_record
+    from scripts.herdr import herdr, herdr_types
+    from scripts.hooks import staff_session_identity
+    from scripts.production import staff
+    from scripts.production.development_roles import base_kind
+
+    try:
+        entries = pane_record.read_strict(host)
+    except (OSError, ValueError):
+        return {}, {}
+    if not entries:
+        return {}, {}
+    try:
+        reports = {pane["pane_id"]: pane["session_id"] for pane in herdr.Herdr(host).panes()}
+        record = staff.local_snapshot()
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"herdr-upkeep: cannot check copied panes: {error}", file=sys.stderr)
+        return entries, {}
+    latest: dict[str, pane_record.PaneLaunch] = {}
+    for entry in entries.values():
+        member = entry.get("staff_id")
+        if member and (member not in latest or latest[member]["written_at"] < entry["written_at"]):
+            latest[member] = entry
+    for row in record.rows:
+        entry = latest.get(row.id)
+        if base_kind(row.kind) not in ("unit", "showrunner") or entry is None or entry.get("ended"):
+            continue
+        reported = reports.get(entry["pane_id"])
+        if reported and reported != row.current_session:
+            try:
+                _ = staff_session_identity.rebind_copy(row, entries={entry["pane_id"]: entry}, reports=reports)
+            except (OSError, ValueError, herdr_types.HerdrFailure, staff.StaffRefused, subprocess.SubprocessError) as error:
+                print(f"herdr-upkeep: {row.name}: {error}", file=sys.stderr)
+    return entries, reports
+
+
+def _already_running(row: staff.StaffRow, *, entries: dict[str, pane_record.PaneLaunch] | None = None,
+                     reports: dict[str, str | None] | None = None) -> bool:
     """Skip resume only when the current process needs no repair."""
     from scripts.agents import code_mode, producer_creation, shutdown_record, stop_resume
     from scripts.herdr import herdr
+    from scripts.hooks import staff_session_identity
     from scripts.lib import models_registry
     from scripts.production import staff
     from scripts.whoami import account
 
+    kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind).kind
+    if kind == "claude" and staff_session_identity.rebind_copy(
+            row, entries=entries, reports=reports).current_session != row.current_session:
+        return True
     if (not isinstance(row.home, staff.SessionHome) or isinstance(row.resume_pending, staff.ResumePending)
             or row.id in shutdown_record.read() or stop_resume.producer_admission_record(row.name).exists()
             or isinstance(stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)):
@@ -60,7 +106,6 @@ def _already_running(row: staff.StaffRow) -> bool:
     saved = producer_creation.read_record(producer_creation.record_path(row.name))
     if saved and not isinstance(saved.get("opening_confirmed"), str):
         return False
-    kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind).kind
     live = herdr.read_conversation(row.current_session, kind)
     if not isinstance(live, herdr.LiveConversation) or live.kind != kind or len(live.pids) != 1:
         return False
@@ -71,10 +116,47 @@ def _already_running(row: staff.StaffRow) -> bool:
     return isinstance(folder, account.ConfiguredClaudeFolder) and folder.path == row.home.path
 
 
+def _report_rules_change(change: detection_rules.KeptOverride) -> None:
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import send_budget, send_result, session_send
+    from scripts.production import duty_alert, staff
+
+    try:
+        operation_deadline.check()
+        recipient = duty_alert.recipient(staff.Duty.UNIT_ANOMALIES)
+        effect = ("Herdr still uses the old rules, so a permission dialog still shows as blocked."
+                  if change.has_override else
+                  "Herdr has no rules of ours. A permission dialog may not show as blocked.")
+        message = (
+            f"The new herdr rules for Claude do not fit our two edits (download {change.download_hash[:12]}).\n"
+            + f"{change.reason.rstrip('.')}.\n"
+            + f"{effect}\n"
+            + "Repair scripts/herdr/detection_rules.py."
+        )
+        command = session_send.send_argv("--to", recipient.address, "--from", "herdr-upkeep",
+                                         "--text", recipient.message(message),
+                                         "--key", f"herdr-claude-rules:{change.download_hash}",
+                                         "--once-per-key", urgent=False)
+        timeout = operation_deadline.remaining(send_budget.seconds())
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
+        outcome = send_result.send_outcome(result.returncode, result.stdout)
+        if (isinstance(outcome, send_result.ConfirmedSendOutcome)
+                and outcome.header.outcome in ("sent", "kept", "queued", "skipped", "replaced")):
+            return
+        detail = failure_detail(result)
+    except subprocess.TimeoutExpired:
+        detail = "the sender exceeded its time limit"
+    except StopIteration:
+        detail = "the machine configuration has no other platform"
+    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        detail = str(error)
+    print("herdr-upkeep: cannot send the rules notice: " + " ".join(detail.splitlines()), file=sys.stderr)
+
+
 def _upkeep_herdr() -> None:
     from scripts.accounts import accounts
     from scripts.agents import shutdown_record, stop_resume
-    from scripts.herdr import pane_reader, detection_rules, herdr
+    from scripts.herdr import herdr_types, pane_end, pane_reader, detection_rules, herdr
     from scripts.production import staff, the_list
 
     if shutdown_record.active():
@@ -90,11 +172,19 @@ def _upkeep_herdr() -> None:
             print(f"herdr-upkeep: pane shell wrapper: {unavailable}", file=sys.stderr)
         running = {session["name"] for session in herdr.live_sessions()}
         herdr.save_shared_layout(running)
-        _ = detection_rules.refresh(running, herdr.reload_agent_rules)
+        refresh = detection_rules.refresh(running, herdr.reload_agent_rules)
+        try:
+            for line in pane_end.sweep(herdr.shared_session()):
+                print(f"herdr-upkeep: {line}")
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError,
+                staff.StaffRefused, staff.StaffUnreadable) as error:
+            print(f"herdr-upkeep: pane sweep: {error}", file=sys.stderr)
         try:
             the_list.start_scheduled_job(timedelta(seconds=cadence.interval_seconds))
         except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"herdr-upkeep: scheduled List items: {error}", file=sys.stderr)
+        host = herdr.shared_session()
+        entries, reports = _copy_panes(host) if host in running else ({}, {})
         producers = accounts.producer_upkeep_members()
         if producers:
             offset = int(time.time() // cadence.interval_seconds) % len(producers)
@@ -110,7 +200,7 @@ def _upkeep_herdr() -> None:
                 with operation_deadline.within(min(deadline, time.monotonic() + start_seconds)):
                     if isinstance(row.exited, staff.Exited):
                         result = stop_resume.StoppedOnPurpose(row.name)
-                    elif _already_running(row):
+                    elif _already_running(row, entries=entries, reports=reports):
                         continue
                     else:
                         result = stop_resume.resume_for_upkeep(row.id)
@@ -125,6 +215,8 @@ def _upkeep_herdr() -> None:
                     print(f"herdr-upkeep: {row.name}: session not found", file=sys.stderr)
             except Exception as error:
                 print(f"herdr-upkeep: {row.name}: {error}", file=sys.stderr)
+        if isinstance(refresh, detection_rules.KeptOverride):
+            _report_rules_change(refresh)
 
 
 @contextmanager

@@ -21,7 +21,7 @@ from uuid import uuid4
 from scripts.herdr import foreground_test_support
 from scripts.accounts import accounts
 from scripts.herdr import pane_reader, herdr
-from scripts.lib import build_folders, conf, conf_fixture, models_registry, registry_rows
+from scripts.lib import build_folders, conf, conf_fixture, models_registry, output_sweep_request, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
@@ -185,7 +185,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     def start_unit(self, args: list[str]) -> int:
         self.events.append("start")
-        self.assertEqual(args, ["--production", self.parent_name, self.child_name, "--plan", str(self.plan_relative),
+        self.assertEqual(args, ["--production", self.parent_name, self.child_name, str(self.plan_relative),
                                "--unit-type", self.unit_type,
                                "--resume", self.child.current_session, "--cwd", str(self.child_tree),
                                "--config-dir", str(self.root / "units-account"),
@@ -239,6 +239,21 @@ class DemoteShowrunnerTests(StaffTestCase):
         result = subprocess.run(["zsh", str(Path(__file__).parents[1] / "message/notifier.sh"), *args],
                                 capture_output=True, text=True, check=True)
         return result.stdout
+
+    def test_finish_demotion_publishes_the_changed_document_on_main(self) -> None:
+        child = replace(read_production(self.child), checkout=self.checkout, merge_branch="main",
+                        doc=self.checkout / "child.md")
+        write_text_atomic(child.doc, self.document())
+        _ = self.git("commit", "-am", "Use main for the child")
+        _ = self.git("push", "origin", "main")
+        base = self.git("rev-parse", "main")
+        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep"):
+            demote.finish_demotion(child, read_production(self.parent), self.checkout / self.plan_relative)
+        tip = self.git("-C", str(self.root / "origin.git"), "rev-parse", "main")
+        self.assertEqual(self.git("rev-parse", "main"), tip)
+        self.assertEqual(self.git("diff", "--name-only", base, tip), "child.md")
+        self.assertIn("> **Status: ended", self.git("show", f"{tip}:child.md"))
+        self.assertEqual(self.git("status", "--porcelain", "--", "child.md"), "")
 
     def test_completed_demotion_removes_only_its_schedule_and_ends_the_old_document(self) -> None:
         files = self.cleanup_files()
@@ -511,7 +526,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         def launch_with_plan(args: list[str]) -> int:
             self.assertTrue(untracked.is_file())
             self.assertEqual(untracked.read_text(), content)
-            self.assertEqual(args[args.index("--plan") + 1], str(self.plan_relative))
+            self.assertEqual(args[3], str(self.plan_relative))
             return self.start_unit(args)
 
         self.start.side_effect = launch_with_plan
@@ -1031,6 +1046,24 @@ class ProfileDemotionTests(unittest.TestCase):
             yield case
         finally:
             case.doCleanups()
+
+    def test_test_showrunner_checks_the_test_account_before_stop_and_uses_it_for_resume(self) -> None:
+        with self.fixture() as case:
+            target = case.root / "test-account"
+
+            def select(role: str, *, resume: bool, test_role: bool = False) -> accounts.NamedAccount:
+                self.assertEqual((role, resume), ("unit", True))
+                case.events.append("select test" if test_role else "select live")
+                return accounts.NamedAccount("claude2", target) if test_role else accounts.NamedAccount("claude1", case.root / "live")
+
+            case.account.side_effect = select
+            case.start.side_effect = None
+            case.start.return_value = 0
+            code, output, error = case.run_command()
+            self.assertEqual(code, 0, output + error)
+            args = cast(list[str], case.start.call_args.args[0])
+            self.assertEqual(args[args.index("--config-dir") + 1], str(target))
+            self.assertLess(case.events.index("select test"), case.events.index("stop"))
 
     def test_group_profile_changes_recover_as_one_operation(self) -> None:
         for direction, stop_at in (("demote", "registry"), ("demote", "staff"), ("restore", "registry"),

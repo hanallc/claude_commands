@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 from stat import S_ISREG
+import sys
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold.shared_state_defaults import DEFAULT_ADMISSION_SOCKET as DEFAULT_ADMISSION_SOCKET
@@ -463,8 +464,22 @@ class MachinePermissionRequest(CallerCode):
 
 @dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
+    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602).
+
+    `run` is the verify run that asks; a run that was in line at the grant gets no pin (L3152).
+    """
     request_id: str
+    run: RunIdentity | NoRun = field(default=NO_RUN, kw_only=True)
+
+
+def parse_run_identity(value: str) -> RunIdentity | NoRun:
+    """Parse the run identity (BUILDLOG_RUN: pid and start time) at the client boundary."""
+    if sys.platform == "darwin":
+        return NO_RUN
+    pid, separator, start = value.partition(":")
+    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
+        return RunIdentity(int(pid), start)
+    return NO_RUN
 
 
 @dataclass(frozen=True)
@@ -473,6 +488,10 @@ class MachinePermission:
 
     The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
     A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
+    `pinned` names the run that the permission pinned before its assignment: it keeps the permission past `until`.
+    `member_id` is the holder (the unit of a worker). `named_id` is the staff member that the producer named.
+    A permission that names a worker covers only that worker; one that names its holder covers the holder's workers (L3152).
+    An empty `named_id` is a permission saved before L3152, and it covers the holder's workers.
     """
     member_id: str
     member: str
@@ -482,6 +501,8 @@ class MachinePermission:
     until: float
     run: RunIdentity | NoRun = NO_RUN
     older: tuple[str, ...] = ()
+    pinned: RunIdentity | NoRun = NO_RUN
+    named_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -640,7 +661,7 @@ REPLACED_REASON = "a newer run of this unit took its place"
 # A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
 WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
-# nate via bob, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
+# nate via the producer, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
 NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can authorize a named machine."
 
 
@@ -683,6 +704,9 @@ class LocalAdmissionContext:
     token_back_at: float = 0.0
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
     memory_kill_retry: bool = field(default=False, kw_only=True)
+    # The check-once admit of a cargo wrapper step (List 2710 phase 5). It replaces an AdmitRequest, so the queue
+    # gives it only the local machine, as it gives an AdmitRequest (L5641).
+    admit_only: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -850,9 +874,6 @@ class PlacementResourceWait:
     reason: str
     holder: placement.ResourceHolder = field(default_factory=lambda: placement.ResourceHolderUnknown())
     aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
-
-
-MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
 
 
 @dataclass(frozen=True)
@@ -1030,6 +1051,9 @@ def _write_wire_record(value: object) -> object:
     # An older reader has no retry mark; a first attempt leaves it out (List 888).
     if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
         del record["memory_kill_retry"]
+    # An older reader has no admit mark; a placement that is not an admit leaves it out (L5641).
+    if record.get("kind") == "LocalAdmissionContext" and record.get("admit_only") is False:
+        del record["admit_only"]
     if record.get("kind") == "ConsumePermission" and record.get("guest_proof_required") is False:
         del record["guest_proof_required"]
     if record.get("kind") == "CloudPlace" and record.get("group") == codec.snapshot_value(NO_CLOUD_GROUP):

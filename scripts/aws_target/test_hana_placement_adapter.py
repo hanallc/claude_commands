@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from unittest import mock
 
@@ -146,21 +147,46 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         self.assertEqual(remaining.record.get('gpu_region'), 'us-east-1')
         self.assertEqual(remaining.record.get('gpu_region_pin'), 'us-east-1')
 
-    def gpu_evidence(self, fixture: test_hana_placement.HanaGpuPlacementTests) -> placement.HanaGpuHostEvidence:
+    def gpu_evidence(self, fixture: test_hana_placement.HanaGpuPlacementTests,
+                     selection: placement.HostSelection | None = None, *,
+                     kind: placement.CommandKind = 'test', command: tuple[str, ...] = ()
+                     ) -> placement.HanaGpuHostEvidence:
         assignment = fixture.assignment
-        constraints = placement.PlacementConstraints(assignment.source_key, fixture.command, str(fixture.root),
+        selection = placement.PinnedHost('hana-gpu') if selection is None else selection
+        command = command or fixture.command
+        constraints = placement.PlacementConstraints(assignment.source_key, command, str(fixture.root),
             fixture.package, assignment.session, (placement.PlacementCandidate(assignment.destination),),
-            placement.PinnedHost('hana-gpu'), command_kind='test')
+            selection, command_kind=kind)
         profile = records.StepProfile('hana', 'nextest', 'fixture', records.ExpectedPeak(1024, 'fallback', 0))
         request = wire.PlacementRequest(assignment.episode, assignment.owner, assignment.since, profile, constraints)
-        key = placement.HostEvidenceKey(assignment.destination, assignment.session, fixture.command, 'fixture',
-            str(fixture.root), fixture.package, command_kind='test')
+        key = placement.HostEvidenceKey(assignment.destination, assignment.session, command, 'fixture',
+            str(fixture.root), fixture.package, command_kind=kind)
         target = target_config.configured_ssh_target('hana-gpu')
         transport = adapter.read_execution_transport(target)
         assert isinstance(transport, HanaGpuNextestTransport), transport
         evidence = adapter.read_gpu_evidence(transport, key, request)
         assert isinstance(evidence, placement.HanaGpuHostEvidence), evidence
         return evidence
+
+    def test_a_routed_hana_step_reads_the_box_as_the_pinned_run_does(self) -> None:
+        """List 132: a run with no pin can use the box for a check; lint steps, tests and other kinds stay off it."""
+        fixture = self.fixture()
+        check = ('cargo', 'check', '--workspace')
+        test = ('cargo', 'nextest', 'run', '--workspace')
+        pinned = self.gpu_evidence(fixture, kind='check', command=check).eligibility
+        self.assertEqual(pinned, placement.AllowedHost())
+        routed = placement.ConfiguredOrder()
+        self.assertEqual(self.gpu_evidence(fixture, routed, kind='check', command=check).eligibility, pinned)
+        mend = ('env', 'RUSTC_WRAPPER=', 'cargo', 'mend', '--all-targets')
+        cases: tuple[tuple[placement.CommandKind, tuple[str, ...], str], ...] = (
+            ('test', test, adapter.GPU_PIN_REQUIRED),
+            ('lint', mend, adapter.GPU_PIN_REQUIRED), ('doc', ('cargo', 'doc', '--workspace'), adapter.GPU_PIN_REQUIRED))
+        for kind, command, reason in cases:
+            with self.subTest(kind=kind):
+                self.assertEqual(self.gpu_evidence(fixture, routed, kind=kind, command=command).eligibility,
+                                 placement.FixedExclusion(reason))
+                self.assertNotEqual(self.gpu_evidence(fixture, kind=kind, command=command).eligibility,
+                                    placement.FixedExclusion(reason), 'a pinned run keeps its own reading')
 
     def test_an_unpinned_claim_reports_its_region_after_selection(self) -> None:
         fixture = self.fixture()
@@ -188,8 +214,11 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         with mock.patch.object(aws_config, 'gpu_trial_root', return_value=fixture.trials):
             self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
             with mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-                with control_lock(controller):
+                with (control_lock(controller),
+                      mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(['systemctl'], 0)) as stop):
                     self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
+                    self.assertEqual(stop.call_args.args[0], ['systemctl', '--user', '--no-block', 'stop',
+                                     gpu_size_trial.gpu_service_name(held.record['claim_id']) + '.service'])
                 (controller / 'controller.lock').unlink()
                 evidence = self.gpu_evidence(fixture)
         self.assertEqual(evidence.eligibility, placement.AllowedHost())

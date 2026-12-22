@@ -423,21 +423,22 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **As built:** on `pugsley-w5` (`a06725ff5a`), with Phase 3h merged. `/astra_review` reads the caller once. The retry digest keeps plan paths and excludes their content. `document_job` is imported only on job paths. `document_job_idle_limit_minutes` in `config/design_roles.conf` counts from the last transcript change. The lens rule and the `test_astra_review` setUp are as on main. Each document job refusal states its reason.
 
-### Phase 5b — Live cutover and removal of the old design roles (specs 10–15)  · status: todo
+### Phase 5b — Live cutover and removal of the old design roles (specs 13–15)  · status: done
 
-**Depends on:** Phase 5a, and nate's authorized live cutover.
+**Owner:** gomez takes this phase from pugsley (familyplan, 2026-12-22).
 
-Build specs 10–15 of the Phase 5a Work Order and the acceptance rows that need the live cutover: the natedev receipt, the owner's live guide receipt, and zero active callers of retired entries.
+**Depends on:** Phase 5a. nate's go: List 2450, natedev alone.
 
-**natedev alone (brain, 2026-12-16).** The cutover never waits for the Mac. This replaces each "both hosts" step in specs 10–15:
-1. natedev closes new legacy admissions, lets admitted jobs finish, retires its own old rows and turns on the new jobs. Its receipt alone activates the replacement.
-2. The change goes to main. The Mac gets it at its next update.
-3. At its next start, the Mac refuses new work for its old rows. It then drains and retires its own old rows and records its own receipt.
-4. Until then, the Mac's old rows stay as they are and take no new work from natedev.
-5. Specs 13 and 15 (module removal and the live guide update) run after the natedev receipt.
+**State (2026-12-22):** all code of this phase is on main. Fresh document jobs are the only form.
+- Specs 10–12 (cutover ID, drain receipts, generation check) are dropped (brain, 2026-12-16).
+- Step c is complete: no staff row has an old design role.
+- Step d (spec 13 and its repairs) is on main: `cb90b56d23`, repairs to `af97d31b82`, key removal to `50c19f84d6`.
+- The units board maps `designer` to `writes the design` (spec 14).
+- The SDLC live guide describes fresh document jobs (spec 15).
+- The brief of a Codex designer names its `plan_write` tools (`a864f3ffeb`).
+- brain accepted one real job of each caller kind on 2026-12-22: producer `7a6bd903de92`, showrunner `a0780ca43e80` and unit `2dbb38a55d12`. The folders are in `~/.local/state/staff/document-jobs`.
+- `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` refuse the roles `astra-designer` and `astra-reviewer`. The `/astra_review` route keeps `astra-reviewer`, and old staff rows still read.
 
-Also before the cutover (brain, 5a review):
-1. An account move moves at once and restarts the last work. `pane_moves.py` must restart an open document job on the new account, not end it.
-2. `behavior_review.prepare_review_evidence` reads all transcripts with no limit. Bound it.
-3. A pending pointer whose caller row is gone repeats recovery at each tick (`document_job.py:582-642`). Give it an end.
-
+**Outside this phase:** bob has both lists for nate. This phase deletes nothing.
+1. The branch `pugsley-5b` (`994a111ffe`) stays until then. Main holds the same change as `90088968f3`.
+2. The 12 old records in `~/.local/state/astra` stay until then. No code reads them.

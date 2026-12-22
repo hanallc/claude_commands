@@ -171,9 +171,10 @@ def conversation_move(session: str, launch: Path) -> ConversationMove:
     steps: list[ConversationStep] = []
     for projects in sorted({(folder / "projects").resolve() for folder in config_dirs()}):
         destination = projects / target
+        resolved_destination = destination.resolve()
         planned = False
         for project in sorted({path.parent for path in transcript_paths(projects, f"*/{session}.jsonl")}):
-            if project == destination:
+            if project.resolve() == resolved_destination:
                 continue
             if not planned and not os.path.lexists(destination):
                 steps.append(CreatedFolder(destination))
@@ -208,6 +209,9 @@ def place_conversation(session: str, launch: Path) -> ConversationPlaced | Conve
     return ConversationPlaced(bool(move.steps))
 
 
+NO_LIVE_DIRECTOR: frozenset[int] = frozenset()
+
+
 @dataclass
 class TranscriptMoves:
     folders: tuple[ProjectFolderRename, ...]
@@ -216,17 +220,25 @@ class TranscriptMoves:
     applied: list[ProjectFolderRename | ConversationMove] = field(default_factory=list, init=False)
 
     def require_idle(self) -> None:
+        if self.folders:
+            self.keep_director_folders(live_session_starts(), NO_LIVE_DIRECTOR)
+
+    def keep_director_folders(self, starts: SessionStarts, director_pids: frozenset[int]) -> None:
+        """Keep the folders that the director uses. Refuse any other live session."""
         if not self.folders:
             return
-        starts = live_session_starts()
+        kept: set[Path] = set()
         for folder in self.folders:
             for session in starts.sessions:
                 for path in session.paths:
                     project = folder.source.with_name(project_folder(path))
                     if project in (folder.source, folder.destination) or project.resolve() == folder.source:
-                        raise ValueError(f"{folder.source}: live session {session.identity} can use the {folder.kind.value}")
+                        if session.pid not in director_pids:
+                            raise ValueError(f"{folder.source}: live session {session.identity} can use the {folder.kind.value}")
+                        kept.add(folder.source)
         if starts.unreadable:
             raise ValueError(f"{self.folders[0].source}: cannot verify live session paths: {starts.unreadable[0]}")
+        self.folders = tuple(folder for folder in self.folders if folder.source not in kept)
         temp_sources = tuple(folder.source for folder in self.folders if folder.kind is _ProjectKind.TEMP)
         if temp_sources:
             _require_idle_temp_folders(temp_sources)
@@ -318,7 +330,7 @@ def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | Backgro
     from scripts.lint import tmp_sweep
 
     temp_name = f"claude-{os.getuid()}"
-    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.configured_root().glob(f"*/{temp_name}"))
+    parents = (_LEGACY_TEMP_PARENT / temp_name, *session_folder.scratch_trees(temp_name))
     folders = tuple(str(tasks) for parent in parents for tasks in parent.glob(f"*/{session}/tasks") if tasks.is_dir())
     if not session or not folders:
         return ()
@@ -345,7 +357,13 @@ def _process_command(pid: int) -> str:
     return " ".join(command.split())[:160] or f"pid {pid}"
 
 
-def transcript_moves(old: Path, new: Path, *, session: str = "") -> TranscriptMoves:
+class ExistingProjectFolder(Enum):
+    REFUSE = "refuse the move"
+    KEEP_BOTH = "keep both folders in place"
+
+
+def transcript_moves(old: Path, new: Path, *, session: str = "",
+                     existing: ExistingProjectFolder = ExistingProjectFolder.REFUSE) -> TranscriptMoves:
     """Check every Claude project destination before any rename; the session's own entry follows its new folder."""
     old_name, new_name = project_folder(old), project_folder(new)
     if old_name == new_name:
@@ -355,9 +373,7 @@ def transcript_moves(old: Path, new: Path, *, session: str = "") -> TranscriptMo
     legacy_temp = _LEGACY_TEMP_PARENT / temp_name
     if legacy_temp.is_dir():
         roots[legacy_temp.resolve()] = _ProjectKind.TEMP
-    for temp in session_folder.configured_root().glob(f"*/{temp_name}"):
-        if not temp.parent.name.startswith(".") and not temp.parent.is_symlink() and temp.is_dir():
-            roots[temp.resolve()] = _ProjectKind.TEMP
+    roots.update(dict.fromkeys((temp.resolve() for temp in session_folder.scratch_trees(temp_name)), _ProjectKind.TEMP))
     folders: list[ProjectFolderRename] = []
     for projects, kind in sorted(roots.items()):
         source, destination = projects / old_name, projects / new_name
@@ -366,6 +382,8 @@ def transcript_moves(old: Path, new: Path, *, session: str = "") -> TranscriptMo
         except FileNotFoundError:
             continue
         if stat.S_ISDIR(entry.st_mode):
+            if existing is ExistingProjectFolder.KEEP_BOTH and _real_folder(destination):
+                continue
             folders.append(ProjectFolderRename(source, destination, kind, entry.st_dev, entry.st_ino,
                                                _project_link(source, destination, kind)))
     return TranscriptMoves(tuple(folders), session, new)

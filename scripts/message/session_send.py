@@ -14,6 +14,23 @@ SEND_SCRIPT: Path = Path(__file__).resolve().with_name("send.py")
 PYTHON_LAUNCHER: Path = Path(__file__).resolve().parents[1] / "lib/py"
 
 
+def notice_environment() -> dict[str, str]:
+    """Keep test isolation and let live notices use the installed herdr."""
+    from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+    from scripts.lib import build_folders, file_lock
+
+    environment = os.environ.copy()
+    _ = environment.pop(file_lock.HELD_FDS_ENV, None)
+    # The merge command can set the test path before the gate creates any test modules.
+    if any(marker in environment for marker in (build_folders.GATE_MODULE_FOLDER_ENV,
+                                                build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV)):
+        if not environment.get("HERDR_BIN"):
+            environment["HERDR_BIN"] = MISSING_HERDR_BIN
+    elif environment.get("HERDR_BIN") == MISSING_HERDR_BIN:
+        del environment["HERDR_BIN"]
+    return environment
+
+
 def send_arguments(*arguments: str, urgent: bool) -> list[str]:
     """Add the selected urgency to the sender arguments."""
     return [*arguments, "--urgent"] if urgent else list(arguments)

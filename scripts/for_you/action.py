@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 ActionStatus = Literal["open", "done", "withdrawn"]
 ActionCompletion = Literal["manual", "automatic"]
 REVIEW_PATH = "/console/review.html"
-FOR_YOU_QUERY = "?page=for-you"
-PRICE_READ_REQUESTER = "aws-unit"
+# The For you actions show in the Needs me list of the Studio (List 3193).
+FOR_YOU_QUERY = "?" + urlencode({"page": "studio", "at.studio": "/console/studio.html#show=needs-me"})
+PRICE_READ_REQUESTER = "aws-price-read"
 SERVICE_REQUESTER_KEYS = frozenset({PRICE_READ_REQUESTER})
 _NO_REQUESTER_ALIASES: frozenset[str] = frozenset()
 _TAB_DIRECTIONS = re.compile(
@@ -238,23 +239,18 @@ class ActionStore:
 
     folder: Path = field(default_factory=actions_folder)
 
-    def list(self, *, watch: Callable[[Path], None] | None = None,
-             skipped: Callable[[Path, Exception], None] | None = None,
+    def list(self, *, skipped: Callable[[Path, Exception], None] | None = None,
              allow_invalid_created_at: bool = False) -> tuple[UserAction, ...]:
         """Read every retained action or report the damaged source."""
-        if watch is not None:
-            watch(self.folder)
         try:
             paths = sorted(path for path in self.folder.iterdir() if path.suffix == ".json")
         except FileNotFoundError:
-            if watch is not None and (self.folder.exists() or self.folder.is_symlink()):
+            if self.folder.is_symlink():
                 raise
             return ()
         records: list[UserAction] = []
         for path in paths:
             try:
-                if watch is not None:
-                    watch(path)
                 record = UserAction.decode(path.read_text(encoding="utf-8"),
                                            allow_invalid_created_at=allow_invalid_created_at)
                 if path.stem != action_id(record.key):
@@ -271,6 +267,10 @@ class ActionStore:
     def _write(self, record: UserAction) -> UserAction:
         path = self.folder / f"{action_id(record.key)}.json"
         atomic_file.write_text_atomic(path, json.dumps(record.record_fields(), indent=2) + "\n", new_file_mode=0o600)
+        if record.status == "open" and record.dedupe_key == "github-access":
+            from scripts.whoami import github_unlock
+
+            github_unlock.request_check(record.machine)
         return record
 
     def _refile_open(self, existing: UserAction, request: UserAction) -> UserAction:

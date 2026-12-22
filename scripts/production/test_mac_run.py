@@ -370,7 +370,7 @@ class MacRunTests(unittest.TestCase):
         self.temp_directory = self.root / "tmp"
         self.temp_directory.mkdir()
         _ = write_config_fixture(self.config_path, "ci_repo=\nconnect_timeout_s=6\nprobe_timeout_s=15\n"
-                                 + "block_hours=4\nblock_max_hours=48\nclaim_poll_seconds=60\n")
+                                 + "block_max_hours=2\nclaim_poll_seconds=60\n")
         self.write_production_config()
         queue = self.root / "fake-queue.py"
         _ = queue.write_text(QUEUE_STUB)
@@ -411,6 +411,8 @@ class MacRunTests(unittest.TestCase):
         }
 
         _ = self.environment.pop("CLAUDE_PYTHON", None)
+        # The fixture children do not hold the lease descriptors of the caller.
+        _ = self.environment.pop("COPIES_COMMAND_LEASE_FDS", None)
         _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
 
     def write_production_config(self, **overrides: str) -> None:
@@ -428,11 +430,8 @@ class MacRunTests(unittest.TestCase):
         return call_main(mac_test.main, [MAC_TEST, *arguments], env=self.environment, cwd=self.root)
 
     def started_state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        from scripts.build_hold.build_hold_test_support import FIXTURE_HOLD_CLI, hold_cli_arguments
-
         return subprocess.run(
-            [str(SCRIPT.parents[1] / "lib/py"), "-c", FIXTURE_HOLD_CLI, str(MAC_TEST),
-             *hold_cli_arguments(list(arguments))],
+            [str(SCRIPT.parents[1] / "lib/py"), str(MAC_TEST), *arguments],
             cwd=self.root,
             env=self.environment,
             capture_output=True,
@@ -526,7 +525,7 @@ class MacRunTests(unittest.TestCase):
 
     def test_blocked_mac_exits_nine_without_starting_build(self) -> None:
         blocked = self.started_state_command(
-            "block", "--holder", "demo", "--for", "video capture"
+            "block", "--hours", "1", "--holder", "demo", "--for", "video capture"
         )
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         self.clear_events()

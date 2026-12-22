@@ -35,7 +35,9 @@ to rediscover after a context compaction lives in the doc.
 > **As-built disposition: <amend | create>** — <amend: name the target as-built docs>
 
 <!-- Style units use /unit:style and <StandingPlanRefill/> in docs/direct/style_unit.md.
-     Git-exclude the standing plan; the ledger is its record. -->
+     Git-exclude the standing plan. The ledger stores tickets, checkpoints and pinned rule texts.
+     It omits the plan head (Delegation Context) and hand-written phases.
+     Keep a copy of both with the production. -->
 > **Standing:** style_plan.py
 
 <!-- Optional; the hanadocs issues whose work this plan builds (/showrunner:proposal).
@@ -163,6 +165,55 @@ a frozen `done` phase cannot follow; omit if none>
 **Gotchas:** <durable traps; omit if none>
 **Ruled out:** <rejected proposals, one clause each; omit if none>
 ```
+
+---
+
+## Sequenced plan
+
+A sequenced plan lists results in work order. Each result represents one List item.
+Use this format for a document with `### Item` headings.
+For a new plan, run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format`.
+It prints `sequenced` after the owner moves to the List.
+It prints `phased` before the move or when the session has no staff row.
+Existing phased plans keep their format.
+
+Keep the Status line, Delegation Context, Work Order and As-built sections from the phased format.
+Use this form for each result.
+
+```markdown
+### Item 12 — <result that nate can check>
+**Owner:** sleepy
+**After:** item 10, item 11
+
+#### Work Order
+```
+
+- **Number.** Write `### Item — <title>` for a new result. The save command assigns the List number.
+  Keep the number when you move or edit the result.
+- **Owner.** Write `**Owner:** <staff name>` to assign the work.
+  You can omit the field or write `**Owner:** none`.
+  The item then has no owner. The page shows "No owner".
+- **After.** List the items that the result waits for. Write `**After:** none` for independent work.
+  Use a title in double quotes to name another new result.
+  The save command replaces a unique title with the item number when it numbers new results.
+- **Order.** Put each result after the work that it needs.
+- **State.** The List holds the state of each result. Omit the state from the heading.
+
+### Save
+
+A new result has no number until you run the save command.
+Do not link the document or request approval before the command finishes.
+
+1. Edit the document in place.
+2. Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py save --plan <document>`.
+3. Link a new document to its item after the command finishes.
+
+The command prints the revision and the results, then reports problems to the producer.
+It leaves malformed lines in place. It skips the write when no result needs a number.
+If the document changes before replacement, the command reads it again and uses the reserved numbers first.
+A reserved number that no result uses stays unused.
+Approval creates the items for the revision that nate approved.
+Use `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py show --plan <document>` to read the revision, owners and dependencies.
 
 ---
 

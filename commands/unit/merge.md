@@ -18,7 +18,7 @@ Use the exact staff document for the merge branch, gate commands, and publicatio
 For an enrolled production, use its integration checkout for Git, locks, and receipts.
 Use the showrunner checkout for legacy productions.
 Resolve the production LOG and review ledger through the unit's staff parent.
-The merge unit type grants no push authority.
+A land queue row authorizes its push. The merge publishes the row's commit only to the row's destination and branch.
 Apply only the cited contracts from `commands/unit/direct.md`; do not enter its phase loop.
 
 | Contract | Source |
@@ -66,7 +66,7 @@ Accept checkpoint notices only within the named production's authorization rules
 Record the source order, production, unit, phase, exact checkpoint hash, destination, priority, and required gates before dispatch.
 Apply the order showrunner's judgments under <MergeCheckpoint/> before execution.
 Only the showrunner of the named production authorizes its order.
-For sdlc, natedev, and builds, execute only an explicit showrunner land order; a unit notice only supplies queue information.
+For each production that this merge unit serves, execute only an explicit showrunner land order; a unit notice only supplies queue information.
 For hana, follow the showrunner's checkpoint order, holds, gate scope, and publication instructions.
 Return conflicts to the owning unit through the order's showrunner.
 Request a new exact hash after the unit resolves a conflict.
@@ -110,7 +110,13 @@ Use existing worker roles; command execution can use `--role test`.
 When no worker is free, retain the order and wait for a worker result or capacity notice.
 The no-worker and launch-failure shell fallbacks do not apply to merge operations.
 
-Store the operation's inputs under `OP="$SESSION_DIR/phases/$ORDER_ID"`.
+Store the operation's inputs under `OP`. This command prints the folder and makes it:
+
+```sh
+OP="$(~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py work-folder \
+  --session-dir "$SESSION_DIR" --phase-id "$ORDER_ID" --kind merge)"
+```
+
 Apply <WritePromptContract/> with <MergeWorkerCommands/> and <MergeWorkerPaths/>.
 Replace the implementation prompt's commit prohibition with the order's exact merge, push, and promotion permissions.
 Treat each order as one recorder phase.
@@ -120,7 +126,7 @@ Before the first assign for that order, open its phase:
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py start-phase \
   --session-dir "$SESSION_DIR" --phase-id "$ORDER_ID" \
-  --phase-title "$ORDER_TITLE" --work-order-file "$OP/prompt.md"
+  --phase-title "$ORDER_TITLE" --kind merge --work-order-file "$OP/prompt.md"
 ```
 
 Use the retained worker's short name from `worker.py list`:
@@ -138,15 +144,14 @@ Other <WorkerRuns/> cancellation rules apply after rollout.
 
 | Command class | Worker destination |
 | --- | --- |
-| sdlc `land.sh`, `land_mac_ok.sh`, `queue_runner.sh` | Retained merge worker |
-| `merge_checkpoint.py --production sdlc` | Merge worker |
+| `land_queue.py run-group <id>` | Merge worker |
+| `merge_checkpoint.py --production <production>` | Merge worker |
 | `gate.py --checkout . --tests-only` | Gate worker |
 | Hana gate scripts through `copies.py run --repo <integration> --commit <sha>` | Gate worker at the recorded commit |
 | `verify.sh check`, `test`, `lint` | Gate worker |
 | `cargo fmt`, `cargo test`, `cargo nextest` | Gate worker under the production's existing build rules |
 | Cargo release builds | Build worker under the production's existing build rules |
 | `smoke_launch.sh` and other production smoke scripts | Gate worker in an item 143 test copy at the exact tip |
-| `demo_mac.zsh`, `demo_natedev.zsh` | Separate build workers |
 | `gh run watch` and CI collection | CI worker |
 | Merge, fetch, push, and promotion commands, including compound shells | Merge worker |
 | Long notification loops | Authorized notification worker or the existing group messaging command |
@@ -188,7 +193,7 @@ The nightly run checks types.
 Require the reply to name the tested commit, commands, exit codes, and logs.
 Do not transfer a green result to a later tree without the production's existing proof rules.
 Return failures to the owning unit and showrunner with the failed command and evidence.
-For sdlc, the production's merge tests replace CI, smoke, and Mac-run steps.
+For the `~/.claude` repository, the production's merge tests replace CI, smoke, and Mac-run steps.
 </MergeGates>
 
 ## Bumps
@@ -208,8 +213,8 @@ Start it once more with `bump_gate.py --record <step record> --retry-placement`.
 ## Builds and promotion
 
 <MergePromotion>
-Dispatch demo builds and smoke checks under <CIPoint/> and <PromoteMain/> and the production's rules.
-Require the showrunner's destination authorization before any push or promotion.
+Dispatch smoke checks and Mac runs under <CIPoint/> and <PromoteMain/> and the production's rules.
+Push or promote only to the destination and branch of the land queue row.
 Verify the installed artifact's commit before reporting a demo ready.
 Preserve each completed push receipt when a later promotion step fails.
 </MergePromotion>
@@ -243,14 +248,16 @@ When one named flaky test holds a merge, send its name and repair item to the or
 Apply <RestartTakeover/> before new merge dispatches.
 Compare each operation's evidence with its authorized order under <MergeResults/>.
 Use the saved launcher receipt before resubmitting a prompt.
-Resume pending publication only within the order's destination authorization.
+Resume pending publication only to the destination and branch of the order's land queue row.
 Use `land_queue.py resume-group <id>` to request more runs after a search limit hold.
 </MergeRecovery>
 
 ## Reporting
 
 <MergeReporting>
-Report to the order's showrunner: production, unit, phase, checkpoint, result, resulting tip, destination, and evidence paths.
+After successful promotion, the queue sends each owner showrunner an urgent notice with the main tip and row merge hashes.
+Without promotion, the notice names the branch and its tip.
+Report the production, unit, phase, checkpoint, result, tip, destination, and evidence paths to the order's showrunner.
 Include worker and dispatch identities, gate receipts, build artifacts, active holds, and the next authorized order when relevant.
 Use the production's existing reporting schedule.
 Route user reports through the order's showrunner.

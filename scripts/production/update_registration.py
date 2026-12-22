@@ -38,6 +38,7 @@ if __name__ == "__main__":
     # The CLI and its readers must use the same QuestionRecord class.
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination, list_records
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
@@ -52,7 +53,7 @@ from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header, source_paths
 from scripts.lib import urgency
 from scripts.lib.urgency import Urgency, UrgencyError
-from scripts.lib.atomic_file import existing_writer_lock, write_locked_atomic, write_text_atomic
+from scripts.lib.atomic_file import write_locked_atomic, write_text_atomic
 from scripts.lib.git_exclude import require_untracked_ignored
 from scripts.lib.user_zone import user_zone
 
@@ -1250,11 +1251,33 @@ def question_metadata(record: QuestionRecord) -> str:
     return json.dumps([record.owner, record.status, fields], ensure_ascii=False)
 
 
+class ListQuestionMetadata(NamedTuple):
+    owner: staff.StaffId
+    status: str
+    fields: dict[str, object]
+
+
+def read_question_metadata(identity: str, registration: str) -> ListQuestionMetadata:
+    """Read the owner, status and fields from one registered List question."""
+    problem = f"{identity}: invalid List question registration."
+    try:
+        data = cast(object, json.loads(registration))
+        if isinstance(data, list):
+            owner, status, fields = cast(list[object], data)
+            if (isinstance(owner, str) and isinstance(status, str) and status in ("open", "closed")
+                    and isinstance(fields, dict)):
+                return ListQuestionMetadata(list_records.staff_id(owner, "question owner"), status,
+                                            cast(dict[str, object], fields))
+    except ValueError as error:
+        raise list_records.ListError(problem) from error
+    raise list_records.ListError(problem)
+
+
 def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
     row = list_records.load_question_item(path, sources)
     if not row.question_registration or not row.conversation:
         return Issue(path, {})
-    owner, status, fields = cast(tuple[str, str, dict[str, object]], json.loads(row.question_registration))
+    owner, status, fields = read_question_metadata(row.id, row.question_registration)
     conversation = row.conversation
     fields["question"] = conversation.messages[0].words
     if conversation.turn is list_exchange.ConversationTurn.CLOSED:
@@ -2245,6 +2268,8 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                          closed: list[Path] | None = None) -> None:
     if text is None:
         return
+    if not record_store.in_record_scope(record.path):
+        raise RegistrationFailure("questions", f"{record.path}: outside the private record folder")
     if list_question_path(record.path):
         if not preview:
             save = cast(Callable[[QuestionRecord], None], _list_module().save_question_registration)
@@ -2617,13 +2642,26 @@ def outstanding_lock(outstanding: Path, *, existing_only: bool = False, wait: bo
     if path in held:
         yield
         return
-    if existing_only:
-        with existing_writer_lock(path):
-            yield
+    if not existing_only:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream = path.open("r" if existing_only else "a", encoding="utf-8")
+    except FileNotFoundError:
+        if not existing_only:
+            raise
+        yield
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    with stream as lock:
+        wait = wait and not record_store.holds_list_lock()
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as error:
+            if wait:
+                raise
+            owner = outstanding.parent.name if outstanding.name == "question-numbers" else outstanding.stem
+            raise record_store.QuestionOwnerLockBusy(
+                f"another writer holds the question lock for {owner}. Run the command again."
+            ) from error
         token = _held_outstanding_locks.set(held | {path})
         try:
             yield
@@ -3047,9 +3085,7 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
     """Review and file a question with its asker's fixed staff id; its parts keep their layout on the Questions page."""
     identities = identities if identities is not None else QuestionStaff.read()
     if isinstance(outgoing, QuestionFromReview):
-        limit = conf.read_or_repository("production").whole("question_title_max_chars")
-        title = text[:limit].rstrip()
-        return _ask_recipient(production, title, {**parts, "ask": title}, identities, outgoing)
+        return _ask_recipient(production, text, parts, identities, outgoing)
     if isinstance(outgoing, KeyedStaffQuestion):
         if not outgoing.request_key.strip():
             raise RegistrationFailure("ask", "the request key is empty")
@@ -4228,6 +4264,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
 ASK_DESCRIPTION = "File a question for the user. Write its parts as ~/.claude/docs/question_template.md says."
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)

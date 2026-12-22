@@ -13,11 +13,11 @@ from scripts.build_queue import admission_protocol as wire, admission_service, n
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.direct.verify_doc_test_support import DocPassRecord, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import DocPassRecord, PrivateVerifyDocFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-class VerifyDocTests(VerifyDocFixture):
+class VerifyDocTests(PrivateVerifyDocFixture):
     def test_direct_gpu_doc_placement_uses_the_preparation_run_identity(self) -> None:
         _ = write_config_fixture(self.root / "build_targets.conf",
             "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"

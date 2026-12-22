@@ -1,6 +1,6 @@
 """The stop record of the Review delivery limit `delivery_tries` (List 1124).
 
-Each send loop that reads `delivery_tries` calls `record` when its last try leaves recipients.
+Review records one call per failed recipient. Only send.py counts relay attempts.
 The line goes to the shared limit record, so `limit_stops.py --since` shows it.
 """
 from __future__ import annotations

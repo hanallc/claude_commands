@@ -22,6 +22,19 @@ class PlaceOnceTests(unittest.TestCase):
         _ = files.request.write_text(wire.encode_request(request))
         return files
 
+    def test_separate_checks_share_the_exclusion_line(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            files = self.files(fixture, request)
+            candidate = placement.CandidateEligibility(request.constraints.candidates[0].destination,
+                                                       placement.TemporaryExclusion("off"))
+            wait = wire.PlacementWait(request.episode, request.since, 1, (candidate,))
+            with (mock.patch.object(client, "acquire_placement", return_value=wait),
+                  redirect_stderr(io.StringIO()) as log):
+                self.assertEqual(queue.place_once(files, REASON), 0)
+                self.assertEqual(queue.place_once(files, REASON), 0)
+            self.assertEqual(log.getvalue().splitlines(), ["queue: all targets excluded · mac: the target is off"])
+
     def test_a_wait_returns_at_once_and_the_next_check_takes_the_grant(self) -> None:
         with AdmissionFixture() as fixture:
             request = placement_request(fixture)

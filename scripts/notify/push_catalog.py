@@ -283,22 +283,6 @@ def nightly_not_run_values(given: dict[str, str]) -> TemplateValues:
                            "next_run": nightly_schedule.nightly_next_run()}, dict(given))
 
 
-AUTO_MODE_REFUSED_TITLE = "{session}: {count} {noun} refused"
-
-
-def auto_mode_refused_values(given: dict[str, str]) -> TemplateValues:
-    """Add the waits clause when it fits in the title."""
-    values = hide_sender_values(given, hidden=tuple(field for field in ("waits", "rule") if field in given))
-    waits = given.get("waits", "")
-    clause = ""
-    if waits and {"session", "count", "noun"} <= values.displayed.keys():
-        suffix = f"; {waits}"
-        title = AUTO_MODE_REFUSED_TITLE.format(**values.displayed)
-        if len(title + suffix) <= 44:
-            clause = suffix
-    return TemplateValues(values.displayed | {"waits_clause": clause}, values.supplied)
-
-
 def silence_auto_off_values(given: dict[str, str]) -> TemplateValues:
     """Shorten the held-push sentence for the title."""
     if "held" not in given:
@@ -461,11 +445,6 @@ ENTRIES = (
         "",
         (PushExample("expiry", {"token": "hana-macos-runner-query", "date": "2027-11-22"}),),
         purpose="A token is near its end date."),
-    PushText("quota.mac_token_login", "quota_alert", "note", "Mac token login failed {time}",
-        ActionTemplate("Read the Accounts page."),
-        "",
-        (PushExample("refused", {"time": "Sat 11-21 10:07 EST"}),),
-        purpose="A Mac relay reports that Claude rejected its fallback token."),
     PushText("quota.codex_next_move", "quota_alert", "note", "{account} has {remaining} left; {outcome_title}",
         NoActionNeeded(),
         "",
@@ -583,14 +562,6 @@ ENTRIES = (
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Review ~/old-output first (recommended): deleting it frees 26.0 GiB, which covers the 10.0 GiB shortfall."})),
         purpose="A low-disk alert recommends one folder for natedev review."),
-    # Current disk-floor.nix: alertGib=150, build floor=300 GiB.
-    PushText("nixos.disk_low", "disk_floor", "note", "Builds need more disk space",
-        ActionTemplate("In a terminal on natedev, delete {shortfall} GiB of personal files you no longer need."),
-        "The natedev computer has {free} GiB free on its main disk. Builds need 300 GiB. "
-        + "Automated cleanup could not restore that space; builds may fail until you free more.",
-        (PushExample("typical", {"free": "149", "shortfall": "151"}),
-         PushExample("no_free_space", {"free": "0", "shortfall": "300"})),
-        purpose="Cleanup did not free enough disk on natedev. Delete your files."),
     # GPU watch examples use the Xid codes in the user's 2026-10-30 alert request.
     PushText("nixos.gpu_stopped", "gpu", "decision", "natedev GPU stopped",
         ActionTemplate("Restart natedev."),
@@ -666,18 +637,6 @@ ENTRIES = (
                                      + "Both are done, and both units run under their new names."})),
         purpose="An update that an agent writes for you with /nate adhoc.",
         header=False, agent_written=True),
-    # send.py counts the refused commands and reviews the waits clause.
-    PushText("auto_mode.refused", "{sender}", "decision", AUTO_MODE_REFUSED_TITLE + "{waits_clause}",
-        ActionTemplate("On {machine}, in the {session} pane, type: Go: run the refused {noun}"),
-        "",
-        (PushExample("typical", {"sender": SAMPLE_AGENT, "session": SAMPLE_AGENT, "machine": "natedev",
-            "count": "2", "noun": "commands", "waits": "its build waits"}),
-         PushExample("one_with_rule", {"sender": SAMPLE_AGENT, "session": SAMPLE_AGENT, "machine": "natedev",
-            "count": "1", "noun": "command", "waits": "its work waits", "rule": "Bash(git push:*)"}),
-         PushExample("file_change_no_waits", {"sender": SAMPLE_AGENT, "session": SAMPLE_AGENT, "machine": "natedev",
-            "count": "1", "noun": "command"})),
-        purpose="Auto mode refused a session's commands. The commands wait for you.",
-        session=SessionTemplate("{session}"), expand_values=auto_mode_refused_values),
     # send.py fills the sender from the session or the script name.
     PushText("quota.paid_credits", "{sender}", "decision", "{title}",
         ActionTemplate(PAID_CREDIT_ACTION_PREFIX + "{credit_accounts}"),

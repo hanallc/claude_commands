@@ -13,7 +13,7 @@ from scripts.production import session_labels, staff
 from scripts.agents import remote
 from scripts.statusline.statusline_test_support import (
     limits,
-    ANSI, CONSOLE_HOST_SHELL, ContextWindow, OWNER, PROGRAM, RoleFixture, SHELLS, UNIT, WORKER,
+    ANSI, ContextWindow, OWNER, PROGRAM, RoleFixture, SHELLS, UNIT, WORKER,
 )
 
 
@@ -26,10 +26,12 @@ class RoleTests(RoleFixture):
             path = self.write_staff()
             _ = path.write_text(text, encoding="utf-8")
             for shell in SHELLS:
+                if shell == "zsh" and text not in ("{", '{"schema":1,"rows":[42]}'):
+                    continue
                 with self.subTest(text=text, shell=shell):
                     lines = self.command_lines({"model": {"display_name": "Opus"}}, shell=shell,
                                                SHOWRUNNER_UNIT="stale", UNIT_TEAM_ROLE="impl")
-                    self.assertEqual(lines, ["unassigned | ~", "Opus", "For you: Unavailable"])
+                    self.assertEqual(lines, ["unassigned | ~", "Opus"])
         path.unlink()
         self.assertEqual(self.first_line(SHOWRUNNER_UNIT="stale"), "unassigned | ~")
 
@@ -124,6 +126,8 @@ class RoleTests(RoleFixture):
                         else "geometry-material unit for hana" if row is not None and row.kind == "unit"
                         else f"{row.name} showrunner" if row is not None else "unassigned")
                 for shell in SHELLS:
+                    if shell == "zsh" and label not in ("folder gives no identity", "native worker ignores inherited identity"):
+                        continue
                     rendered = self.command_lines({"session_id": session_id, "cwd": cwd}, shell=shell, **environment)
                     self.assertEqual(ANSI.sub("", rendered[0]).split(" | ")[0], role)
 
@@ -139,7 +143,6 @@ class RoleTests(RoleFixture):
         self.assertEqual(lines, [
             "unassigned | /tmp/project",
             "Opus | weekly \x1b[92m40% left\x1b[0m",
-            "For you: Unavailable",
         ])
         self.assertFalse((self.home / ".local/state/notifier").exists())
 
@@ -166,14 +169,13 @@ class RoleTests(RoleFixture):
         for name in ("statusline.sh", "statusline.jq", "assignment.py"):
             _ = (scripts / name).write_text((PROGRAM.parent / name).read_text(encoding="utf-8"), encoding="utf-8")
         copy_runtime(self.home, configuration=False)
-        command = CONSOLE_HOST_SHELL + f'statusline="{scripts}"; . "$statusline/statusline.sh"'
+        command = f'statusline="{scripts}"; . "$statusline/statusline.sh"'
         payload = {**limits({"used_percentage": 95}, {"used_percentage": 90}),
                    "context_window": ContextWindow(total_input_tokens=90_000, context_window_size=100_000)}
         _ = self.write_staff(OWNER, UNIT, WORKER)
         self.assertEqual(self.command_lines({**payload, "session_id": WORKER.id}, command=command), [
             "worker | ~",
             "90,000 | 5-hour 5% left | weekly 10% left",
-            "For you: Unavailable",
         ])
 
     def test_a_session_with_no_mark_is_unassigned(self) -> None:

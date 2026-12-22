@@ -15,7 +15,7 @@ import unittest
 from scripts.build_queue import admission_protocol as wire
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copy_folders
-from scripts.copies.copy_order_test_support import CHECKOUT, CopyOrderFixture
+from scripts.copies.copy_order_test_support import CopyOrderFixture
 from scripts.direct.verify_mac_offload_test_support import reap
 from scripts.direct.verify_machine_pin_test_support import machine_pin
 from scripts.direct.wait_for_test_state import wait_for_pid
@@ -27,7 +27,7 @@ from scripts.lint.memory_test_support import write_pressure_reading
 
 class CopyOrderTests(CopyOrderFixture):
     def test_cargo_keeps_the_folder_after_its_launcher_dies(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         marker = f"NUMBERED_COPY_TEST_ROOT={self.root}"
         environment["NUMBERED_COPY_TEST_ROOT"] = str(self.root)
@@ -51,7 +51,7 @@ class CopyOrderTests(CopyOrderFixture):
             ''').strip()
         _ = cargo.write_text(cargo.read_text().replace('if arguments[:2] == ["nextest", "run"]:', pause))
         tree = copies.git(tools.root, "rev-parse", "HEAD^{tree}").decode().strip()
-        verify_command = ("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "test", "sample")
+        verify_command = ("bash", str(tools.verify_script), "test", "sample")
         environment.update(machine_pin(("--local", "fixture"))[1])
         with (mock.patch.dict(os.environ, environment),
               socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener):
@@ -105,12 +105,12 @@ class CopyOrderTests(CopyOrderFixture):
                     self.assertEqual(build_folders.build_folder_state(checkout), "free")
 
     def test_direct_verify_waits_in_a_snapshot_and_builds_in_a_numbered_copy(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         started, release = self.pause_cargo_check(tools)
         self.queue.hold_starts()
         with mock.patch.dict(os.environ, {**environment, "COPY_ORDER_CHECK": str(started)}):
-            process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"))
+            process = self.start(("bash", str(tools.verify_script), "check", "sample"))
         self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS))
         request = next(request for request in self.requests if isinstance(request, wire.PlacementRequest))
         snapshot = Path(request.constraints.repository)
@@ -130,7 +130,7 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertFalse(snapshot.exists())
 
     def test_shell_wrapped_verify_doc_publishes_from_its_only_numbered_copy(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         cargo = tools.bin_directory / "cargo"
         stub = dedent(r"""
@@ -148,7 +148,7 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertIn(heading, program)
         _ = cargo.write_text(program.replace(heading, stub + heading, 1))
 
-        verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        verify = str(tools.verify_script)
         asset = "target/doc/sample/index.html"
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify),
@@ -165,11 +165,11 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
 
     def test_shell_wrapped_verify_doc_refuses_edits_outside_the_index(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
         environment.update(machine_pin(("--local", "fixture"))[1])
-        verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        verify = str(tools.verify_script)
         command = 'printf "edited\\n" > "$2" && exec bash "$1" doc sample'
         for edited in ("src/lib.rs", "src/untracked.rs"):
             with self.subTest(edited=edited), mock.patch.dict(os.environ, environment):
@@ -183,13 +183,13 @@ class CopyOrderTests(CopyOrderFixture):
                 self.assertFalse(self.requests)
 
     def test_shell_wrapped_verify_doc_builds_after_apply_uncommitted(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
         environment.update(machine_pin(("--local", "fixture"))[1])
         applied = "pub fn applied() {}\n"
         _ = (tools.root / "src/lib.rs").write_text(applied)
-        verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        verify = str(tools.verify_script)
         command = 'touch target/ignored && exec bash "$1" doc sample'
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", command, "verify-doc", verify),
@@ -203,11 +203,11 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertEqual(list(self.copy_root.glob("*/*/*.lease.json")), [build_folders.lease_path(checkout)])
 
     def test_shell_wrapped_verify_doc_refuses_an_assume_unchanged_edit(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
         environment.update(machine_pin(("--local", "fixture"))[1])
-        verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        verify = str(tools.verify_script)
         command = ('git update-index --assume-unchanged -- src/lib.rs && '
                    + 'printf "edited\\n" > src/lib.rs && exec bash "$1" doc sample')
         with mock.patch.dict(os.environ, environment):
@@ -221,7 +221,7 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertFalse(self.requests)
 
     def test_shell_wrapped_verify_doc_records_no_pass_if_cargo_edits_the_copy(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         environment["UNIT_DETACHED_RUN"] = "1"
         environment.update(machine_pin(("--local", "fixture"))[1])
@@ -236,7 +236,7 @@ class CopyOrderTests(CopyOrderFixture):
             """).lstrip("\n")
         _ = cargo.write_text(program.replace(heading, edit + heading, 1))
 
-        verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        verify = str(tools.verify_script)
         with mock.patch.dict(os.environ, environment):
             process = self.start(("bash", "-c", 'exec bash "$1" doc sample', "verify-doc", verify))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -248,7 +248,7 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertFalse(list(records.glob("*.json")))
 
     def test_older_commit_admits_a_package_absent_from_the_current_checkout(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         started, release = self.pause_cargo_check(tools)
         environment["COPY_ORDER_CHECK"] = str(started)
@@ -257,7 +257,7 @@ class CopyOrderTests(CopyOrderFixture):
         _ = copies.git(tools.root, "add", "Cargo.toml")
         _ = copies.git(tools.root, "commit", "-qm", "Remove the package")
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"),
+            process = self.start(("bash", str(tools.verify_script), "check", "sample"),
                 "--commit", "with-package")
         cargo = wait_for_pid(started, processes=(process,))
         checkout = (Path("/proc") / str(cargo) / "cwd").resolve(strict=True)

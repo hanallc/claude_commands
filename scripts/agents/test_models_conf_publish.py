@@ -8,6 +8,9 @@ from typing import final, override
 from unittest import mock
 import io
 import os
+import runpy
+import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +21,9 @@ from scripts.agents.models_conf_publish_test_support import (
     publish_waiting_rows, require_isolated_registry,
 )
 from scripts.lib import atomic_file, models_registry, registry_rows
+from scripts.lib.fork_test_support import ForkChildren, forked_main
+from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -69,7 +75,75 @@ class CliPublicationTests(RegistryFixture):
         self.assert_ok(self.command(GIT, "push", "-qu", "origin", "main"))
 
     def default_models(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return self.command("bash", str(AGENTS / "default_models.sh"), *arguments)
+        # Keep the first display read cold and fork the other reads to avoid repeated registry imports.
+        cache = self.root / "cache"
+        python = shlex.quote(sys.executable)
+
+        def serve() -> int:
+            def query() -> None:
+                sys.stdin = io.StringIO(data)
+                models_registry.DEFAULT_PATH = Path.home() / ".claude/config/models.conf"
+                _ = runpy.run_path(argv[0], run_name="__main__")
+
+            packet = bytearray()
+            while chunk := server.recv(65536):
+                packet.extend(chunk)
+                if not packet.endswith(b"\0\0"):
+                    continue
+                folder, count, data, *fields = os.fsdecode(bytes(packet[:-2])).split("\0")
+                packet.clear()
+                data = data.removeprefix("stdin:")
+                argv = [arg.removeprefix("arg:") for arg in fields[:int(count)]]
+                environment = dict(entry.split("=", 1) for entry in fields[int(count):])
+                result = forked_main(query, argv, environment, Path(folder), timeout=TEST_HANG_GUARD_SECS)
+                server.sendall(f"{result.stdout}\0{result.stderr}\0{result.returncode}\0".encode())
+            return 0
+
+        server, client = socket.socketpair()
+        with server, client, ForkChildren() as children, tempfile.TemporaryDirectory(dir=self.root) as directory:
+            fd = client.fileno()
+            reader = Path(directory) / "reader"
+            _ = reader.write_text(rf"""#!/bin/bash
+set -eu
+fork=no
+if [[ "${{1##*/}}" == models_registry.py ]]; then
+    case "${{2:-}}" in
+        cli-refresh|store) : > "$0.display" ;;
+        cli-rows|cli-tier|cli-family|role-profile)
+            if [[ -s "$0.display" ]]; then
+                fork=yes
+            elif [[ -e "$0.display" ]]; then
+                echo started > "$0.display"
+            fi ;;
+    esac
+fi
+[[ "$fork" == yes ]] || exec {python} "$@"
+{{
+    printf '%s\0%s\0stdin:' "$PWD" "$#"
+    if [[ " $* " == *" --launch-configuration-stdin "* ]]; then cat; fi
+    printf '\0'
+    printf 'arg:%s\0' "$@"
+    env -0
+    printf '\0'
+}} >&{fd}
+IFS= read -r -d "" out <&{fd}
+IFS= read -r -d "" err <&{fd}
+IFS= read -r -d "" status <&{fd}
+printf '%s' "$out"
+printf '%s' "$err" >&2
+exit "$status"
+""")
+            reader.chmod(0o700)
+            self.assert_isolated_registry()
+            _ = children.start(serve, close_fds=(fd,))
+            server.close()
+            seed_interpreter_cache(cache, reader)
+            try:
+                return subprocess.run(["bash", str(AGENTS / "default_models.sh"), *arguments], pass_fds=(fd,),
+                                      env=self.environment, cwd=self.command_directory, text=True, capture_output=True,
+                                      timeout=TEST_HANG_GUARD_SECS)
+            finally:
+                seed_interpreter_cache(cache)
 
     def committed(self, path: str, *, started: bool = False) -> str:
         """Return the file on origin/main after the next merge or the notes timer publishes the waiting rows.
@@ -111,9 +185,9 @@ class CliPublicationTests(RegistryFixture):
 
     def test_service_tiers_publish_by_task_function_and_all_functions(self) -> None:
         original = self.cli.read_text()
-        self.assert_ok(self.default_models("cli.merge_branch", "pace"))
+        self.assert_ok(self.default_models("cli.merge_branch", "default"))
         cli = self.committed("config/cli.conf")
-        self.assertIn("merge_branch.codex.service_tier=pace", cli)
+        self.assertIn("merge_branch.codex.service_tier=default", cli)
         self.assertNotIn("interactive.codex.service_tier", cli)
         self.assert_ok(self.default_models("cli", "flex"))
         cli = self.committed("config/cli.conf")
@@ -193,22 +267,55 @@ done
     def test_default_models_model_sweep_keeps_migrated_director_profiles(self) -> None:
         result = self.default_models("gpt-b")
         self.assert_ok(result)
-        self.assertIn("task=production.director family=claude agent=opus effort=high", result.stdout)
-        self.assertIn("task=production.showrunner family=claude agent=opus effort=high", result.stdout)
-        self.assertIn("task=direct.impl family=codex agent=gpt-b effort=high", result.stdout)
+        self.assertIn("task=unit family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=showrunner family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=worker.implement family=codex agent=gpt-b effort=high", result.stdout)
         self.assertEqual(self.value("roles", "unit"), "claude:opus:high")
         self.assertEqual(self.value("roles", "showrunner"), "claude:opus:high")
         self.assertEqual(self.value("roles", "designer"), "codex:gpt-b:high")
         self.assertEqual(self.value("roles", "design_reviewer"), "codex:gpt-b:high")
+
+    def test_default_models_lists_roles_and_limits_each_query_to_its_scope(self) -> None:
+        workers = ["worker.implement", "worker.test", "worker.fix", "worker.review"]
+        roles = ["producer", "showrunner", "unit", *workers, "designer", "design_reviewer"]
+        for name in ["", "worker", *roles]:
+            with self.subTest(name=name):
+                result = self.default_models(name) if name else self.default_models()
+                self.assert_ok(result)
+                rows = [line.split()[0][5:] for line in result.stdout.splitlines() if line.startswith("task=")]
+                if not name:
+                    self.assertEqual(rows, [*roles, "cli.interactive", "cli.merge_branch"])
+                else:
+                    self.assertEqual(set(rows), set(workers) if name == "worker" else {name})
 
     def test_default_models_skills_lists_the_migrated_cli(self) -> None:
         result = self.default_models("skills")
         self.assert_ok(result)
         self.assertEqual(result.stdout.splitlines().count("cli"), 1)
 
+        self.assertCountEqual(result.stdout.splitlines(), [
+            "producer", "showrunner", "unit", "worker", "worker.implement", "worker.test", "worker.fix",
+            "worker.review", "designer", "design_reviewer", "cli", "message_review",
+        ])
+
+    def test_default_models_refuses_unknown_names_without_writes(self) -> None:
+        _ = write_registry(self.registry, {"codex.agents": {"gpt-6.1-sol": "low,high,max"}}, update=True)
+        before = self.approved_defaults()
+        names = ("missing", "missing.role", "direct", "direct.impl", "production", "production.director",
+                 "producer_defaults", "producer_defaults.model", "design_roles", "design_roles.reviewer",
+                 "cli.missing", "cli.interactive\nmerge_branch")
+        for arguments in (*((name, "fast") for name in names), ("missing", "claude"), ("missing", "opus"),
+                          ("gpt-6.1-sol",)):
+            with self.subTest(arguments=arguments):
+                result = self.default_models(*arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unknown role", result.stderr)
+                self.assertIn("worker.implement", result.stderr.splitlines())
+                self.assertEqual(self.approved_defaults(), before)
+
     def test_default_models_keeps_the_ordinary_unit_profile_on_claude(self) -> None:
         candidate = self.approved_defaults()
-        for arguments in (("production", "gpt-b"), ("production.director", "gpt-b:high")):
+        for arguments in (("unit", "gpt-b"), ("unit", "gpt-b:high")):
             with self.subTest(arguments=arguments):
                 result = self.default_models(*arguments)
                 self.assertNotEqual(result.returncode, 0, result.stdout)

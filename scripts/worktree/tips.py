@@ -271,20 +271,25 @@ def batch_use(repository: Path, commit: str) -> str:
     return ""
 
 
-def copy_use(commit: str) -> str:
-    """Check for a held copy of the commit or an unknown lease."""
-    for lease in build_folders.held_folder_leases():
+def copy_use(repository: Path, tip: Tip) -> str:
+    """Check the copy folders for the tip's repository."""
+    names = {build_folders.repo_word(repository)}
+    # A local origin can change to a symlink after a copy starts.
+    if Path(tip.origin).is_absolute():
+        names.add(build_folders.build_repository_name(Path(tip.origin).name.removesuffix(".git")))
+    for lease in build_folders.held_folder_leases(repositories=names):
         if isinstance(lease, build_folders.UnknownFolderLease):
             return f"cannot read the copy lease at {lease.path}: {lease.reason}"
-        if lease.commit == commit:
+        if lease.commit == tip.commit:
             return f"numbered copy {lease.path} holds the commit"
     return ""
 
 
-def live_use(repository: Path, commit: str, queue_unit: str | None) -> str:
+def live_use(repository: Path, tip: Tip, queue_unit: str | None) -> str:
     """Name a use that needs the tip; a None queue unit skips the queue check."""
-    if reason := copy_use(commit):
+    if reason := copy_use(repository, tip):
         return reason
+    commit = tip.commit
     if land_runs.holds(land_runs.running_lands(), commit):
         return "a running checkpoint names the commit"
     places = land_queue.places()
@@ -304,7 +309,7 @@ def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_
             raise Refused("the origin tip changed")
         if reason := protection(repository, tip.branch, ref):
             raise Refused(reason)
-        if reason := live_use(repository, tip.commit, queue_unit):
+        if reason := live_use(repository, tip, queue_unit):
             step_report.report("branch", "kept", f"{tip.branch}: {WAITS_FOR_USE}: {' '.join(reason.splitlines())}")
             return replace(tip, state=TipState.WAITING)
         result = origin_deletion.delete(repository, "origin", ref, tip.commit, expected_push_url=origin.push_url)

@@ -439,7 +439,9 @@ def unlock_card() -> str:
     """Render the GitHub unlock time with the shared Slider and Go button."""
     setting = console_tune.SETTINGS[(console_tune.SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY)]
     try:
-        live = Decimal(conf.read(setting.document).whole(github_unlock.UNLOCK_DAYS_KEY))
+        config = conf.read(setting.document)
+        live = Decimal(config.whole(github_unlock.UNLOCK_DAYS_KEY))
+        notice_days = config.whole("github_unlock_notice_days")
     except (OSError, ValueError) as error:
         return ('<section class="settings-group settings-row" id="github-unlock">'
                 + '<strong class="setting-title">GitHub unlock</strong>'
@@ -461,7 +463,8 @@ def unlock_card() -> str:
             + f'</div></div><ul class="unlock-machines">{machines}</ul>'
             + '<div class="unlock-notes">'
             + '<p class="unlock-note">Go applies within minutes without github-warmup, '
-            + 'and locked machines need it to unlock. The Accounts page warns one day before a lock, '
+            + 'and locked machines need it to unlock. '
+            + f'The Accounts page warns {notice_days} {"day" if notice_days == 1 else "days"} before a lock, '
             + 'and your phone gets a message when the machine locks.</p></div></section>')
 
 
@@ -488,7 +491,7 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     return _document('<div class="settings-group">' + _theme_form(theme(root), token)
                      + settings_zone.form(PAGE_PATH, token) + form
                      + _studio_closed_form(studio_shows_closed(root), token) + '</div>' + unlock_card(),
-                     page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT
+                     page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + THEME_SCRIPT
                      + settings_zone.SCRIPT + setting_controls.SCRIPT + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
 
 
@@ -565,12 +568,11 @@ STUDIO_CLOSED_SCRIPT = r'''
   showActionFailure(error);
   try{
    const response=await fetch(form.action,{method:'POST',body});
-   const result=await response.json();
-   if(!response.ok){select(before);showActionFailure(error,result.reason || 'The switch could not be saved.');return;}
-   select(result.show_closed===true);
+   const result=await pageSaveReply(response);
+   select(result.show_closed===true);noteSaveSuccess('Settings');
   }catch(failure){
    select(before);
-   showActionFailure(error,'The switch could not be saved. '+(failure.message || ''));
+   showSaveFailure(error,'Settings',failure);
   }finally{delete form.dataset.saving;}
  });
 })();
@@ -593,21 +595,24 @@ THEME_SCRIPT = r'''
   add(window.top);
   return found;
  };
- form.addEventListener('submit',async event=>{
+ // The theme changes at the press; a failed save shows the saved theme again.
+ const choose=pageLatestSave({
+  saved:choices.find(button=>button.getAttribute('aria-pressed')==='true').value,
+  show:theme=>{select(theme);for(const page of documents()) page.documentElement.dataset.theme=theme;},
+  send:async theme=>{
+   const body=new URLSearchParams(new FormData(form));
+   body.set('theme',theme);
+   const result=await pageSaveReply(await fetch(form.action,{method:'POST',body}));
+   noteSaveSuccess('Settings');
+   return result.theme;
+  },
+  failed:failure=>showSaveFailure(error,'Settings',failure),
+ });
+ form.addEventListener('submit',event=>{
   event.preventDefault();
-  if(!event.submitter || form.dataset.saving) return;
-  const body=new URLSearchParams(new FormData(form,event.submitter));
-  form.dataset.saving='true';
+  if(!event.submitter) return;
   showActionFailure(error);
-  try{
-   const response=await fetch(form.action,{method:'POST',body});
-   const result=await response.json();
-   if(!response.ok){showActionFailure(error,result.reason || 'The theme could not be saved.');return;}
-   select(result.theme);
-   for(const page of documents()) page.documentElement.dataset.theme=result.theme;
-  }catch(failure){
-   showActionFailure(error,'The theme could not be saved. '+(failure.message || ''));
-  }finally{delete form.dataset.saving;}
+  choose(event.submitter.value);
  });
 })();
 '''
@@ -656,22 +661,27 @@ function connectSettingsSlider(root){
     if(reason && remaining<=0){showActionFailure(error,reason);return;}
     showActionFailure(error);
     const current=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
-     seconds:remaining>0 ? remaining : 3,reason});
+     seconds:remaining>0 ? remaining : 3,reason,onUndo(){
+      if(toast!==current || form.dataset.saving) return;
+      select(result.previous);
+      return ()=>{if(toast===current) select(result.seconds,!form.dataset.saving);};
+     }});
     current.done.then(undone=>{
      if(toast!==current) return;
-     if(undone) select(result.previous);
+     if(undone) select(result.previous,!form.dataset.saving);
      else if(reason && error.hidden) showActionFailure(error,reason);
     }).catch(failure=>{
      if(toast!==current) return;
-     if(failure.undone) select(result.previous);
+     if(failure.undone) select(result.previous,!form.dataset.saving);
      showActionFailure(error,failure.message);
     });
    }else if(reason){
-    showActionFailure(error,reason);
+    showSaveFailure(error,'Settings',response.status>=500 ? new Error(reason) : new PageSaveRefusal(reason));
     if(!again) slider.setValue(slider.live);
    }
+   if(response.ok) noteSaveSuccess('Settings');
   }catch(failure){
-   showActionFailure(error,'The Undo time could not be saved. '+(failure.message || ''));
+   showSaveFailure(error,'Settings',failure);
    if(!again) slider.setValue(slider.live);
   }finally{
    delete form.dataset.saving;

@@ -17,6 +17,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 import time
 from types import SimpleNamespace
@@ -61,6 +62,125 @@ class FixtureEnvironmentTests(unittest.TestCase):
             finally:
                 fixture.doCleanups()
             self.assertEqual(os.environ[process_stop.DETACHED_SLICE_ENV], live)
+
+
+class AccountRevisionTests(unittest.TestCase):
+    directory: Path = Path()
+    path: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.directory / ledger.GATE_BOOKING_HISTORY_NAME
+        history = ledger._GateBookingHistory(self.directory)  # pyright: ignore[reportPrivateUsage]
+        history.write('epoch', ())
+
+    def save(self, document: dict[str, object]) -> str:
+        history = ledger._GateBookingHistory(self.directory)  # pyright: ignore[reportPrivateUsage]
+        return history.write_account('epoch', document)
+
+    def test_revisions_keep_exact_json_and_reuse_previous_values(self) -> None:
+        allowance = {'27': '12.5000'}
+        first: dict[str, object] = {'archive_allowances': allowance, 'name': '雪🎵', 'large': 2**100,
+                                    'float': -1.2345678901234567e-123, 'empty': None, 'nested': [True, False, -0.0]}
+        documents: list[dict[str, object]] = [first, dict(reversed(first.items())), {'name': 'other'}, {},
+                                             first, {'clé': '東京', 'a.b': 1, 'quote"': 'value'}]
+        revisions = [self.save(document) for document in documents]
+        with closing(sqlite3.connect(self.path)) as db:
+            for revision, document in zip(revisions, documents, strict=True):
+                expected = json.dumps(document, separators=(',', ':'))
+                sql = 'SELECT evidence FROM account_revisions WHERE epoch=? AND revision=?'
+                row = cast(tuple[str] | None, db.execute(sql, ('epoch', revision)).fetchone())
+                self.assertEqual(row, (expected,))
+            self.assertEqual(db.execute("SELECT json_extract(evidence, '$.archive_allowances') FROM account_revisions "
+                                        + "WHERE epoch=? AND revision=?", ('epoch', revisions[0])).fetchone(),
+                             (json.dumps(allowance, separators=(',', ':')),))
+            self.assertEqual(db.execute("SELECT type FROM sqlite_schema WHERE name='account_revisions'").fetchone(), ('view',))
+            self.assertEqual(db.execute('SELECT count(*) FROM account_parts').fetchone(), (10,))
+
+    def test_full_table_keeps_working(self) -> None:
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('CREATE TABLE account_revisions (epoch TEXT NOT NULL, revision TEXT NOT NULL, '
+                       + 'evidence TEXT NOT NULL, PRIMARY KEY (epoch, revision))').close()
+            revision = self.save({'n': 1})
+            self.assertEqual(db.execute('SELECT * FROM account_revisions').fetchall(), [('epoch', revision, '{"n":1}')])
+            self.assertEqual(db.execute("SELECT type FROM sqlite_schema WHERE name='account_revisions'").fetchone(), ('table',))
+
+    def test_duplicate_revision_keeps_the_original(self) -> None:
+        revision = self.save({'n': 1})
+        with closing(sqlite3.connect(self.path)) as db:
+            with self.assertRaises(sqlite3.IntegrityError), db:
+                db.execute('INSERT INTO account_revisions VALUES (?, ?, ?)', ('epoch', revision, '{"n":2}')).close()
+            self.assertEqual(db.execute('SELECT * FROM account_revisions').fetchall(), [('epoch', revision, '{"n":1}')])
+
+    def test_old_and_new_processes_write_the_same_view(self) -> None:
+        seed = self.save({})
+        script = """
+import json, sqlite3, sys
+from pathlib import Path
+from scripts.aws_target import ledger
+path, writer = Path(sys.argv[1]), sys.argv[2]
+history = ledger._GateBookingHistory(path.parent)
+db = sqlite3.connect(path)
+print('ready', flush=True)
+input()
+for number in range(40):
+    epoch = 'epoch'
+    document = {'writer': writer, 'number': number}
+    if writer == 'old':
+        revision = str(number)
+        with db:
+            db.execute('''CREATE TABLE IF NOT EXISTS account_revisions (
+                epoch TEXT NOT NULL, revision TEXT NOT NULL, evidence TEXT NOT NULL,
+                PRIMARY KEY (epoch, revision)
+            )''').close()
+            db.execute('INSERT INTO account_revisions VALUES (?, ?, ?)',
+                       (epoch, revision, json.dumps(document, separators=(',', ':')))).close()
+    else:
+        revision = history.write_account(epoch, document)
+    print(revision)
+"""
+        def start(writer: str) -> subprocess.Popen[str]:
+            return subprocess.Popen([sys.executable, '-c', script, str(self.path), writer],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        expected = {seed: '{}'}
+        with start('old') as old, start('new') as new:
+            for process in (old, new):
+                assert process.stdout is not None
+                self.assertEqual(cast(str, process.stdout.readline()).strip(), 'ready')
+            for process in (old, new):
+                assert process.stdin is not None
+                _ = process.stdin.write('go\n')
+                process.stdin.flush()
+            for writer, process in (('old', old), ('new', new)):
+                assert process.stdout is not None
+                self.assertEqual(process.wait(timeout=30), 0)
+                revisions = cast(str, process.stdout.read()).splitlines()
+                self.assertEqual(len(revisions), 40)
+                for number, revision in enumerate(revisions):
+                    expected[revision] = json.dumps({'writer': writer, 'number': number}, separators=(',', ':'))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(len(expected), 81)
+            self.assertEqual(db.execute("SELECT type FROM sqlite_schema WHERE name='account_revisions'").fetchone(), ('view',))
+            self.assertCountEqual(db.execute("SELECT revision,evidence FROM account_revisions WHERE epoch='epoch'").fetchall(),
+                                  list(expected.items()))
+
+    def test_process_exit_in_mapping_insert_rolls_back_all_three_tables(self) -> None:
+        revision = self.save({'n': 1})
+        script = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.create_function('stop_now', 0, lambda: os._exit(74))
+db.execute('CREATE TEMP TRIGGER stop_insert AFTER INSERT ON account_revision_parts BEGIN SELECT stop_now(); END')
+db.execute('INSERT INTO account_revisions VALUES (?, ?, ?)', ('epoch', 'lost', '{"n":2,"extra":3}'))
+"""
+        result = subprocess.run([sys.executable, '-c', script, str(self.path)], timeout=30, check=False)
+        self.assertEqual(result.returncode, 74)
+        with closing(sqlite3.connect(self.path)) as db:
+            for table in ('account_revision_ids', 'account_parts', 'account_revision_parts'):
+                self.assertEqual(db.execute(f'SELECT count(*) FROM {table}').fetchone(), (1,), table)
+            self.assertEqual(db.execute('SELECT * FROM account_revisions').fetchall(), [('epoch', revision, '{"n":1}')])
 
 
 class LedgerTests(CostFixture):
@@ -3571,6 +3691,35 @@ class LedgerTests(CostFixture):
         write_text_atomic(staging / 'charges' / bill_path.name, bill_path.read_text())
         return book, request, ended, bill
 
+    def test_queue_spending_reads_only_changed_ledger_files(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        history = book.directory / ledger.GATE_BOOKING_HISTORY_NAME
+        document = ledger.mapping(cast(object, json.loads(book.path.read_bytes())))
+        _ = document.pop('shared_resources', None)
+        write_text_atomic(book.path, json.dumps(document))
+
+        def check(shift: int) -> str:
+            reader = ledger.GateSpendingReader(book.directory)
+            preview = replace(request, at=request.at + shift, expires=request.expires + shift)
+            with reader.locked_snapshot() as snapshot:
+                return reader.gate_booking_refusal(snapshot, self.settings, preview, ledger_locked=True)
+
+        self.assertEqual(check(0), '')
+        with (mock.patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opens,
+              mock.patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connections):
+            self.assertEqual(check(1), '')
+            self.assertEqual(sum(call.args[0] == book.path for call in opens.call_args_list), 0)
+            self.assertEqual(sum(history.name in str(cast(object, call.args[0])) for call in connections.call_args_list), 0)
+
+            with closing(sqlite3.connect(history)) as db, db:
+                db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', '8') "
+                           + 'WHERE attempt = ?', (ended.attempt,)).close()
+            self.assertEqual(check(2), 'daily_limit')
+            self.assertEqual(sum(call.args[0] == book.path for call in opens.call_args_list), 0)
+        document['last_booking_number'] = 0
+        write_text_atomic(book.path, json.dumps(document))
+        self.assertEqual(check(3), '')
+
     def test_compact_availability_reuses_totals_until_its_inputs_change(self) -> None:
         book, request, ended, bill = self.compact_availability_fixture()
         staging = book.directory
@@ -3731,6 +3880,146 @@ class LedgerTests(CostFixture):
             self.assertEqual(book.gate_start_inputs(self.settings), versions)
             self.assertEqual(reader.availability_booking_refusal(self.settings, request), 'daily_limit')
             self.assertEqual(reads.call_count, 2)
+
+    def test_compact_availability_keeps_totals_over_an_open_gate_heartbeat(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2.50', 'monthly_limit_usd': '100'})
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', state=ledger.GateLaunchPending())
+        folder = self.root / 'heartbeat'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        reader = ledger.GateSpendingReader(folder)
+
+        def heartbeat(last_seen: int) -> None:
+            book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, last_seen))
+
+        heartbeat(self.start + 1)
+        with mock.patch.object(reader, 'read_snapshot', wraps=reader.read_snapshot) as reads:
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), '')
+            self.assertEqual(reads.call_count, 1)
+            ledger_file = book.path.read_bytes()
+            heartbeat(self.start + 2)
+            self.assertNotEqual(book.path.read_bytes(), ledger_file)
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), '')
+            self.assertEqual(reads.call_count, 1)
+
+            self.assertIsInstance(book.reserve_gate(self.settings, replace(proposal, attempt='other')), ledger.GateReserved)
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), 'daily_limit')
+            self.assertEqual(reads.call_count, 2)
+
+    def test_spending_check_keeps_totals_over_an_open_gate_heartbeat(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2.50', 'monthly_limit_usd': '100'})
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', state=ledger.GateLaunchPending())
+        folder = self.root / 'heartbeat'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        reader = ledger.GateSpendingReader(folder)
+
+        def heartbeat(last_seen: int) -> None:
+            book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, last_seen))
+
+        def check(*added: ledger.GateReservation) -> str:
+            with reader.locked_snapshot() as snapshot:
+                snapshot.evidence.gate_reservations.extend(added)
+                return reader.gate_booking_refusal(snapshot, self.settings, proposal, ledger_locked=True, added=added)
+
+        project = ledger.GateSpendingReader._project_booking  # pyright: ignore[reportPrivateUsage]
+        heartbeat(self.start + 1)
+        with mock.patch.object(ledger.GateSpendingReader, '_project_booking', autospec=True,
+                               side_effect=project) as priced:
+            self.assertEqual(check(), '')
+            self.assertEqual(priced.call_count, 1)
+            heartbeat(self.start + 2)
+            self.assertEqual(check(), '')
+            self.assertEqual(priced.call_count, 1)
+
+            # A granted gate that the check adds prices again.
+            self.assertEqual(check(replace(proposal, attempt='granted')), 'daily_limit')
+            self.assertEqual(priced.call_count, 2)
+            self.assertIsInstance(book.reserve_gate(self.settings, replace(proposal, attempt='other')), ledger.GateReserved)
+            booked = priced.call_count
+            self.assertEqual(check(), 'daily_limit')
+            self.assertEqual(priced.call_count, booked + 1)
+
+    def test_spending_check_keeps_totals_for_each_daily_limit_scope_and_moves_its_grants(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        outside = replace(request, daily_limit=OutsideDailyLimit('fixture exemption'))
+        project = ledger.GateSpendingReader._project_booking  # pyright: ignore[reportPrivateUsage]
+        reader = ledger.GateSpendingReader(book.directory)
+
+        def periods(checker: ledger.GateSpendingReader, preview: ledger.GateReservation, shift: int, grants: int
+                    ) -> tuple[str, tuple[object, ...]]:
+            preview = replace(preview, at=preview.at + shift, expires=preview.expires + shift)
+            added = tuple(replace(preview, attempt=f'granted-{number}', daily_limit=request.daily_limit)
+                          for number in range(grants))
+            with checker.locked_snapshot() as snapshot:
+                snapshot.evidence.gate_reservations.extend(added)
+                reason = checker.gate_booking_refusal(snapshot, self.settings, preview, ledger_locked=True, added=added)
+            _, totals = checker._spending_totals[type(preview.daily_limit)]  # pyright: ignore[reportPrivateUsage]
+            return reason, totals.periods
+
+        def check(shift: int, calculations: int, grants: int = 1) -> None:
+            with mock.patch.object(ledger.GateSpendingReader, '_project_booking', autospec=True, side_effect=project) as priced:
+                answers = [periods(reader, preview, shift, grants) for preview in (request, outside)]
+                self.assertEqual(priced.call_count, calculations)
+            self.assertEqual(answers, [periods(ledger.GateSpendingReader(book.directory), preview, shift, grants)
+                                       for preview in (request, outside)])
+
+        check(0, 2)
+        check(1, 0)
+        check(30, 0)
+        check(31, 2, grants=2)
+        check(32, 0, grants=2)
+
+        # A changed ended booking and a changed bill give new prices to both scopes.
+        with closing(sqlite3.connect(book.directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+            db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', '8') "
+                       + 'WHERE attempt = ?', (ended.attempt,)).close()
+        check(33, 2, grants=2)
+        self.assertEqual(periods(reader, request, 33, 2)[0], 'daily_limit')
+        bill_path, = book.bill_paths()
+        bill, = book.read_bills()
+        usage = ledger.UsageTypeCost('USE2-SpotUsage:' + request.instance_type, Decimal(3), Decimal(1), 'Hrs')
+        write_text_atomic(bill_path, json.dumps(ledger.charge_record(replace(bill, usage_types=(usage,), actual_usd=Decimal(3)))))
+        check(34, 2, grants=2)
+        check(35, 0, grants=2)
+
+        # A preview or a grant that passes midnight is priced again.
+        check(self.start + 2 * 86400 - request.at - 300, 2, grants=2)
+
+    def test_spending_check_prices_only_changed_ended_bookings(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        history = book.directory / ledger.GATE_BOOKING_HISTORY_NAME
+        reader = ledger.GateSpendingReader(book.directory)
+        rates = ledger._bill_rates  # pyright: ignore[reportPrivateUsage]
+
+        def check(shift: int, expected: str) -> set[str]:
+            preview = replace(request, at=request.at + shift, expires=request.expires + shift, instance_type='m7a.8xlarge')
+            with (mock.patch.object(ledger, '_bill_rates', side_effect=rates) as priced,
+                  reader.locked_snapshot() as snapshot):
+                self.assertEqual(reader.gate_booking_refusal(snapshot, self.settings, preview, ledger_locked=True, added=()),
+                                 expected)
+            return {cast(str, call.args[1]) for call in priced.call_args_list}
+
+        both = {ended.instance_type, 'm7a.8xlarge'}
+        self.assertEqual(check(0, ''), both)
+        os.utime(history, ns=(1, 1))
+        self.assertEqual(check(1, ''), {'m7a.8xlarge'})
+        with closing(sqlite3.connect(history)) as db, db:
+            db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', '8') "
+                       + 'WHERE attempt = ?', (ended.attempt,)).close()
+        self.assertEqual(check(2, 'daily_limit'), both)
 
     def test_compact_snapshot_releases_legacy_decoded_rows(self) -> None:
         compact, _, ended, _ = self.compact_availability_fixture()

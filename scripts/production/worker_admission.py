@@ -19,7 +19,7 @@ from typing import BinaryIO, cast
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
-from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
+from scripts.lib.transcripts import codex_rollouts, open_transcript, uncompressed_path
 from scripts.production import staff, session_staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
@@ -86,7 +86,6 @@ class WorkerStartAllowed:
     parent: staff.StaffId
     run: Path
     slot: NewWorkerSlot | ExistingWorkerSlot
-    design_claim: staff.DesignWorkerClaim | staff.NoDesignWorkerClaim = staff.NO_DESIGN_WORKER_CLAIM
 
     @property
     def lock_reference(self) -> staff.StaffId:
@@ -224,11 +223,11 @@ def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllow
         record = staff.authority_snapshot()
         row = record.by_id(expected.id)
         if (row is None or row.kind != expected.kind
-                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.design_claim, row.paused, row.exited)
+                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.paused, row.exited)
                 != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
-                    expected.design_claim, expected.paused, expected.exited)):
+                    expected.paused, expected.exited)):
             raise AdmissionRefused(f"{expected.id}: worker owner changed")
-        if (isinstance(row.job_binding, staff.DocumentJobBinding) or isinstance(row.design_claim, staff.DesignWorkerClaim)
+        if (isinstance(row.job_binding, staff.DocumentJobBinding)
                 or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
             raise AdmissionRefused(f"{row.name}: document jobs keep their family\n" +
                                    "The saved launch and document access rules use that family.")
@@ -266,8 +265,8 @@ def member(run: Path, name: str, record: staff.StaffSnapshot | None = None) -> s
 
 def codex_transcript_source(thread_id: str, home: Path) -> Path:
     """Find the newest transcript for the named Codex thread and account."""
-    paths = [path for folder in ("sessions", "archived_sessions")
-             for path in transcript_paths(home / folder, f"**/*{thread_id}.jsonl")]
+    roots = (home / "sessions", home / "archived_sessions")
+    paths = [path for root in roots for path in codex_rollouts(root, thread_id)]
     if not paths:
         raise ValueError("no source transcript found")
     return max(paths, key=lambda path: path.stat().st_mtime)
@@ -290,7 +289,7 @@ def reply_ends_dispatch(reply: str, dispatch_id: str) -> bool:
     return bool(lines and lines[-1] in (marker, marker + "."))
 
 
-def transcript_entry(fields: dict[str, object], changed: set[str], *, include_meta_user: bool = False) -> str:
+def transcript_entry(fields: dict[str, object], changed: set[str] | None, *, include_meta_user: bool = False) -> str:
     if fields.get("isMeta") is True and not (include_meta_user and fields.get("type") == "user"):
         return ""
     if isinstance(fields.get("message"), dict) and fields.get("type") not in ("user", "assistant"):
@@ -314,8 +313,10 @@ def transcript_entry(fields: dict[str, object], changed: set[str], *, include_me
             block = cast(dict[str, object], part)
             if block.get("type") in ("text", "input_text", "output_text") and isinstance(block.get("text"), str):
                 text.append(str(block["text"]))
-            _changed_files(block, changed)
-    _changed_files(message, changed)
+            if changed is not None:
+                _changed_files(block, changed)
+    if changed is not None:
+        _changed_files(message, changed)
     final = message.get("stop_reason") not in ("tool_use", "max_tokens") and message.get("phase") != "commentary"
     return f"{role}:\n" + "\n".join(text) if role in ("user", "assistant") and text and (role == "user" or final) else ""
 
@@ -363,20 +364,49 @@ def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
             if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
                 yield IncompleteTranscriptTail()
             break
-        try:
-            fields = cast(object, json.loads(line))
-        except (ValueError, RecursionError):
-            yield TornTranscriptRecord()
-            continue
-        if isinstance(fields, dict):
-            yield cast(dict[str, object], fields)
+        record = transcript_record(line)
+        if record is not None:
+            yield record
     if checkpoint is not None:
         checkpoint(offset)
+
+
+def transcript_record(line: bytes) -> dict[str, object] | TornTranscriptRecord | None:
+    """Decode one line and ignore JSON values that are not records."""
+    try:
+        fields = cast(object, json.loads(line))
+    except (ValueError, RecursionError):
+        return TornTranscriptRecord()
+    return cast(dict[str, object], fields) if isinstance(fields, dict) else None
 
 
 def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:
     for fields in transcript_records(source):
         yield fields if isinstance(fields, TornTranscriptRecord) else transcript_entry(fields, changed)
+
+
+def _normal_turn_end(fields: dict[str, object]) -> bool:
+    if fields.get("type") == "system" and fields.get("subtype") == "turn_duration":
+        return True
+    payload = fields.get("payload")
+    return (fields.get("type") == "event_msg" and isinstance(payload, dict)
+            and cast(dict[str, object], payload).get("type") == "task_complete")
+
+
+def turn_ended_with_reply(source: Path) -> bool:
+    """The last input got a final reply and a normal turn end; a stopped or aborted turn gives False."""
+    replied = ended = False
+    for fields in transcript_records(source):
+        if isinstance(fields, TornTranscriptRecord):
+            raise ValueError("the transcript has unreadable records")
+        entry = transcript_entry(fields, None)
+        if entry.startswith("user:\n"):
+            replied = ended = False
+        elif entry.startswith("assistant:\n"):
+            replied = True
+        elif _normal_turn_end(fields):
+            ended = replied
+    return ended
 
 
 def conversation_entries(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
@@ -685,8 +715,6 @@ def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
                                                        expected_owner=source, owner_start=owner_start)
                 else:
                     row = staff.update_current_session(source.current_session, identity)
-            elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
-                row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent)
             if isinstance(launch_home, staff.SessionHome):

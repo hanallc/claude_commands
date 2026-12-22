@@ -25,6 +25,7 @@ from scripts.mac_test import claim_state, eligibility, floor_claims, offload
 from scripts.build_queue import admission_protocol as wire, admission_records, placement
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.lib import build_folders
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.lib.build_copies_test_support import (
     FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration,
 )
@@ -71,6 +72,8 @@ class MacCommandFixture(OffloadCommandFixture):
         _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
         home = Path(self.environment["HOME"])
         self.use_build_root(self.root / "build_folders.conf", home / "build")
+        with mock.patch.dict(os.environ, self.environment):
+            _ = activate_fixture_receive(self.root)
         installed = home / ".claude"
         copy_runtime(installed, configuration=False)
         template = Path("config/build_folders.conf")

@@ -485,7 +485,8 @@ buildlog_sample_anon "$1" "$2" "$$"
         except PermissionError:
             return True
         try:
-            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z"
+            # The parent's wait shows a reaped process as X before its /proc entry goes (L2912).
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] not in ("Z", "X")
         except (FileNotFoundError, ProcessLookupError):
             # With procfs, a missing stat file means that the process was reaped after the signal check.
             return not Path("/proc/self/stat").exists()

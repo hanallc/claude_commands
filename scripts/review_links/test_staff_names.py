@@ -22,6 +22,34 @@ def without_role_colors(markup: str) -> str:
 
 
 class StaffNameTests(unittest.TestCase):
+    def test_feed_reads_each_staff_file_change_on_the_next_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "staff.json"
+            row = staff.StaffRow(staff.StaffId("unit"), "unit", "Anna", staff.StaffRoot(), current_session=staff.StaffId("unit"))
+
+            def snapshot() -> staff.StaffSnapshot:
+                return staff.StaffSnapshot((replace(row, name=path.read_text()),))
+
+            _ = path.write_text("Anna")
+            original = path.stat()
+            feed = staff_names.FeedStaffNames()
+            with (patch.object(staff, "record_path", return_value=path),
+                  patch.object(staff, "is_owner", return_value=True),
+                  patch.object(staff, "snapshot", side_effect=snapshot) as load,
+                  patch.object(account_colors, "role_colors", side_effect=[{}, {"role.worker": "blue"}, {}, {}])):
+                self.assertIn("Anna", feed.read().rows)
+                self.assertEqual(feed.read().colors, {"role.worker": "blue"})
+                load.assert_called_once()
+                _ = path.write_text("Ella")
+                os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+                self.assertIn("Ella", feed.read().rows)
+                new = path.with_suffix(".new")
+                _ = new.write_text("Sara")
+                os.utime(new, ns=(original.st_atime_ns, original.st_mtime_ns))
+                _ = new.replace(path)
+                self.assertIn("Sara", feed.read().rows)
+                self.assertEqual(load.call_count, 3)
+
     def test_role_labels_use_accounts_colors_and_escape_the_text(self) -> None:
         colors = {"role.showrunner": "#123456", "role.unit-director": "yellow",
                   "role.worker": "bright-blue", "role.producer": "pink"}

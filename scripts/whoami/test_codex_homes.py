@@ -117,7 +117,7 @@ class CodexHomesTests(unittest.TestCase):
 
         with (patch.object(agent_accounts, "claude_on_disk", return_value=Report("Claude")),
               patch.object(agent_accounts, "codex_live", side_effect=read_home) as reads):
-            reports = asyncio.run(agent_accounts.live_reports(self.legacy_selection(), default))
+            reports = asyncio.run(agent_accounts.live_reports(self.legacy_selection(), agent_accounts.codex_homes(default)))
         usage_store.save(reports, now)
         _ = reads.assert_awaited_once_with(default)
         held = usage_store.load()[usage_store.key("Codex", good.email or "")]
@@ -277,7 +277,7 @@ class CodexHomesTests(unittest.TestCase):
                 patch.object(agent_accounts, "claude_live", return_value=Report("Claude")) as claude,
                 patch.object(agent_accounts, "codex_live", side_effect=self.live_fixture) as codex,
             ):
-                reports = asyncio.run(agent_accounts.live_reports(selection, self.home / ".codex"))
+                reports = asyncio.run(agent_accounts.live_reports(selection, agent_accounts.codex_homes(self.home / ".codex")))
             self.assertEqual([report.source for report in reports if report.tool == "Codex"],
                 [CodexHomeSource(home) for home in homes])
             self.assertCountEqual(codex.await_args_list, [call(home) for home in homes])
@@ -380,8 +380,8 @@ class CodexHomesTests(unittest.TestCase):
         selected = self.select_workers("codex2")
         reports = [Report("Codex", email="selected@example.invalid", source=CodexHomeSource(selected)),
             Report("Codex", problem="Not logged in", source=CodexHomeSource(self.home / ".codex"))]
-        async def read(_selection: ClaudeAccountsInUse, home: Path) -> list[Report]:
-            self.assertEqual(home, selected)
+        async def read(_selection: ClaudeAccountsInUse, homes: list[Path]) -> list[Report]:
+            self.assertEqual(homes, agent_accounts.codex_homes(selected))
             _ = self.select_workers("codex3")
             return reports
         output = io.StringIO()

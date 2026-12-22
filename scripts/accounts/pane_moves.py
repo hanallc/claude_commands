@@ -9,12 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from scripts.accounts import accounts, moves, refusal_watch, role_map
+from scripts.accounts import accounts, moves, refusal_watch, role_map, session_state
 from scripts.agents.worker_lifecycle import WorkerStateUnreadable
 from scripts.accounts.accounts import SessionMoveOutcome
 from scripts.herdr import herdr, herdr_types, worker_panes
-from scripts.direct import progress_history
-from scripts.lib import conf, operation_deadline
+from scripts.direct import progress_history, recorder_state
+from scripts.lib import conf, operation_deadline, unit_runs
 from scripts.lib.resume_message import AccountMove, BusyPass, NO_OWN_PASS, resume_message
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.message import session_records
@@ -126,7 +126,7 @@ def _request(move: WorkerMove, source: str, terminal: str, operation: str = "") 
     return common
 
 
-def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, prompt: str) -> bool:
+def _transcript_paths(move: WorkerMove, opened: worker_panes.OpenWorker) -> list[Path]:
     if move.family == "codex":
         home = opened.row.home
         if not isinstance(home, staff.SessionHome):
@@ -139,6 +139,21 @@ def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, pr
         paths = session_records.transcript_locations(move.row.current_session)
     if not paths:
         raise FileNotFoundError("The continuation transcript is unavailable.")
+    return paths
+
+
+def _waits_after_a_reply(move: WorkerMove, opened: worker_panes.OpenWorker) -> bool:
+    """The worker's last turn ended with a reply, so it is not in the middle of its pass."""
+    try:
+        source = max(_transcript_paths(move, opened), key=lambda path: path.stat().st_mtime)
+        return worker_admission.turn_ended_with_reply(source)
+    except (OSError, ValueError):
+        # Without proof that the turn ended, the move keeps the pass going.
+        return False
+
+
+def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, prompt: str) -> bool:
+    paths = _transcript_paths(move, opened)
     unreadable = False
     for path in paths:
         for entry in worker_admission.transcript_entries(path, set()):
@@ -184,6 +199,10 @@ def _continue_pass(move: WorkerMove, opened: worker_panes.OpenWorker, source: st
         passed = worker_panes.worker_pass(move.row, move.run)
         detached = detached or detached_runs.resume_context(move.run / detached_runs.DETACHED_RUNS_DIR, move.row.name)
         if passed.get("status") not in ("active", "refused") and not detached:
+            return True
+        # A worker that ended its turn with a reply waits for a result or an answer. A prompt to continue would
+        # start a finished or abandoned pass again (lfofix, Dec 19). A refused pass still continues on the new account.
+        if passed.get("status") == "active" and not detached and _waits_after_a_reply(move, opened):
             return True
         own = BusyPass(str(passed["instance_id"])) if passed.get("status") in ("active", "refused") else NO_OWN_PASS
         prompt = resume_message(move.why, move=AccountMove(source, target), own_pass=own, detached=detached)
@@ -288,8 +307,7 @@ def _resume_destination(move: WorkerMove, decision: WorkerResume, hold: worker_p
     common = _request(move, source, terminal, claim.request.operation if isinstance(claim, moves.MemberMoveClaim) else move.operation)
     began = time.monotonic()
     if isinstance(state, worker_panes.OpenWorker):
-        settings = conf.read("shutdown")
-        stop_seconds = sum(settings.whole(key) for key in ("stop_grace_seconds", "kill_grace_seconds", "move_stop_margin_seconds"))
+        stop_seconds = moves.worker_stop_seconds()
         stopped = restart.stop_row(move.row, move.client, deadline=time.monotonic() + stop_seconds)
         fresh = _observe(move)
         if not stopped or not isinstance(fresh, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
@@ -331,6 +349,55 @@ def _resume_failure(move: WorkerMove, failure: accounts.SessionMoveRefused, comm
     return replace(failure, reason=reason)
 
 
+def _nothing_to_move(state: worker_panes.WorkerPane,
+                     tasks: tuple[progress_history.ActiveDispatch | progress_history.NoActiveDispatch
+                                  | progress_history.ActiveDispatchUnavailable, ...], *, detached: bool) -> bool:
+    return (isinstance(state, worker_panes.ClosedWorker) and not detached
+            and all(isinstance(task, progress_history.NoActiveDispatch) for task in tasks))
+
+
+def select_workers(rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> accounts.WorkerMoveSelection:
+    """Use shared evidence only to omit empty workers and order the remaining moves."""
+    workers = [row for row in rows if row.kind == "worker" and not row.is_document_worker]
+    if not workers:
+        return accounts.WorkerMoveSelection(rows, ())
+    parents = {parent.id: parent for row in workers if (parent := record.parent_of(row)) is not None}
+    try:
+        observed = worker_panes.observe_parents(tuple(parents.values()), record)
+        states = {state.row.id: state for group in observed.values() for state in group}
+        scanned = worker_panes.parent_run_index(record)
+        runs = worker_panes.PassRuns(record, scanned=scanned)
+        folders = {row.id: runs.of(row) for row in workers}
+        detached = session_state.running_detached_work(
+            record, worker_runs=unit_runs.LauncherRunDirectories(folders, scanned))
+    except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused, herdr_types.HerdrFailure):
+        return accounts.WorkerMoveSelection(rows, ())
+
+    busy: list[staff.StaffRow] = []
+    active: list[staff.StaffRow] = []
+    other: list[staff.StaffRow] = []
+    empty: list[staff.StaffRow] = []
+    for row in rows:
+        state = states.get(row.id)
+        if state is None or row.id not in folders:
+            other.append(row)
+            continue
+        try:
+            tasks = runs.dispatches(row)
+            if any(isinstance(task, progress_history.ActiveDispatch) for task in tasks):
+                (busy if worker_panes.worker_state(state) == "busy" else active).append(row)
+                continue
+            if (_nothing_to_move(state, tasks, detached=row.id in detached.staff_ids or row.id in detached.unreadable_workers)
+                    and not isinstance(worker_panes.check_worker_lock(row, include_name=True), worker_panes.Kept)):
+                empty.append(row)
+                continue
+        except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused):
+            # The individual move checks the row again and reports any error.
+            pass
+        other.append(row)
+    return accounts.WorkerMoveSelection((*busy, *active, *other), tuple(empty))
+
+
 def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse =
                    worker_panes.WorkerLockAtUse.ACQUIRE
                    ) -> WorkerResume | accounts.IdleWorkerPaneClose | accounts.SessionMoveRefused | stop_results.ClaudeUp:
@@ -345,7 +412,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
     if isinstance(active, progress_history.ActiveDispatchUnavailable):
         return accounts.SessionMoveRefused(move.row.id, f"anomaly: {' '.join(active.reason.splitlines())}")
     detached = detached_runs.resume_context(move.run / detached_runs.DETACHED_RUNS_DIR, move.row.name)
-    if not detached and isinstance(active, progress_history.NoActiveDispatch) and isinstance(state, worker_panes.ClosedWorker):
+    if _nothing_to_move(state, (active,), detached=bool(detached)):
         return accounts.SessionMoveRefused(move.row.id, "nothing to move", 0)
     if isinstance(state, worker_panes.OpenWorker):
         running = stop_resume.running_on_account(str(move.row.current_session), state.pane, kind=move.family)
@@ -492,7 +559,7 @@ def run_for_worker(row: staff.StaffRow, record: staff.StaffSnapshot) -> Path:
     parent = record.parent_of(row)
     try:
         return worker_panes.worker_run(row, record=record) if parent is not None else Path()
-    except WorkerStateUnreadable as error:
+    except (WorkerStateUnreadable, recorder_state.OldRecorderState) as error:
         raise ValueError(f"anomaly: {error}") from error
 
 
@@ -527,11 +594,17 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
         active = staff.resolve_document_job(record, row.current_session)
         if not isinstance(active, staff.ActiveDocumentJob) or active.owner.staff_id != row.id:
             return accounts.SessionMoveRefused(row.id, f"The document job owner is unproved. {staff.DOCUMENT_JOB_STAFF_HELP}")
+        from scripts.production import document_job
+
+        caller = record.parent_of(row)
+        if caller is None:
+            return accounts.SessionMoveRefused(row.id, f"The document job caller is missing. {staff.DOCUMENT_JOB_STAFF_HELP}")
         try:
-            stop_resume.request_document_job_stop(active)
-        except (OSError, ValueError) as error:
+            request = document_job.DocumentJobMove(active, target, stop_resume.stop_document_client)
+            moved = document_job.move_document_job(request, caller)
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             return accounts.SessionMoveRefused(row.id, str(error))
-        return accounts.SessionMoveRefused(row.id, "the document job stop is scheduled", 0)
+        return stop_results.ClaudeUp(row.id, moved.pane, target)
     move = _worker_move(row, record, target, why, run)
     if isinstance(move, accounts.SessionMoveRefused):
         return move

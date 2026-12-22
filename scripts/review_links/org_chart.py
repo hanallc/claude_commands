@@ -19,13 +19,12 @@ from typing import Literal, TypedDict, cast
 
 from scripts.production import list_records
 from scripts.lib.user_zone import user_zone
-from scripts.production import pause_tree, producer_map, staff, the_list
+from scripts.production import pause_tree, producer_map, staff, the_list, workflow
 from scripts.review_links import change_page, list_page, page_frame, review_actions, setting_controls, staff_names, studio_page
 
 QUEUE_ACTIONS = frozenset(("queue-bottom", "queue-top", "queue-move", "queue-start"))
 _ITEM_ID = re.compile(r"L[1-9]\d*")
-_PARTS: tuple[tuple[Literal["Working", "Queued", "New"], str], ...] = (
-    ("Working", "Working"), ("Queued", "Queued"), ("New", "New"))
+_PARTS = (list_records.ItemState.WORKING, list_records.ItemState.QUEUED, list_records.ItemState.NEW)
 _CHEVRON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor"'
             ' stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>')
 _GRIP = ('<svg viewBox="0 0 10 16" aria-hidden="true">' + ''.join(
@@ -64,7 +63,7 @@ class Team:
 
 
 class NoProducer(Enum):
-    """morty, Dec 1: a member with no producer shows in one last column, so that it is not hidden."""
+    """The List producer, Dec 1: a member with no producer shows in one last column, so that it is not hidden."""
 
     COLUMN = "No producer"
 
@@ -86,7 +85,7 @@ def _team_rank(team: Team) -> tuple[int, str]:
 def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Collection[str]) -> tuple[Column, ...]:
     """Place each showrunner under the producer of its own row and under the producer of each shown unit.
 
-    A unit shows when it owns an open item (morty, Dec 1). The columns go in the order of the producer tabs.
+    A unit shows when it owns an open item (the List producer, Dec 1). The columns go in the order of the producer tabs.
     """
     producers = {row.id: row for row in staff.active(members, "producer")
                  if not isinstance(row.retirement, staff.RetiredProducer)}
@@ -117,7 +116,7 @@ def chart(members: staff.StaffSnapshot, counts: Mapping[str, int], owners: Colle
         groups = units.get(lead.id, {})
         for key in dict.fromkeys((producer_of(lead.id), *groups)):
             teams.setdefault(key, []).append(Team(person(lead), tuple(sorted(groups.get(key, ()), key=_rank))))
-    # morty, Dec 1 17:45: the columns use the order of the producer tabs of the List view.
+    # The List producer, Dec 1 17:45: the columns use the order of the producer tabs of the List view.
     columns = [Column(person(row), tuple(sorted(teams.get(identity, ()), key=_team_rank)))
                for identity, row in sorted(producers.items(), key=lambda pair: list_page.staff_order(members, pair[0]))]
     if orphans := teams.get(NoProducer.COLUMN):
@@ -223,16 +222,19 @@ class QueueContext:
     members: staff.StaffSnapshot
     secret: str
     today: datetime
+    definition: workflow.Definition
 
 
-def _pills(row: QueueItem, item: list_records.ListSummary, today: datetime) -> str:
+def _pills(row: QueueItem, item: list_records.ListSummary, context: QueueContext) -> str:
     pills: list[str] = []
     if (word := row["mark"]) is not None and word in list_records.ItemMark:
         mark = list_records.ItemMark(word)
-        pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{mark.value}</span>')
+        label = html.escape(context.definition.word(mark))
+        pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{label}</span>')
     if item.has_unread_reply:
-        pills.append('<span class="list-state state-working">New answer</span>')
-    if the_list.parking_active(item.parked_until, today):
+        label = html.escape(context.definition.word(list_records.ItemMark.NEW_ANSWER))
+        pills.append(f'<span class="list-state state-working">{label}</span>')
+    if the_list.parking_active(item.parked_until, context.today):
         pills.append('<span class="list-state muted">Parked</span>')
     return ''.join(pills)
 
@@ -248,7 +250,7 @@ def _row_html(row: QueueItem, context: QueueContext) -> str:
     number_html = f'<a class="org-num" href="{list_page.item_link(item.keeper, item.number)}">#{number}</a>'
     producer = (f'<span class="org-by"{context.names.style(item.producer)}>'
                 + html.escape(context.members.page_name(item.producer)) + '</span>')
-    kind = list_page.type_icon(item.kind, draw_icon=page_frame.icon_svg)
+    kind = list_page.type_icon(item.kind, draw_icon=page_frame.icon_svg, definition=context.definition)
     end = ''
     if row["state"] == "Working":
         eta = list_page.item_eta_text(item, context.today)
@@ -263,7 +265,7 @@ def _row_html(row: QueueItem, context: QueueContext) -> str:
     return (f'<li class="org-row{" org-parked" if parked else ""}" data-org-row="{html.escape(row["id"], quote=True)}"{signed}>'
             + f'<span class="org-lead">{lead}</span>{number_html}{producer}'
             + f'<span class="org-item">{flag}{kind}<span class="org-title">{html.escape(row["title"])}</span>'
-            + _pills(row, item, context.today) + f'</span><span class="org-end">{end}</span></li>')
+            + _pills(row, item, context) + f'</span><span class="org-end">{end}</span></li>')
 
 
 def queue_html(person: staff.StaffRow, queue: OwnerQueue, context: QueueContext, pictures: Path) -> str:
@@ -276,10 +278,12 @@ def queue_html(person: staff.StaffRow, queue: OwnerQueue, context: QueueContext,
             + f'<small>{_items_text(len(queue["items"]))}</small>'
             + '<p class="org-queue-error" data-org-error role="alert" hidden></p></div>')
     parts = ''
-    for state, label in _PARTS:
+    for part in _PARTS:
+        state = part.value
         rows = [row for row in queue["items"] if row["state"] == state]
         if not rows:
             continue
+        label = html.escape(context.definition.word(part))
         eta = '<span class="org-eta-head">ETA</span>' if state == "Working" else ''
         parts += (f'<section class="org-part" data-org-part="{state}"><header><h3>{label}</h3>'
                   + f'<span class="org-n">{len(rows)}</span>{eta}</header>'
@@ -326,16 +330,9 @@ def fragment(root: Path, open_id: str) -> str:
         rows = the_list.owner_queue(person.id, selected.values(), members)
         queue = cast(OwnerQueue, json.loads(the_list.queue_json(person.id, rows)))
         context = QueueContext(selected, names, members, list_page.form_secret(root),
-                               the_list.now().astimezone(user_zone()))
+                               the_list.now().astimezone(user_zone()), workflow.read())
         body += queue_html(person, queue, context, pictures)
     return body
-
-
-def _start_words(keeper: staff.StaffId, item: list_records.ListItem, dated: bool) -> str:
-    if dated:
-        return f"Studio: nate started item {item.number} from your queue."
-    return (f"Studio: nate started item {item.number} from your queue. No ETA yet."
-            + f" Give it an ETA: `{the_list.start_eta_command(keeper, item.id)}`.")
 
 
 def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_page.NoMessageDelivery:
@@ -343,28 +340,16 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
     fields = list_page.list_action_fields(body)
     address = list_page.ListActionRequest.read(root, fields)
     keeper, identity, action, words = address.keeper, address.identity, fields["action"][0], fields["words"][0]
-    if action == "queue-move":
-        if words and not _ITEM_ID.fullmatch(words):
-            raise list_records.ListError("Move the item onto a row of this queue.")
-        if words:
-            the_list.move_before(keeper, identity, words)
+    if action in ("queue-move", "queue-bottom", "queue-top"):
+        request = list_records.PageRequest(address.request, action, words)
+        if action == "queue-move" and words:
+            if not _ITEM_ID.fullmatch(words):
+                raise list_records.ListError("Move the item onto a row of this queue.")
+            the_list.move_before(keeper, identity, words, request=request)
         else:
-            _ = the_list.queue_item(keeper, identity, top=False, source=list_records.PAGE_SOURCE)
-        return change_page.NoMessageDelivery()
-    if action in ("queue-bottom", "queue-top"):
-        _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE)
+            _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE,
+                                    page=request)
         return change_page.NoMessageDelivery()
     if action != "queue-start":
         raise list_records.ListError("Use a button of the queue view.")
-    item = list_records.load(keeper, identity)
-    undated = item.eta is list_records.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
-    changes: the_list.ItemChanges = {"eta": list_records.EtaStatus.NO_ETA_YET} if undated else {}
-    started = the_list.start_item(keeper, identity, changes, source=list_records.PAGE_SOURCE)
-    if isinstance(started.owner, list_records.UnassignedOwner):
-        return change_page.NoMessageDelivery()
-    feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-        address.request, _start_words(keeper, started, not undated), recipient=started.owner,
-        origin=list_records.PageNoticeOrigin.STUDIO))
-    if feedback.state != "pending":
-        return change_page.NoMessageDelivery()
-    return review_actions.ListFeedbackDelivery(keeper, identity, address.request)
+    return list_page.start(address, work_on_now=False)

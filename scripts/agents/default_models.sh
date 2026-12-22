@@ -6,131 +6,127 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/models_config.sh"
 
 list_skills() {
-    local task
+    local key
     {
-        printf '%s\n' cli
-        for task in $(_agents_shadowed_tasks); do
-            printf '%s\n' "${task%%.*}"
+        printf '%s\n' cli message_review worker
+        for key in "${_models_role_keys[@]}"; do
+            _approved_role_display_key "$key"
+            echo
         done
-    } | sort -u
+    } | sort
+}
+
+role_scope() {
+    local index tool
+    case "$1" in
+        cli|message_review|message_review.reviewer) printf '%s' "$1"; return ;;
+        cli.*)
+            while IFS= read -r tool; do
+                if [[ "$1" == "cli.$tool" ]]; then
+                    printf '%s' "$1"
+                    return
+                fi
+            done < <(_models_cli_tasks)
+            ;;
+        worker) printf '%s' direct; return ;;
+    esac
+    for index in "${!_models_role_keys[@]}"; do
+        if [[ "$1" == "$(_approved_role_display_key "${_models_role_keys[index]}")" ]]; then
+            printf '%s' "${_models_launch_tasks[index]}"
+            return
+        fi
+    done
+    printf "ERROR: unknown role '%s'. Choose one of:\n" "$1" >&2
+    list_skills >&2
+    return 1
 }
 
 usage() {
-    cat <<'EOF'
-Usage: default_models.sh [skills | FUNCTION | FAMILY | AGENT | TIER]
-       default_models.sh FUNCTION FAMILY|AGENT|TIER
-       default_models.sh FUNCTION.TASK AGENT[:EFFORT]|TIER
+    cat <<'HELP'
+Usage: default_models.sh [skills | ROLE | FAMILY | AGENT | TIER]
+       default_models.sh ROLE FAMILY|AGENT[:EFFORT]|TIER
 
-Print active roles and CLI tools with no arguments.
-Use skills to list the functions.
-Use FUNCTION to print its model entries.
-Use FAMILY to select that family for roles with an entry.
-Use AGENT to change role models and keep each entry's effort.
-Use FUNCTION.TASK to change one role or CLI model entry.
-
-Use fast, flex, default, pace, or inherit to set a Codex tier.
-Use inherit to remove the tier at the selected level.
+Use skills to list role names. Use ROLE to show its entries.
+Use worker for all four worker roles. Use worker.review for one.
+Use FAMILY to select a family for roles with a matching entry.
+Use AGENT to change role models and keep each effort.
+Use ROLE AGENT without an effort to use the client default for one role.
+Use fast, flex, default, or inherit to set or clear a Codex tier.
 Use cli FAMILY to switch CLI tools with an entry for that family.
-EOF
+HELP
 }
 
 is_tier() {
     case "$1" in
-        fast|flex|default|pace|inherit) return 0 ;;
+        fast|flex|default|inherit) return 0 ;;
     esac
     return 1
 }
 
 set_tier() {
-    local tier="$1" scope="${2:-}"
+    local tier="$1" scope="${2:-}" name="${3:-all roles}"
     agents_set_service_tier "$tier" "$scope"
     if [[ "$tier" == inherit ]]; then
-        printf '# cleared Codex tiers for %s\n' "${scope:-all functions}"
+        printf '# cleared Codex tiers for %s\n' "$name"
     else
-        printf '# set Codex service tier=%s for %s\n' "$tier" "${scope:-all functions}"
+        printf '# set Codex service tier=%s for %s\n' "$tier" "$name"
     fi
 }
 
 default_models_main() {
-local fn row role_key
-if [[ "$#" -eq 0 ]]; then
-    agents_list_assignments
-    echo ""
-    usage
-elif [[ "$#" -eq 1 ]]; then
-    if [[ "$1" == *.* ]]; then
+    local scope="" row
+    if [[ $# -gt 2 ]]; then
         usage >&2
-        exit 1
-    fi
-    if [[ "$1" == "skills" ]]; then
-        list_skills
-        exit 0
-    fi
-    if is_tier "$1"; then
-        set_tier "$1"
-        agents_list_assignments
-        echo ""
-        usage
-        exit 0
-    fi
-    # A bare family name selects the family for each eligible role.
-    if _models_config_has_section "$1.agents"; then
-        agents_set_all_assignments "$1" --include-roles
-        echo "# selected $1 for roles with a configured entry"
-        printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
-        agents_list_assignments
-        echo ""
-        usage
-        exit 0
-    fi
-    # A bare model name changes each eligible role model.
-    if [[ -n "$(_agents_agent_families_inline "$1")" ]]; then
-        agents_set_model "$1"
-        echo "# selected $1 ($AGENT_SWEEP_FAMILY) for role models and kept their efforts"
-        agents_list_assignments
-        echo ""
-        usage
-        exit 0
-    fi
-    agents_list_function "$1"
-    echo ""
-    usage "$1"
-elif [[ "$#" -eq 2 ]]; then
-    if is_tier "$2"; then
-        set_tier "$2" "$1"
-        fn="${1%%.*}"
-    elif [[ "$1" == *.* ]]; then
-        fn="${1%%.*}"
-        agents_set_row "$1" "$2"
-        if [[ "$fn" == cli ]]; then
-            row="cli.${1#*.}.$AGENT_ROW_FAMILY.model"
+        return 1
+    elif [[ $# -eq 2 ]]; then
+        scope="$(role_scope "$1")" || return 1
+        if is_tier "$2"; then
+            set_tier "$2" "$scope" "$1"
+        elif _models_config_has_section "$2.agents"; then
+            agents_set_assignment "$scope" "$2" --include-roles
+            printf '%s' "${AGENT_KEPT_ROLE_NOTICES:-}"
+        elif [[ "$scope" == *.* ]]; then
+            agents_set_row "$scope" "$2"
+            row="roles.$1"
+            if [[ "$scope" == cli.* ]]; then
+                row="$scope.$AGENT_ROW_FAMILY.model"
+            fi
+            if [[ "$AGENT_ROW_ACTIVE" == yes ]]; then
+                echo "# updated $row — live"
+            else
+                echo "# updated $row. $1 uses $AGENT_ROW_ACTIVE_FAMILY."
+            fi
         else
-            role_key="$(agents_role_key "$fn" "${1#*.}")"
-            row="roles.$(_approved_role_display_key "$role_key")"
+            agents_set_model "$2" "$scope"
+            echo "# switched $1 to $2 ($AGENT_SWEEP_FAMILY), efforts kept"
         fi
-        if [[ "$AGENT_ROW_ACTIVE" == "yes" ]]; then
-            echo "# updated $row — live"
+    elif [[ $# -eq 1 ]]; then
+        if [[ "$1" == skills ]]; then
+            list_skills
+            return
+        elif [[ "$1" == *.* ]]; then
+            scope="$(role_scope "$1")" || return 1
+        elif is_tier "$1"; then
+            set_tier "$1"
+        elif _models_config_has_section "$1.agents"; then
+            agents_set_all_assignments "$1" --include-roles
+            echo "# selected $1 for roles with a configured entry"
+            printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
+        elif [[ -n "$(_agents_agent_families_inline "$1")" ]]; then
+            agents_set_model "$1"
+            echo "# selected $1 ($AGENT_SWEEP_FAMILY) for role models and kept their efforts"
         else
-            echo "# updated $row. $1 uses $AGENT_ROW_ACTIVE_FAMILY."
+            scope="$(role_scope "$1")" || return 1
         fi
-    elif ! _models_config_has_section "$2.agents" \
-        && [[ -n "$(_agents_agent_families_inline "$2")" ]]; then
-        agents_set_model "$2" "$1"
-        fn="$1"
-        echo "# switched $fn to $2 ($AGENT_SWEEP_FAMILY), efforts kept"
+    fi
+    if [[ -n "$scope" ]]; then
+        if [[ "$scope" == cli.* ]]; then scope=cli; fi
+        agents_list_function "$scope"
     else
-        agents_set_assignment "$1" "$2" --include-roles
-        printf '%s' "${AGENT_KEPT_ROLE_NOTICES:-}"
-        fn="$1"
+        agents_list_assignments ""
     fi
-    agents_list_function "$fn"
-    echo ""
-    usage "$fn"
-else
-    usage >&2
-    exit 1
-fi
-
+    echo
+    usage
 }
 
 models_registry_edit default_models_main "$@"

@@ -58,7 +58,7 @@ from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_test_support import (
-    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, write_staff_launch_accounts,
+    StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, isolated_unread_requests, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.worktree import worktree_links
@@ -82,6 +82,46 @@ PREPARE_SESSION_ENVIRONMENT = herdr.prepare_session_environment
 
 
 class ProfileSwitchPaneTests(unittest.TestCase):
+    def test_unit_move_uses_the_destination_command(self) -> None:
+        self.check_move_command("unit", "Resume the unit with /unit:direct.", "Resume the unit with $unit-direct.")
+
+    def test_showrunner_move_uses_the_destination_command(self) -> None:
+        self.check_move_command("showrunner", "Resume the production with /showrunner:produce /doc.md resume.",
+                                "Resume the production with $showrunner-produce /doc.md resume.")
+
+    def test_producer_move_uses_the_destination_command(self) -> None:
+        self.check_move_command("producer", "Resume the producer with /producer:produce.",
+                                "Resume the producer with $producer-produce.")
+
+    def check_move_command(self, role: staff.Kind, claude_text: str, codex_text: str) -> None:
+        member = staff.StaffRow(staff.StaffId(fixture_runtime_id(role)), role, "dwight", staff.STAFF_ROOT,
+                                current_session=staff.native_id(fixture_runtime_id("dwight")))
+        if role == "unit":
+            member = replace(member, unit_type=staff.UnitDetails("direct"))
+        elif role == "showrunner":
+            member = replace(member, doc=staff.LiveDoc("natedev", Path("/doc.md")))
+        client = herdr.Herdr("fixture")
+        pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal")
+        at = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for family in ("claude", "codex"):
+                account = (accounts.CodexWorkersAccount("codex1", root) if family == "codex"
+                           else accounts.NamedAccount("claude1", root))
+                launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings(family, "model", "high", ""),
+                    account, root, "workspace", "dwight", {}, (), restart.DirectorSwitchAdmission(),
+                    restart.SavedProfileDestination(pane, member.current_session))
+                with (self.subTest(family=family), patch.object(restart, "export_profile_work", return_value={"run": ""}),
+                      patch.object(client, "command_terminal", return_value=pane.terminal),
+                      patch.object(restart, "_codex_profile_prompt", return_value=herdr.PromptSubmitted(at)) as codex,
+                      patch.object(client, "submit_opening_prompt", return_value=herdr.PromptSubmitted(at)) as claude):
+                    _ = restart.resume_profile_work(launch, member, pane.pane, member, "claude", "move", at, client)
+                    if family == "codex":
+                        self.assertIn(codex_text, cast(str, codex.call_args.args[4]))
+                    else:
+                        text = cast(herdr.OpeningPrompt, claude.call_args.args[1]).text
+                        self.assertIn(claude_text, text)
+
     def test_profile_switch_opens_a_new_pane_when_the_label_matches(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -113,6 +153,9 @@ class ProfileSwitchPaneTests(unittest.TestCase):
             bind = Mock()
             with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
                   patch.object(client, "command_terminal", return_value=pane.terminal),
+                  patch.object(client, "pane_row", return_value={"pane_id": pane.pane, "terminal_id": pane.terminal,
+                                                             "session_id": identity}),
+                  patch.object(client, "native_session", return_value=identity),
                   patch.object(client, "foreground_launch", return_value=foreground) as observe,
                   patch.object(herdr, "launch_prepared_agent") as start):
                 new = replace(launch, start=restart.NewProfileDestination(pane, "marker", bind))
@@ -201,6 +244,37 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "the live profile does not match")):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings, owner_kind="unit")
 
+    def test_codex_profile_reads_our_status_line_of_a_resumed_idle_codex(self) -> None:
+        """The rollout has no turn after the start of the process."""
+        lines = (
+            "", "  fixture-director test_unit | ~/worktrees/fixture-director | fixture-director",
+            "  codex2 | GPT-6.2-Sol high | 37,674 | weekly 69% left until Sun 10:02 +07",
+            "  For you: rebuild natedev: a fixture reason that the screen cuts here…",
+            "  ← for agents · ? for shortcuts          ⚠ 1 warning · f2 to view")
+        client = herdr.Herdr("fixture")
+        identity = fixture_runtime_id("resumed-codex")
+        started = session_records.process_start(os.getpid())
+        assert started is not None
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (home / "models_cache.json").write_text(json.dumps(
+            {"models": [{"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol"}]}))
+        path = home / "sessions" / f"rollout-{identity}.jsonl"
+        path.parent.mkdir()
+        before = "2026-01-01T00:00:00+00:00"
+        rows = ({"type": "session_meta", "payload": {"id": identity}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
+        _ = path.write_text("".join(json.dumps({**row, "timestamp": before}) + "\n" for row in rows))
+        process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), started, {"CODEX_HOME": str(home)})
+        launch = herdr.ForegroundLaunch(process, os.getpid(), str(home), ["codex", "resume", identity])
+        settings = models_registry.LaunchSettings("codex", "gpt-6.2-sol", "high", "")
+        with (patch.object(client, "command_terminal", return_value="terminal-1"),
+              patch.object(client, "native_pane_process", return_value=process),
+              patch.object(client, "foreground_launch", return_value=launch),
+              patch.object(client, "command_footer", return_value=lines)):
+            restart.verify_live_pane_profile(client, "w1:p1", identity, settings, owner_kind="test_unit")
+            with self.assertRaisesRegex(ValueError, "the live profile does not match"):
+                restart.verify_live_pane_profile(client, "w1:p1", identity, settings._replace(effort="low"), owner_kind="test_unit")
+
     def test_real_codex_profile_reads_the_footer_without_listing_panes(self) -> None:
         client = herdr.Herdr("fixture")
         pane, identity = "w1:p1", fixture_runtime_id("live-profile")
@@ -252,6 +326,9 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                     foreground = herdr.ForegroundLaunch(native, 123, directory, [family, *argument])
                     with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning((family,))),
                           patch.object(client, "command_terminal", return_value=pane.terminal),
+                          patch.object(client, "pane_row", return_value={"pane_id": pane.pane, "terminal_id": pane.terminal,
+                                                                     "session_id": identity}),
+                          patch.object(client, "native_session", return_value=identity),
                           patch.object(client, "foreground_launch", return_value=foreground),
                           patch.object(herdr, "launch_prepared_agent") as start,
                           patch.object(pane_record, "verify_native_profile"),
@@ -261,7 +338,58 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                     bind.assert_called_once_with(identity)
                     start.assert_not_called()
 
+    def test_profile_switch_sends_the_first_turn_that_gives_a_fresh_codex_its_native_id(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = herdr.Herdr("fixture")
+            pane = restart.ProfileSwitchPane(client.session, "w1:p1", "terminal-1")
+            member = staff.StaffRow(staff.StaffId(fixture_runtime_id("member")), "producer", "member", staff.STAFF_ROOT,
+                                    current_session=staff.native_id(fixture_runtime_id("member-native")))
+            identity = staff.native_id(fixture_runtime_id("destination"))
+            foreground = herdr.ForegroundLaunch(
+                pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {}), 123, directory,
+                ["codex", "-c", 'profiles.profile_switch_marker.model="gpt-test"'])
+            bind = Mock()
+            launch = restart.ProfileSwitchLaunch(member, models_registry.LaunchSettings("codex", "gpt-test", "high", ""),
+                accounts.CodexWorkersAccount("codex1", root / ".codex1"), root, "fixture-workspace", "switch", {}, (),
+                restart.DirectorSwitchAdmission(), restart.NewProfileDestination(pane, "marker", bind))
+            prompts: list[str] = []
 
+            def pane_row(selected: str) -> pane_reader.PaneIdentity:
+                return {"pane_id": selected, "terminal_id": pane.terminal, "workspace_id": "w1",
+                        "session_id": identity if prompts else None}
+
+            def observe(_pane: str, _family: str) -> herdr.ForegroundLaunch:
+                if not prompts:
+                    raise ValueError("Codex launch identity is unavailable; pane is starting")
+                return foreground
+
+            def prompt(_pane: str, _terminal: str, text: str) -> None:
+                prompts.append(text)
+
+            configuration = root / "conf"
+            _ = write_config_fixture(configuration / "direct.conf",
+                                     "worker_first_turn_text=Fixture first turn.\nworker_first_turn_seconds=120\n")
+            with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+                  patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+                  patch.object(client, "command_terminal", return_value=pane.terminal),
+                  patch.object(client, "pane_row", side_effect=pane_row),
+                  patch.object(client, "foreground_launch", side_effect=observe),
+                  patch.object(client, "prompt_terminal", side_effect=prompt),
+                  patch.object(client, "native_session", return_value=identity),
+                  patch.object(client, "wait_turn_end"),
+                  patch.object(pane_record, "verify_native_profile"),
+                  patch.object(restart, "verify_live_pane_profile")):
+                for _attempt in ("the pane has no native ID", "a repeat finds the native ID"):
+                    result = restart.start_profile_destination(launch, pane.pane, client, started_at=datetime.now(timezone.utc))
+                    self.assertEqual(result.identity, identity)
+            self.assertEqual(prompts, ["Fixture first turn."])
+
+
+CHECK_COMMAND_TARGET = herdr.Herdr.check_command_target
+COMMAND_TERMINAL = herdr.Herdr.command_terminal
+PLACE_OF = pane_reader.herdr_place_of
+READ_PANE_RESULT = pane_reader.HerdrReader.result
 READ_CONFIG = conf.read
 ENUMERATE_RUNNING_SESSIONS = session_records.enumerate_running_sessions
 
@@ -317,6 +445,7 @@ class RestartTestCase(ShutdownTestCase):
             "UNIT_RUN_DIR": str(home / "run"), "PLAN_DELEGATE_BOARD_DIR": "",
             "XDG_STATE_HOME": str(home / "state"), "SHUTDOWN_STATE_DIR": str(home / "shutdown"),
         })))
+        _ = self.enterContext(isolated_unread_requests(home))
         seed_restart_accounts(home)
         _ = self.enterContext(patch.object(pane_reader, "_PLATFORM", "linux"))
         _ = cast(object, self.enterContext(patch.multiple(unit_runs, RUN_ROOT=home / "runs",
@@ -339,10 +468,20 @@ class IdleRestartTests(RestartTestCase):
             with self.subTest(kind=kind):
                 self.check_restart(kind)
 
+    def test_restart_one_shares_the_producer_shell_scan(self) -> None:
+        for change in ("", "terminal"):
+            with self.subTest(change=change):
+                self.check_restart("codex", producer=True, change=change)
+
     def test_both_agents_refuse_a_turn_that_starts_during_preparation(self) -> None:
         for kind in ("claude", "codex"):
             with self.subTest(kind=kind):
                 self.check_restart(kind, busy=True)
+
+    def test_restart_one_refuses_a_replacement_or_unsent_text(self) -> None:
+        for change in ("replacement", "draft"):
+            with self.subTest(change=change):
+                self.check_restart("codex", change=change)
 
     def test_both_agents_stop_at_the_shared_deadline(self) -> None:
         for kind in ("claude", "codex"):
@@ -351,6 +490,19 @@ class IdleRestartTests(RestartTestCase):
 
     def test_worker_restart_keeps_the_turn_hook_and_read_only_tools(self) -> None:
         self.check_restart("claude", worker_row=True)
+
+    def test_restart_one_waits_for_the_codex_daemon(self) -> None:
+        self.check_restart("codex", daemon_reads=600)
+
+    def test_restart_one_names_the_resume_command_for_a_stopped_role(self) -> None:
+        native = staff.native_id(fixture_runtime_id("idle-native"))
+        row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "producer", "alpha",
+                             staff.STAFF_ROOT, current_session=native)
+        with (redirect_stdout(io.StringIO()) as output,
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation())):
+            self.assertEqual(shutdown.main(["restart-one", str(row.id), "--why", "Memory is high."]), 1)
+        self.assertIn("agents resume alpha", output.getvalue())
 
     def test_restart_one_looks_up_only_the_staff_id(self) -> None:
         native = staff.native_id(fixture_runtime_id("idle-native"))
@@ -365,13 +517,15 @@ class IdleRestartTests(RestartTestCase):
                 read.assert_not_called()
 
     def check_restart(self, kind: Literal["claude", "codex"], *, busy: bool = False, expired: bool = False,
-                      worker_row: bool = False) -> None:
+                      worker_row: bool = False, producer: bool = False, daemon_reads: int = 0, change: str = "") -> None:
         native = staff.native_id(fixture_runtime_id("idle-native"))
         home = Path.home() / (".claude2" if kind == "claude" else ".codex1")
         row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "session", "idle", staff.STAFF_ROOT, current_session=native,
                              home=staff.SessionHome(home))
         unrelated = replace(row, id=staff.native_id(fixture_runtime_id("other-member")),
                             current_session=staff.native_id(fixture_runtime_id("other-native")))
+        if producer:
+            row = replace(row, kind="producer")
         if worker_row:
             unrelated = replace(unrelated, kind="unit", name="owner", unit_type=staff.UnitDetails("direct"))
             row = replace(row, kind="worker", name="review", parent=staff.ReportsTo(unrelated.id),
@@ -383,7 +537,9 @@ class IdleRestartTests(RestartTestCase):
         terminal = "saved-terminal"
         pid = 8123
         config_variable = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
-        process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(str(native)), "fixture-start",
+        daemon = bool(daemon_reads)
+        proof = codex_daemon.DaemonThread(str(native)) if daemon else pane_reader.EnvironmentThread(str(native))
+        process = pane_reader.NativeAgentProcess(proof, "fixture-start",
                                            {config_variable: str(home)})
         worker_arguments = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--settings", '{"hooks":{}}']
         foreground = herdr.ForegroundLaunch(process, pid, str(Path.home()), [kind, *worker_arguments] if worker_row else [kind])
@@ -393,9 +549,26 @@ class IdleRestartTests(RestartTestCase):
         stopped = False
         why = "The agents reached the memory limit."
 
+        other_reads: list[bool] = []
+
+        def read_info(*_args: str) -> str:
+            other_reads.append(stopped)
+            return json.dumps({"result": {"process_info": {"shell_pid": 42}}})
+
         def read_session(identity: str, *_args: object, **_kwargs: object) -> herdr.LiveConversation | herdr.StoppedConversation:
+            nonlocal daemon_reads
             self.assertEqual(identity, native)
+            if kind == "codex" and not daemon:
+                with herdr.observation_snapshot(), patch.object(pane_reader.HerdrReader, "run", side_effect=read_info):
+                    _ = READ_PANE_RESULT(pane_reader.HerdrReader("fixture"), "pane", "process-info", "--pane", "other")
+            if stopped and daemon_reads:
+                daemon_reads -= 1
+                return herdr.LiveConversation("codex", ())
             return herdr.StoppedConversation() if stopped else herdr.LiveConversation(kind, (pid,))
+
+        def advance(seconds: float) -> None:
+            nonlocal clock
+            clock += seconds
 
         def signal_fixture(selected: int, number: int) -> None:
             nonlocal stopped
@@ -413,6 +586,64 @@ class IdleRestartTests(RestartTestCase):
         def same_process(_pid: int, _started: str) -> bool:
             return not stopped
 
+        programs: list[str] = []
+        sockets: list[str] = []
+
+        def start_producer(destination: herdr.ScopedRestartPane, arguments: list[str], timeout_ms: int) -> herdr.AgentLaunched:
+            client = herdr.Herdr(pane.session)
+            panes = [{"pane_id": key, "workspace_id": "w1", "terminal_id": terminal}
+                     for key in (pane.pane, "other", "third")]
+            argv = ["codex", *arguments]
+            folder = Path(os.environ["HERDR_PROC"])
+            # The server and the new agent share a cgroup after a handoff.
+            for current, parent in ((10, 1), (pid + 1, 42)):
+                path = folder / str(current)
+                write_text_atomic(path / "stat", f"{current} (fixture) S {parent} {current} 0 0 {current} " + "0 " * 13 + "1\n")
+                write_text_atomic(path / "cgroup", "0::/shared\n")
+            path = folder / str(pid + 1)
+            write_text_atomic(path / "cmdline", "\0".join(argv) + "\0")
+            write_text_atomic(path / "environ", f"HERDR_SESSION=fixture\0HERDR_PANE_ID={pane.pane}\0CODEX_HOME={home}\0")
+
+            def info(key: str) -> dict[str, object]:
+                if key != pane.pane:
+                    return {"process_info": {"shell_pid": 43 if key == "other" else 44}}
+                return {"process_info": {"shell_pid": 42, "foreground_process_group_id": pid + 1,
+                        "foreground_processes": [{"pid": pid + 1, "name": "codex", "argv": argv, "cwd": str(Path.home())}]}}
+
+            def socket_reply(method: str, **params: object) -> dict[str, object]:
+                self.assertEqual(method, "pane.process_info")
+                key = str(params["pane_id"])
+                sockets.append(key)
+                return info(key)
+
+            def program(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                action = command[3:5]
+                reply: dict[str, object] = {}
+                if action == ["pane", "process-info"]:
+                    programs.append(command[-1])
+                    reply = info(command[-1])
+                elif action == ["pane", "list"]:
+                    if change == "terminal" and programs:
+                        panes[0]["terminal_id"] = "replacement"
+                    reply = {"panes": panes}
+                elif action == ["agent", "get"]:
+                    reply = {"agent": {"agent": "codex", "agent_status": "idle", "terminal_id": terminal}}
+                return subprocess.CompletedProcess(command, 0, json.dumps({"result": reply}), "")
+
+            with (patch.object(pane_reader.HerdrReader, "result", READ_PANE_RESULT),
+                  patch.object(pane_reader.HerdrReader, "socket_request", side_effect=socket_reply),
+                  patch.object(pane_reader, "run_program", side_effect=program),
+                  patch.object(pane_reader, "live_server_processes", return_value={10: pane.session}),
+                  patch.object(pane_reader, "herdr_place_of", PLACE_OF),
+                  patch.object(pane_reader, "native_process", NATIVE_PROCESS),
+                  patch.object(herdr.Herdr, "check_command_target", CHECK_COMMAND_TARGET),
+                  patch.object(herdr.Herdr, "command_terminal", COMMAND_TERMINAL),
+                  patch.object(client, "run_in_pane"),
+                  patch.object(client, "composer", return_value=herdr.ComposerInput(""))):
+                outcome = client.start_agent(row.name, pane.pane, "codex", arguments, herdr.NoOpeningPrompt(),
+                                             timeout_ms, restart_pane=destination)
+                return herdr.AgentLaunched(pane.pane, outcome)
+
         def launch(server: str, destination: herdr.ScopedRestartPane, _prepared: herdr.PreparedAgentEnvironment,
                    backend: str, arguments: list[str], _opening: herdr.NoOpeningPrompt,
                    timeout_ms: int, **_options: object) -> herdr.AgentLaunched:
@@ -426,6 +657,8 @@ class IdleRestartTests(RestartTestCase):
                 self.assertEqual(arguments[2:2 + len(worker_arguments)], worker_arguments)
             self.assertGreater(timeout_ms, 0)
             self.assertLessEqual(timeout_ms, conf.read("shutdown").number("start_seconds") * 1000)
+            if producer:
+                return start_producer(destination, arguments, timeout_ms)
             return herdr.AgentLaunched(pane.pane, herdr.PromptSubmissionNotRequired())
 
         shutdown_record.save([str(unrelated.id)])
@@ -433,6 +666,8 @@ class IdleRestartTests(RestartTestCase):
             for fixture in (
               patch.dict(os.environ, {"HERDR_PLATFORM": "linux"}),
               patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(stop_resume, "monotonic", side_effect=lambda: clock),
+              patch.object(stop_resume, "Event", return_value=Mock(wait=advance)),
               patch.object(staff, "initial_snapshot", return_value=record),
               patch.object(staff, "snapshot", return_value=record),
               patch.object(herdr, "read_conversation", side_effect=read_session),
@@ -440,8 +675,10 @@ class IdleRestartTests(RestartTestCase):
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
               patch.object(herdr.Herdr, "foreground_launch", return_value=foreground),
               patch.object(herdr.Herdr, "check_command_target"),
-              patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
-              patch.object(pane_reader, "native_process", return_value=process),
+              patch.object(herdr.Herdr, "composer", side_effect=[
+                  herdr.ComposerInput(""), herdr.ComposerInput("draft" if change == "draft" else "")]),
+              patch.object(pane_reader, "native_process", return_value=(
+                  replace(process, started="new") if change == "replacement" else process)),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_same_process", side_effect=same_process),
               patch.object(stop_resume, "_record_launches"),
@@ -450,6 +687,14 @@ class IdleRestartTests(RestartTestCase):
               patch.object(member_account, "resume_account", return_value=account),
               patch.object(herdr, "prepare_session_environment", side_effect=prepare)):
                 _ = cast(object, fixtures.enter_context(fixture))
+            if producer:
+                _ = fixtures.enter_context(patch.object(restart, "producer_resume", return_value=(
+                    "codex", {"CODEX_HOME": str(home)}, ["--no-daemon", "resume", native])))
+                _ = fixtures.enter_context(patch.object(models_registry, "producer_launch_settings",
+                    return_value=models_registry.LaunchSettings("codex", "fixture", "high", "")))
+                _ = fixtures.enter_context(patch.object(member_launch, "configured_launch",
+                    return_value=member_launch.LaunchWithoutStaff()))
+                _ = fixtures.enter_context(patch.object(staff, "set_home"))
             if worker_row:
                 configured = member_launch.ConfiguredLaunch(note_file.NumberedAccountLabel("claude", 2),
                     member_launch.ModelId("fixture"), member_launch.Effort("high"))
@@ -462,10 +707,34 @@ class IdleRestartTests(RestartTestCase):
                   patch.object(herdr, "launch_prepared_agent", side_effect=launch) as start,
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 code = shutdown.main(["restart-one", str(row.id), "--why", why])
-        self.assertEqual(errors.getvalue(), "")
-        self.assertEqual(shutdown_record.read(), [str(unrelated.id)])
+        if change == "terminal":
+            self.assertEqual(code, 1, output.getvalue())
+            self.assertIn("the terminal changed", output.getvalue())
+            remember.assert_not_called()
+            return
+        if producer:
+            self.assertEqual(code, 0, output.getvalue() + errors.getvalue())
+            self.assertEqual(programs, [pane.pane] * 7, (programs, sockets, errors.getvalue()))
+            self.assertCountEqual(sockets, ["other", "third"])
+            # The stop and the launch each confirm that Codex released the conversation.
+            self.assertEqual(other_reads, [False, True, True])
+        notice = "Codex keeps the conversation for about 60 s after its session ends.\n" if daemon else ""
+        self.assertEqual(errors.getvalue(), notice)
+        if change == "replacement":
+            self.assertEqual(shutdown_record.read(), [str(unrelated.id), str(row.id)])
+        else:
+            self.assertEqual(shutdown_record.read(), [str(unrelated.id)])
         open_tab.assert_not_called()
-        if busy or expired:
+        if change:
+            send_signal.assert_not_called()
+            start.assert_not_called()
+            if change == "draft":
+                self.assertEqual(code, 2, output.getvalue())
+                self.assertIn("unsent text", output.getvalue())
+            else:
+                self.assertEqual(code, 1, output.getvalue())
+                self.assertIn("source process changed", output.getvalue())
+        elif busy or expired:
             remember.assert_not_called()
             send_signal.assert_not_called()
             start.assert_not_called()
@@ -478,6 +747,11 @@ class IdleRestartTests(RestartTestCase):
             send_signal.assert_called_once()
             remember.assert_called_once_with(row.id, pane.pane)
             self.assertEqual(output.getvalue(), f"restarted: {row.name} resumed in {pane.pane}. {why}\n")
+            if daemon:
+                self.assertAlmostEqual(clock, 61.0)
+            elif kind == "codex":
+                self.assertEqual(other_reads.count(False), 1, other_reads)
+                self.assertIn(True, other_reads)
 
 
 class ClaudeLaunchTrustTests(RestartTestCase):
@@ -533,21 +807,12 @@ class ClaudeLaunchTrustTests(RestartTestCase):
         folder = Path.home() / "launch-folder"
         folder.mkdir()
         target = Path.home() / ".claude.json"
-        prepared = herdr.PreparedAgentEnvironment(folder, {})
-
-        def start(*_args: object, **_kwargs: object) -> herdr.PromptSubmissionNotRequired:
-            self.assertTrue(target.is_file(), "legacy account trust must exist before the start")
-            settings = cast(dict[str, dict[str, dict[str, bool]]], json.loads(target.read_text()))
-            self.assertTrue(settings["projects"][str(folder.resolve())]["hasTrustDialogAccepted"])
-            return herdr.PromptSubmissionNotRequired()
-
-        with (patch.object(herdr, "open_tab", return_value="w1:p1"),
-              patch.object(herdr.Herdr, "run_in_pane"),
-              patch.object(herdr, "start_agent", side_effect=start) as started):
-            result = herdr.launch_prepared_agent("agents", herdr.NewTab("workers", "worker"),
-                prepared, "claude", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
-        self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
-        started.assert_called_once()
+        with (patch.object(Path, "cwd", return_value=folder), patch.object(os, "execvpe") as start,
+              patch.object(accounts, "_launch_member", return_value=member_launch.LaunchWithoutStaff()),
+              patch.object(session_folder, "configured_root", return_value=folder / "missing")):
+            _ = accounts.exec_prepared_agent("claude", "claude", [], {"HOME": str(Path.home())}, prepared_pane=True)
+        start.assert_called_once()
+        self.assertIsInstance(herdr.claude_trust(folder, target), herdr.Trusted)
         self.assertFalse((Path.home() / ".claude/.claude.json").exists())
 
 
@@ -625,7 +890,7 @@ class CodexSnapshotTests(RestartTestCase):
         proc = self.root / "codex-proc"
         environment = {**os.environ, "HERDR_PROC": str(proc)}
         fake_unit_host.process(environment, 998091, 998080, ["codex"], {"HERDR_PANE_ID": "w1:p1"})
-        (proc / "998091/stat").unlink()
+        _ = (proc / "998091/stat").write_text("unreadable")
         panes: list[dict[str, object]] = [
             {"pane_id": "w1:p1", "tab_id": "w1:t1", "agent": "codex", "label": "TEST-worker"}]
 
@@ -1102,10 +1367,13 @@ class MixedRestartTests(ShutdownTestCase):
             location = next(row for row in client.panes() if row["pane_id"] == pane)
             foreground = client.result("pane", "process-info", "--pane", pane)
             signal_process(pid, number)
-            # Complete a stop-phase read after its reported process has exited.
-            herdr.forget_pane_evidence(client.session, pane)
-            with patch.object(client, "result", return_value=foreground):
-                scan = client.scan_row_panes(staff.initial_snapshot(), [dict(location)])
+            # Keep the sibling worker from caching the empty shell before the late read.
+            record = staff.initial_snapshot()
+            evidence = pane_reader.current_pane_evidence.get()
+            assert isinstance(evidence, pane_reader.PaneEvidenceRun)
+            with evidence.lock, patch.object(client, "result", return_value=foreground):
+                herdr.forget_pane_evidence(client.session, pane)
+                scan = client.scan_row_panes(record, [dict(location)])
             self.assertEqual([(item.pane, item.reason) for item in scan.unknown], [
                 (pane, "agent argv is unavailable: /proc read ENOENT. Foreground programs are codex")])
             late_reads.append((location, foreground))
@@ -1191,12 +1459,30 @@ class MixedRestartTests(ShutdownTestCase):
         shell_pids: dict[str, int] = {}
         live: dict[str, int] = {}
         unconfirmed: dict[str, int] = {}
+        loaded: dict[int, codex_daemon.DaemonSession] = {}
+        lock = RLock()
+        daemon_thread = pane_reader._daemon_thread  # pyright: ignore[reportPrivateUsage]
+
+        def prove_thread(home: Path, pid: int) -> codex_daemon.DaemonThread:
+            # A sibling can exit between the process scan and the daemon read.
+            # Use the same lock as exit_process for both reads in this fixture.
+            with lock:
+                return daemon_thread(home, pid)
+
+        _ = fixture.enter_context(patch.object(pane_reader, "_daemon_thread", prove_thread))
+
+        def loaded_sessions(path: Path, **_options: object) -> list[codex_daemon.DaemonSession]:
+            if path.parent.parent != root / ".codex1":
+                return []
+            with lock:
+                return list(loaded.values())
+
+        _ = fixture.enter_context(patch.object(codex_daemon, "loaded_sessions", side_effect=loaded_sessions))
         shell_env: dict[str, dict[str, str]] = {}
         requests: list[str] = []
         signals: list[int] = []
         launches: list[str] = []
         messages: list[tuple[staff.StaffId, str]] = []
-        lock = RLock()
         proc = root / "proc"
 
         def process(pid: int, parent: int, argv: list[str], marks: dict[str, str]) -> None:
@@ -1226,6 +1512,8 @@ class MixedRestartTests(ShutdownTestCase):
                 for folder in (sessions.sessions_dir(), Path(marks["CLAUDE_CONFIG_DIR"]) / "sessions"):
                     write_text_atomic(folder / f"{pid}.json", json.dumps(record))
             else:
+                if "--no-daemon" not in argv:
+                    loaded[pid] = codex_daemon.DaemonSession(row.current_session, str(root), "idle", user_thread=True)
                 rollout = root / ".codex1/sessions" / f"rollout-{row.current_session}.jsonl"
                 write_text_atomic(rollout, json.dumps({"type": "session_meta", "payload": {"id": row.current_session}}) + "\n")
             live[pane] = pid
@@ -1398,6 +1686,7 @@ class MixedRestartTests(ShutdownTestCase):
                 if pid in surviving:
                     unconfirmed[pane] = pid
                     raise PermissionError("TEST worker stop is unconfirmed")
+                _ = loaded.pop(pid, None)
                 _ = panes[pane].pop("agent_session", None)
                 write_text_atomic(proc / str(shell_pids[pane]) / "task" / str(shell_pids[pane]) / "children", "")
                 shutil.rmtree(proc / str(pid))
@@ -1444,8 +1733,9 @@ class MixedRestartTests(ShutdownTestCase):
                     shell_pids[pane] = 991000 + index
                     process(shell_pids[pane], 990999, ["zsh"], {})
             for pane in panes:
-                kind = "codex" if pane == "w1:p5" or (pane == "w1:p4" and not invalid_role) else "claude"
-                start(pane, [kind, "resume" if kind == "codex" else "--resume", str(rows[int(pane[-1])].current_session)])
+                codex = pane == "w1:p5" or (pane == "w1:p4" and not invalid_role)
+                argv = ["codex", "--no-daemon", "resume"] if codex else ["claude", "--resume"]
+                start(pane, [*argv, str(rows[int(pane[-1])].current_session)])
 
             def serial_executor(**_options: object) -> ThreadPoolExecutor:
                 return ThreadPoolExecutor(max_workers=1)
@@ -1491,8 +1781,10 @@ class MixedRestartTests(ShutdownTestCase):
                 self.assertIn(workers[1].current_session, launched_sessions)
                 continue
             self.assertEqual(errors.getvalue(), "", output.getvalue())
-            # Both commands use direct native pane reads.
-            self.assertEqual((searches.call_count, scans.call_count, processes.call_count),
+            # Both commands share one full scan. Each Codex stop checks its own thread.
+            targets = [cast(str, seen.kwargs.get("wanted", "")) for seen in scans.call_args_list]
+            self.assertEqual({target for target in targets if target}, {row.current_session for row in workers})
+            self.assertEqual((searches.call_count, targets.count(""), processes.call_count),
                              (1, 1, 0), command)
             self.assertNotIn("w1:p2", launches)
             self.assertCountEqual(signals, [991100 + index for index in (0, 1, 3, 4, 5)])
@@ -1694,6 +1986,7 @@ class RestartTests(RestartTestCase):
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
         _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
+        _ = self.enterContext(isolated_unread_requests(self.root))
         seed_restart_accounts(self.root)
         settings = config / ".claude.json"
         fields = cast(dict[str, object], json.loads(settings.read_text()))
@@ -1734,7 +2027,6 @@ class RestartTests(RestartTestCase):
         _ = self.enterContext(patch.object(stop_resume, "stop_unit_workers", return_value=[], create=True))
         _ = self.enterContext(patch.object(restart, "session_launch", side_effect=self.session_launch))
         _ = self.enterContext(patch.object(accounts, "accounts_home", return_value=self.root))
-        _ = self.enterContext(patch.object(accounts, "trust_sources", return_value=[]))
         _ = self.enterContext(patch.object(herdr, "prepare_session_environment",
             return_value=herdr.PreparedAgentEnvironment(self.root, {})))
         _ = self.enterContext(patch.object(herdr, "launch_prepared_agent", side_effect=self.launch))
@@ -1872,12 +2164,32 @@ class RestartTests(RestartTestCase):
         self.assertEqual(scans.call_count, 1)
         self.assertIn(f"{row.name}: unchanged", output.getvalue())
 
+    def test_restart_keeps_a_daemon_thread_pending_after_process_exit(self) -> None:
+        self.running.clear()
+        row = self.rows[0]
+        with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({str(row.current_session): ()}, ()),
+                  herdr.CodexConversations({str(row.current_session): ()}, ())]),
+              patch.object(restart, "stop_row", return_value=False),
+              patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
+              patch.object(pane_reader, "native_process", side_effect=ProcessLookupError("target exited")),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p0", herdr.PromptSubmissionNotRequired())) as launch,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(restart.restart(stop_all=True), 0)
+        launch.assert_not_called()
+        self.assertEqual(shutdown_record.read(), [str(row.id)])
+        self.assertIn("Codex still holds the conversation", errors.getvalue())
+
     def test_unconfirmed_stop_of_exited_codex_launches(self) -> None:
         self.running.clear()
         row = self.rows[0]
         with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
-                  {str(row.current_session): (990100,)}, ())) as scans,
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({}, ())]) as scans,
               patch.object(restart, "stop_row", return_value=False),
               patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
               patch.object(pane_reader, "native_process", side_effect=ProcessLookupError("target exited")),
@@ -1886,7 +2198,7 @@ class RestartTests(RestartTestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(restart.restart(stop_all=True), 0)
         launch.assert_called_once()
-        self.assertEqual(scans.call_count, 1)
+        self.assertEqual(scans.call_count, 2)
         self.assertIn(f"{row.name}: restarted", output.getvalue())
 
     def test_unclear_identity_after_stop_keeps_the_running_target_pending(self) -> None:
@@ -1918,8 +2230,10 @@ class RestartTests(RestartTestCase):
         self.running.clear()
         row = self.rows[0]
         with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
-                  {str(row.current_session): (990100,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({}, ()),
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ())]),
               patch.object(restart, "stop_row", return_value=False),
               patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
               patch.object(herdr, "launch_prepared_agent", side_effect=OSError("launch failed")) as launch,
@@ -1932,8 +2246,10 @@ class RestartTests(RestartTestCase):
         self.running.clear()
         row = self.rows[0]
         with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
-                  {str(row.current_session): (990100,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ()),
+                  herdr.CodexConversations({}, ()),
+                  herdr.CodexConversations({str(row.current_session): (990100,)}, ())]),
               patch.object(restart, "stop_row", return_value=False),
               patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
               patch.object(herdr, "launch_prepared_agent", side_effect=OSError("launch failed")),
@@ -2907,7 +3223,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(start.call_count, len(rows) if resuming else 0)
         self.assertEqual(path.with_suffix(".claim").read_text(), f"{os.getpid()}\n")
         recovery = ("Nate runs agents stop --all there." if step in before_stop - {"staff read"} else
-                    "Nate sends this error to the efficiency unit.")
+                    "Nate sends this error to the top-level showrunner.")
         self.assert_detached_fault_log(path, command, state, completed, (detail, second_detail or detail), recovery,
                                        contents=contents)
 
@@ -3334,7 +3650,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                         self.assertIn(f"Nate frees space on the filesystem that contains {logs}.", step)
                         full.unlink()
                     else:
-                        self.assertIn("Nate sends this error to the efficiency unit.", step)
+                        self.assertIn("Nate sends this error to the top-level showrunner.", step)
                         self.assertNotIn("again", output.getvalue())
                         continue
                     self.assertIn("Then Nate runs agents stop --all again.", step)
@@ -3417,6 +3733,29 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertIn(self.rows[0].name + ":", output.getvalue())
         self.assertNotIn(self.rows[1].name + ":", output.getvalue())
         self.assertNotIn(self.rows[2].name + ":", output.getvalue())
+
+    def test_only_all_restarts_a_live_row_whose_folder_moved(self) -> None:
+        row = self.rows[0]
+        old = self.root / "old-name"
+        moved = self.root / ".claude2/projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl"
+        worktree_links.conversation_move(str(row.current_session), old).apply()
+        conversation = moved.parent.with_name(worktree_links.project_folder(old)) / moved.name
+        self.assertTrue(conversation.exists())
+        environment = cast(Mock, herdr.prepare_session_environment)
+        for command, stops in ((["restart", "--only", str(row.id)], []),
+                               (["restart", "--all", "--only", str(row.id)], [str(row.id)])):
+            with self.subTest(command=command), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(shutdown.main(command), 0)
+                self.assertEqual(self.stops, stops)
+                self.assertEqual([name for name, _pane in self.launches], [row.name] * len(stops))
+                self.assertEqual(moved.exists(), bool(stops))
+                self.assertEqual(conversation.exists(), not stops)
+                if stops:
+                    self.assertEqual(environment.call_args.args[1], str(self.root))
+                else:
+                    self.assertEqual(output.getvalue().splitlines()[1:], [
+                        "agents restart: 0 of 1 sessions back.",
+                        f"{row.name}: The session already runs, so this command did not restart it. To restart it, run agents restart --all --only {row.id}."])
 
     def test_restart_account_without_all_filters_saved_session_accounts(self) -> None:
         self.account_processes()
@@ -4003,7 +4342,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertNotIn("CLAUDE_CODE_REMOTE_MEMORY_DIR", supplied)
         self.assertEqual(prepare.call_args.args[3], frozenset({"CLAUDE_CONFIG_DIR"}))
         prepared = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
-        self.assertEqual(prepared.env, {"HOME": str(home)})
+        self.assertEqual(prepared.env, {"HOME": str(home), "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"})
         self.assertEqual(prepared.unset_environment, frozenset({"CLAUDE_CONFIG_DIR"}))
         self.assertEqual(prepared.claude_home, pane_launch.ImplicitClaudeHome(home))
 
@@ -4327,12 +4666,6 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 f"anomaly: {registry}: compact_windows.producer: --autocompact 30k is outside 100k to 1M. "
                 + "Use the settings.json window."])
 
-    def test_account_trust_with_the_same_account_keeps_the_file(self) -> None:
-        target = self.root / ".claude2"
-        before = (target / ".claude.json").read_text()
-        self.assertIsInstance(stop_resume.heal_account_trust(self.root, target, target, "test"), herdr.Trusted)
-        self.assertEqual((target / ".claude.json").read_text(), before)
-
     def standalone_codex_row(self) -> staff.StaffRow:
         return replace(self.rows[0], kind="session", unit_type=staff.NotUnit(), home=staff.HomeUnknown(),
                        launch_folder=staff.SessionLaunchFolder(remote.local_machine(), self.root))
@@ -4347,17 +4680,6 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(launch.call_args.args[4], ["-C", str(self.root), "-c",
             'projects={' + json.dumps(str(self.root)) + '={trust_level="trusted"}}', "resume", row.current_session])
 
-    def test_account_trust_reports_anomalies_and_returns_the_result(self) -> None:
-        target = self.root / ".claude4"
-        for result in (herdr.Untrusted(self.root, target / ".claude.json", (self.root,)),
-                       herdr.UnreadableTrustFile(self.root, target / ".claude.json", "ValueError")):
-            with (patch.object(herdr, "heal_claude_trust", return_value=result),
-                  patch("scripts.accounts.accounts.trust_sources", return_value=[]),
-                  redirect_stderr(io.StringIO()) as output):
-                self.assertIs(stop_resume.heal_account_trust(self.root, target, self.root, "test"), result)
-            reason = str(result) if isinstance(result, herdr.UnreadableTrustFile) else f"Claude has not trusted {self.root}"
-            self.assertEqual(output.getvalue(), f"test: trust anomaly: {reason}\n")
-
     def test_saved_codex_record_uses_workers_home_without_claude_trust(self) -> None:
         self.running.clear()
         row = self.standalone_codex_row()
@@ -4369,7 +4691,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         pane_record.write("agents", entry)
         with (patch.object(accounts, "role_account", return_value=accounts.CodexWorkersAccount("codex1", workers)) as role,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(stop_resume, "heal_account_trust") as trust,
+              patch.object(herdr, "trust_claude_launch") as trust,
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                   "w1:p0", herdr.PromptSubmissionNotRequired())),
               patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
@@ -4390,7 +4712,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         pane_record.write("agents", entry)
         with (patch.object(accounts, "role_account") as role,
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
-              patch.object(stop_resume, "heal_account_trust") as trust,
+              patch.object(herdr, "trust_claude_launch") as trust,
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                   "w1:p0", herdr.PromptSubmissionNotRequired())),
               patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
@@ -5350,7 +5672,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         notice = unit_watchdog.RestartFailureNotice(account="claude2", generation="first",
                                                     session=row.name, reference=row.name)
         changes: list[str] = []
-        window = str(conf.read("shutdown").whole("move_alert_repeat_minutes"))
+        window = str(conf.read("accounts").whole("move.alert_repeat_minutes"))
         stay = timedelta(seconds=conf.read("shutdown").number("stay_seconds"))
         now = datetime.now(timezone.utc)
 
@@ -5384,7 +5706,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         notice = unit_watchdog.RestartFailureNotice(account="claude2", generation="first",
                                                     session=row.name, reference=row.name)
         outcomes: list[str] = []
-        window = str(conf.read("shutdown").whole("move_alert_repeat_minutes"))
+        window = str(conf.read("accounts").whole("move.alert_repeat_minutes"))
         stay = timedelta(seconds=conf.read("shutdown").number("stay_seconds"))
         now = datetime.now(timezone.utc)
         elapsed = 0.0
@@ -7216,7 +7538,6 @@ class RetainedSplitRestartTests(RestartTestCase):
               patch.object(world, "remember_row_tab"), patch.object(world, "sort_tabs"),
               patch.object(accounts, "role_account", side_effect=role_account),
               patch.object(accounts, "account_dir", return_value=Path(os.environ["CLAUDE_CONFIG_DIR"])),
-              patch.object(restart.stop_resume, "heal_account_trust"),
               patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(restart.restart(), 0)

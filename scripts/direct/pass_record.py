@@ -309,7 +309,7 @@ PASS_OWNERSHIP_RULE = (
     "review.sh it runs record pass_started and pass_finished. findings.py gate "
     "counts these passes for convergence. Manual pass records can falsely stop "
     "a run. Launch the work through assign.sh. Exception: if the unit director "
-    "killed a launcher, close its open pass with "
+    "killed a launcher, or a launcher ended before its prompt arrived, close its open pass with "
     "'finish-pass --status canceled --orphaned-launcher'."
 )
 
@@ -814,6 +814,15 @@ def record_event(
     return event
 
 
+def settle_pass_results(passed: dict[str, object]) -> None:
+    worker = string(passed.get("worker_id"))
+    instance = string(passed.get("instance_id"))
+    if worker and instance:
+        from scripts.message import send
+
+        send.reconcile_run_results(staff.StaffId(worker), ended=instance)
+
+
 def close_slot_pass(
     session_dir: Path,
     state: dict[str, object],
@@ -845,6 +854,7 @@ def close_slot_pass(
     current_pass["status"] = status
     current_pass["finished_at"] = number(event.get("timestamp_epoch"), now)
     write_state(session_dir, state)
+    settle_pass_results(current_pass)
     return True
 
 
@@ -986,6 +996,13 @@ def _check_launch(args: argparse.Namespace) -> None:
         event.update(launch_check=launch_check, pass_kind=arg_string(args, "pass_kind"),
                      lens="ux", prompt_file=optional_arg(args, "prompt_file"))
         append_event(state, event)
+    if getattr(args, "print_run_owner", False):
+        try:
+            owner = unit_runs.run_owner(state, staff.local_snapshot())
+        except OSError as error:
+            raise SystemExit(f"Unable to read the review run owner: {error}") from error
+        if isinstance(owner, staff.StaffRow):
+            print(owner.name)
 
 
 @dataclass(frozen=True)
@@ -1134,8 +1151,14 @@ def dispatch_match(active: dict[str, object] | None, phase: dict[str, object],
             return NoMatchedDispatch()
     if launcher_command and saved_command and not same_launcher:
         return NoMatchedDispatch()
-    if not all(active.get(key, "") == value for key, value in fields.items()
-               if key != "prompt_file" or not stage_two):
+    for key, value in fields.items():
+        saved = active.get(key, "")
+        if saved == value or (key == "prompt_file" and stage_two):
+            continue
+        if key == "called_task" and isinstance(saved, str) and isinstance(value, str):
+            from scripts.lib.models_registry import recorded_role_name
+            if recorded_role_name(saved) == recorded_role_name(value):
+                continue
         return NoMatchedDispatch()
     if active.get("status") not in ("active", "refused") and not (
             dispatch_owned and active.get("status") == "completed" and same_launcher):
@@ -1252,7 +1275,7 @@ def start_pass(args: argparse.Namespace,
         if not state.get(unit_runs.OWNER_FIELD):
             state[unit_runs.OWNER_FIELD] = worker.parent.id
             inferred_owner = True
-    launcher_command = _launcher_arguments(optional_arg(args, "launcher_command"))
+    launcher_command = string_list(getattr(args, "launcher_arg", ())) or _launcher_arguments(optional_arg(args, "launcher_command"))
     if isinstance(selection, DispatchSelection):
         validate_dispatch_selection(state, selection, team_slot, optional_arg(args, "phase_id"))
     # Name the phase when more than one phase is open.
@@ -1392,7 +1415,6 @@ class CompletionActions:
     report_file: str = ""
     style_directory: str = ""
     end_worker: bool = False
-    held_role: str = ""
     resolve_fix: bool = False
     review_pass: int = 1
     finish_phase: str = ""
@@ -1426,7 +1448,7 @@ def dispatch_delivery(passed: dict[str, object]) -> DispatchDelivery:
             summary_file=string(actions.get("summary_file")),
             status_file=string(passed.get("assign_status_file")) or string(actions.get("status_file")),
             report_file=string(actions.get("report_file")), style_directory=string(actions.get("style_directory")),
-            end_worker=actions.get("end_worker") is True, held_role=string(actions.get("held_role")),
+            end_worker=actions.get("end_worker") is True,
             resolve_fix=actions.get("resolve_fix") is True, review_pass=int(number(actions.get("review_pass"), 1)),
             finish_phase=string(actions.get("finish_phase")), finish_run=actions.get("finish_run") is True),
     )
@@ -1457,7 +1479,6 @@ class HookCompletion:
     details: tuple[str, ...] = ()
     actions_done: bool = False
     pane_closed: bool = False
-    role_released: bool = False
     finished: bool = False
     recording_done: bool = False
     sender_native_id: str = ""
@@ -1479,7 +1500,7 @@ def hook_completion(passed: dict[str, object]) -> HookCompletion | NoHookComplet
     return HookCompletion(string(fields.get("outcome")), string(fields.get("reply_file")),
         tuple(str(item) for item in cast(list[object], details)) if isinstance(details, list) else (),
         fields.get("actions_done") is True, fields.get("pane_closed") is True,
-        fields.get("role_released") is True, fields.get("finished") is True, fields.get("recording_done") is True,
+        fields.get("finished") is True, fields.get("recording_done") is True,
         string(fields.get("sender_native_id")), disposition, tuple(string_list(fields.get("pending_diagnostics"))))
 
 
@@ -1527,8 +1548,8 @@ def _finish_pass(args: argparse.Namespace) -> CanceledWorkerPass | NoCanceledPan
             raise SystemExit(f"finish-pass is the launcher's to record. {PASS_OWNERSHIP_RULE}")
         if status != "canceled":
             raise SystemExit(
-                "--orphaned-launcher closes the pass of a launcher the unit director "
-                + f"killed, so it takes --status canceled, not {status}"
+                "--orphaned-launcher closes the pass of a launcher that the unit director killed "
+                + f"or that ended before its prompt arrived, so it takes --status canceled, not {status}"
             )
     # The launcher that finishes is the launcher that started, so the slot comes
     # from the environment here rather than from the record. Resolving it any
@@ -1613,12 +1634,15 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = check_launch.add_argument("--prompt-file", default="")
     _ = check_launch.add_argument("--fix-cause", default="")
     _ = check_launch.add_argument("--lens", default="")
+    _ = check_launch.add_argument("--print-run-owner", action="store_true")
     check_launch.set_defaults(handler=_check_launch)
 
     start_pass_parser = subparsers.add_parser("start-pass")
     _ = start_pass_parser.add_argument("--session-dir", required=True)
     _ = start_pass_parser.add_argument("--pass-kind", choices=staff.WORKER_ROLES, required=True)
-    _ = start_pass_parser.add_argument("--launcher-command", default="", help="JSON list of launcher arguments for recovery")
+    launcher = start_pass_parser.add_mutually_exclusive_group()
+    _ = launcher.add_argument("--launcher-command", default="", help="JSON list of launcher arguments for recovery")
+    _ = launcher.add_argument("--launcher-arg", action="append", help="Repeat for each launcher argument in order")
     _ = start_pass_parser.add_argument("--launcher-pid", type=int, default=os.getppid())
     _ = start_pass_parser.add_argument("--fix-pass", type=int, default=0)
     _ = start_pass_parser.add_argument("--activity", required=True)
@@ -1647,8 +1671,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = finish_pass.add_argument(
         "--orphaned-launcher",
         action="store_true",
-        help="close this slot's open pass when the unit director killed its "
-        + "launcher (--status canceled only)",
+        help="close this slot's open pass when the unit director killed its launcher "
+        + "or the launcher ended before its prompt arrived (--status canceled only)",
     )
     # Earlier shell launchers passed this option before 2026-10-15 18:00 EDT.
     # Accept and ignore it for those recorded commands.

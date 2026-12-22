@@ -62,7 +62,7 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_delivery_status_below_the_selected_chip(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         reason = "The owner cannot receive messages."
         outcomes = (
             (change_page.UnconfirmedSend("Sender timed out."), "Saved. The sender has not confirmed delivery."),
@@ -84,7 +84,7 @@ class ListPageDeliveryTests(ListPageFixture):
                     try:
                         self.open_not_fixed_probe(origin, item, show="delivered")
                         self.studio_click("repairButton()")
-                        # The row shows Working at Undo end; the pending status follows with the server reply.
+                        # The row shows Working at the press; the pending status follows with the server reply.
                         pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
                         self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
                         self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"),
@@ -97,7 +97,7 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_pending_after_another_card_opens_during_undo(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=4\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=4\n")
         item = self.file_repaired_report("Fix the menu")
         other = self.file_repaired_report("Fix the toolbar")
         release = threading.Event()
@@ -115,11 +115,11 @@ class ListPageDeliveryTests(ListPageFixture):
             try:
                 self.open_not_fixed_probe(origin, item, show="delivered")
                 self.studio_click("repairButton()")
-                self.studio_wait("repairRow().hasAttribute('data-send-held')")
+                self.studio_wait("repairRow().dataset.state==='Working'")
                 self.studio_click(other_toggle)
                 self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
-                                                   + "repairRow().hasAttribute('data-send-held')"), True)
-                # The row shows Working at Undo end; the pending status follows with the server reply.
+                                                   + "repairRow().dataset.state==='Working'"), True)
+                # The row shows Working at the press; the pending status follows with the server reply.
                 pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
                 self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
                 self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"), True)
@@ -133,7 +133,7 @@ class ListPageDeliveryTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_sender_timeout_shows_a_saved_status(self) -> None:
         item = self.file_repaired_report("Fix the menu")
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         with (patch.object(change_page, "send_to_staff", side_effect=change_page.UnconfirmedSend("Sender timed out.")),
               self.studio_review_server() as origin):
             self.open_not_fixed_probe(origin, item)
@@ -146,7 +146,7 @@ class ListPageDeliveryTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_the_sender_refusal_reason(self) -> None:
         item = self.file_repaired_report("Fix the menu")
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         reason = "The owner cannot receive messages."
         with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
               patch.object(change_page, "alert_delivery_failures", return_value=False),

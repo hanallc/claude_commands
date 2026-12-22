@@ -23,20 +23,19 @@ MODELS_CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODEX_CONFIG_FILE="${CODEX_CONFIG_FILE:-$HOME/.codex/config.toml}"
 CODEX_MODELS_CACHE_FILE="${CODEX_MODELS_CACHE_FILE:-$HOME/.codex/models_cache.json}"
 CODEX_CATALOG_SYNC_STATE_FILE="${CODEX_CATALOG_SYNC_STATE_FILE:-$HOME/.local/state/codex-agent-catalog-sync/last_success}"
-CODEX_PACER_TIER_FILE="${CODEX_PACER_TIER_FILE:-$HOME/.local/state/codex-pacer/tier}"
 
 _agents_program() {
     "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/agent_program.py" "$1"
 }
 
-# Resolve the signed-in workers account rather than an inherited CODEX_HOME.
+# Select the signed-in account for the caller's staff kind.
 agents_workers_home() {
     "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../.." <<'PY'
 import sys
 with open(sys.argv[1] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
-from scripts.whoami.agent_accounts import workers_home
+from scripts.accounts.accounts import codex_helper_home
 try:
-    print(workers_home())
+    print(codex_helper_home())
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 PY
@@ -199,15 +198,15 @@ _models_table_load() {
     _models_table_file="$MODELS_REGISTRY_PATH"
 }
 
+_models_cli_tasks() {
+    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
+        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-tasks
+}
+
 _models_cli_rows() {
     MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
         "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" \
         cli-rows --family "$@"
-}
-
-_models_cli_value() {
-    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
-        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-value --task "$1"
 }
 
 _models_cli_family() {
@@ -249,9 +248,10 @@ agents_set_role_profile() {
     _models_table_load "$assignments"
 }
 
-# Rewrite the candidate before the existing registry writer saves it.
+# Copy the registry before applying edits, including for a CLI-only change.
 _models_apply_role_edits() {
     local candidate="$1" edits="$2" section="${3:-roles}"
+    models_registry_text > "$candidate" || { rm -f "$candidate"; return 1; }
     [[ -n "$edits" ]] || return 0
     if ! "$MODELS_CONFIG_DIR/../lib/py" - "$MODELS_CONFIG_DIR/../lib/package_root.py" "$candidate" "$edits" "$section" <<'PYTHON'
 import sys
@@ -290,7 +290,7 @@ _approved_role_display_key() {
 
 # Keep the active pair for its family. Family switches keep roles without a target pair.
 _agents_role_profile_edits() {
-    local family="$1" only="$2" agent="$3" output="$4" index task fn key pair target_pair
+    local family="$1" only="$2" agent="$3" output="$4" index task fn key pair target_pair name
     local _role_profile_family _role_profile_pair _role_profile_active_family
     local edits=""
     AGENT_KEPT_ROLE_NOTICES=""
@@ -299,8 +299,9 @@ _agents_role_profile_edits() {
         fn="${task%%.*}"
         # Producer defaults have their own command and are outside a sweep.
         [[ -n "$only" || "$fn" != producer_defaults ]] || continue
-        [[ -z "$only" || "$fn" == "$only" ]] || continue
+        [[ -z "$only" || "$fn" == "$only" || "$task" == "$only" ]] || continue
         key="${_models_role_keys[index]}"
+        name="$(_approved_role_display_key "$key")"
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
         if _agents_claude_production "$fn" "${task#*.}" "${only:+$agent}"; then
             if [[ -n "$only" && -n "$agent" && "$family" == codex ]]; then
@@ -309,7 +310,7 @@ _agents_role_profile_edits() {
             fi
             if [[ -z "$only" || "$family" == codex ]]; then
                 if [[ -z "$agent" && -n "$_role_profile_family" && "$family" != "$_role_profile_family" ]]; then
-                    AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $(_approved_role_display_key "$key") on $_role_profile_family: production starts on claude"$'\n'
+                    AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $name on $_role_profile_family: production starts on claude"$'\n'
                 fi
                 continue
             fi
@@ -324,7 +325,7 @@ _agents_role_profile_edits() {
         if [[ "$family" != "$_role_profile_family" ]]; then
             target_pair="$(_models_registry_get "$fn.$family" "${task#*.}")"
             if [[ -z "$target_pair" && -z "$agent" ]]; then
-                AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $(_approved_role_display_key "$key") on $_role_profile_family: no $family pair for $task"$'\n'
+                AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $name on $_role_profile_family: no $family pair for $name"$'\n'
                 continue
             fi
             pair="${target_pair:-$pair}"
@@ -333,7 +334,7 @@ _agents_role_profile_edits() {
             pair="$agent${pair#"${pair%%:*}"}"
         fi
         if ! _agents_validate_pair "$task" "$family" "${pair%:}"; then
-            printf 'ERROR: [roles] %s decides this profile. Use default_models.sh %s AGENT[:EFFORT].\n' "$key" "$task" >&2
+            printf 'ERROR: [roles] %s decides this profile. Use default_models.sh %s AGENT[:EFFORT].\n' "$name" "$name" >&2
             return 1
         fi
         [[ "$pair" == *:* ]] || pair="$pair:"
@@ -342,16 +343,16 @@ _agents_role_profile_edits() {
     printf -v "$output" '%s' "$edits"
 }
 
-_agents_shadowed_tasks() {
-    local planned=$'\n'"${1:-}"$'\n' index key
-    for index in "${!_models_role_keys[@]}"; do
-        key="${_models_role_keys[index]}"
-        if [[ "$planned" == *$'\n'"$key="* ]] || _models_registry_has_key roles "$key" ||
-            { [[ "$key" == worker.* ]] && _models_registry_has_key roles worker.model; }; then
-            printf ' %s' "${_models_launch_tasks[index]}"
-        fi
-    done
-    return 0
+_agents_display_task() {
+    local key
+    key="$(_agents_role_key_from_table "$1")"
+    if [[ -n "$key" ]]; then
+        _approved_role_display_key "$key"
+    elif [[ "$1" == direct ]]; then
+        printf '%s' worker
+    else
+        printf '%s' "$1"
+    fi
 }
 
 _models_config_has_section() {
@@ -644,7 +645,7 @@ _agents_validate_pair_from_table() {
     if [[ "$pair" == *:* ]]; then
         effort="${pair#*:}"
         if [[ -z "$effort" ]]; then
-            echo "ERROR: [$context] effort must not be empty after ':'." >&2
+            echo "ERROR: [$(_agents_display_task "$context")] effort must not be empty after ':'." >&2
             return 1
         fi
     fi
@@ -659,13 +660,13 @@ _agents_validate_model_effort() {
     local context="$1" family="$2" model="$3" effort="$4" allowed_efforts allowed_agents
     if ! _models_registry_has_key "$family.agents" "$model"; then
         allowed_agents="$(_agents_section_keys_inline "$family.agents")"
-        echo "ERROR: [$context] agent '$model' is not allowed for family '$family'." >&2
+        echo "ERROR: [$(_agents_display_task "$context")] agent '$model' is not allowed for family '$family'." >&2
         echo "       Allowed agents in $MODELS_REGISTRY_PATH [$family.agents]: $allowed_agents" >&2
         return 1
     fi
     allowed_efforts="$(_models_registry_get "$family.agents" "$model")"
     if [[ -n "$effort" ]] && ! _agents_effort_allowed "$allowed_efforts" "$effort"; then
-        echo "ERROR: [$context] effort '$effort' is not allowed for agent '$model'." >&2
+        echo "ERROR: [$(_agents_display_task "$context")] effort '$effort' is not allowed for agent '$model'." >&2
         echo "       Allowed efforts in $MODELS_REGISTRY_PATH [$family.agents] $model: $allowed_efforts" >&2
         return 1
     fi
@@ -694,19 +695,25 @@ _agents_resolve_task() {
 _agents_resolve_task_from_table() {
     local mode="$1" task="$2" family="${3:-}" key="${4:-}" default_key="${5:-}" unique_name="${6:-0}"
     local _role_profile_task="" _role_profile_family="" _role_profile_pair="" _role_profile_key="" _role_profile_tier=""
-    local -a arguments=(--task "$task")
+    local -a arguments=(--resolve-task "--task=$task")
     [[ -z "$family" ]] || arguments+=(--family "$family")
     [[ -z "$key" ]] || arguments+=(--role-key "$key" --role-default-key "$default_key")
     [[ "$unique_name" != 1 ]] || arguments+=(--unique-name)
-    if [[ "$mode" == --launch ]]; then
+    if [[ "$mode" == --exec ]]; then
+        _models_registry_parse --launch --worker-window --no-role-projection "${arguments[@]}" || return 1
+        export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH"
+        if [[ "$task" == message_review.reviewer && -z "$_models_message_review_task" ]]; then
+            _role_profile_task=""
+        fi
+    elif [[ "$mode" == --launch ]]; then
         _models_registry_parse --launch "${arguments[@]}" || return 1
     elif [[ "${local_role_profile_checked:-0}" != 1 ]] &&
-        [[ -n "$key" || -n "$(_agents_read_role_key_from_table "$task")" ]]; then
+        [[ "$task" == cli.* || -n "$key" || -n "$(_agents_read_role_key_from_table "$task")" ]]; then
         _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" "${arguments[@]}" || return 1
     fi
     if [[ -n "$_role_profile_task" ]]; then
         task="$_role_profile_task"
-        local local_role_service_tier="$_role_profile_tier"
+        local local_role_service_tier="$_role_profile_tier" local_cli_service_tier="$_role_profile_tier"
         if [[ -n "$_role_profile_family" ]]; then
             _agents_resolve_pair "$task" "$_role_profile_family" "$_role_profile_pair" "$_role_profile_key"
             return $?
@@ -716,51 +723,18 @@ _agents_resolve_task_from_table() {
         return 1
     fi
     if [[ -n "$family" ]]; then
-        _agents_resolve_in_family_from_table "$task" "$family"
-    else
-        _agents_resolve_from_table "$task"
-    fi
-}
-
-_agents_resolve_from_table() {
-    local task="$1" function subtask family
-
-    function="${task%%.*}"
-    subtask="${task#*.}"
-    if [[ -z "$function" || -z "$subtask" || "$task" == "$function" || "$subtask" == *.* ]]; then
+        [[ "$task" != message_review.reviewer ]] || return 1
+        printf 'ERROR: [%s] no configured %s model.\n' "$task" "$family" >&2
+    elif [[ "$task" != ?*.?* || "$task" == *.*.* ]]; then
         echo "ERROR: task '$task' must have exactly two segments: <function>.<subtask>." >&2
-        return 1
+    else
+        printf 'ERROR: [%s] no configured model.\n' "$task" >&2
     fi
-
-    if [[ "$function" == cli ]]; then
-        family="$(_models_cli_family "$subtask")" || return 1
-        _agents_resolve_in_family_from_table "$task" "$family"
-        return $?
-    fi
-    printf 'ERROR: [%s] no configured model.
-' "$task" >&2
     return 1
 }
 
-# The part of resolution that follows family selection: section, row, pair.
 _agents_resolve_in_family() {
     _agents_resolve_task "$@"
-}
-
-_agents_resolve_in_family_from_table() {
-    local task="$1" family="$2" function subtask pair
-
-    [[ "$task" != message_review.reviewer ]] || return 1
-    function="${task%%.*}"
-    subtask="${task#*.}"
-    if [[ "$function" == cli ]]; then
-        pair="$(_models_cli_value "$subtask.$family.model")" || return 1
-        _agents_resolve_pair "$task" "$family" "$pair"
-        return $?
-    fi
-    printf 'ERROR: [%s] no configured %s model.
-' "$task" "$family" >&2
-    return 1
 }
 
 _agents_resolve_pair() {
@@ -779,6 +753,8 @@ _agents_resolve_claude_account() {
     _models_registry_read _agents_resolve_claude_account_from_table "$@"
 }
 
+# agent_exec.sh reads AGENT_CLAUDE_ACCOUNT.
+# shellcheck disable=SC2034
 _agents_resolve_claude_account_from_table() {
     local task="$1" family="$2" function account
 
@@ -791,7 +767,7 @@ _agents_resolve_claude_account_from_table() {
         '') AGENT_CLAUDE_ACCOUNT="workers" ;;
         workers|caller) AGENT_CLAUDE_ACCOUNT="$account" ;;
         *)
-            echo "ERROR: [$task] claude_account '$account' in [$function.options] is not a launch account." >&2
+            echo "ERROR: [$(_agents_display_task "$task")] claude_account '$account' in [$function.options] is not a launch account." >&2
             echo "       Allowed values: workers, caller" >&2
             return 1
             ;;
@@ -837,33 +813,16 @@ _agents_resolve_service_tier_from_table() {
     local task="$1" family="$2" function tier
 
     AGENT_SERVICE_TIER=""
-    AGENT_SERVICE_TIER_PACED=""
     [[ "$family" == "codex" ]] || return 0
     function="${task%%.*}"
     tier="$(_agents_stored_service_tier "$function" "${task#*.}" "${3:-}")" || return 1
     case "$tier" in
         ''|fast|flex|default) AGENT_SERVICE_TIER="$tier" ;;
-        pace)
-            AGENT_SERVICE_TIER="$(_agents_pace_tier)"
-            AGENT_SERVICE_TIER_PACED="yes"
-            ;;
         *)
-            echo "ERROR: [$task] service tier '$tier' is invalid." >&2
-            echo "       Allowed values: fast, flex, default, pace" >&2
+            echo "ERROR: [$(_agents_display_task "$task")] service tier '$tier' is invalid." >&2
+            echo "       Allowed values: fast, flex, default" >&2
             return 1
             ;;
-    esac
-}
-
-# The pacer's current decision, fast or default; default when it is stale or absent.
-_agents_pace_tier() {
-    local tier=""
-    if [[ -n "$(find "$CODEX_PACER_TIER_FILE" -mmin -10 2>/dev/null)" ]]; then
-        read -r tier < "$CODEX_PACER_TIER_FILE" || true
-    fi
-    case "$tier" in
-        fast) printf 'fast' ;;
-        *) printf 'default' ;;
     esac
 }
 
@@ -896,14 +855,12 @@ _agents_turn_service_tier_from_table() {
 }
 
 # A row's tier as /default_models shows it: `-` for claude, which never takes one; the
-# registry tier for codex, `pace(<its current decision>)`, or
+# registry tier for Codex, or
 # `inherit(<config.toml tier>)` when there is none.
 _agents_tier_display() {
     local family="$1" tier="$2"
     if [[ "$family" != "codex" ]]; then
         printf '%s' '-'
-    elif [[ "$tier" == "pace" ]]; then
-        printf 'pace(%s)' "$(_agents_pace_tier)"
     elif [[ -n "$tier" ]]; then
         printf '%s' "$tier"
     else
@@ -921,9 +878,8 @@ _agents_print_resolved_from_table() {
     if _models_registry_has_key "$AGENT_FAMILY.families" "$AGENT_WORD"; then
         word_field=" word=$AGENT_WORD"
     fi
-    [[ -n "${AGENT_SERVICE_TIER_PACED:-}" ]] && tier="pace"
     printf 'task=%s family=%s agent=%s effort=%s%s tier=%s%s\n' \
-        "$1" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "${active:+ active=$active}" \
+        "$(_agents_display_task "$1")" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "${active:+ active=$active}" \
         "$(_agents_tier_display "$AGENT_FAMILY" "$tier")" "$word_field"
 }
 
@@ -998,10 +954,10 @@ agents_list_function() {
 }
 
 _agents_list_function_from_table() {
-    local function="$1" active="" family line subtask pair model effort task
+    local function="${1%%.*}" active="" family line subtask pair model effort task
     local row_family row_active tier word_field resolved_model live_families=""
     for task in "${_models_invalid_role_tasks[@]}"; do
-        [[ "${task%%.*}" == "$function" ]] || continue
+        [[ "$task" == "$1" || "${task%%.*}" == "$1" ]] || continue
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
     done
     for family in codex claude; do
@@ -1009,6 +965,7 @@ _agents_list_function_from_table() {
         while IFS= read -r line; do
             subtask="${line%%=*}"
             task="$function.$subtask"
+            [[ "$1" == "$function" || "$1" == "$task" ]] || continue
             row_family="$(_agents_active_family "$function" "$subtask")" || row_family=""
             [[ -n "$row_family" ]] || continue
             models_config_trim "${line#*=}" pair
@@ -1038,11 +995,11 @@ _agents_list_function_from_table() {
             [[ "$family" == "codex" ]] && tier="$(_agents_stored_service_tier "$function" "$subtask")"
             tier="$(_agents_tier_display "$family" "$tier")"
             printf 'task=%s family=%s agent=%s effort=%s active=%s tier=%s%s\n' \
-                "$task" "$family" "$model" "$effort" "$row_active" "$tier" "$word_field"
+                "$(_agents_display_task "$task")" "$family" "$model" "$effort" "$row_active" "$tier" "$word_field"
         done < <(_models_config_section_values "$function.$family")
     done
     if [[ -z "$live_families" ]]; then
-        printf "ERROR: no model setting for '%s'.\n" "$function" >&2
+        printf "ERROR: no model setting for '%s'.\n" "$(_agents_display_task "$1")" >&2
         return 1
     fi
     case "${live_families# }" in
@@ -1060,15 +1017,14 @@ _agents_set_worker_default_family() {
     _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" --task direct.impl \
         --role-key worker.model --role-default-key worker.implement.model --family "$family" || return 1
     if [[ -z "$_role_profile_family" ]]; then
-        printf '# kept [roles] worker on %s: no %s pair for direct.impl\n' "$_role_profile_active_family" "$family"
+        printf '# kept [roles] worker on %s: no %s pair for worker.implement\n' "$_role_profile_active_family" "$family"
         return 0
     fi
     _agents_validate_pair direct.impl "$family" "${_role_profile_pair%:}" || return 1
     [[ "$_role_profile_pair" == *:* ]] || _role_profile_pair+=:
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "worker.model=$family:$_role_profile_pair" || return $?
-    models_registry_store "$candidate" "set direct assignment to $family"
+    models_registry_store "$candidate" "set worker assignment to $family"
 }
 
 _agents_set_assignment() {
@@ -1084,7 +1040,7 @@ _agents_set_assignment() {
         return $?
     fi
     _agents_role_profile_edits "$family" "$function" "" role_edits || return 1
-    _agents_save_role_edits "$role_edits" "set $function family to $family"
+    _agents_save_role_edits "$role_edits" "set $(_agents_display_task "$function") family to $family"
 }
 
 agents_set_all_assignments() {
@@ -1106,7 +1062,6 @@ _agents_save_role_edits() {
         return 1
     fi
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "$edits" || return $?
     models_registry_store "$candidate" "$reason"
 }
@@ -1124,7 +1079,9 @@ _agents_set_model() {
         return 1
     fi
     _agents_role_profile_edits "$family" "$function" "$agent" role_edits || return 1
-    _agents_save_role_edits "$role_edits" "/default_models ${function:+$function }$agent" || return $?
+    _agents_save_role_edits "$role_edits" "/default_models ${function:+$(_agents_display_task "$function") }$agent" || return $?
+    # default_models.sh reads the selected family.
+    # shellcheck disable=SC2034
     AGENT_SWEEP_FAMILY="$family"
 }
 
@@ -1132,6 +1089,8 @@ agents_set_row() {
     models_registry_edit _agents_set_row "$@"
 }
 
+# default_models.sh reads the AGENT_ROW_* results.
+# shellcheck disable=SC2034
 _agents_set_row() {
     local task="$1" pair="$2" function="${1%%.*}" subtask="${1#*.}" family active key reason
     family="$(_agents_agent_families_inline "${pair%%:*}")"
@@ -1199,7 +1158,7 @@ _agents_set_service_tier() {
     local tier="$1" scope="${2:-}" value="" action=set tasks="" task role_edits candidate
     local -a cli_changes=()
     case "$tier" in
-        fast|flex|default|pace) value="$tier" ;;
+        fast|flex|default) value="$tier" ;;
         inherit) action=inherit ;;
         *)
             printf "ERROR: '%s' is not a Codex service tier.
@@ -1223,9 +1182,8 @@ _agents_set_service_tier() {
         return 1
     fi
     candidate="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")" || return 1
-    models_registry_text > "$candidate"
     _models_apply_role_edits "$candidate" "$role_edits" service_tiers || return $?
-    _models_registry_store_with_cli "$candidate" "/default_models ${scope:+$scope }$tier" "$action" "${cli_changes[@]}"
+    _models_registry_store_with_cli "$candidate" "/default_models ${scope:+$(_agents_display_task "$scope") }$tier" "$action" "${cli_changes[@]}"
 }
 
 agents_codex_args() {

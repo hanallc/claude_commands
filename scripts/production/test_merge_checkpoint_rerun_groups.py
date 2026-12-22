@@ -111,7 +111,8 @@ class MergeGroupRerunTests(MergeGroupRerunFixture):
     def test_changed_inputs_file_a_partial_red_before_restarting(self) -> None:
         alpha = self.row("alpha", 1)
         gate_command = group_tests.GROUP_GATE
-        self.production_doc(merge_tests_line=f"- **Merge tests:** `{gate_command}` and `checkpoint-test`",
+        # The red gate ends the run (fail fast, List 2714), so the command with no verdict runs first.
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `checkpoint-test` and `{gate_command}`",
                             change_review=self.review)
 
         def partial(call: group_tests.GroupGateCall) -> tuple[int, str]:

@@ -283,7 +283,7 @@ def event_repository(event: dict[str, object], start: dict[str, object], *,
     elif saved_run.is_absolute():
         runs = (saved_run,)
     elif run_id and Path(run_id).name == run_id and run_id not in (".", ".."):
-        runs = tuple(root / run_id for root in unit_runs.run_roots())
+        runs = unit_runs.named_runs(run_id)
     else:
         runs = ()
     for run in runs:

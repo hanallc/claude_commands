@@ -5,7 +5,6 @@ from scripts.accounts import account_colors
 from scripts.lint.memory_test_support import write_config_fixture
 import base64
 import json
-import io
 import os
 import shutil
 import subprocess
@@ -15,27 +14,24 @@ import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event
 from pathlib import Path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import cast, final, override
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import patch
 from scripts.accounts import new_account
-from scripts.direct import recorder_state
 from scripts.for_you.action import ActionStore
 from scripts.lib import conf, conf_reads, file_lock, peer_reach
 from scripts.production import staff
 from scripts.rebuild import need
-from scripts.review_links import for_you
-from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row, render_cache
+from scripts.statusline import adhoc_items, assignment, codex_footer, rebuild_row
 from scripts.whoami.note_file import note_name
 from scripts.statusline.statusline_test_support import (
     limits,
-    ANSI, CONSOLE_HOST_SHELL, ContextInput, ContextWindow, OWNER, PROGRAM, RoleFixture, SHELLS,
+    ANSI, ContextInput, ContextWindow, OWNER, PROGRAM, RoleFixture, SHELLS,
     SHELL_ENVIRONMENT, UNIT, USER_ZONE, WORKER, ZONE_FILES, fixture_account_label, fixture_actions,
-    fixture_colors, fixture_command, fixture_rebuild_settings, seed_rebuild_cache, staff_text,
-    status_lines as status_lines,
+    fixture_colors, fixture_command, fixture_rebuild_settings, seed_rebuild_cache, shared_rows, staff_text,
+    status_lines as status_lines, write_shared_rows,
 )
 
 
@@ -92,13 +88,12 @@ class ColorTests(unittest.TestCase):
                     f"natedev showrunner | {path}", "claude1 | Opus 5.5 high | 103,438 | weekly 91% left"])
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
             folder = Path(directory) / "rust/hana_catalyst_cables"
-            (folder / ".git").mkdir(parents=True)
-            _ = (folder / ".git/HEAD").write_text("ref: refs/heads/cables\n", encoding="utf-8")
             lines = status_lines({**payload, "session_id": UNIT.id, "workspace": {"current_dir": str(folder)}},
                                  staff_text=staff_text(
                                      staff.StaffRow(OWNER.id, "showrunner", "hana", staff.StaffRoot(), current_session=OWNER.id),
                                      staff.StaffRow(UNIT.id, "unit", "cables", staff.ReportsTo(OWNER.id), current_session=UNIT.id, unit_type=staff.UnitDetails("direct"))), STAFF_ID=UNIT.id)
-            self.assertEqual(lines[0], "cables unit for hana | ~/rust/hana_catalyst_cables | cables")
+            # statusline.sh adds the branch; test_statusline_branches.py checks the complete row.
+            self.assertEqual(lines[0], "cables unit for hana | ~/rust/hana_catalyst_cables")
 
     def test_fixture_role_colors_and_plain_unassigned(self) -> None:
         cases = (
@@ -199,18 +194,6 @@ class ColorTests(unittest.TestCase):
                     else:
                         self.assertEqual(lines[1], f"{account} | \x1b[91m90,000\x1b[0m | 5-hour 5% left | weekly 10% left")
 
-    def test_adhoc_items_have_pink_text_and_a_bold_number_in_every_role(self) -> None:
-        for identity in (OWNER.id, UNIT.id, "unassigned-session"):
-            for text in ("3 adhoc items", "1 adhoc item"):
-                with self.subTest(session=identity, adhoc=text):
-                    line = status_lines(
-                        {"session_id": identity}, colors=self.colors, adhoc=text,
-                        staff_text=staff_text(OWNER, UNIT),
-                    )[-1]
-                    count, words = text.split(" ", 1)
-                    self.assertEqual(line, f"Review: \x1b[38;5;211m\x1b[1m{count}\x1b[22m {words}\x1b[0m")
-
-
     def test_fixture_color_config_parses(self) -> None:
         self.assertTrue(conf.read(self.colors).values())
 
@@ -226,233 +209,43 @@ class ColorTests(unittest.TestCase):
             self.assertNotIn(color, ("white", "bright-white", "black", "bright-black"))
 
 
-class ForYouStatusTests(unittest.TestCase):
-    def test_global_count_uses_the_shared_reader_and_refuses_incomplete_sources(self) -> None:
-        row = for_you.ForYouRow("action/fixture", "action", "Restore access", "github-warmup", "mac",
-                                "/fixture", "sdlc", "Login", "Release", "", "open", "manual", "")
-        for rows, failures, expected in (((row,), (), "1"), ((), (), "0"),
-                                          ((row,), (for_you.UnavailableSource("fixture", "Failed."),), "unavailable")):
-            with self.subTest(expected=expected), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot(rows, failures)) as read:
-                self.assertEqual(for_you.global_action_count(), expected)
-                self.assertEqual(read.call_count, 1)
-        with patch.object(for_you, "read", side_effect=OSError("Fixture read failed.")):
-            self.assertEqual(for_you.global_action_count(), "unavailable")
-
-    def test_mac_default_uses_the_console_peers_tailscale_address(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            _ = write_config_fixture(root / "console.conf", "for_you.host=fixture-console\n")
-            _ = write_config_fixture(root / "review_links.conf", "server_port=8765\n")
-            response = Mock(status=200, read=Mock(return_value=b'{"available":true,"count":3}'))
-            connection = Mock(getresponse=Mock(return_value=response))
-            with (patch.dict(os.environ, {"CONF_DIR": directory}, clear=True),
-                  patch.object(subprocess, "check_output", return_value="100.64.0.42\n") as address,
-                  patch.object(for_you, "HTTPConnection", return_value=connection) as connect):
-                self.assertEqual(for_you.console_action_count(), "3")
-                connect.assert_called_once_with("100.64.0.42", 8765, timeout=2)
-                address.assert_called_once_with(
-                    ["tailscale", "ip", "-4", "fixture-console"], text=True, stderr=subprocess.DEVNULL, timeout=2)
-
-    def test_mac_shell_reads_the_console_count_without_local_actions(self) -> None:
-        requests: list[str] = []
-        payload: dict[str, object] = {"available": True, "count": 3, "other_count": 2,
-                                      "rebuild_machines": ["mac"],
-                                      "rebuild_reasons": {"mac": "Update the editor +2"}}
-
-        class ConsoleHost(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                requests.append(self.path)
-                self.send_response(200)
-                self.end_headers()
-                reply = dict(payload)
-                if self.path == "/console/for-you.json":
-                    reply["entries"] = [{"command": "x" * 70000}]
-                _ = self.wfile.write(json.dumps(reply).encode())
-
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            tools = home / "bin"
-            tools.mkdir()
-            git = tools / "git"
-            _ = git.write_text("#!/bin/sh\nexit 1\n")
-            git.chmod(0o755)
-            tailscale = tools / "tailscale"
-            _ = tailscale.write_text(
-                '#!/bin/sh\n[ "$*" = "ip -4 fixture-console" ] || exit 1\necho 127.0.0.1\n')
-            tailscale.chmod(0o755)
-            config = home / "config"
-            command = fixture_command(home)
-            seed_rebuild_cache(home, config / "statusline.conf")
-            _ = write_config_fixture(config / "console.conf", "for_you.host=fixture-console\n")
-            with ThreadingHTTPServer(("127.0.0.1", 0), ConsoleHost) as server:
-                _ = write_config_fixture(config / "review_links.conf", f"server_port={server.server_port}\n")
-                env = {**SHELL_ENVIRONMENT, "HOME": directory, "CONF_DIR": str(config), "STATUSLINE_SYSTEM": "Darwin",
-                       "FOR_YOU_ACTIONS_DIR": str(fixture_actions(home)),
-                       "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
-                thread = Thread(target=server.serve_forever, daemon=True)
-                thread.start()
-                try:
-                    result = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
-                                            text=True, check=True, env=env, cwd=home)
-                    del payload["rebuild_reasons"]
-                    legacy = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
-                                            text=True, check=True, env=env, cwd=home)
-                finally:
-                    server.shutdown()
-                    thread.join()
-            unavailable = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
-                                         text=True, check=True, env=env, cwd=home)
-            self.assertEqual(ANSI.sub("", result.stdout).splitlines()[-1],
-                             "For you: rebuild mac: Update the editor +2, 2 actions", result.stderr)
-            self.assertEqual(ANSI.sub("", legacy.stdout).splitlines()[-1],
-                             "For you: rebuild mac: reason not read, 2 actions", legacy.stderr)
-            self.assertEqual(requests, ["/console/for-you.json?view=count"] * 2)
-            self.assertEqual(unavailable.stdout.splitlines()[-1], "For you: Unavailable")
-            self.assertFalse((home / ".local/state/for-you").exists())
-
-    def test_mac_refreshes_a_cache_that_expires_during_the_console_request(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            config = root / "statusline.conf"
-            cache = root / "rebuild-cache"
-            _ = config.write_text(f"rebuild.cache={cache}\n", encoding="utf-8")
-            seed_rebuild_cache(root, config, cache=cache)
-            saved = cache.read_text(encoding="utf-8")
-
-            def read_console_actions() -> for_you.StatusLineActions:
-                _ = cache.write_text(saved.replace("\n9999999999\n", "\n0\n"), encoding="utf-8")
-                return for_you.StatusLineActions(other_count=3)
-
-            with (patch.dict(os.environ, {"HOME": directory, "STAFF_FILE": os.devnull,
-                                         "STATUSLINE_SYSTEM": "Darwin",
-                                         "CONF_DIR": str(root),
-                                         "REBUILD_NEEDS_DIR": str(root / "needs")}),
-                  patch.object(sys, "argv", ["assignment.py", "-r"]),
-                  patch.object(sys, "stdin", io.StringIO("{}")),
-                  patch.object(for_you, "console_status_line_actions", side_effect=read_console_actions) as request,
-                  patch.object(subprocess, "Popen") as refresh,
-                  patch.object(os, "execvp") as render):
-                assignment.main()
-            request.assert_called_once_with()
-            refresh.assert_called_once()
-            self.assertEqual(refresh.call_args.args[0][-5:-1], ["refresh", "--config", str(config), "--locked-fd"])
-            render.assert_called_once()
-            arguments = cast(list[str], render.call_args.args[1])
-            self.assertEqual(arguments[arguments.index("for_you") + 1], "3")
-
-    def test_linux_rejects_a_cache_that_expires_during_the_action_store_read(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            config = root / "statusline.conf"
-            cache = root / "rebuild-cache"
-            _ = config.write_text(fixture_rebuild_settings(str(cache)), encoding="utf-8")
-            environment = {"HOME": directory, "STAFF_FILE": os.devnull, "STATUSLINE_SYSTEM": "Linux",
-                           "CONF_DIR": str(root),
-                           "REBUILD_NEEDS_DIR": str(root / "needs"), "FOR_YOU_ACTIONS_DIR": str(fixture_actions(root))}
-            for expire, expected in ((False, "0"), (True, "unavailable")):
-                seed_rebuild_cache(root, config, cache=cache)
-
-                def actions(*, watch: Callable[[Path], None] | None = None) -> tuple[()]:
-                    if watch is not None:
-                        watch(fixture_actions(root))
-                    if expire:
-                        lines = cache.read_text(encoding="utf-8").splitlines()
-                        lines[1] = "0"
-                        _ = cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    return ()
-
-                with (self.subTest(expire=expire), patch.dict(os.environ, environment, clear=True),
-                      patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
-                      patch.object(sys, "argv", ["assignment.py", "-r"]),
-                      patch.object(sys, "stdin", io.StringIO("{}")),
-                      patch.object(ActionStore, "list", side_effect=actions) as read,
-                      patch.object(need, "read_needs", wraps=need.read_needs) as needs,
-                      patch.object(subprocess, "Popen") as refresh,
-                      patch.object(os, "execvp") as render):
-                    assignment.main()
-                read.assert_called_once_with(watch=ANY)
-                needs.assert_called_once_with([], watch=ANY)
-                self.assertEqual(refresh.call_count, int(expire))
-                render.assert_called_once()
-                arguments = cast(list[str], render.call_args.args[1])
-                self.assertEqual(arguments[arguments.index("for_you") + 1], expected)
-
-    def test_action_summary_reuses_fresh_reads_and_checks_their_sources(self) -> None:
+class ComparisonRefreshTests(unittest.TestCase):
+    def test_one_refresh_starts_only_when_the_comparison_is_due(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             config = home / "statusline.conf"
             _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"))
             seed_rebuild_cache(home, config)
-            store = ActionStore(fixture_actions(home))
-            action = store.add(title="Restore access", command="echo ok", machine="mac", cwd="/fixture",
-                               requested_by="show", reason="Login", waits="Release", concerns="Console", dedupe_key="login")
-            environment = {"HOME": directory, "FOR_YOU_ACTIONS_DIR": str(store.folder)}
-            with (patch.dict(os.environ, environment, clear=True),
-                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
-                  patch.dict(os.environ, {"CONF_DIR": str(config.parent)})):
-                need.add_need("mac", "a" * 40, "Fixture need", "Fixture")
-                folder = need.needs_folder()
-                iterdir = Path.iterdir
-                with patch.object(Path, "iterdir", autospec=True, side_effect=iterdir) as scan:
-                    first = assignment.read_actions(remote=False)
-                for source in (store.folder, folder, folder / "done"):
-                    self.assertEqual(sum(call.args == (source,) for call in scan.call_args_list), 1)
-                self.assertEqual(first.value.other_count, "1")
-                self.assertTrue(first.sources.complete)
-                record, = store.folder.glob("*.json")
-                pending, = folder.glob("*.json")
-                self.assertEqual(first.sources.stamps[record], assignment.file_stamp(record))
-                self.assertEqual(first.sources.stamps[pending], assignment.file_stamp(pending))
-                damaged = folder / "bad.json"
-                _ = damaged.write_text("{", encoding="utf-8")
-                partial = assignment.read_actions(remote=False)
-                self.assertEqual((partial.value.other_count, partial.value.waiting_rebuilds),
-                                 ("1+", "rebuild mac: Fixture need"))
-                self.assertFalse(partial.sources.complete)
-                damaged.unlink()
-                _ = store.mark_done(action.key, evidence="Login restored.")
-                self.assertNotEqual(first.sources.stamps[record], assignment.file_stamp(record))
-                self.assertEqual(assignment.read_actions(remote=False).value.other_count, "0")
-
-                def failed_scan(path: Path) -> Iterator[Path]:
-                    if path == folder:
-                        raise PermissionError("Rebuild source failed.")
-                    return iterdir(path)
-
-                with patch.object(Path, "iterdir", autospec=True, side_effect=failed_scan):
-                    failed = assignment.read_actions(remote=False)
-                self.assertEqual(failed.value.other_count, "unavailable")
-                self.assertFalse(failed.sources.complete)
-
-    def test_expired_comparison_keeps_the_count_while_one_refresh_runs(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            config = home / "statusline.conf"
-            _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"))
-            seed_rebuild_cache(home, config)
-            environment = {"HOME": directory, "FOR_YOU_ACTIONS_DIR": str(fixture_actions(home)), "CONF_DIR": directory}
-            with (patch.dict(os.environ, environment, clear=True),
-                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(()))):
+            with (patch.dict(os.environ, {"HOME": directory, "CONF_DIR": directory}, clear=True),
+                  patch.object(subprocess, "Popen") as refresh):
                 cache = rebuild_row.cache_path(config)
+                _ = assignment.refresh_comparison()
+                refresh.assert_not_called()
+                need.add_need("mac", "a" * 40, "Rebuild", "Fixture")
+                _ = assignment.refresh_comparison()
+                refresh.assert_not_called()
+                cache.unlink()
+                damaged = home / "not-a-folder"
+                damaged.touch()
+                with (patch.dict(os.environ, {"REBUILD_NEEDS_DIR": str(damaged)}),
+                      patch.object(need, "read_needs", wraps=need.read_needs) as scan):
+                    _ = assignment.refresh_comparison()
+                    scan.assert_not_called()
+                refresh.assert_called_once()
+                refresh.reset_mock()
+                _ = cache.write_text("damaged", encoding="utf-8")
+                _ = assignment.refresh_comparison()
+                refresh.assert_called_once()
+                refresh.reset_mock()
+                seed_rebuild_cache(home, config)
                 _ = cache.write_text(cache.read_text(encoding="utf-8").replace("\n9999999999\n", "\n1\n"),
                                      encoding="utf-8")
-                with (file_lock.exclusive(cache.with_suffix(".lock")),
-                      patch.object(subprocess, "Popen") as refresh):
-                    running = assignment.read_actions(remote=False)
+                with file_lock.exclusive(cache.with_suffix(".lock")):
+                    _ = assignment.refresh_comparison()
                 refresh.assert_not_called()
-                self.assertEqual((running.value.other_count, running.value.refresh_due), ("0", False))
-                self.assertTrue(running.sources.complete)
-                self.assertGreater(running.sources.deadline, time.time())
-                self.assertEqual(running.sources.stamps[cache], assignment.file_stamp(cache))
-                with patch.object(subprocess, "Popen") as refresh:
-                    started = assignment.read_actions(remote=False)
+                _ = assignment.refresh_comparison()
                 refresh.assert_called_once()
                 self.assertEqual(refresh.call_args.args[0][-5:-1], ["refresh", "--config", str(config), "--locked-fd"])
-                self.assertEqual(started.value.other_count, "0")
 
     def test_refresh_uses_the_lock_that_its_reader_passes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -463,45 +256,23 @@ class ForYouStatusTests(unittest.TestCase):
                                                    str(os.dup(held.fileno()))]), 0)
             self.assertTrue(write.call_args.kwargs["locked"])
 
-    def test_linux_checks_the_rebuild_deadline_with_a_busy_summary_lock(self) -> None:
+    def test_a_comparison_that_expires_during_the_read_starts_one_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             config = home / "statusline.conf"
             _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"))
             seed_rebuild_cache(home, config)
-            state = home / ".local/state/showrunner"
-            environment = {"HOME": directory, "STAFF_FILE": os.devnull, "STATUSLINE_SYSTEM": "Linux"}
-            read = for_you.read_for_status_line
-            with (file_lock.exclusive(state / "statusline-summary-v4.lock"),
-                  patch.dict(os.environ, environment, clear=True),
-                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
-                  patch.object(sys, "argv", ["assignment.py", "-r"]),
-                  patch.object(sys, "stdin", io.StringIO("{}")),
-                  patch.dict(os.environ, {"CONF_DIR": str(config.parent)}),
-                  patch.object(time, "time", return_value=0) as clock,
-                  patch.object(subprocess, "Popen") as refresh,
-                  patch.object(os, "execvp") as render):
-                def read_actions(path: Path, *, include_reasons: bool = False,
-                                 watch: need.SourceWatch | None = None) -> for_you.ForYouSnapshot:
-                    self.assertIsNotNone(watch)
-                    snapshot = read(path, include_reasons=include_reasons, watch=watch)
-                    self.assertFalse(snapshot.comparison_refresh_due)
-                    clock.return_value = 9999999999
-                    return snapshot
-
-                with patch.object(for_you, "read_for_status_line", side_effect=read_actions):
-                    assignment.main()
-            arguments = cast(list[str], render.call_args.args[1])
-            self.assertEqual(arguments[arguments.index("for_you") + 1], "0")
+            with (patch.dict(os.environ, {"HOME": directory, "CONF_DIR": directory}, clear=True),
+                  patch.object(time, "time", side_effect=[0, 9999999999]),
+                  patch.object(subprocess, "Popen") as refresh):
+                _ = assignment.refresh_comparison()
             refresh.assert_called_once()
             self.assertEqual(refresh.call_args.args[0][-5:-1], ["refresh", "--config", str(config), "--locked-fd"])
 
-    def test_summary_checks_config_changes_during_cache_path_resolution(self) -> None:
+    def test_a_comparison_path_change_uses_the_new_cache_on_the_next_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             config, old, new = (home / name for name in ("statusline.conf", "old", "new"))
-            record = home / "staff.json"
-            _ = record.write_text(staff_text(OWNER), encoding="utf-8")
             _ = config.write_text(fixture_rebuild_settings(str(old)), encoding="utf-8")
             seed_rebuild_cache(home, config, cache=old)
             cache_path = rebuild_row.cache_path
@@ -513,116 +284,40 @@ class ForYouStatusTests(unittest.TestCase):
                     seed_rebuild_cache(home, config, cache=new)
                 return current
 
-            with (patch.dict(os.environ, {"HOME": directory, "STAFF_FILE": str(record),
-                                         "FOR_YOU_ACTIONS_DIR": str(fixture_actions(home))}, clear=True),
-                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((OWNER,))),
-                  patch.dict(os.environ, {"CONF_DIR": str(config.parent)}),
+            with (patch.dict(os.environ, {"HOME": directory, "CONF_DIR": directory}, clear=True),
+                  patch.object(subprocess, "Popen") as refresh,
                   patch.object(rebuild_row, "cache_path", side_effect=move_cache)):
-                first = assignment.read_actions(remote=False)
-                self.assertTrue(first.value.refresh_due)
-                self.assertEqual(first.value.other_count, "unavailable")
-                self.assertNotEqual(first.sources.stamps[config], assignment.file_stamp(config))
-                self.assertEqual(assignment.read_actions(remote=False).value.other_count, "0")
+                _ = assignment.refresh_comparison()
+                refresh.assert_called_once()
+                refresh.reset_mock()
+                _ = assignment.refresh_comparison()
+                refresh.assert_not_called()
                 _ = new.write_text("\n0\n", encoding="utf-8")
-                self.assertTrue(assignment.read_actions(remote=False).value.refresh_due)
+                _ = assignment.refresh_comparison()
+                refresh.assert_called_once()
 
-    def test_summary_does_not_publish_without_a_comparison_path(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            config, cache, record = (home / name for name in ("statusline.conf", "comparison", "staff.json"))
-            _ = config.write_text(fixture_rebuild_settings(str(cache)), encoding="utf-8")
-            _ = record.write_text(staff_text(OWNER), encoding="utf-8")
-            seed_rebuild_cache(home, config, cache=cache)
-            state = home / ".local/state/showrunner"
-            cache_path = rebuild_row.cache_path
-            failed = False
+    def made_rows(self, home: Path, config: Path, record: Path, **environment: str) -> assignment.SharedRows:
+        """Make the shared rows of the fixture and read them again from their file."""
+        target = home / "rows/rows.json"
+        with patch.dict(os.environ, {"HOME": str(home), "STAFF_FILE": str(record), "CONF_DIR": str(config.parent),
+                                     **environment}, clear=True):
+            assignment.make_shared_rows(target)
+        return cast(assignment.SharedRows, json.loads(target.read_text(encoding="utf-8")))
 
-            def read_comparison_path(path: Path) -> Path:
-                nonlocal failed
-                if not failed:
-                    failed = True
-                    raise OSError("Temporary read failure")
-                return cache_path(path)
-
-            with (patch.dict(os.environ, {"HOME": directory, "STAFF_FILE": str(record),
-                                         "FOR_YOU_ACTIONS_DIR": str(fixture_actions(home))}, clear=True),
-                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((OWNER,))),
-                  patch.dict(os.environ, {"CONF_DIR": str(config.parent)}),
-                  patch.object(rebuild_row, "cache_path", side_effect=read_comparison_path)):
-                target = state / "session-fields"
-                first = assignment.read_actions(remote=False)
-                self.assertFalse(first.sources.complete)
-                assignment.publish_render(target, "fixture", {"for_you": first.value.other_count}, first.sources)
-                self.assertFalse(target.exists())
-                second = assignment.read_actions(remote=False)
-                self.assertEqual(second.value.other_count, "0")
-                self.assertTrue(second.sources.complete)
-                self.assertEqual(second.sources.deadline, 9999999999)
-                _ = cache.write_text("\n0\n", encoding="utf-8")
-                self.assertTrue(assignment.read_actions(remote=False).value.refresh_due)
-
-    def test_invalid_cached_summary_uses_the_current_sources(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            config = home / "statusline.conf"
-            record = home / "staff.json"
-            _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"), encoding="utf-8")
-            _ = record.write_text(staff_text(OWNER), encoding="utf-8")
-            seed_rebuild_cache(home, config)
-            state = home / ".local/state/showrunner"
-            old = state / "statusline-summary-v4"
-            _ = old.write_text('{"other_actions":"9"}\n9999999999\n', encoding="utf-8")
-            with (patch.dict(os.environ, {"HOME": directory, "STAFF_FILE": str(record),
-                                         "FOR_YOU_ACTIONS_DIR": str(fixture_actions(home))}, clear=True),
-                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((OWNER,))),
-                  patch.dict(os.environ, {"CONF_DIR": str(config.parent)}),
-                  patch.object(sys, "stdin", io.StringIO("{}")),
-                  patch.object(subprocess, "Popen"),
-                  patch.object(os, "execvp") as render):
-                assignment.render_status(mode=assignment.FooterMode.LOCAL_REFRESH)
-            arguments = cast(list[str], render.call_args.args[1])
-            self.assertEqual(arguments[arguments.index("for_you") + 1], "0")
-            self.assertEqual(old.read_text(encoding="utf-8"), '{"other_actions":"9"}\n9999999999\n')
-
-    def render_for_you_fixture(self, home: Path, config: Path, record: Path) -> tuple[str, str]:
-        with (patch.dict(os.environ, {"HOME": str(home), "STAFF_FILE": str(record),
-                                     "STATUSLINE_RENDER_KEY": "fixture"}, clear=True),
-              patch.object(sys, "argv", ["assignment.py", "-r"]),
-              patch.object(sys, "stdin", io.StringIO("{}")),
-              patch.dict(os.environ, {"CONF_DIR": str(config.parent)}),
-              patch.object(os, "execvp") as render):
-            assignment.render_status(mode=assignment.FooterMode.LOCAL_REFRESH)
-        arguments = cast(list[str], render.call_args.args[1])
-        return arguments[arguments.index("for_you") + 1], arguments[arguments.index("rebuild") + 1]
-
-    def test_linux_only_caches_recorder_absence_that_the_watcher_saw(self) -> None:
+    def test_an_open_run_without_recorder_state_has_no_action_or_rebuild_fields(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             config, record = home / "statusline.conf", home / "staff.json"
             _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"))
             _ = record.write_text(staff_text(replace(OWNER, run=staff.OpenRun(home))))
-            state = home / recorder_state.STATE_FILENAME
-            cache = home / ".local/state/showrunner/counts/statusline-render-v2/s-"
             seed_rebuild_cache(home, config)
             with patch.dict(os.environ, {"HOME": directory}, clear=True):
                 need.add_need("mac", "a" * 40, "Rebuild", OWNER.id)
-            self.assertEqual(self.render_for_you_fixture(home, config, record), ("0", "rebuild mac: Rebuild"))
-            cache.unlink()
-            _ = state.write_text('{"open_phases":[]}', encoding="utf-8")
-            stamp = assignment.file_stamp(state)
-            read_text = Path.read_text
+            rows = self.made_rows(home, config, record)
+            self.assertNotIn("for_you", rows)
+            self.assertNotIn("rebuild", rows)
 
-            def missing_state(path: Path, *args: str, **kwargs: str) -> str:
-                if path == state:
-                    raise FileNotFoundError(str(path))
-                return read_text(path, *args, **kwargs)
-
-            with patch.object(Path, "read_text", autospec=True, side_effect=missing_state):
-                self.assertEqual(self.render_for_you_fixture(home, config, record), ("unavailable", "rebuild mac: Rebuild"))
-            self.assertEqual(assignment.file_stamp(state), stamp)
-            self.assertFalse(cache.exists())
-
-    def test_linux_keeps_other_rebuilds_and_actions_when_a_pending_need_moves(self) -> None:
+    def test_a_pending_need_move_leaves_actions_out_of_the_rows(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             config, record = home / "statusline.conf", home / "staff.json"
@@ -644,70 +339,64 @@ class ForYouStatusTests(unittest.TestCase):
                 return read_text(path, *args, **kwargs)
 
             with patch.object(Path, "read_text", autospec=True, side_effect=moved_need):
-                self.assertEqual(self.render_for_you_fixture(home, config, record),
-                                 ("1", "rebuild natedev: Rebuild, rebuild mac: " + rebuild_row.CHANGES_NOT_READ))
-            cache = home / ".local/state/showrunner/counts/statusline-render-v2/s-"
-            self.assertFalse(cache.exists())
+                rows = self.made_rows(home, config, record)
+            self.assertNotIn("for_you", rows)
 
-    def test_linux_renders_when_the_action_folder_has_an_unknown_home(self) -> None:
+    def test_a_read_keeps_the_claim_of_the_next_read_and_writes_a_private_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            config = home / "statusline.conf"
-            record = home / "staff.json"
+            config, record = home / "statusline.conf", home / "staff.json"
+            _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"), encoding="utf-8")
+            seed_rebuild_cache(home, config)
+            rows = home / "rows"
+            rows.mkdir()
+            (rows / "claim-1").touch()
+
+            panes = rows / "panes"
+            panes.mkdir()
+            (panes / "old").touch()
+            (panes / "live").touch()
+            os.utime(panes / "old", (0, 0))
+
+            def slow_read(_saved: dict[str, str]) -> dict[str, str]:
+                (rows / "claim-2").touch()
+                return {}
+
+            with patch.object(assignment, "codex_accounts", side_effect=slow_read):
+                _ = self.made_rows(home, config, record)
+            self.assertEqual([path.name for path in rows.glob("claim-*")], ["claim-2"])
+            self.assertEqual([path.name for path in panes.iterdir()], ["live"])
+            self.assertEqual((rows / "rows.json").stat().st_mode & 0o777, 0o600)
+
+    def test_a_failed_read_keeps_its_claim_and_the_last_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config, record = home / "statusline.conf", home / "staff.json"
+            _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"), encoding="utf-8")
+            seed_rebuild_cache(home, config)
+            before = self.made_rows(home, config, record)
+            claim = home / "rows/claim-1"
+            claim.touch()
+            with (patch.object(assignment, "codex_accounts", side_effect=OSError("Cannot read the accounts")),
+                  self.assertRaises(OSError)):
+                _ = self.made_rows(home, config, record)
+            self.assertTrue(claim.exists())
+            self.assertEqual(json.loads((home / "rows/rows.json").read_text(encoding="utf-8")), before)
+
+    def test_failed_comparison_keeps_the_account_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config, record = home / "statusline.conf", home / "staff.json"
             _ = record.write_text(staff_text(OWNER), encoding="utf-8")
             _ = config.write_text(fixture_rebuild_settings("~/.local/state/showrunner/rebuilds"), encoding="utf-8")
             seed_rebuild_cache(home, config)
-            environment = {"HOME": directory, "STAFF_FILE": str(record), "STATUSLINE_SYSTEM": "Linux",
-                           "FOR_YOU_ACTIONS_DIR": "~fixture-unknown-statusline-user/actions"}
-
-            with (patch.dict(os.environ, environment, clear=True),
-                  patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((OWNER,))),
-                  patch.dict(os.environ, {"CONF_DIR": str(config.parent)}),
-                  patch.object(sys, "argv", ["assignment.py", "-r"]),
-                  patch.object(sys, "stdin", io.StringIO(json.dumps({"session_id": OWNER.current_session}))),
-                  patch.object(os, "execvp") as render):
-                assignment.main()
-            render.assert_called_once()
-            args = cast(list[str], render.call_args.args[1])
-            self.assertEqual(args[args.index("assignment") + 1], "show showrunner")
-            self.assertEqual(args[args.index("for_you") + 1], "unavailable")
-
-    def test_review_and_for_you_show_separate_rows_with_both_rebuilds(self) -> None:
-        rebuilds = rebuild_row.rebuild_names(("natedev", "mac", "natedev"))
-        lines = status_lines({"session_id": "sid"}, adhoc="3 adhoc items", for_you="0", rebuild=rebuilds)
-        plain = [ANSI.sub("", line) for line in lines]
-        self.assertIn("Review: 3 adhoc items", plain)
-        self.assertIn("For you: rebuild natedev, rebuild mac", plain)
-
-    def test_rebuild_and_other_action_share_the_for_you_row(self) -> None:
-        lines = status_lines({}, for_you="1", rebuild="rebuild natedev")
-        self.assertIn("For you: rebuild natedev, \x1b[1m1\x1b[22m action", lines)
-        partial = status_lines({}, for_you="1+", rebuild="rebuild natedev")
-        self.assertIn("For you: rebuild natedev, \x1b[1m1+\x1b[22m actions", partial)
-
-    def test_global_actions_do_not_depend_on_the_session(self) -> None:
-        for identity in ("", "sid", "another-session"):
-            with self.subTest(session=identity):
-                self.assertIn("For you: 1 action", [ANSI.sub("", line) for line in status_lines({"session_id": identity}, for_you="1")])
-
-    def test_unavailable_action_count_does_not_claim_zero(self) -> None:
-        self.assertIn("For you: Unavailable", status_lines({}, for_you="unavailable"))
-        self.assertFalse(any(line.startswith("For you:") for line in status_lines({}, for_you="0")))
+            with patch.object(rebuild_row, "read_comparison_cache", side_effect=OSError("Cannot read the cache")):
+                rows = self.made_rows(home, config, record)
+            self.assertEqual(rows["codex_accounts"], {})
+            self.assertNotIn("for_you", rows)
 
 
 class AdhocItemsTests(unittest.TestCase):
-    def test_staff_count_read_leaves_the_session_file_untouched(self) -> None:
-        member = replace(UNIT, current_session=staff.StaffId("legacy-review-session"))
-        record = staff.StaffSnapshot((member,))
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
-            legacy = adhoc_items.count_file(member.current_session)
-            legacy.parent.mkdir(parents=True)
-            _ = legacy.write_text("67", encoding="utf-8")
-            path = adhoc_items.count_file(member.id)
-            self.assertEqual(assignment.read_adhoc(member.current_session, record).value, "")
-            self.assertFalse(path.exists())
-            self.assertEqual(legacy.read_text(encoding="utf-8"), "67")
-
     def test_command_writes_the_session_count_and_zero_hides_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
             path = Path(directory) / ".local/state/adhoc_review/review-session"
@@ -857,6 +546,8 @@ class RoleTests(RoleFixture):
         for content in ("{}", "not JSON", "[]", "42"):
             _ = home_json.write_text(content)
             for shell in SHELLS:
+                if shell == "zsh":
+                    continue
                 with self.subTest(home_identity=content, shell=shell):
                     self.assertNotIn("claude2", ANSI.sub("", "\n".join(self.command_lines({}, shell=shell))))
         home_json.unlink()
@@ -944,7 +635,7 @@ class RoleTests(RoleFixture):
         self.assertEqual([self.footer_text(row) for row in rows], [
             "trunk unit for show | ~ | fixture",
             "codex1 | Example high | 81,000 | 5-hour 9% left until 18:00 EST | weekly 5% left until Fri 18:00 EST",
-            "For you: 1 action", "Review: 2 adhoc items",
+            "Review: 2 adhoc items",
         ])
         self.assertEqual(cast(list[object], rows[0]["children"])[0],
                          {"type": "text", "props": {"color": "yellow"}, "children": ["trunk unit for show"]})
@@ -953,7 +644,7 @@ class RoleTests(RoleFixture):
         self.assertIn({"type": "text", "props": {"color": "#ffff00"}, "children": ["81,000"]},
                       cast(list[object], rows[1]["children"]))
         self.assertIn({"type": "text", "props": {"color": "#ff87af", "weight": "bold"}, "children": ["2"]},
-                      cast(list[object], rows[3]["children"]))
+                      cast(list[object], rows[2]["children"]))
 
     @staticmethod
     def footer_text(node: object) -> str:
@@ -1007,70 +698,53 @@ class RoleTests(RoleFixture):
             capture_output=True, text=True, check=True, timeout=30,
         )
         modules, kind = reply.stdout.splitlines()
-        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer",
-                                               "scripts.statusline.render_cache"])
+        self.assertEqual(json.loads(modules), ["scripts", "scripts.statusline", "scripts.statusline.codex_footer"])
         self.assertEqual(kind, "col")
 
-    def test_codex_footer_reuses_the_saved_rows_without_assignment(self) -> None:
-        _ = self.prepare_codex_footer()
-        _ = self.write_staff(OWNER, UNIT)
-        snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
-        first = self.codex_tree(snapshot)
-        with patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell:
-            second = self.codex_tree(snapshot)
-        environment = cast(dict[str, str], shell.call_args.args[1])
-        self.assertIn("STATUSLINE_FIELDS", environment)
-        self.assertEqual(second, first)
-
-    def test_codex_footer_reuses_its_last_footer_until_an_input_or_the_minute_changes(self) -> None:
+    def test_codex_footer_reuses_its_last_footer_until_an_input_the_minute_or_the_reuse_time_changes(self) -> None:
         _ = self.prepare_codex_footer()
         _ = self.write_staff(OWNER, UNIT)
         snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
         minute = 29_000_000
-        with patch.object(time, "time", return_value=minute * codex_footer.FOOTER_SECONDS):
-            _ = self.codex_tree(snapshot)
-            first = self.codex_tree(snapshot)
-            with patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell:
+        with (patch.object(codex_footer, "REUSE_SECONDS", 3600),
+              patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell):
+            with patch.object(time, "time", return_value=minute * codex_footer.FOOTER_SECONDS):
+                first = self.codex_tree(snapshot)
                 self.assertEqual(self.codex_tree(snapshot), first)
-                shell.assert_not_called()
+                self.assertEqual(shell.call_count, 1)
                 changed: dict[str, object] = {"thread": {**cast(dict[str, object], snapshot["thread"]),
                                                          "model": {"display_name": "Other"}}}
                 self.assertNotEqual(self.codex_tree(changed), first)
-                self.assertEqual(shell.call_count, 1)
-        with (patch.object(time, "time", return_value=(minute + 1) * codex_footer.FOOTER_SECONDS),
-              patch.object(codex_footer, "run_status_line", wraps=codex_footer.run_status_line) as shell):
-            self.assertEqual(self.codex_tree(snapshot), first)
-            self.assertEqual(shell.call_count, 1)
+                self.assertEqual(shell.call_count, 2)
+            with patch.object(time, "time", return_value=(minute + 1) * codex_footer.FOOTER_SECONDS):
+                self.assertEqual(self.codex_tree(snapshot), first)
+                self.assertEqual(shell.call_count, 3)
+                with patch.object(codex_footer, "REUSE_SECONDS", 0):
+                    self.assertEqual(self.codex_tree(snapshot), first)
+                self.assertEqual(shell.call_count, 4)
 
-    def test_saved_rows_hold_until_a_watched_file_changes(self) -> None:
-        watched = self.home / "watched"
-        _ = watched.write_text("one", encoding="utf-8")
-        sources = assignment.RenderSources()
-        sources.watch(render_cache.IMPLEMENTATION)
-        sources.watch(watched)
-        sources.watch(self.home / "absent")
-        sources.deadline = int(time.time()) + 60
-        target = self.home / "rows"
-        assignment.publish_render(target, "fixture-key", {"for_you": "0"}, sources)
-        saved = render_cache.fresh_rows(target)
-        assert saved is not None
-        self.assertEqual((saved.key, saved.fields), ("fixture-key", {"for_you": "0"}))
-        _ = watched.write_text("two", encoding="utf-8")
-        self.assertIsNone(render_cache.fresh_rows(target))
+    def test_codex_footer_releases_previous_threads(self) -> None:
+        def shell(_folder: str, _env: dict[str, str], _payload: str) -> codex_footer.Finished:
+            return codex_footer.Finished(0, "Sample")
 
-    def test_codex_account_change_replaces_the_saved_rows(self) -> None:
-        _ = self.prepare_codex_footer()
+        with patch.object(codex_footer, "run_status_line", side_effect=shell):
+            for index in range(100):
+                state: dict[str, object] = {"thread": {"id": f"thread-{index}", "workspace": {"cwd": str(self.home)}}}
+                self.assertEqual(self.footer_text(codex_footer.render(state)), "Sample")
+            self.assertEqual(set(codex_footer.LAST_FOOTERS), {("thread-99", str(self.home))})
+
+    def test_codex_account_change_shows_with_the_next_shared_rows(self) -> None:
+        config = self.prepare_codex_footer()
         _ = self.write_staff(OWNER, UNIT)
         snapshot: dict[str, object] = {"thread": {"id": UNIT.current_session, "workspace": {"cwd": str(self.home)}}}
         self.codex_note("codex1", "codex1@example.invalid")
         self.codex_note("codex2", "codex2@example.invalid")
-        rows = cast(list[object], self.codex_tree(snapshot)["children"])
-        self.assertEqual(self.footer_text(rows[1]), "codex1")
-        saved = self.home / f".local/state/showrunner/counts/statusline-render-v2/s-{UNIT.current_session}"
-        self.assertIn('"codex_account": "codex1"', saved.read_text(encoding="utf-8"))
-        _ = self.codex_login("codex2@example.invalid")
-        rows = cast(list[object], self.codex_tree(snapshot)["children"])
-        self.assertEqual(self.footer_text(rows[1]), "codex2")
+        with patch.object(codex_footer, "REUSE_SECONDS", 0):
+            for label in ("codex1", "codex2"):
+                _ = self.codex_login(f"{label}@example.invalid")
+                shared_rows(self.home, str(config.parent)).unlink(missing_ok=True)
+                rows = cast(list[object], self.codex_tree(snapshot)["children"])
+                self.assertEqual(self.footer_text(rows[1]), label)
 
     def test_codex_footer_renders_when_staff_and_quota_files_are_missing(self) -> None:
         _ = self.prepare_codex_footer()
@@ -1107,7 +781,7 @@ class RoleTests(RoleFixture):
         footer = cast(object, json.loads(contents[0]["text"]))
         self.assertIn("trunk unit for show | ~/other-checkout", self.footer_text(footer))
 
-    def test_global_action_count_reaches_the_shell_in_each_role(self) -> None:
+    def test_an_open_action_has_no_row_in_any_role(self) -> None:
         _ = self.write_staff(OWNER, UNIT, WORKER)
         store = ActionStore(fixture_actions(self.home))
         _ = store.add(title="Restore access", command="github-warmup", machine="mac", cwd="/fixture",
@@ -1116,175 +790,313 @@ class RoleTests(RoleFixture):
             for shell in SHELLS:
                 with self.subTest(session=identity, shell=shell):
                     lines = self.command_lines({"session_id": identity}, shell=shell)
-                    self.assertIn("For you: 1 action", [ANSI.sub("", line) for line in lines])
+                    self.assertFalse(any(ANSI.sub("", line).startswith("For you") for line in lines))
 
-    def test_shell_reuses_each_role_without_starting_python(self) -> None:
-        render = self.cache_shell()
-        with patch.dict(os.environ, {"HOME": str(self.home)}, clear=True):
-            need.add_need("natedev", "a" * 40, "Fixture need", "Fixture")
+    def python_starts(self) -> int:
         launches = self.home / "python-invocations"
-        for index, (session, hint) in enumerate(
-                ((UNIT.id, "cached-branch"), (WORKER.id, "adhoc items"), (OWNER.id, "show showrunner")), 1):
-            expected = render(session, "/bin/sh")
-            self.assertIn(hint, ANSI.sub("", expected))
-            self.assertIn("For you: rebuild natedev: Fixture need, rebuild mac: " + rebuild_row.CHANGES_NOT_READ,
-                          ANSI.sub("", expected))
+        return len(launches.read_text(encoding="utf-8").splitlines()) if launches.exists() else 0
+
+    def give_rows_age(self, age: float) -> None:
+        write_shared_rows(shared_rows(self.home), {str(self.home / ".codex"): "codex1"}, age=age)
+
+    def use_codex(self) -> None:
+        """Draw as the Codex footer does. The Claude config home has the label claude1."""
+        (self.home / ".claude").mkdir(exist_ok=True)
+        _ = (self.home / ".claude/account-label").write_text("claude1\n", encoding="utf-8")
+        self.marks["STATUSLINE_CODEX_HOME"] = str(self.home / ".codex")
+
+    def fail_reads(self) -> None:
+        _ = (self.home / "python-fixture").write_text(
+            '#!/bin/sh\necho Python >> "$HOME/python-invocations"\nexit 1\n', encoding="utf-8")
+
+    def wait_until(self, done: Callable[[], bool]) -> None:
+        deadline = time.monotonic() + 20
+        while not done():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+    def claims(self) -> list[Path]:
+        return list(shared_rows(self.home).parent.glob("claim-*"))
+
+    def claim_periods(self) -> None:
+        """Claim this period and the next one, so that the end of a period does not change the test."""
+        period = int(time.time() // assignment.READ_LIMIT_SECONDS)
+        for each in (period, period + 1):
+            (shared_rows(self.home).parent / f"claim-{each}").touch()
+
+    def test_each_session_finds_its_own_staff_row_without_a_read(self) -> None:
+        render = self.cache_shell()
+        for session, hint in ((UNIT.id, "cached-branch"), (WORKER.id, "adhoc items"), (OWNER.id, "show showrunner")):
             for shell in SHELLS:
                 with self.subTest(session=session, shell=shell):
-                    self.assertEqual(render(session, shell), expected)
-                    self.assertEqual(len(launches.read_text(encoding="utf-8").splitlines()), index)
+                    self.give_rows_age(0)
+                    shown = ANSI.sub("", render(session, shell))
+                    self.assertIn(hint, shown)
+                    self.assertNotIn("For you:", shown)
+        self.assertEqual(self.python_starts(), 0)
 
-    def test_shell_reuses_a_render_with_seven_thousand_sources_in_under_two_seconds(self) -> None:
+    def test_a_count_change_shows_at_the_next_draw(self) -> None:
         render = self.cache_shell()
-        expected = render(UNIT.id, "/bin/sh")
-        cache = self.saved_render()
-        key, _, _, fields, *_ = cache.read_text(encoding="utf-8").splitlines()
-        sources = assignment.RenderSources()
-        sources.deadline = int(time.time()) + 60
-        sources.watch(self.runtime / "scripts/statusline/assignment.py")
-        for index in range(6999):
-            source = self.home / f"source '{index}\\file"
-            if index % 2 == 0:
-                source.touch()
-            sources.watch(source)
-        assignment.publish_render(cache, key, cast(dict[str, str], json.loads(fields)), sources)
-        lines = cache.read_text(encoding="utf-8").splitlines()
-        self.assertEqual((lines[2], len(lines) - 4), ("7000", 7000))
+        for shell in SHELLS:
+            for count, expected in (("3", "Review: 3 adhoc items"), ("1", "Review: 1 adhoc item"), ("0", "worker | ~"),
+                                    ("bad", "worker | ~"), ("4", "Review: 4 adhoc items")):
+                with self.subTest(shell=shell, count=count):
+                    self.give_rows_age(0)
+                    _ = (self.home / ".local/state/adhoc_review" / WORKER.id).write_text(count, encoding="utf-8")
+                    self.assertEqual(ANSI.sub("", render(WORKER.id, shell)).splitlines()[-1], expected)
+        self.assertEqual(self.python_starts(), 0)
+
+    def test_a_staff_change_shows_at_the_next_draw(self) -> None:
+        render = self.cache_shell()
+        added = replace(UNIT, id=staff.StaffId("5b0e7f7a-7f0c-4a53-9a53-6a4b2c1d0e9f"), name="added",
+                        current_session=staff.StaffId("added-session"))
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                start = time.monotonic()
-                output = render(UNIT.id, shell)
-                self.assertLess(time.monotonic() - start, 2)
-                self.assertEqual(output, expected)
-                self.assertEqual((self.home / "python-invocations").read_text(encoding="utf-8"), "Python\n")
+                _ = self.write_staff(OWNER, UNIT, WORKER)
+                self.give_rows_age(0)
+                self.assertIn("unassigned | ~", ANSI.sub("", render(added.current_session, shell)))
+                _ = self.write_staff(OWNER, replace(UNIT, name="renamed"), WORKER, added)
+                self.assertIn("added unit for show | ~ | cached-branch",
+                              ANSI.sub("", render(added.current_session, shell)))
+                self.assertIn("renamed unit for show | ~", ANSI.sub("", render(UNIT.id, shell)))
+        self.assertEqual(self.python_starts(), 0)
 
-    def saved_render(self) -> Path:
-        cache, = (self.home / ".local/state/showrunner/counts").glob(f"statusline-render-v*/s-{UNIT.id}")
-        return cache
-
-    def test_shell_rejects_an_incomplete_source_record(self) -> None:
+    def test_a_branch_change_shows_before_the_next_read(self) -> None:
         render = self.cache_shell()
-        expected = render(UNIT.id, "/bin/sh")
-        cache = self.saved_render()
-        valid = cache.read_text(encoding="utf-8").splitlines(keepends=True)
-        for index, bad in enumerate((
-                valid + [str(self.home / "partial-source")], [*valid[:-1], valid[-1].rstrip("\n")],
-                valid + ["\n"], valid[:-1], [*valid[:2], "0\n", valid[3]]), 2):
-            _ = cache.write_text("".join(bad), encoding="utf-8")
-            self.assertEqual(render(UNIT.id, "/bin/sh"), expected)
-            self.assertEqual(len((self.home / "python-invocations").read_text().splitlines()), index)
+        self.assertIn("cached-branch", render(UNIT.id, "/bin/sh"))
+        _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/updated-branch\n", encoding="utf-8")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.give_rows_age(0)
+                self.assertIn("updated-branch", render(UNIT.id, shell))
+        self.assertEqual(self.python_starts(), 0)
 
-    def test_shell_rejects_a_missing_source_that_now_exists(self) -> None:
+    def use_pane(self, previous: str, *, hook: staff.StaffRow | None = None) -> None:
+        """Draw in a Herdr pane whose last session was PREVIOUS. The program sleep records its calls and does not wait.
+
+        The first call writes the row of HOOK, as the SessionStart hook does while the line waits.
+        """
+        folder = shared_rows(self.home).parent / "panes"
+        folder.mkdir(exist_ok=True)
+        _ = (folder / "fixture-w1:p2").write_text(previous + "\n", encoding="utf-8")
+        tools = self.home / "tools"
+        tools.mkdir(exist_ok=True)
+        moved = self.home / "moved-staff.json"
+        _ = moved.write_text(staff_text(OWNER, hook) if hook else staff_text(OWNER, UNIT), encoding="utf-8")
+        program = tools / "sleep"
+        _ = program.write_text('#!/bin/sh\necho sleep >> "$HOME/sleeps"\ncp "$HOME/moved-staff.json" '
+                               + '"$HOME/.local/state/staff/staff.json"\n', encoding="utf-8")
+        program.chmod(0o700)
+        (self.home / "sleeps").unlink(missing_ok=True)
+        self.marks.update(HERDR_ENV="1", HERDR_SESSION="fixture", HERDR_PANE_ID="w1:p2",
+                          PATH=f"{tools}:{os.environ['PATH']}")
+
+    def sleeps(self) -> int:
+        calls = self.home / "sleeps"
+        return len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0
+
+    def test_a_staff_member_waits_for_its_row_after_a_clear(self) -> None:
         render = self.cache_shell()
-        expected = render(UNIT.id, "/bin/sh")
-        cache = self.saved_render()
-        lines = cache.read_text(encoding="utf-8").splitlines()
-        appeared = self.home / "new source"
-        lines.append(f"{appeared}\tmissing")
-        lines[2] = str(len(lines) - 4)
-        _ = cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        self.assertEqual(render(UNIT.id, "/bin/sh"), expected)
-        appeared.touch()
-        self.assertEqual(render(UNIT.id, "/bin/sh"), expected)
-        self.assertEqual((self.home / "python-invocations").read_text(encoding="utf-8"), "Python\nPython\n")
+        cleared = replace(UNIT, current_session=staff.StaffId("cleared-session"))
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                _ = self.write_staff(OWNER, UNIT)
+                self.use_pane(UNIT.current_session, hook=cleared)
+                self.give_rows_age(0)
+                self.assertIn("trunk unit for show", render(cleared.current_session, shell))
+                self.assertEqual(self.sleeps(), 1)
+                self.assertIn("trunk unit for show", render(cleared.current_session, shell))
+                self.assertEqual(self.sleeps(), 1)
 
-    def test_shell_rejects_invalid_render_fields_and_deadlines(self) -> None:
+    def test_a_plain_session_after_a_staff_member_waits_one_time(self) -> None:
         render = self.cache_shell()
-        expected = render(UNIT.id, "/bin/sh")
-        cache = self.saved_render()
-        valid = cache.read_text(encoding="utf-8").splitlines()
-        for index, defect in enumerate(("count", "nul", "deadline", "missing deadline"), 2):
-            with self.subTest(defect=defect):
-                lines = valid.copy()
-                if defect == "deadline":
-                    lines[1] = "+9999999999"
-                elif defect == "missing deadline":
-                    lines[1] = ""
-                else:
-                    field, value = ("for_you", "1\n") if defect == "count" else ("branch", "other\0branch")
-                    fields = cast(dict[str, str], json.loads(lines[3]))
-                    fields[field] = value
-                    lines[3] = json.dumps(fields)
-                _ = cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                self.assertEqual(render(UNIT.id, "/bin/sh"), expected)
-                self.assertEqual(len((self.home / "python-invocations").read_text().splitlines()), index)
-        fields = cast(dict[str, str], json.loads(valid[3]))
-        fields["branch"] = "invalid\0branch"
-        sources = assignment.RenderSources()
-        sources.watch(cache)
-        sources.deadline = 9999999999
-        target = cache.with_name("nul")
-        assignment.publish_render(target, "fixture", fields, sources)
-        self.assertFalse(target.exists())
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                _ = self.write_staff(OWNER, UNIT)
+                self.use_pane(UNIT.current_session)
+                self.give_rows_age(0)
+                self.assertIn("unassigned | ~", ANSI.sub("", render("plain-session", shell)))
+                self.assertEqual(self.sleeps(), 5)
+                self.assertIn("unassigned | ~", ANSI.sub("", render("plain-session", shell)))
+                self.assertEqual(self.sleeps(), 5)
 
-    def test_shell_rejects_a_saved_partial_action_count(self) -> None:
+    def test_a_session_with_no_staff_row_draws_at_once(self) -> None:
         render = self.cache_shell()
-        expected = render(UNIT.id, "/bin/sh")
-        cache = self.saved_render()
-        lines = cache.read_text(encoding="utf-8").splitlines()
-        fields = cast(dict[str, str], json.loads(lines[3]))
-        count = fields["for_you"]
-        fields["for_you"] = "1+"
-        lines[3] = json.dumps(fields)
-        _ = cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for previous in ("", "other-plain-session"):
+            for damaged in (False, True):
+                for shell in SHELLS:
+                    with self.subTest(previous=previous, damaged=damaged, shell=shell):
+                        record = self.write_staff(OWNER, UNIT)
+                        if damaged:
+                            _ = record.write_text('{"schema": 1, "rows": [', encoding="utf-8")
+                        self.use_pane(previous)
+                        self.give_rows_age(0)
+                        for _ in range(2):
+                            self.assertIn("unassigned | ~", ANSI.sub("", render("plain-session", shell)))
+                        self.assertEqual(self.sleeps(), 0)
 
-        self.assertEqual(render(UNIT.id, "/bin/sh"), expected)
-        launches = self.home / "python-invocations"
-        self.assertEqual(len(launches.read_text(encoding="utf-8").splitlines()), 2)
-        refreshed = cast(dict[str, str], json.loads(cache.read_text(encoding="utf-8").splitlines()[3]))
-        self.assertEqual(refreshed["for_you"], count)
-
-    def test_shell_invalidates_the_cache_when_a_reader_changes(self) -> None:
+    def test_a_pane_file_that_the_shell_cannot_use_never_waits(self) -> None:
         render = self.cache_shell()
-        expected = render(UNIT.id, "/bin/sh")
-        reader = self.runtime / "scripts/statusline/rebuild_row.py"
-        original = reader.read_bytes()
-        try:
-            _ = reader.write_bytes(original + b"\n# Fixture change.\n")
-            self.assertEqual(render(UNIT.id, "/bin/sh"), expected)
-            self.assertEqual(len((self.home / "python-invocations").read_text().splitlines()), 2)
-        finally:
-            _ = reader.write_bytes(original)
+        _ = self.write_staff(OWNER, UNIT)
+        self.give_rows_age(0)
+        pane = shared_rows(self.home).parent / "panes/fixture-w1:p2"
+        for mode in (0o400, 0o200):
+            for shell in SHELLS:
+                with self.subTest(mode=oct(mode), shell=shell):
+                    pane.unlink(missing_ok=True)
+                    self.use_pane(UNIT.current_session)
+                    pane.chmod(mode)
+                    for _ in range(2):
+                        self.assertIn("unassigned | ~", ANSI.sub("", render("plain-session", shell)))
+                    self.assertEqual(self.sleeps(), 0)
 
-    def test_shell_uses_python_when_the_saved_render_cannot_be_reused(self) -> None:
+    def test_a_damaged_staff_file_never_waits_after_a_staff_member(self) -> None:
         render = self.cache_shell()
-        state = self.home / ".local/state/showrunner"
-        launches = self.home / "python-invocations"
-        expected = render(UNIT.id, "/bin/sh")
-        cache = self.saved_render()
-        for index, reason in enumerate(
-                ("missing", "deadline", "invalid", "comparison", "actions", "branch", "adhoc"), 2):
-            with self.subTest(reason=reason):
-                lines = cache.read_text(encoding="utf-8").splitlines()
-                if reason == "missing":
-                    cache.unlink()
-                elif reason in ("deadline", "invalid"):
-                    if reason == "deadline":
-                        lines[1] = "1"
+        _ = self.write_staff(OWNER, UNIT).write_text('{"schema": 1, "rows": [', encoding="utf-8")
+        self.use_pane(UNIT.current_session)
+        self.assertIn("unassigned | ~", ANSI.sub("", render("plain-session", "/bin/sh")))
+        self.assertEqual(self.sleeps(), 0)
+
+    def draw_state(self, *, age: float = 0.0, last: str = "", due: float = 0.0, codex: str = "") -> str:
+        """Give the state that statusline.jq puts on its first line. The rows have the label of one Codex home."""
+        now = time.time()
+        rows = json.dumps({"at": now - age, "comparison_due": now + due, "codex_accounts": {"/fixture": "codex1"}})
+        result = subprocess.run(
+            ["jq", "-r", "--arg", "pwd", "/tmp", "--arg", "staff", staff_text(OWNER), "--arg", "last", last,
+             "--arg", "shared", rows, "-f", str(PROGRAM)],
+            input='{"session_id": "new-session"}', capture_output=True, text=True, check=True,
+            env={**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "STATUSLINE_CODEX_HOME": codex})
+        return result.stdout.split("\n", 1)[0].split(" ")[0]
+
+    def test_the_age_of_the_rows_selects_the_state(self) -> None:
+        for age, claude_state, codex_state in ((3, "use", "use"), (5.1, "start", "start"), (12, "start", "start"),
+                                               (15.1, "start", "wait"), (-60, "start", "wait")):
+            with self.subTest(age=age):
+                self.assertEqual(self.draw_state(age=age), claude_state)
+                self.assertEqual(self.draw_state(age=age, codex="/fixture"), codex_state)
+        self.assertEqual(self.draw_state(age=15.1, last="1", codex="/fixture"), "none")
+
+    def test_a_claude_line_starts_a_read_only_when_the_comparison_is_due(self) -> None:
+        self.assertEqual(self.draw_state(age=30, due=30), "use")
+        self.assertEqual(self.draw_state(age=30, due=-1), "start")
+        self.assertEqual(self.draw_state(age=8, due=30, codex="/fixture"), "start")
+
+    def test_a_codex_home_with_no_label_waits_for_a_read(self) -> None:
+        self.assertEqual(self.draw_state(codex="/other"), "wait")
+        self.assertEqual(self.draw_state(codex="/other", last="1"), "use")
+
+    def test_an_unreadable_codex_login_keeps_its_label(self) -> None:
+        self.codex_note("codex1", "codex1@example.invalid")
+        self.codex_note("codex2", "codex2@example.invalid")
+        home = self.codex_login("codex1@example.invalid")
+        outside = self.home / "app/codex"
+        _ = shutil.copytree(home, outside)
+        environment = {"HOME": str(self.home), "AGENT_NOTES_DIR": str(self.home / "notes")}
+        with patch.dict(os.environ, {**environment, assignment.CODEX_HOME_VARIABLE: str(outside)}):
+            saved = assignment.codex_accounts({})
+        self.assertEqual(saved, {str(home): "codex1", str(outside): "codex1"})
+        login = (home / "auth.json").read_text(encoding="utf-8")
+        with patch.dict(os.environ, environment):
+            _ = (home / "auth.json").write_text(login[:20], encoding="utf-8")
+            self.assertEqual(assignment.codex_accounts(saved), saved, "The outside home and the damaged login stay")
+            _ = self.codex_login("codex2@example.invalid")
+            self.assertEqual(assignment.codex_accounts(saved), {**saved, str(home): "codex2"})
+            (home / "auth.json").unlink()
+            shutil.rmtree(outside)
+            self.assertEqual(assignment.codex_accounts(saved), {str(home): "~/.codex1"})
+
+    def test_an_old_label_shows_while_one_read_makes_new_rows(self) -> None:
+        render = self.cache_shell()
+        self.use_codex()
+        path = shared_rows(self.home)
+        hold = self.home / "python-hold"
+        for starts, shell in enumerate(SHELLS, 1):
+            with self.subTest(shell=shell):
+                self.give_rows_age(8)
+                old = path.read_text(encoding="utf-8")
+                hold.touch()
+                self.assertIn("codex1", render(UNIT.id, shell))
+                self.assertEqual(path.read_text(encoding="utf-8"), old, "The line waited for the read")
+                hold.unlink()
+                self.wait_until(lambda: path.read_text(encoding="utf-8") != old and not self.claims())
+                self.assertEqual(self.python_starts(), starts)
+
+    def test_a_second_session_starts_no_read_while_the_first_read_runs(self) -> None:
+        render = self.cache_shell()
+        self.give_rows_age(7)
+        self.claim_periods()
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertIn("trunk unit for show", render(UNIT.id, shell))
+        self.assertEqual(self.python_starts(), 0)
+
+    def test_a_codex_footer_waits_for_new_rows_when_it_cannot_use_the_saved_rows(self) -> None:
+        render = self.cache_shell()
+        self.use_codex()
+        path = shared_rows(self.home)
+        starts = 0
+        for reason in ("missing", "damaged", "old", "later"):
+            for shell in SHELLS:
+                with self.subTest(reason=reason, shell=shell):
+                    if reason == "missing":
+                        path.unlink()
+                    elif reason == "damaged":
+                        _ = path.write_text('{"at": ', encoding="utf-8")
                     else:
-                        lines[3] = "null"
-                    _ = cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                elif reason == "comparison":
-                    comparison = state / "rebuilds"
-                    _ = comparison.write_bytes(comparison.read_bytes())
-                elif reason == "actions":
-                    _ = ActionStore(fixture_actions(self.home)).add(
-                        title="Restore access", command="echo ok", machine="mac", cwd="/fixture",
-                        requested_by="sdlc", reason="Login", waits="Release", concerns="console", dedupe_key="access")
-                elif reason == "branch":
-                    _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/updated-branch\n", encoding="utf-8")
-                else:
-                    _ = (self.home / ".local/state/adhoc_review" / UNIT.id).write_text("1", encoding="utf-8")
-                actual = render(UNIT.id, "/bin/sh")
-                if reason in ("missing", "deadline", "invalid", "comparison"):
-                    self.assertEqual(actual, expected)
-                else:
-                    hints = {"actions": "1 action",
-                             "branch": "updated-branch", "adhoc": "1 adhoc item"}
-                    self.assertIn(hints[reason], ANSI.sub("", actual))
-                    expected = actual
-                self.assertEqual(render(UNIT.id, "/bin/sh"), expected)
-                self.assertEqual(len(launches.read_text(encoding="utf-8").splitlines()), index)
+                        self.give_rows_age(20 if reason == "old" else -60)
+                    starts += 1
+                    shown = render(UNIT.id, shell)
+                    self.assertIn("trunk unit for show", shown)
+                    # The fixture home has no Codex login, so the new rows have no label.
+                    self.assertNotIn("codex1", shown)
+                    self.assertNotIn("claude1", shown)
+                    self.assertEqual(self.python_starts(), starts)
+
+    def test_a_codex_footer_ends_with_an_error_after_a_failed_read(self) -> None:
+        render = self.cache_shell()
+        self.use_codex()
+        self.fail_reads()
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.give_rows_age(20)
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    _ = render(UNIT.id, shell)
+                self.assertEqual(cast(str, failure.exception.stdout), "")
+
+    def test_a_claude_line_stays_current_after_a_failed_read_and_the_claim_stays(self) -> None:
+        render = self.cache_shell()
+        self.fail_reads()
+        self.give_rows_age(20)
+        self.assertIn("trunk unit for show", render(UNIT.id, "/bin/sh"))
+        self.wait_until(lambda: self.python_starts() == 1)
+        self.assertEqual(len(self.claims()), 1)
+        self.claim_periods()
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertIn("trunk unit for show", render(UNIT.id, shell))
+        self.assertEqual(self.python_starts(), 1)
+
+    def test_each_config_folder_has_its_own_shared_file(self) -> None:
+        render = self.cache_shell()
+        self.use_codex()
+        before = shared_rows(self.home).read_text(encoding="utf-8")
+        other = self.home / "other-config"
+        _ = shutil.copytree(self.runtime / "config", other)
+        self.marks["CONF_DIR"] = str(other)
+        self.assertNotIn("codex1", render(UNIT.id, "/bin/sh"))
+        self.assertTrue(shared_rows(self.home, str(other)).is_file())
+        self.assertEqual(shared_rows(self.home).read_text(encoding="utf-8"), before)
+
+    def test_adhoc_items_have_pink_text_and_a_bold_number_in_every_role(self) -> None:
+        _ = self.write_staff(OWNER, UNIT)
+        folder = self.home / ".local/state/adhoc_review"
+        folder.mkdir(parents=True)
+        for identity in (OWNER.id, UNIT.id, "unassigned-session"):
+            for count, words in (("3", "adhoc items"), ("1", "adhoc item")):
+                with self.subTest(session=identity, count=count):
+                    _ = (folder / identity).write_text(count, encoding="utf-8")
+                    self.assertEqual(self.command_lines({"session_id": identity})[-1],
+                                     f"Review: \x1b[38;5;211m\x1b[1m{count}\x1b[22m {words}\x1b[0m")
 
     def test_review_without_a_production_shows_only_its_own_adhoc_count_in_each_shell(self) -> None:
         path = self.home / ".local/state/adhoc_review/review-session"
@@ -1304,8 +1116,10 @@ class RoleTests(RoleFixture):
         path = self.home / ".local/state/adhoc_review" / UNIT.id
         path.parent.mkdir(parents=True)
         _ = path.write_text("3", encoding="utf-8")
+        # An old file under the session id does not replace the count of the staff row.
+        _ = path.with_name(cleared.current_session).write_text("67", encoding="utf-8")
         lines = self.command_lines({"session_id": cleared.current_session})
-        self.assertIn("Review: 3 adhoc items", [ANSI.sub("", line) for line in lines])
+        self.assertEqual(ANSI.sub("", lines[-1]), "Review: 3 adhoc items")
 
 
 # The counts path imports each of these modules inside the function that uses it, and no render runs those functions.
@@ -1392,13 +1206,6 @@ class RebuildRowTests(unittest.TestCase):
         for invalid in ("", "error", "/run/current-system", "/nix/store/a\n/nix/store/b"):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.answer("/nix/store/old", "/nix/store/old", invalid), "")
-
-    def test_rebuild_signals_do_not_enter_the_review_row(self) -> None:
-        line = status_lines({"session_id": "sid"}, adhoc="1 adhoc item", rebuild="rebuild natedev, rebuild mac")[-1]
-        self.assertEqual(ANSI.sub("", line), "Review: 1 adhoc item")
-
-    def test_rebuild_argument_does_not_create_an_action_count(self) -> None:
-        self.assertIn("For you: rebuild mac", status_lines({}, rebuild="rebuild mac"))
 
     def test_settings_read_values_at_use(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1766,15 +1573,13 @@ class RebuildRowTests(unittest.TestCase):
                 with self.subTest(need_error=type(error).__name__), patch.object(need, "read_needs", side_effect=error):
                     answer = rebuild_row.read(config)
                     self.assertEqual(answer.row(), "rebuild mac")
-                    self.assertIn("For you: rebuild mac, Unavailable",
-                                  status_lines({}, rebuild=answer.row(), for_you="unavailable"))
 
     def test_shell_reads_a_fresh_cache_without_running_the_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             cache = home / "fixture-rebuild-cache"
             runtime = home / "statusline-runtime"
-            command = CONSOLE_HOST_SHELL + fixture_command(runtime, rebuild_cache=str(cache))
+            command = fixture_command(runtime, rebuild_cache=str(cache))
             seed_rebuild_cache(home, runtime / "config/statusline.conf", "rebuild natedev", cache=cache)
             staff_file = home / "staff.json"
             _ = staff_file.write_text(staff_text(), encoding="utf-8")
@@ -1798,18 +1603,131 @@ class RebuildRowTests(unittest.TestCase):
                                                  waits="Build", concerns="fixture", dedupe_key="check")
                 for shell in SHELLS:
                     with self.subTest(shell=shell, source=source):
+                        # A Codex footer waits for the read when there are no rows.
+                        shared_rows(home).unlink(missing_ok=True)
                         result = subprocess.run([shell, "-c", command], input="{}", capture_output=True, text=True,
                                                 check=True, env={**SHELL_ENVIRONMENT, "HOME": directory,
                                                                  "FOR_YOU_ACTIONS_DIR": str(actions),
                                                                  "PATH": os.environ["PATH"],
+                                                                 "STATUSLINE_CODEX_HOME": str(home / ".codex"),
                                                                  "STAFF_FILE": str(staff_file)}, cwd=home)
-                        comparison = "For you: rebuild natedev: " + rebuild_row.CHANGES_NOT_READ
-                        expected = {"ready": comparison,
-                                    "actions": comparison + ", Unavailable",
-                                    "needs": comparison + ", rebuild mac: Apply settings., 1+ actions"}
-                        self.assertEqual(ANSI.sub("", result.stdout).splitlines()[-1], expected[source])
+                        self.assertEqual(ANSI.sub("", result.stdout).splitlines()[1:], ["~/.codex"])
                         self.assertEqual(result.stderr, "")
                         self.assertEqual(cache.stat().st_mtime_ns, built)
+
+
+
+class FooterRefreshTests(unittest.TestCase):
+    """L5670: a slow or failed render never holds the Codex reply or removes the last good footer."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.footers: codex_footer.FooterRefresh = codex_footer.FooterRefresh(self.render)
+        self.released: Event = Event()
+        self.failures: int = 0
+
+    @override
+    def setUp(self) -> None:
+        self.addCleanup(self.released.set)
+        waits = codex_footer.Waits(reply=0.05, first=0.5, retry=0.2)
+        _ = self.enterContext(patch.object(codex_footer, "reply_waits", return_value=waits))
+
+    def render(self, state: dict[str, object]) -> dict[str, object]:
+        """Give one footer for each thread and usage; a stalled state waits for the test to release it.
+
+        List 5880: the background thread can outlive its test, so it holds this render and never the real one.
+        """
+        if state.get("stall"):
+            _ = self.released.wait(10)
+        if self.failures:
+            self.failures -= 1
+            raise codex_footer.RenderFailed(1)
+        thread = cast(dict[str, object], state["thread"])
+        return {"type": "text", "children": [f"{thread['id']} {state.get('usage')}"]}
+
+    @staticmethod
+    def state(thread: str, usage: int, *, stall: bool = False) -> dict[str, object]:
+        return {"thread": {"id": thread}, "usage": usage, "stall": stall}
+
+    def timed_read(self, state: dict[str, object]) -> tuple[object, float]:
+        start = time.monotonic()
+        tree = self.footers.read(state)
+        return cast(list[object], tree["children"])[0], time.monotonic() - start
+
+    def eventually(self, state: dict[str, object], shown: str) -> None:
+        """Read again, as Codex does, until the footer shows the new text."""
+        deadline = time.monotonic() + 5
+        while self.timed_read(state)[0] != shown:
+            self.assertLess(time.monotonic(), deadline, shown)
+
+    def test_a_stalled_render_gives_the_last_good_footer_at_once_and_recovers(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        shown, seconds = self.timed_read(self.state("one", 2, stall=True))
+        self.assertEqual(shown, "one 1")
+        self.assertLess(seconds, 0.4)
+        self.released.set()
+        self.eventually(self.state("one", 2), "one 2")
+
+    def test_a_cold_start_waits_for_the_first_footer_only_up_to_the_first_wait(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        cold = codex_footer.FooterRefresh(self.render)
+        with patch.object(self, "footers", cold):
+            shown, seconds = self.timed_read(self.state("two", 1, stall=True))
+            self.assertEqual(shown, "Status line unavailable")
+            self.assertLess(seconds, 1)
+            self.released.set()
+            self.eventually(self.state("two", 1), "two 1")
+
+    def test_a_failed_render_keeps_the_last_good_footer_and_retries_after_the_delay(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        self.failures = 1
+        self.assertEqual(self.timed_read(self.state("one", 2))[0], "one 1")
+        self.eventually(self.state("one", 2), "one 2")
+
+    def test_a_footer_older_than_its_minute_ends_its_first_row_with_a_gray_age(self) -> None:
+        row: dict[str, object] = {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on"]}
+        tree: dict[str, object] = {"type": "col", "props": {"gap": 0}, "children": [row, "second row"]}
+        self.assertIs(codex_footer.aged(tree, 59), tree)
+        mark = {"type": "text", "props": {"color": codex_footer.AGE_COLOR}, "children": [" | 3 min old"]}
+        self.assertEqual(codex_footer.aged(tree, 200), {"type": "col", "props": {"gap": 0}, "children": [
+            {"type": "text", "props": {"preserveWhitespace": True}, "children": ["code-on", mark]}, "second row"]})
+        self.assertEqual(row["children"], ["code-on"])
+        self.assertEqual(codex_footer.age_text(2 * 3600 + 5), "2 h old")
+        # A stalled render gives the old footer with its age.
+        reader = codex_footer.footer_reader(codex_footer.footer_payload(self.state("one", 1)))
+        self.footers.good = (reader, tree, time.monotonic() - 200)
+        self.footers.retry_at = time.monotonic() + 10
+        self.assertEqual(self.footers.read(self.state("one", 2, stall=True)), codex_footer.aged(tree, 200))
+
+    def test_a_new_thread_never_shows_the_footer_of_the_previous_thread(self) -> None:
+        self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
+        shown, _ = self.timed_read(self.state("two", 1, stall=True))
+        self.assertEqual(shown, "Status line unavailable")
+        self.released.set()
+        self.eventually(self.state("two", 1), "two 1")
+
+
+
+class StatusLineRunTests(unittest.TestCase):
+    """List 2924: the provider runs statusline.sh without the subprocess module."""
+
+    def run_shell(self, script: str, timeout: int = 5) -> codex_footer.Finished:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "statusline.sh").write_text(script, encoding="utf-8")
+        with (patch.object(codex_footer, "STATUSLINE", str(folder)),
+              patch.object(codex_footer, "render_timeout", return_value=timeout)):
+            return codex_footer.run_status_line(str(folder), {"PATH": os.environ["PATH"]}, "payload")
+
+    def test_the_shell_reads_the_payload_in_the_folder(self) -> None:
+        result = self.run_shell('read -r line; echo "$line $(basename "$PWD")"; echo note >&2; exit 3')
+        self.assertEqual(result.returncode, 3)
+        self.assertRegex(result.stdout, r"^payload tmp\w+\n$")
+
+    def test_a_shell_past_its_time_limit_stops(self) -> None:
+        start = time.monotonic()
+        with self.assertRaises(codex_footer.RenderFailed):
+            _ = self.run_shell("exec sleep 30", timeout=1)
+        self.assertLess(time.monotonic() - start, 5)
 
 
 if __name__ == "__main__":

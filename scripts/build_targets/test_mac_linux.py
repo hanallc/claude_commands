@@ -89,6 +89,8 @@ if real := os.environ.get('FIXTURE_REAL_BWRAP'):
     for name in ('FIXTURE_ROUTE_ROOT', 'FIXTURE_SOURCE_TREE'):
         path = Path(os.environ[name])
         setup.extend(['--bind', str(path), str(path)])
+    if report := os.environ.get('DEVTOOLS_TEST_MESSAGE_REPORT'):
+        setup.extend(['--bind', report, report])
     os.execv(real, [real, *flags, *setup, *binding, *sys.argv[offset:]])
 command = sys.argv[offset:]
 os.execvp(command[0], command)
@@ -189,7 +191,7 @@ class MacLinuxRouteFixture(MacLinuxRouteBase):
             'FIXTURE_SOURCE_TREE': str(CHECKOUT),
             'FIXTURE_SOURCE_BYTES': str(self.root / 'source.bytes'),
             'FIXTURE_BUNDLE_FORMS': str(self.root / 'bundle.forms'),
-            'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass',
+            'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass', 'FIXTURE_FORK_RUN_COPY': '1',
             'FIXTURE_RUN_SECONDS': '7', 'FIXTURE_RUN_GROUP': str(self.root / 'run.group'),
             'FIXTURE_TRANSFER_SECONDS': str(execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS),
             'BUILDLOG_UNIT': 'caller', 'FIXTURE_EXPECTED_UNIT': 'caller',
@@ -596,7 +598,7 @@ class GuestFactCacheTests(unittest.TestCase):
     def test_other_gate_state_stays_in_the_run_folder(self) -> None:
         with self.cache():
             _ = self.run_cache.write_bytes(b'first facts')
-            _ = self.run_cache.with_name('full-required').write_text('run state')
+            _ = self.run_cache.with_name('other-state').write_text('run state')
         self.assertEqual(set(self.kept.parent.iterdir()), {self.kept, self.kept.with_suffix('.lock')})
 
     def test_copy_out_failure_preserves_the_kept_file(self) -> None:
@@ -1084,6 +1086,8 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
 
     def test_valid_guest_reply_uses_completed_run_once(self) -> None:
         (self.root / 'bin/dbus-run-session').unlink()
+        # This test keeps the real start of the run copy, with the arguments of the interpreter.
+        del os.environ['FIXTURE_FORK_RUN_COPY']
         with patch.object(mac_linux, 'completed_run', wraps=mac_linux.completed_run) as validate:
             result = self.route()
         assert isinstance(result, GateRun), result

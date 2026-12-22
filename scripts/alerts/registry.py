@@ -72,24 +72,13 @@ class Switch(enum.Enum):
     ALWAYS = "Always on"
 
 
-@dataclass(frozen=True)
-class Built:
-    """The alert has a sender."""
-
-
-@dataclass(frozen=True)
-class Missing:
-    """The alert has no working sender: the row is degraded and opens to these three lines."""
-    wrong: str
-    effect: str
-    repair: str
-
-
-BUILT = Built()
+DISKS_REPORT_ALERT = 80
+DISKS_REPORT_CLEARS = "A fresh, valid size report arrives."
 
 
 @dataclass(frozen=True)
 class Alert:
+    # Reserve 17 for the self-edit watch. Add the row when its sender exists.
     number: int
     name: str
     starts: str | LinuxAlias
@@ -98,9 +87,8 @@ class Alert:
     repeats: tuple[Part, ...]
     clears: str
     program: str
-    sender: Built | Missing = BUILT
     switch: Switch = Switch.ON
-    # Why a built alert has no switch; the page shows it as the tip of Locked.
+    # The Locked tooltip explains why the alert has no switch.
     locked: str = ""
 
 
@@ -280,11 +268,11 @@ SECTIONS: tuple[Section, ...] = (
         Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
               "unrouted-alerts duty", _fixed("Once per set of processes"), "A person ends them",
               "scripts/mac_test/leftover_alert.py"),
-        Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
-              Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
-                      "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
     )),
     Section("Disk", (
+        Alert(DISKS_REPORT_ALERT, "Disks size report missing", "The configured report is missing or unreadable",
+              NONE, "Alerts", _fixed("Once per outage"),
+              DISKS_REPORT_CLEARS, "scripts/disks/report_health.py", switch=Switch.ALWAYS),
         Alert(10, "Disk floor", "Free space is below the phone line at a buildlog disk check or after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
               "Check: machine-outage-alerts duty · Sweep: disk-floor-alerts duty · Phone", _fixed("Once per crossing"),
@@ -292,10 +280,6 @@ SECTIONS: tuple[Section, ...] = (
         Alert(11, "Floor lock held", "A sweep holds the floor lock too long",
               (_minutes("lint", "floor_lock_alert_minutes"),), "disk-floor-alerts duty", _fixed("Once per holder"), "Lock released",
               SWEEP),
-        Alert(12, "NixOS disk low", "Text approved, no sender since Nov 21", NONE, "Phone", NONE, "—", "—",
-              Missing("The phone text has an approval, but no program sends it since Nov 21.",
-                      "Low space on NixOS sends no phone notice of its own; the buildlog disk floor check notifies the outage duty.",
-                      "Remove the text, or add a sender to the NixOS config."), Switch.LOCKED),
         Alert(13, "Loose folders", "An idle folder with no unsaved work", _fixed("Daily"), "Maker", _fixed("Daily"),
               "Folder removed", "scripts/lint/folder_audit.py"),
         Alert(14, "Producer folder size", "A producer folder passes its limit",
@@ -308,11 +292,6 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("lint", "sweep_alert_interval_seconds", Unit.SECONDS, "Every "),), "Floor reached", SWEEP),
         Alert(51, "Folder walk result", "A disk walk request ends", NONE, "disk-floor-alerts duty", _fixed("Per request"), "—", SWEEP),
         Alert(52, "Sweep failure", "A sweep fails", NONE, "disk-floor-alerts duty", _fixed("Per failure"), "Next good sweep", SWEEP),
-        Alert(54, "Mac floor wait", "The Mac floor sweep does not end", (_seconds("mac_test", "floor_sweep_timeout_s"),),
-              "—", NONE, "—", "scripts/lib/build_folders.py",
-              Missing("A stuck Mac floor sweep is only printed; nobody gets a notice.",
-                      "A Mac run waits with no notice when the Mac cleanup does not end.",
-                      "Send the timeout to builds from scripts/lib/build_folders.py."), Switch.LOCKED),
     )),
     Section("Builds", (
         Alert(15, "Queue service down", "The build queue service does not answer",
@@ -324,12 +303,6 @@ SECTIONS: tuple[Section, ...] = (
         Alert(67, "Head with no client", "A waiting run's queue client stops asking",
               (_seconds("build_admission", "estimate_refresh_seconds", "2 × "),), "Run owner", _fixed("Once per stop"),
               "Client asks again", "scripts/build_queue/admission_service.py"),
-        Alert(17, "Self-edit watch", "A director makes many code edits with no hold in force",
-              (_minutes("holds", "watch_minutes"),), "Phone", _fixed("Once per episode"), "No counted edit for the watch time",
-              "scripts/hooks/post-tool-use-self-edit-watch.py",
-              Missing("The watch is security-holds phase 3, and it is not built yet.",
-                      "Many self-made code edits send no phone push.",
-                      "Build security-holds phase 3, the watch on self-made code edits."), Switch.LOCKED),
         Alert(18, "Nightly gate", "The nightly gate ends or does not run", NONE, "Phone", _fixed("Daily"),
               "Next nightly", "scripts/production/nightly_run.py"),
         Alert(19, "Rust release", "A rust release check ends", NONE, "Phone", _fixed("Per run"), "—",
@@ -422,8 +395,6 @@ SECTIONS: tuple[Section, ...] = (
         Alert(30, "Claude weekly quota", "Weekly quota is low and will run out before reset",
               (Setting("showrunners", "claude_expiry.alert_percent", Unit.PERCENT),), "Phone",
               _fixed("Once per account per week"), "Weekly quota resets", "scripts/whoami/quota_alert.py"),
-        Alert(31, "Mac token login", "The Mac fallback token needs a login", NONE, "Phone", NONE, "Login done",
-              "scripts/whoami/token_expiry.py"),
         Alert(32, "Token end dates", "A GitHub runner token end is near",
               (Setting("showrunners", "token_expiry.lead_days", Unit.DAYS),), "Phone", _fixed("Each lead day"),
               "Token renewed", "scripts/whoami/token_expiry.py"),
@@ -446,9 +417,6 @@ SECTIONS: tuple[Section, ...] = (
               "Prompt ends", STALL_WATCH),
         Alert(38, "Idle director", "A unit director is idle", (_minutes("showrunners", "stall_minutes"),),
               "Showrunner", _fixed("Once per stretch"), "Work starts", STALL_WATCH),
-        Alert(39, "Waste watch", "Agents spend usage waiting",
-              (Setting("waste_watch", "alert.max_wait_share", Unit.RATIO),), "Showrunner", _fixed("Per pass"),
-              "Below share", "scripts/usage/waste_watch.py"),
         Alert(40, "Restart failed", "A session restart fails", NONE, "Phone", _fixed("Every 24 h"), "Restart done",
               "scripts/agents/stop_resume.py"),
         Alert(41, "Refused or needs go", "A session is refused or waits for a go", NONE, "Phone",
@@ -458,7 +426,7 @@ SECTIONS: tuple[Section, ...] = (
               "Routed", "scripts/production/unrouted_alert.py"),
         Alert(79, "Save failed", "Review or Studio cannot save, or Review cannot load a source",
               NONE, "save-faults duty",
-              (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while failures continue"),),
+              (Setting("review_links", "save_fault.repeat_minutes", Unit.MINUTES, before="Every ", after=" while failures continue"),),
               "A save succeeds on that page or all failed sources load, disappear or leave Review", "scripts/review_links/review_save_bug.py"),
         Alert(43, "Production backup", "The production backup fails", NONE,
               DutyRoute("production_backup", "failure_alert_recipient"), _fixed("Every 24 h"),

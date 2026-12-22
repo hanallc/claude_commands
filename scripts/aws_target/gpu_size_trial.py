@@ -34,7 +34,7 @@ import stat
 import subprocess
 import sys
 import tarfile
-from tempfile import mkstemp, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from threading import current_thread, Event, Lock, main_thread, Thread
 import time
 import tokenize
@@ -52,14 +52,15 @@ from scripts.aws_target.gpu_trial_records import (
     host_trial_folder, mapping, online_gpu_attempt_id, read_json, string_list, trial_lock_directory,
     CLOSURE_CACHE,
 )
-from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, ledger, machines, run_cost, s3_presign
+from scripts.aws_target.s3_presign import GpuAwsTimeout as GpuAwsTimeout
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, key_refusal, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY, MEMORY_USED_AWK
-from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
+from scripts.aws_target.gpu_command_policy import PACKAGE_UNION, nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
@@ -507,7 +508,7 @@ def require_standard_nextest_filter(arguments: tuple[str, ...]) -> None:
             filters.append('')
 
     # Filtersets form a union. Require one expression in the form that Verify uses.
-    package = r'package\([\w-]+\)'
+    package = rf'(?:package\([\w-]+\)|{PACKAGE_UNION})'
     test = r'test\([A-Za-z0-9_:]+\)'
     selection = rf'(?:{package} & )?(?:(?:{test}|\({test}(?: \| {test})+\)) & )?'
     exclusion = re.escape(f'not ({groups.value})')
@@ -521,7 +522,7 @@ def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> No
     started: set[str] = set()
     passed: set[str] = set()
     reported = 0
-    for line in stdout.splitlines():
+    for line in stdout.removesuffix('\n').split('\n') if stdout else ():
         event = mapping(cast(object, json.loads(line)))
         kind, status = event.get('type'), event.get('event')
         if kind == 'test' and status in ('started', 'ok'):
@@ -1890,6 +1891,8 @@ def request_assigned_gpu_cleanup(trial: str) -> None:
     """Request reconciliation for a retained GPU claim without waiting for cleanup."""
     try:
         directory = target_config.ssh_target_state_directory('aws')
+        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            return
         with idle_gpu_worker(assigned_gpu_controller_lock(directory, trial)):
             rows = read_assigned_gpu_bookings(directory, trial)
         now = int(time.time())
@@ -1922,6 +1925,8 @@ def stop_assigned_gpu_service(trial: str) -> int:
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
                   execute: Callable[[Sequence[str]], int], *, assigned: bool = False) -> int:
+    if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+        raise ValueError(key_refusal.REFUSED_REASON)
     folder = host_trial_folder(folder)
     with held_trial(folder):
         prepared = validate_prepared(folder)
@@ -2251,6 +2256,14 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
         reporter.join()
 
 
+def nextest_options(arguments: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
+    build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
+    offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
+    empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
+    return locked, offline, empty_policy
+
+
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
                      environment: dict[str, str], steps: dict[str, float], *, deadline: float = math.inf,
                      require_hardware_vulkan: bool = True) -> dict[str, object]:
@@ -2261,9 +2274,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     verb = str(request.get('hana_cargo', ''))
     is_archive = request.get(HANA_ARCHIVE) is True
     is_archive_run = HANA_ARCHIVE_RUN in request
-    build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
-    locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
-    offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
+    locked, offline, empty_policy = nextest_options(arguments)
     target = root / 'target'
     if not is_archive_run:
         target.mkdir()
@@ -2294,7 +2305,6 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, verb, *locked, *offline, '--color', 'never', *arguments]
     else:
         environment.update(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})))
-        empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
         if is_archive_run:
             location = ['--archive-file', str(archive), '--workspace-remap', str(source), '--extract-to', str(root)]
         else:
@@ -2573,7 +2583,7 @@ def _verified_guest_definitions() -> str:
              'GpuCargoProgress', 'upload_final_gpu_progress',
              'read_test_environment', 'aws_timestamp', 'toml_value', 'hana_junit_arguments', 'record_junit_start',
              'archive_transfer', 'archive_part_count', 'download_hana_archive', 'upload_hana_archive_parts',
-             'upload_hana_archive', 'wait_for_measured_cargo', 'run_hana_nextest')
+             'upload_hana_archive', 'wait_for_measured_cargo', 'nextest_options', 'run_hana_nextest')
     return '\n'.join([*(records[name] for name in record_names), *(gpu[name] for name in names),
                       *(signals[function.__name__] for function in functions)])
 
@@ -2769,10 +2779,6 @@ reboot
     if len(script.encode()) > 16384 or stop_at > expires:
         raise ValueError('The GPU bootstrap exceeds its size or time limit')
     return script
-
-
-class GpuAwsTimeout(AwsUnavailable):
-    """The AWS command reached its time limit."""
 
 
 def gpu_aws_executor(execute: AwsExecutor, launch_times: GpuLaunchTimeRecorder) -> AwsExecutor:
@@ -4686,24 +4692,18 @@ class GpuTrialWorker:
                     return False
         return True
 
-    def download_result(self, bucket: str, key: str, path: Path) -> bool:
-        if not gpu_object_exists(self.gates.api, bucket, key):
+    def download_result(self, bucket: GpuTrialBucket, key: str, path: Path) -> bool:
+        if not gpu_object_exists(self.gates.regional_api(bucket.region), bucket.name, key):
             return False
-        descriptor, name = mkstemp(dir=path.parent, prefix=path.name + '.')
-        os.close(descriptor)
-        temporary = Path(name)
         try:
-            if not self.gates.download(bucket, key, temporary):
-                return False
-            _ = temporary.replace(path)
-            return True
-        finally:
-            temporary.unlink(missing_ok=True)
+            return self.gates.artifacts.download(bucket.name, key, path, region=bucket.region)
+        except subprocess.TimeoutExpired:
+            raise GpuAwsTimeout('get-object: TimeoutExpired') from None
 
     def collect(self, folder: Path, box: Path, request: dict[str, object], online: dict[str, object],
                 poll_seconds: int, *, instance: str) -> None:
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + ledger.text(request, 'attempt')
-        bucket = gpu_result_bucket_name(online)
+        bucket = gpu_result_bucket(online)
         stop_at = ledger.instant(request, 'stop_at')
         while True:
             final_check = self.gates.clock() >= stop_at
@@ -4758,7 +4758,7 @@ class GpuTrialWorker:
         cloud_gate.record_gate_runtime(self.gates.book, ledger.text(request, 'attempt'), instance,
                                       ledger.GateGuestRuntime(boot_at, last_seen_at))
 
-    def read_gpu_progress(self, bucket: str, key: str,
+    def read_gpu_progress(self, bucket: GpuTrialBucket, key: str,
                           path: Path) -> NoGpuProgress | GpuProgressRecord | GpuProgressReadFailure:
         try:
             if not self.download_result(bucket, key, path):
@@ -4800,7 +4800,7 @@ class GpuTrialWorker:
                 published = False
         return published
 
-    def read_nextest_result(self, api: AwsCli, instance_id: str, bucket: str, key: str, path: Path) -> bool:
+    def read_nextest_result(self, api: AwsCli, instance_id: str, bucket: GpuTrialBucket, key: str, path: Path) -> bool:
         finished = self.download_result(bucket, key, path)
         try:
             reply = api.call('describe-instances', '--instance-ids', instance_id)
@@ -4850,7 +4850,7 @@ class GpuTrialWorker:
                 if (remaining := deadline - self.gates.clock()) > 0:
                     self.gates.pause(min(remaining, 1))
 
-    def recover_archive_build(self, box: Path, bucket: str, prefix: str, reason: str) -> bool:
+    def recover_archive_build(self, box: Path, bucket: GpuTrialBucket, prefix: str, reason: str) -> bool:
         report = box / ARCHIVE_BUILD_REPORT
         if not self.download_result(bucket, prefix + '/' + ARCHIVE_BUILD_REPORT, report):
             return False
@@ -4863,7 +4863,7 @@ class GpuTrialWorker:
         cloud_gate.save(box / 'finished.json', document)
         return True
 
-    def resume_archive_result(self, box: Path, bucket: str, attempt: str, *, recover_build: bool) -> None:
+    def resume_archive_result(self, box: Path, bucket: GpuTrialBucket, attempt: str, *, recover_build: bool) -> None:
         finished = box / 'finished.json'
         try:
             _ = read_json(finished)
@@ -4882,7 +4882,7 @@ class GpuTrialWorker:
                         poll_seconds: int, *, instance: str) -> None:
         attempt = ledger.text(request, 'attempt')
         prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
-        bucket = gpu_result_bucket_name(online)
+        bucket = gpu_result_bucket(online)
         region = ledger.text(online, 'region')
         api = self.gates.regional_api(region)
         started = ledger.instant(request, 'started')
@@ -5283,7 +5283,7 @@ class GpuTrialWorker:
                     cloud_gate.save(result_path, {'capacity_refusal': HANA_OFFER_CHANGED, 'reason': reason})
                     raise HanaOfferChanged(reason)
                 if isinstance(mode, HanaGpuRequest) and isinstance(mode.step, (ArchiveStep, ArchiveRunStep)):
-                    self.resume_archive_result(box, gpu_result_bucket_name(online), attempt,
+                    self.resume_archive_result(box, gpu_result_bucket(online), attempt,
                                                recover_build=isinstance(mode.step, ArchiveStep))
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
@@ -5642,6 +5642,8 @@ def online_main(arguments: Sequence[str]) -> int:
     cleanup = cast(Path | None, args.cleanup)
     folder = cleanup if cleanup is not None else cast(Path, args.worker)
     try:
+        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            raise ValueError(key_refusal.REFUSED_REASON)
         folder = host_trial_folder(folder)
     except ValueError as error:
         print('GPU size trial refused: ' + str(error), file=sys.stderr)

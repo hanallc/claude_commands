@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.lib import conf
 from scripts.production import investigation, producer_map, queue_order, record_store, staff, the_list
@@ -134,7 +135,7 @@ def holder_list(holder: staff.StaffRow, proposals: Sequence[OwnerProposal], memb
 
 
 def producers_list(mismatches: Sequence[ProducerMismatch], members: staff.StaffSnapshot) -> str:
-    """The open items whose producer field disagrees with the producer map. morty settles each one."""
+    """The open items whose producer field disagrees with the producer map. The List producer settles each one."""
     lines = ["# Producer field and producer map", "",
              f"Dry run: {len(mismatches)} open items. The owner is the owner after the move. No record changed.", "",
              "| Item | Owner | Producer field | Map | Title |", "| --- | --- | --- | --- | --- |"]
@@ -318,6 +319,7 @@ class Arguments(argparse.Namespace):
     backup: Path | None = None
 
 
+@admitted
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="List 1103 owner move: write the lists, or apply corrected lists.")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -333,9 +335,10 @@ def main(arguments: list[str] | None = None) -> int:
         return 0
     members = staff.snapshot()
     if args.write is not None:
-        keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
-        if keeper is None:
-            print("owner_move: the List keeper is unavailable.", file=sys.stderr)
+        try:
+            keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members)
+        except ValueError as error:
+            print(f"owner_move: {error}", file=sys.stderr)
             return 1
         try:
             print(write(keeper.id, args.write, members, cast(Path, args.backup)), end="")

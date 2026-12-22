@@ -50,6 +50,7 @@ MIRROR_RECORD = ".copy-record.json"
 MIRROR_SESSION = ".copy-session"
 MIRROR_METADATA = (MIRROR_SESSION, MIRROR_MARK, MIRROR_RECORD)
 MIRROR_REMOVAL_SUFFIX = ".copy-removing.json"
+FIXED_RECEIVE_RECEIPT = "COPIES_FIXED_RECEIVE_RECEIPT"
 MIRROR_LEASE_FDS = "COPIES_MIRROR_LEASE_FDS"
 DIAGNOSTIC_FIELD_CHARS = 240
 MIRROR_REFUSAL_KEY = "COPIES_MIRROR_REFUSAL_KEY"
@@ -92,9 +93,13 @@ def mirror_lock_path(tree: Path) -> Path:
 
 def mirror_parent_lock_path(tree: Path) -> Path:
     """Keep the mirror lease outside a task parent that removal can delete."""
+    from scripts.lib import copy_record
+
     real = tree.resolve()
-    identity = hashlib.sha256(str(real).encode()).hexdigest()
-    return real.parent.parent / (".copy-parent-lease-" + identity)
+    # A direct clone has no removable task parent. The build root can be directly under /.
+    folder = real.parent if real.parent == copy_record.build_root() else real.parent.parent
+    identity = hashlib.sha256(os.fsencode(real)).hexdigest()
+    return folder / (".copy-parent-lease-" + identity)
 
 
 def removal_authority_path(tree: Path) -> Path:

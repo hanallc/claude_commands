@@ -682,7 +682,8 @@ class AnswerSourceTests(unittest.TestCase):
         def check() -> dict[str, str]:
             return prove_list_conversation.check_row(KEEPER.id, item, source.conversation, MEMBERS)
 
-        self.assertEqual(check()["expected"], "answering")
+        # Nate asked back, so the question waits for its unit and not for nate.
+        self.assertEqual(check()["expected"], json.dumps(["answering"]))
         with patch.object(list_page, "question_answering_note", return_value=""), self.assertRaises(AssertionError):
             _ = check()
         with patch.object(list_page, "count_list_row", return_value=True), self.assertRaises(AssertionError):
@@ -1550,6 +1551,55 @@ class AnswerSourceTests(unittest.TestCase):
         item = next(card for card in review_items.read(self.review, members=MEMBERS) if card.key == key)
         self.assertTrue(review_items.on_list(item))
 
+    def test_receipt_matches_the_key_and_scope_of_one_report(self) -> None:
+        path = self.root / "proposal.md"
+        request = f"r6-{'5' * 32}-proposal-{OWNER.id}"
+        details = origin(request)
+        saved = review_submissions.SavedSubmission(
+            "P1", new_item_dialog.SubmissionKind.PROPOSAL, OWNER.id, request, details.request_digest, path, path,
+            OWNER.id, Issue(path, {}), attachments=review_submissions.VerifiedAttachments(), details=details)
+        key = review_items.submission_review_key(saved)
+        first = list_records.ListReport(list_records.ReportKind.BUG, "bug/B1", "Check the width.", "first")
+        later = list_records.ListReport(list_records.ReportKind.PROPOSAL, key, "Use a wider page.", saved.key)
+        item = the_list.add(KEEPER.id, "Check the width", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        reservation = review_submissions.list_filing_reservation(saved)
+        reservation.parent.mkdir(parents=True, exist_ok=True)
+        _ = reservation.write_text(destination.encode())
+        store = list_records.item_store(KEEPER.id)
+        for reports, linked in (((first, later), True), ((later, first), True),
+                                ((first, replace(later, evidence_key="new", original_evidence_key=key)), True),
+                                ((replace(first, submission_scope=saved.key), replace(later, submission_scope="other")), False)):
+            with self.subTest(reports=reports):
+                the_list.save_item(store, replace(item, report=reports[0], later_reports=(reports[1],)))
+                self.assertTrue(investigation.list_destination_has_submission(destination, saved.key))
+                self.assertFalse(investigation.list_destination_has_submission(destination, "unknown"))
+                with patch.object(list_records, "load", wraps=list_records.load) as loads:
+                    receipt = review_actions.submission_list_receipt(saved, MEMBERS)
+                self.assertEqual(loads.call_count, 1)
+                self.assertEqual("list_url" in receipt, linked)
+
+    def test_moved_report_matches_the_kind_of_the_selected_report(self) -> None:
+        key = self.native("moved", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
+                           "review_log": encode((ReviewLog(START, "nate", "moved to List item 1"),))})
+        card = self.review_card(key)
+        item = the_list.add(KEEPER.id, "Choose a plan", owner=OWNER.id, source="nate", changes={})
+        question = list_records.ListReport(list_records.ReportKind.QUESTION, "renamed", "Which plan?")
+        bug = list_records.ListReport(list_records.ReportKind.BUG, key, "The page closed.")
+        for first, later, linked in (
+                (replace(question, submission_scope=key), (), True),
+                (replace(question, original_evidence_key=key), (), True),
+                (bug, (question,), False),
+                (question, (bug,), False),
+                (replace(bug, evidence_key="B1"), (replace(question, submission_scope=key),), True)):
+            with self.subTest(first=first, later=later):
+                saved = replace(item, report=first, later_reports=later)
+                the_list.save_item(list_records.item_store(KEEPER.id), saved)
+                row = the_list.read_review_handoff(KEEPER.id, item.id, user_zone())
+                rows = answer_sources.ReviewHandoffRows(reports=(row,))
+                result = answer_sources.apply_review_handoff(card, key, rows, user_zone(), MEMBERS, None)
+                self.assertEqual(review_items.on_list(result), linked)
+
     def test_moved_question_requires_a_readable_report_for_its_source(self) -> None:
         key = self.native("moved-question", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
                                            "review_log": encode((ReviewLog(START, "nate", "moved to List item 1"),))})
@@ -1737,6 +1787,106 @@ class AnswerSourceTests(unittest.TestCase):
                 OWNER.id, OWNER.id, {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
                 "asked_by": OWNER.id, "parts": parts, "followup": {"text": "Which plan?", "sent": FILED},
                 "review_submission": new_item_dialog.stored_submission(submission)}, "open"))
+
+    def test_review_answer_during_list_close_keeps_both_writes(self) -> None:
+        record = self.registered_staff_question()
+        path = update_registration.outstanding_path_for_owner(record.owner)
+        status = change_page.DeliveryStatus(self.review)
+        attempted = Event()
+        closer = current_thread()
+        lock = update_registration.outstanding_lock
+
+        @contextmanager
+        def observe(target: Path, *, existing_only: bool = False, wait: bool = True) -> Generator[None]:
+            if target == path and current_thread() is not closer:
+                attempted.set()
+            with lock(target, existing_only=existing_only, wait=wait):
+                yield
+
+        def answer() -> None:
+            saved = review_actions.list_question_action(record, "answer", "Plan A.", status, OWNER.id,
+                                                        request="answer", verify_revision=lambda: None)
+            self.assertIsNotNone(saved)
+
+        with patch.object(update_registration, "outstanding_lock", observe), ThreadPoolExecutor(1) as pool:
+            with lock(path):
+                pending = pool.submit(answer)
+                pending.add_done_callback(lambda _: attempted.set())
+                self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
+                self.assertFalse(pending.done(), "Review finished while the closer held the owner lock.")
+                _ = the_list.close(KEEPER.id, record.path.stem, "Resolved.", source=OWNER.name,
+                                   assigned_to=the_list.ListCloseCaller(OWNER, False))
+            pending.result(timeout=TEST_HANG_GUARD_SECS)
+        row = list_records.load_question_item(record.path)
+        self.assertEqual((row.state, row.closing_words), (list_records.ItemState.CLOSED, "Resolved."))
+        assert row.conversation is not None
+        self.assertEqual(row.conversation.replies()[row.conversation.first].words, "Plan A.")
+
+    def test_link_during_staff_question_close_releases_the_destination(self) -> None:
+        record = self.registered_staff_question()
+        identity = record.path.stem
+        original = update_registration.filed_staff_question_lock
+        key = "review-during-close"
+
+        @contextmanager
+        def link_during_close(owner: staff.StaffId, filename: str) -> Generator[None]:
+            with original(owner, filename):
+                linking = pool.submit(the_list.link, KEEPER.id, identity, (key,), source="test")
+                with self.assertRaises(BlockingIOError) as busy:
+                    _ = linking.result(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(str(busy.exception),
+                                 f"{identity}: another writer holds the question lock for {owner}. Run the command again.")
+                yield
+
+        with (ThreadPoolExecutor(1) as pool,
+              patch.object(update_registration, "filed_staff_question_lock", side_effect=link_during_close) as closing):
+            item = the_list.close(KEEPER.id, identity, "Resolved.", source=OWNER.name,
+                                  assigned_to=the_list.ListCloseCaller(OWNER, False))
+        closing.assert_called_once()
+        self.assertEqual(item.closing_words, "Resolved.")
+        self.assertNotIn(key, list_records.load_question_item(record.path).reviews)
+
+    def test_damaged_registration_names_the_list_item(self) -> None:
+        record = self.registered_staff_question()
+        store = list_records.question_store(record.path)
+        identity = record.path.stem
+        fields, body = store.read(identity)
+        fields["question_registration"] = json.dumps(["bad/owner", "open", {"since": FILED}])
+        store.write(identity, fields, body)
+        with self.assertRaises(list_records.ListError) as failure:
+            _ = the_list.link(KEEPER.id, identity, ("review",), source="test")
+        self.assertEqual(str(failure.exception), f"{identity}: invalid List question registration.")
+
+    def test_direct_owner_lock_request_under_the_list_lock_names_the_busy_owner(self) -> None:
+        path = update_registration.outstanding_path_for_owner(OWNER.id)
+
+        def request_owner() -> None:
+            with list_records.item_store(KEEPER.id).locked(), update_registration.outstanding_lock(path):
+                self.fail("The second writer acquired the busy owner lock.")
+
+        with ThreadPoolExecutor(1) as pool:
+            with update_registration.outstanding_lock(path):
+                request = pool.submit(request_owner)
+                with self.assertRaises(record_store.QuestionOwnerLockBusy) as busy:
+                    request.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(str(busy.exception),
+                         f"another writer holds the question lock for {OWNER.id}. Run the command again.")
+
+    def test_busy_question_owner_prevents_evidence_write_and_names_the_item_and_its_owner(self) -> None:
+        record = self.registered_staff_question()
+        identity = record.path.stem
+        before = record.path.read_bytes()
+        path = update_registration.outstanding_path_for_owner(record.owner)
+        with ThreadPoolExecutor(1) as pool:
+            with update_registration.outstanding_lock(path):
+                writing = pool.submit(the_list.refresh_evidence, KEEPER.id, identity, "New evidence.")
+                with self.assertRaises(record_store.QuestionOwnerLockBusy) as busy:
+                    _ = writing.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(str(busy.exception),
+                         f"{identity}: another writer holds the question lock for {record.owner}. Run the command again.")
+        self.assertEqual(record.path.read_bytes(), before)
+        saved = the_list.refresh_evidence(KEEPER.id, identity, "New evidence.")
+        self.assertEqual(saved.evidence, "New evidence.")
 
     def test_registered_close(self) -> None:
         from scripts.lib.file_lock import wait_limit
@@ -2420,14 +2570,14 @@ class AnswerSourceTests(unittest.TestCase):
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, OWNER, "Close it.", "", "notice lock failure"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
              "The initial answer conflicts with another saved reply. "
-             + "Ask the List keeper to resolve which question the reply answers.", "initial reply conflict"),
+             + "Ask the List producer to resolve which question the reply answers.", "initial reply conflict"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
-             "The source has no question to Nate. Ask the List keeper to check the source link.", "missing initial"),
+             "The source has no question to Nate. Ask the List producer to check the source link.", "missing initial"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
-             "The source exchange ID differs from the List exchange ID. Ask the List keeper to check the linked exchange.",
+             "The source exchange ID differs from the List exchange ID. Ask the List producer to check the linked exchange.",
              "different exchange"),
             (kinds.TO_NATE, states.NEW, ASKER, OWNER, ASKER, "Close it.",
-             "The source asker differs from the List asker. Ask the List keeper to verify the asker on both records.",
+             "The source asker differs from the List asker. Ask the List producer to verify the asker on both records.",
              "different asker"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, OWNER, "Keep the old decision.", "", "legacy withdrawal"),
             (kinds.TO_NATE, states.WORKING, ASKER, OWNER, ASKER, "Keep the old decision.", "", "legacy type edit"),

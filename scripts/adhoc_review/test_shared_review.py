@@ -20,7 +20,7 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.lib import atomic_file, process_start, scratch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
-from scripts.production import staff
+from scripts.production import refused_actions, staff
 
 
 OWNER = "10000000-0000-4000-8000-000000000001"
@@ -50,8 +50,10 @@ class SharedReviewTests(unittest.TestCase):
         self.processes = {pid: process_start.Started(self.process_start(pid)) for pid in PIDS.values()}
         named_owner = staff.StaffRow(staff.StaffId(OWNER), "showrunner", "bob", staff.StaffRoot(),
                                      current_session=staff.StaffId(OWNER))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "STALL_WATCH_STATE_DIR": str(self.home / "watch")})))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((named_owner,))))
+        _ = self.enterContext(patch.object(staff, "refusal_handoff_paths", return_value=[]))
         _ = self.enterContext(patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())))
         _ = self.enterContext(patch.object(sessions, "session_liveness", side_effect=self.observe_registry))
         _ = self.enterContext(patch.object(process_start, "process_start", side_effect=self.observe_process))
@@ -76,10 +78,126 @@ class SharedReviewTests(unittest.TestCase):
             self.assertEqual(shared_review.main(list(args)), expected, error.getvalue())
         return output.getvalue() if expected == 0 else error.getvalue()
 
-    def start(self, *items: str) -> shared_review.ReviewHandle:
+    def start(self, *items: str, actor: str = OWNER) -> shared_review.ReviewHandle:
         path = self.home / "items.json"
         _ = path.write_text(json.dumps(items), encoding="utf-8")
-        return cast(shared_review.ReviewHandle, json.loads(self.cli(OWNER, "start", "--source", "Fixture", "--items", str(path))))
+        return cast(shared_review.ReviewHandle, json.loads(self.cli(actor, "start", "--source", "Fixture", "--items", str(path))))
+
+    def copy_session(self, former: str, current: str, name: str = "bob", *, older: tuple[str, ...] = ()) -> staff.StaffId:
+        identity = staff.StaffId("s12345678901")
+        member = staff.StaffRow(identity, "showrunner", name, staff.StaffRoot(), current_session=staff.native_id(current))
+        rows = tuple(row for row in staff.snapshot().rows if row.current_session != former)
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((*rows, member))))
+
+        folder = self.home / "watch/refused-actions"
+        folder.mkdir(parents=True, exist_ok=True)
+        _ = (folder / f"{identity}.json").write_text(json.dumps({"sessions": [*older, former]}))
+        self.processes[PIDS[former]] = process_start.Gone()
+        return identity
+
+    def legacy_document(self, review: shared_review.ReviewHandle) -> Path:
+        path = Path(review["document"])
+        line, body = path.read_text().split("\n", 1)
+        data = cast(shared_review.ActiveReview, json.loads(
+            line.removeprefix(shared_review.RECORD_PREFIX).removesuffix(shared_review.RECORD_SUFFIX)))
+        _ = data.pop("owner", None)
+        _ = path.write_text(shared_review.RECORD_PREFIX + json.dumps(data) + shared_review.RECORD_SUFFIX + "\n" + body)
+        return path
+
+    def test_newest_saved_review_wins_and_an_older_file_does_not_block_start(self) -> None:
+        old = self.legacy_document(self.start("old", actor=CLONE))
+        os.utime(old, (1, 1))
+        original = old.read_bytes()
+        recent = self.start("recent")
+        _ = self.legacy_document(recent)
+        identity = self.copy_session(OWNER, OTHER, older=(CLONE,))
+        handle = (identity, recent["review"])
+        self.assertEqual(json.loads(self.cli(OTHER, "claim", OWNER, recent["review"]))["text"], "recent")
+        _ = self.cli(OTHER, "end", *handle)
+        _ = self.cli(OTHER, "end", *handle, "--finish")
+        fresh = self.start("fresh", actor=OTHER)
+        os.utime(old, (2000000000, 2000000000))
+        self.assertEqual(json.loads(self.cli(OTHER, "resume")), fresh)
+        self.assertEqual(old.read_bytes(), original)
+
+    def test_join_reads_only_the_named_owner_and_caller_histories(self) -> None:
+        review = self.start("first")
+        _ = self.legacy_document(review)
+        identity = self.copy_session(OWNER, OTHER)
+        caller = staff.StaffRow(staff.StaffId(CLONE), "showrunner", "alice", staff.StaffRoot(),
+                                current_session=staff.native_id(CLONE))
+        unrelated = staff.StaffRow(staff.StaffId("s00000000000"), "showrunner", "eve", staff.StaffRoot(),
+                                   current_session=staff.native_id("10000000-0000-4000-8000-000000000004"))
+        members = staff.StaffSnapshot((*staff.snapshot().rows, caller, unrelated))
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(refused_actions, "member_sessions", wraps=refused_actions.member_sessions) as reader):
+            self.assertEqual(json.loads(self.cli(CLONE, "join", "bob"))["review"], review["review"])
+            self.assertCountEqual([cast(staff.StaffRow, call.args[0]).id for call in reader.call_args_list],
+                                  [identity, caller.id])
+
+    def test_only_the_current_conversation_can_resume_when_the_first_id_is_the_staff_id(self) -> None:
+        review = self.start("first")
+        member = staff.StaffRow(staff.StaffId(OWNER), "showrunner", "bob", staff.StaffRoot(),
+                                current_session=staff.native_id(OTHER))
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))):
+            self.assertEqual(self.cli(OWNER, "resume", expected=2).strip(),
+                             "adhoc review: This conversation is no longer bob. Run `resume` in the current conversation of bob.")
+            self.assertEqual(json.loads(self.cli(OTHER, "resume")), review)
+
+    def test_owner_resumes_and_closes_the_review_after_a_copy(self) -> None:
+        review = self.start("first")
+        handle = (OWNER, review["review"])
+        _ = self.cli(OWNER, "claim", *handle)
+        _ = self.legacy_document(review)
+        identity = self.copy_session(OWNER, OTHER)
+        self.assertEqual(json.loads(self.cli(CLONE, "join", "bob"))["owner"], identity)
+        resumed = cast(shared_review.ReviewHandle, json.loads(self.cli(OTHER, "resume")))
+        self.assertEqual(resumed["owner"], identity)
+        self.assertEqual(json.loads(self.cli(CLONE, "join", "bob")), resumed)
+        _ = self.cli(OTHER, "decide", *handle, "1", "Accept")
+        self.assertIn("first → Accept", self.cli(OTHER, "end", identity, review["review"]))
+        _ = self.cli(OTHER, "end", *handle, "--finish")
+        self.assertFalse(Path(resumed["document"]).exists())
+        self.assertFalse(Path(review["document"]).exists())
+
+    def test_participant_keeps_the_claim_when_the_copy_has_a_new_process(self) -> None:
+        review = self.start("first")
+        handle = (OWNER, review["review"])
+        participant = staff.StaffRow(staff.StaffId("s12345678901"), "showrunner", "alice", staff.StaffRoot(),
+                                     current_session=staff.native_id(CLONE))
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((*staff.snapshot().rows, participant))):
+            _ = self.cli(CLONE, "join", "bob")
+            _ = self.cli(CLONE, "next", *handle)
+        _ = self.copy_session(CLONE, OTHER, "alice")
+        self.assertEqual(json.loads(self.cli(OWNER, "claim", *handle))["state"], "busy")
+        _ = self.cli(OTHER, "record", *handle, "1", "Accept")
+        self.assertIn("first → Accept", self.cli(OWNER, "show", *handle))
+
+    def test_copied_participant_records_a_decision_with_a_legacy_claim(self) -> None:
+        review = self.start("first", "second")
+        handle = (OWNER, review["review"])
+        _ = self.cli(CLONE, "join", "bob")
+        _ = self.cli(CLONE, "next", *handle, "--item", "2")
+        _ = self.copy_session(CLONE, OTHER, "alice")
+        _ = self.cli(OTHER, "record", *handle, "2", "Accept")
+        self.assertIn("second → Accept", self.cli(OWNER, "show", *handle))
+
+    def test_unregistered_owner_uses_the_native_session(self) -> None:
+        with patch.object(staff, "snapshot", side_effect=staff.StaffAbsent("no record")):
+            review = self.start("first")
+            self.assertEqual(review["owner"], OWNER)
+            self.assertEqual(json.loads(self.cli(OWNER, "resume")), review)
+            self.assertIn("No open review", self.cli(CLONE, "resume", expected=2))
+
+    def test_a_reassigned_session_cannot_take_the_previous_members_review(self) -> None:
+        review = self.start("private")
+        _ = self.copy_session(OWNER, OTHER)
+        second = staff.StaffRow(staff.StaffId(CLONE), "showrunner", "alice", staff.StaffRoot(),
+                                current_session=staff.native_id(OWNER))
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((*staff.snapshot().rows, second))):
+            for args in (("resume",), ("show", OWNER, review["review"]), ("claim", OWNER, review["review"])):
+                with self.subTest(command=args[0]):
+                    self.assertIn("More than one staff member", self.cli(OWNER, *args, expected=2))
 
     def test_simultaneous_claims_take_different_items(self) -> None:
         review = self.start("first", "second")

@@ -938,7 +938,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         jobs = (gate.GateJobResult("lib", "test_first.py", 1, 1, "first failure"),
                 gate.GateJobResult("lib", "test_second.py", 2, 1, "second failure"),
                 gate.GateJobResult("hooks", "test_first.py", 0, 1, "passed job"))
-        result = mac_linux.MacLinuxGateRun(jobs, 3, 0, bundle_bytes=10, bundle_form=mac_linux.BundleForm.FIRST,
+        result = mac_linux.MacLinuxGateRun(jobs, 3, 0, max_jobs=2, bundle_bytes=10, bundle_form=mac_linux.BundleForm.FIRST,
                                           bundle_reason=mac_linux.BundleReason.FIRST_RUN, module_skips={})
         with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
               mock.patch.object(mac_linux, "route", return_value=result) as guest,
@@ -1149,13 +1149,10 @@ class GateRouteSuitesTests(GateSuitesFixture):
 
     @gate_suites("lib")
     def test_later_gate_cannot_reuse_a_pass_for_one_module_in_the_same_suite(self) -> None:
-        marker, _ = self.write_nightly_red_marker()
         first = gate.run_suites(self.checkout, selected=gate.SelectedModules((LIB_FIRST,)))
         self.assertTrue(first.passed, self.output.getvalue())
         self.assertEqual(self.pass_records(), [])
         self.assertEqual(self.gate_run_records()[-1]["selection"], "subset")
-        self.assertTrue(marker.exists())
-        marker.unlink()
         self.clear_gate_events()
         second = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
         self.assertTrue(second.passed, self.output.getvalue())

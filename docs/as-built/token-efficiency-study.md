@@ -55,7 +55,7 @@ How gains are labelled:
 - Status forms: `proposed`, `deferred`, `accepted <date>, applied (<repo> <sha>)`, `declined`, `done <date>`, `relayed <date>`. A line replaced by a newer proposal reads `superseded by <date> <new title>`. A line whose finding no longer holds after a new measurement reads `gone on re-measure <date>`. Use the gone form only on a like-for-like measurement.
 - The gain tag format is `[gain/week: <gain>]`, placed just before ` — <status>`. `candidates.py` reads the tag with `\[gain/week: …\]` and ranks by its leading number: minutes or hours first, then `%` of tokens, then unmeasured. A tag such as `not measurable, up to X% of tokens` starts with no number, so it ranks as unmeasured. Rank 1 reads `0.51983% of tokens, modeled`.
 - The For you count equals the number of dated ledger lines whose first status starts with `proposed` or `deferred`. Each new `proposed` line adds one.
-- A study run changes nothing in real work. That means no edit to `~/.claude`, settings, skills, commands, CLAUDE.md, memory, hooks or other repos. Reads of transcripts, rollouts and the usage store are free. One `collect.py` pass to bring the store current is allowed.
+- The study can read transcripts, rollouts and the usage store. It can run `collect.py` once to update local data. It must leave all other files and settings unchanged.
 - Experiments run only in a scratch config home or scratch worktree under `token-study/experiments/`. Each records its own token cost. The budget for all experiments together is 3M weighted tokens.
 - Every number names the query or script that made it, its window and its machine coverage. Gains are stated per week, as a share and in weighted tokens, with a low–high range.
 
@@ -76,7 +76,7 @@ How gains are labelled:
 - A Codex tool output enters input on the request after the call that produced it. A resumed thread replays outputs, so key them by call id and content.
 - `fix_pass` is 0 on every review pass. Review rounds cannot be counted from the store, so review-loop cost is only an association.
 - The 2026-10-16 no-poll worker rule falls inside the window, and no report splits waits by day. Check whether the polls still happen before you build rank 1.
-- Mac coverage is thin (0.007%). Nobody knows if that means low use or missing data.
+- The October study measured 0.007% Mac coverage. The collector now retains only historical Mac data.
 
 ## Why
 

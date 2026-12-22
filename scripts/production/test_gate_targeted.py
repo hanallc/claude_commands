@@ -172,9 +172,10 @@ argparse.ArgumentParser.exit = checked_exit
         modules: list[dict[str, object]] = []
         for path in sorted((self.checkout / "scripts").glob("*/test_*.py")):
             config_reads: list[str] = ["fixture_settings"] if path.name == "test_second.py" else []
-            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "config_reads": config_reads})
+            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "content_reads": [], "config_reads": config_reads})
         reads: dict[str, object] = {
             **gate_run(), "kind": "gate_run", "v": 1, "id": "fixture-config-reads", "host": "fixture-host",
+            "sha": self.git(self.checkout, "rev-parse", "HEAD"),
             "started_at": "2100-01-01T00:00:00.000Z", "selection": "full", "aborted": False, "modules": modules}
         self.write(caller_log / "fixture-host/config-reads.jsonl", json.dumps(reads) + "\n")
         self.write(self.checkout / "config/fixture_settings.conf", "value=changed\n")
@@ -198,7 +199,7 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertIn(("test-affected", "affected"), [(row.get("step"), row.get("selection")) for row in rows])
 
     @gate_suites("lib", "hooks", "message")
-    def test_a_nightly_red_marker_keeps_selection_by_the_four_rules(self) -> None:
+    def test_selection_by_the_four_rules(self) -> None:
         subject = self.checkout / "scripts/hooks/affected_subject.py"
         self.write(subject, "VALUE = 1\n")
         self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + "\n# affected_subject\n")
@@ -209,7 +210,6 @@ argparse.ArgumentParser.exit = checked_exit
         base = self.commit(self.checkout, "four selection routes")
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        marker, notice = self.write_nightly_red_marker()
         self.write(subject, "VALUE = 2\n")
         self.write(self.checkout / "assets/changed.txt", "after\n")
         self.write(self.checkout / "scripts/lib/test_second.py", SUITE_MODULE + "\n# Changed test module.\n")
@@ -222,26 +222,22 @@ argparse.ArgumentParser.exit = checked_exit
                                        ("lib", "test_second.py"), ("message", "test_first.py")])
         self.assertIn(f"affected: 4 of 5 modules (base {base[:12]}, ", result.stdout)
         self.assertNotIn("full suite:", result.stdout)
-        self.assertEqual(marker.read_text(), notice)
         self.assertEqual(self.pass_records()[-1]["kind"], "affected")
 
-    def test_a_nightly_red_marker_allows_reuse_and_stays_after_an_explicit_full_test(self) -> None:
+    def test_reuse_then_explicit_full_test(self) -> None:
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        marker, notice = self.write_nightly_red_marker()
         self.clear_gate_events()
         reused = self.run_gate()
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
         self.assertIn("tests reused from", reused.stdout)
         self.assertEqual(self.module_events(), [])
-        self.assertEqual(marker.read_text(), notice)
         self.assertEqual(len(self.pass_records()), 1)
         self.assertEqual(self.gate_run_records()[-1]["selection"], "reused")
         explicit = self.run_gate("--full")
         self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
         self.assert_all_modules_started()
         self.assertIn("full suite: --full", explicit.stdout)
-        self.assertEqual(marker.read_text(), notice)
 
     @gate_suites("lib", "hooks", "message")
     def test_a_dirty_path_selects_affected_modules_without_reuse_or_a_pass_record(self) -> None:
@@ -287,6 +283,43 @@ argparse.ArgumentParser.exit = checked_exit
 
 
 class SelectionReportTests(unittest.TestCase):
+    def test_placement_retry_keeps_the_first_selection(self) -> None:
+        from scripts.production.test_affected_modules import AffectedModulesTests
+
+        fixture = AffectedModulesTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        repo = fixture.repo
+        fixture.add_test("checks/test_one.py", "VALUE = 1\n")
+        fixture.add_test("checks/test_two.py", "VALUE = 1\n")
+        fixture.certify()
+        fixture.record_configs({"test_one.py": ["limits"]})
+        fixture.write("config/limits.conf", "value=changed\n")
+        _ = fixture.commit()
+        tree = gate.head_test_tree(repo)
+        modules = [(path.parent.name, path) for path in fixture.modules]
+        assignment = repo / ".git/assignment"
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(assignment),
+                                          "BUILDLOG_PLACEMENT_EPISODE": "fixture"}),
+              mock.patch.object(gate.PassedTreeLedger, "certified_base", return_value=fixture.base),
+              mock.patch.object(gate, "gate_state_dir", return_value=repo / ".git/state"),
+              mock.patch.object(gate, "report_selection")):
+            def attempt() -> tuple[Path, ...]:
+                token = gate.ACTIVE_ROUTED_GATE_TREE.set(gate.RoutedGateTree(repo, tree.tree))
+                try:
+                    selection, _ = gate.select_targeted_modules(repo, tree, modules)
+                    assert isinstance(selection, AffectedSelection), selection
+                    return selection.modules
+                finally:
+                    gate.ACTIVE_ROUTED_GATE_TREE.reset(token)
+
+            first = attempt()
+            self.assertEqual(first, (repo / "scripts/checks/test_one.py",))
+            fixture.record_configs({"test_two.py": ["limits"]})
+            self.assertEqual(attempt(), first)
+            os.environ["BUILDLOG_PLACEMENT_FILE"] = str(assignment.with_name("next"))
+            self.assertEqual(attempt(), (repo / "scripts/checks/test_two.py",))
+
     def test_the_selection_report_names_the_read_record_age(self) -> None:
         newest = datetime.now(UTC) - timedelta(hours=5, minutes=10)
         selection = AffectedSelection(CertifiedBase("a" * 40, "2026-12-01T00:00:00+00:00"), ("x.py",), (),
