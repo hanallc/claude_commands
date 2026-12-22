@@ -1942,9 +1942,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             try:
                 with server.list_store_access(), server.staff_read_scope():
-                    rebuilds = (console.UnavailablePage() if server.mode is ServerMode.LIST_FIXTURE
-                                else console.read_rebuilds())
-                    content = with_saved_link(console.render(server.console_pages(), rebuilds), saved_link)
+                    content = with_saved_link(console.render(server.console_pages(), server.console_rebuilds()), saved_link)
             except (OSError, ValueError, ImportError) as error:
                 print(f"review-links console: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The console is not available.</p>"))
@@ -5797,13 +5795,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")
                 fresh = server.news_items.report(pages, identity, read_items=read_items)
+                menu = console.menu_version(pages, server.console_rebuilds())
         except ValueError as error:
             self.browser_failure(400, "Name one console page.", error)
             return
         except (OSError, ImportError) as error:
             self.browser_failure(503, "The console is not available.", error)
             return
-        self.json_response(200, {"new": list(fresh)})
+        self.json_response(200, {"new": list(fresh), "menu": menu})
 
     def is_disks_endpoint(self, name: str) -> bool:
         """Match an endpoint beside the Disks page."""
@@ -7170,6 +7169,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if self.mode is ServerMode.LIST_FIXTURE:
             return console.read_pages(fixture_paths=FIXTURE_CONSOLE_PAGES)
         return console.read_pages()
+
+    def console_rebuilds(self) -> console.AvailablePage | console.UnavailablePage:
+        return console.UnavailablePage() if self.mode is ServerMode.LIST_FIXTURE else console.read_rebuilds()
 
     @override
     def server_bind(self) -> None:
