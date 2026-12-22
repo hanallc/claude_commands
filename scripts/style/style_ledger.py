@@ -8995,25 +8995,18 @@ class Ledger:
         if len(findings) == 1 and first.finding_id == identity:
             return ()
         now = _now()
-        if self._ticket_source is style_config.ReaderSource.RUST:
-            self._apply_rust_ticket("fold", {
-                "revision": self.revision(), "recorded_at": now, "identity": identity, "first": first.finding_id,
-                "text": text, "before": before, "after": after, "anchor": anchor,
-                "members": [item.finding_id for item in findings],
-            })
-        else:
-            proposal = str(first.state.proposal) if isinstance(first.state, Filed) else ""
-            _ = self._connection.execute(
-                "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
-                + "proposal,created_at,updated_at,anchor_commit) "
-                + "SELECT ?,rule,path,1,?,'restructure',?,?,rule_blob,ticket,?,?,?, ?,? "
-                + "FROM held_findings WHERE finding_id=? ON CONFLICT(finding_id) DO NOTHING",
-                (identity, text, before, after, held_state_name(first.state), proposal, now, now, anchor, first.finding_id),
-            )
-            _ = self._connection.executemany(
-                "UPDATE held_findings SET state='withdrawn',duplicate_of=?,built_at='',updated_at=? WHERE finding_id=?",
-                [(identity, now, finding.finding_id) for finding in findings if finding.finding_id != identity],
-            )
+        proposal = str(first.state.proposal) if isinstance(first.state, Filed) else ""
+        _ = self._connection.execute(
+            "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,"
+            + "proposal,created_at,updated_at,anchor_commit) "
+            + "SELECT ?,rule,path,1,?,'restructure',?,?,rule_blob,ticket,?,?,?, ?,? "
+            + "FROM held_findings WHERE finding_id=? ON CONFLICT(finding_id) DO NOTHING",
+            (identity, text, before, after, held_state_name(first.state), proposal, now, now, anchor, first.finding_id),
+        )
+        _ = self._connection.executemany(
+            "UPDATE held_findings SET state='withdrawn',duplicate_of=?,built_at='',updated_at=? WHERE finding_id=?",
+            [(identity, now, finding.finding_id) for finding in findings if finding.finding_id != identity],
+        )
         return (FoldedTestFile(first.rule, first.path, identity, len(findings), destination.path),)
 
     def _unfold_plan(self) -> UnfoldPlan:
@@ -9090,11 +9083,51 @@ class Ledger:
                 raise LedgerError("held unfold-test-files did not verify. SQLite rolled back the writes. The ledger did not change.")
         return UnfoldedTestFiles(plan.rules, "verified")
 
+    def _rust_folds(self, writer: style_reader.TicketWriter, identity: str | None, filing: bool,
+                    definitions: tuple[Rule, ...] | None = None) -> tuple[FoldedTestFile, ...]:
+        families = None
+        if self._rule_checkouts:
+            catalog = definitions if definitions is not None else self._load_rules()
+            families = {rule.rule_id: rule.family for rule in catalog}
+        members = json_list(_decision(writer, "finding-fold", identity, filing, families))
+        if not members:
+            return ()
+        plans: list[object]
+        if families is None:
+            plans = json_list(self._ticket_read("fold_members", members=members)["folds"])
+        else:
+            plans = []
+            for group in members:
+                query = json_object(_decision(writer, "finding-destination", group, None))
+                commit = self._tip(text(query["tree"])).commit
+                if commit not in self._test_file_destinations:
+                    tree = style_footprint.RevisionTree(self.repo, commit)
+                    self._test_file_destinations[commit] = sibling_test_file_destinations(tree)
+                destination = self._test_file_destinations[commit].get(text(query["path"]))
+                evidence = asdict(destination) if destination is not None else {}
+                result = _decision(writer, "finding-destination", group, evidence)
+                if result is not None and "head" in json_object(result):
+                    evidence["head"] = self._tip("HEAD").commit
+                    result = _decision(writer, "finding-destination", group, evidence)
+                if result is not None:
+                    row = json_object(result)
+                    row["identity"] = _finding_id(tuple(map(text, json_list(row.pop("key")))))
+                    plans.append(row)
+        folded: list[FoldedTestFile] = []
+        moves = _decision(writer, "finding-moves", plans)
+        for rule_id, path, owner, plan in cast(list[tuple[str, str, str, dict[str, object]]], moves):
+            self._apply_rust_ticket("fold", {**plan, "revision": self.revision(), "recorded_at": _now()})
+            folded.append(FoldedTestFile(rule_id, path, text(plan["identity"]), len(json_list(plan["members"])), owner))
+        return tuple(folded)
+
     def fold_test_files(self) -> tuple[FoldedTestFile, ...]:
         """Fold pending sibling test file moves in one transaction and retain their item rows as duplicates."""
-        definitions = {rule.rule_id: rule for rule in self._load_rules()}
+        catalog = self._load_rules()
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
+            if self._ticket_writer is not None:
+                return self._rust_folds(self._ticket_writer, None, False, catalog)
+            definitions = {rule.rule_id: rule for rule in catalog}
             groups: dict[tuple[str, str], list[HeldFinding]] = {}
             for identity, in cast(list[tuple[str]], self._connection.execute(
                     "SELECT finding_id FROM held_findings WHERE state IN ('unfiled','filed') AND build_ticket='' "
@@ -9107,28 +9140,9 @@ class Ledger:
 
     def _fold_test_file_findings(self, finding: HeldFinding, *, locked: bool = False) -> tuple[FoldedTestFile, ...]:
         """Select and fold the unclaimed group for one sibling test file finding."""
+        if self._ticket_writer is not None:
+            return self._rust_folds(self._ticket_writer, finding.finding_id, locked)
         if finding.path.endswith("_tests.rs") and isinstance(finding.build_ticket, NoBuildTicket):
-            if self._ticket_writer is not None and not self._rule_checkouts:
-                if locked:
-                    reply = self._ticket_read("fold", id=finding.finding_id, locked=True)
-                    if reply["revision"] != self.revision():
-                        raise LedgerError("the ledger changed during the fold check")
-                else:
-                    # Only this connection sees the new finding. The child reads Git and the catalog only.
-                    members = _decision(self._ticket_writer, "fold-members", finding.finding_id)
-                    reply = self._ticket_read("fold_members", members=members)
-                folds = json_list(reply["folds"])
-                if not folds:
-                    return ()
-                row = json_object(folds[0])
-                identity = text(row["identity"])
-                if not locked and not _decision(self._ticket_writer, "fold-available", identity):
-                    return ()
-                move = WHOLE_TEST_FILE_MOVE.fullmatch(text(row["text"]))
-                if move is None:
-                    raise LedgerError(f"{identity}: invalid whole file move")
-                self._apply_rust_ticket("fold", {**row, "revision": self.revision(), "recorded_at": _now()})
-                return (FoldedTestFile(finding.rule, finding.path, identity, len(json_list(row["members"])), move.group(1)),)
             definitions = {rule.rule_id: rule for rule in self._load_rules()}
             definition = definitions.get(base_rule(finding.rule))
             if definition is not None and definition.family == "modules":

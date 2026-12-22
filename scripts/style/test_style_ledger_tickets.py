@@ -1890,6 +1890,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self._check_writer_rollback(copy, "UPDATE ON held_findings", hold)
             original = hold()
             self.assertIsInstance(original.state, style_ledger.Withdrawn)
+            self.assertIsInstance(cast(style_ledger.Withdrawn, original.state).by, style_ledger.DuplicateOf)
+            with copy.rules_from_checkout(self.repo):
+                self.assertEqual(copy.fold_test_files(), ())
             copy.file_held(original.finding_id, proposal)
             copy.file_held(original.finding_id, proposal)
             with self.assertRaisesRegex(style_ledger.LedgerError, "cannot file finding in state filed"):
@@ -1910,9 +1913,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             # Reproduce the old fold that included unrelated items.
-            with mock.patch.object(style_ledger, "moves_into_test_file_destination", return_value=True):
-                self.assertEqual(len(copy.fold_test_files()), 1)
-                self.assertEqual(copy.fold_test_files(), ())
+            self.assertEqual(copy.fold_test_files(), ())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE held_findings SET after=? WHERE finding_id=?",
+                               (f"Move sample into {self.sources[0]}.", original.finding_id))
+            self.assertEqual(len(copy.fold_test_files()), 1)
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE held_findings SET after=? WHERE finding_id=?", (original.after, original.finding_id))
+            self.assertEqual(copy.fold_test_files(), ())
             backup = copy.database.with_name(copy.database.stem + ".before-unfold-test-files.sqlite")
             with closing(sqlite3.connect(copy.database)) as db:
                 _ = db.execute("CREATE TRIGGER undo_withdrawal AFTER INSERT ON fold_withdrawals BEGIN "
