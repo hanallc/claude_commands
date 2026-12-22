@@ -9,8 +9,9 @@ How: for each path given, the working-tree text and HEAD's text are compared wit
 every line matching a --timestamp pattern removed. When any path differs, the
 paths that differ are committed with `git commit --only`, which leaves every other
 change in the vault, staged or not, where it was. A file new to git is first
-marked with `git add --intent-to-add`. Nothing is pushed here; ./hanadocs-push.nix
-pushes on a timer of its own. A failed commit (another git process holding
+marked with `git add --intent-to-add`; the mark is removed when no commit takes the
+file. A new file that is deleted during the run is left out. Nothing is pushed
+here; ./hanadocs-push.nix pushes on a timer of its own. A failed commit (another git process holding
 index.lock, say) is printed to stderr and still exits 0: the difference is still
 there, so the job's next run commits it. Called by agent-notes and the Nix configuration-note wrapper.
 """
@@ -94,19 +95,54 @@ def subject(job: str, rels: list[str]) -> str:
     return f"{job}: update {', '.join(names)}"
 
 
+def names(repo: str, *args: str) -> set[str] | None:
+    """The paths that a Git diff lists; None when Git refuses."""
+    done = git(repo, "diff", "--name-only", "--no-renames", "-z", *args)
+    return None if done.returncode else {name for name in done.stdout.split("\0") if name}
+
+
+def differing(repo: str, rels: list[str]) -> list[str]:
+    """The paths that still differ from HEAD. All of them when Git cannot compare, so that the commit gives the reason."""
+    found = names(repo, "HEAD", "--", *rels)
+    return rels if found is None else [rel for rel in rels if rel in found]
+
+
+def clear_intent(repo: str, rels: list[str]) -> None:
+    """Remove the intent-to-add entries of these paths; an entry with staged content stays."""
+    marked = names(repo, "--cached", "--ita-visible-in-index", "HEAD", "--", *rels)
+    staged = names(repo, "--cached", "--ita-invisible-in-index", "HEAD", "--", *rels)
+    if marked and staged is not None and (intent := sorted(marked - staged)):
+        _ = git(repo, "reset", "--quiet", "--", *intent)
+
+
 def commit(repo: str, job: str, rels: list[str]) -> bool:
     """Commit exactly these paths; False, with the reason on stderr, when git refuses."""
+
+    def refused(done: subprocess.CompletedProcess[str]) -> bool:
+        reason = (done.stderr or done.stdout).strip()
+        print(f"{job}: commit failed, next run retries: {reason}", file=sys.stderr)
+        return False
+
+    # List 5918: a note can be deleted at any time. A new note is marked in the index only until its commit.
     untracked = [rel for rel in rels if not git(repo, "ls-files", "--", rel).stdout.strip()]
-    steps = [["add", "--intent-to-add", "--", *untracked]] if untracked else []
-    steps.append(["commit", "--quiet", "--only", "-m", subject(job, rels), "--", *rels])
-    for step in steps:
-        done = git(repo, *step)
-        if done.returncode != 0:
-            reason = (done.stderr or done.stdout).strip()
-            print(f"{job}: commit failed, next run retries: {reason}", file=sys.stderr)
-            return False
-    print(subject(job, rels))
-    return True
+    try:
+        for rel in untracked:
+            added = git(repo, "add", "--intent-to-add", "--", rel)
+            if added.returncode and os.path.lexists(os.path.join(repo, rel)):
+                return refused(added)
+        if present := differing(repo, rels):
+            text = subject(job, present)
+            done = git(repo, "commit", "--quiet", "--only", "-m", text, "--", *present)
+            if done.returncode == 0:
+                print(text)
+                return True
+            if differing(repo, present):
+                return refused(done)
+        print(f"{job}: nothing to commit, the changed notes are gone")
+        return True
+    finally:
+        if untracked:
+            clear_intent(repo, untracked)
 
 
 def main(argv: list[str] | None = None) -> int:
