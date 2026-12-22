@@ -25,7 +25,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence, Se
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, NotRequired, TypedDict, cast, final
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import worker_lifecycle
-from scripts.lib import installed_tools, operation_deadline
+from scripts.lib import installed_tools, operation_deadline, testing_marker
 from scripts.lib.agent_program import is_claude_process, is_codex_process
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib import legacy_identity
@@ -498,6 +498,21 @@ def pane_process_ids(info: dict[str, object], context: str) -> tuple[int, int]:
     if any(isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 for pid in values):
         raise HerdrFailure(f"{context}: expected positive process ids")
     return cast(tuple[int, int], values)
+
+
+def shell_terminal(client: HerdrReader, pane: str, deadline: float) -> Path | None:
+    """Never resolve a fixture PID against the host process table."""
+    if testing_marker.active_test_run_folder() is not None or proc_root() != Path("/proc"):
+        return None
+    reply = client.result("pane", "process-info", "--pane", pane, deadline=deadline)
+    info = json_object(reply.get("process_info"), "pane process info")
+    shell, _ = pane_process_ids(info, "pane shell")
+    result = run_program(["ps", "-o", "tty=", "-p", str(shell)], timeout=max(0.0, deadline - time.monotonic()))
+    require_success(result, "pane shell terminal")
+    name = result.stdout.strip()
+    if not re.fullmatch(r"pts/[0-9]+|ttys[0-9]+", name):
+        raise HerdrFailure("no pseudo-terminal for the pane shell")
+    return Path("/dev") / name
 
 
 def pane_session(row: Mapping[str, object]) -> str:
