@@ -2015,7 +2015,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_timer_repeats_an_unconfirmed_park_or_unpause(self) -> None:
         root = self.root / "reviews"
-        for action, words in (("park", "Wait for the parts."), ("unpause", ""), ("unpause", "Start the tests.")):
+        for action, words in (("park", ""), ("park", "Wait for the parts."), ("unpause", ""), ("unpause", "Start the tests.")):
             with self.subTest(action=action, words=words):
                 item = self.add("Check the layout")
                 extra = {"words": words} if words else {}
@@ -2510,12 +2510,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         submission = list_page.submit(root, urlencode(fields))
                         error = (change_page.UnconfirmedSend("uncertain") if transport == "uncertain"
                                  else OSError("offline") if transport == "offline" else None)
+                        unconfirmed_park = action == "park" and transport in ("pending", "uncertain")
+                        result = change_page.DeliveryUnconfirmed() if unconfirmed_park else transport
                         with (patch.object(change_page, "send_to_staff",
-                                           return_value=transport, side_effect=error) as send,
+                                           return_value=result, side_effect=error) as send,
                               patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                             list_page.deliver(submission)
                         send.assert_called_once()
-                        self.assertEqual(alert.call_count, int(error is not None))
+                        self.assertEqual(alert.call_count, int(error is not None and not unconfirmed_park))
                         saved = list_records.load(MORTY.id, item.id)
                         notice, = the_list.feedback_requests(saved).values()
                         recipient = DWIGHT.id if action in ("read", "tell") else MORTY.id
@@ -2525,6 +2527,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         key = change_page.review_delivery_key(source, item.id, fields["request"])
                         self.assertTrue(all(attempt.kwargs["key"] == key for attempt in send.call_args_list))
                         expected = "sent" if error is None else "alerted" if alert_ok else "pending"
+                        if unconfirmed_park:
+                            expected = "pending"
                         self.assertEqual(notice.state, expected)
                         self.assertNotIn("Nate's words:", notice.words)
                         if action == "park":

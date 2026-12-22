@@ -3308,6 +3308,8 @@ A notice names the real author of other words (List 5767). The assignee copy of 
 For Tell, the recipient is the producer named when the page renders the form.
 For Close and ordinary Park or Unpark, the recipient of the existing notice is the record keeper.
 Park, Unpark, Unpause, and Make top priority send words from the box to the producer.
+Park requests delivery confirmation even when the box is empty.
+The timer retries an unconfirmed Park notice each minute with the same key.
 During a send, Make top priority saves only the priority and is available only if the send keeps the item open.
 For a Mark read notice, the recipient is the item's producer when the notice saves.
 Under the lock, each action checks the request ID against the saved actions.
@@ -5610,7 +5612,9 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `snapshot_sweep_seconds` and `tailscale_check_seconds` control the server checks.
 `snapshot_allocation_tries` limits folder allocation attempts.
 `delivery_tries` limits relay attempts in `send.py`. Review makes one call per recipient.
-For each final failure in `send_once`, `review_links/delivery_stops.py` writes one line to the shared limit record (List 1124).
+For each delivery key and recipient, `send_once` records the first failure in the shared limit record (List 1124).
+The process skips repeated failures for that pair until a send to that recipient is confirmed.
+A restart clears the process memory, so the next failure can add another line.
 Use `limit_stops.py --since` to read the record.
 The server records each failed scheduled notice separately. A queued notice is not a failure. A kept notice is a failure. A notice uses the urgent route, so KEPT means that it did not pass the review hold (List 680).
 The server tries each alert even if an earlier alert fails.

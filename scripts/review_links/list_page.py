@@ -5511,7 +5511,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
                                          confirm=bool(previous) or repair or separate_words or feedback.studio_save_notice
-                                         or feedback.action in ("unpause", "go-no"),
+                                         or feedback.action in ("park", "unpause", "go-no"),
                                          pending_recipients=pending_recipients if feedback.carries_action_words else None)
         confirmed_failures = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
         if failures:

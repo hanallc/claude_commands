@@ -2935,16 +2935,29 @@ class ChangePageTests(unittest.TestCase):
         assert runner is not None
         refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = f"review:{uuid4().hex}"
+        path = state / limit_stops.RECORD_NAME
+        sent = subprocess.CompletedProcess([], 0, "SENT: accepted", "")
+        unproved = subprocess.CompletedProcess([], 0, "", "")
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
               patch.object(change_page, "send_message", wraps=SEND_MESSAGE) as send,
-              patch.object(subprocess, "run", return_value=refused)):
-            _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key="review:fixture")
-        send.assert_called_once()
-        # List 1124: the limit that stopped the send writes one line to the shared stop record.
-        line, = (state / limit_stops.RECORD_NAME).read_text(encoding="utf-8").splitlines()
-        stop = cast(dict[str, object], json.loads(line))
-        self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
-                         ("review_links.conf delivery_tries", 1, "Review delivery review:fixture", 1))
+              patch.object(subprocess, "run", return_value=refused) as transport):
+            _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key=key)
+            send.assert_called_once()
+            line, = path.read_text(encoding="utf-8").splitlines()
+            stop = cast(dict[str, object], json.loads(line))
+            self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
+                             ("review_links.conf delivery_tries", 1, f"Review delivery {key}", 1))
+            for delivery_key, recipient, result, count in (
+                    (key, runner.id, refused, 1), (key, runner.id, unproved, 1), (key, runner.id, refused, 1),
+                    (key, self.unit.id, refused, 2),
+                    (key, runner.id, sent, 2), (key, self.unit.id, refused, 2),
+                    (key, runner.id, refused, 3), (key + "-other", runner.id, refused, 4)):
+                with self.subTest(key=delivery_key, recipient=recipient, result=result.returncode, count=count):
+                    transport.return_value = result
+                    failures = change_page.send_once("fixture", (recipient,), "Saved answer", key=delivery_key)
+                    self.assertEqual(len(failures), int(result is refused))
+                    self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), count)
 
     def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
         runner = staff.snapshot().by_path("page-owner")

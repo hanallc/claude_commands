@@ -2130,19 +2130,17 @@ class ListPageTests(ListPageFixture):
         self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
         saved = list_records.load(MORTY.id, item.id)
         notices = the_list.feedback_requests(saved)
-        self.assertEqual(notices[request["request"]].state, "sent")
+        self.assertEqual(notices[request["request"]].state, "pending")
         self.assertEqual(notices[request["request"] + "-words"].state, "pending")
-        keeper_send, *words_sends = pending.call_args_list
-        self.assertEqual(keeper_send.args[0], MORTY.id)
-        self.assertTrue(all(attempt.args[0] == DWIGHT.id for attempt in words_sends))
+        self.assertEqual({attempt.args[0] for attempt in pending.call_args_list}, {MORTY.id, DWIGHT.id})
         with (patch.object(change_page, "send_to_staff") as send,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated"))):
             list_page.recover_pending(root)
             list_page.recover_pending(root)
-        send.assert_called_once()
-        self.assertEqual(send.call_args, words_sends[-1])
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(attempt in pending.call_args_list for attempt in send.call_args_list))
         saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(the_list.feedback_requests(saved)[request["request"] + "-words"].state, "sent")
+        self.assertEqual({notice.state for notice in the_list.feedback_requests(saved).values()}, {"sent"})
 
     def test_start_now_uses_only_the_current_press_words(self) -> None:
         item = the_list.add(MORTY.id, "Start the check", owner=OWNER.id, source="nate", changes={

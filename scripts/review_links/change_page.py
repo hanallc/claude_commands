@@ -3438,20 +3438,20 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
                                                         needs_staff_receipt=result.needs_staff_receipt))
                 elif pending_recipients is not None:
                     pending_recipients.add(target)
-            if isinstance(result, DeliveryConfirmed) and result.already_accepted and skipped is not None:
-                skipped.add(target)
+            if isinstance(result, DeliveryConfirmed):
+                delivery_stops.record_delivered(key, target)
+                if result.already_accepted and skipped is not None:
+                    skipped.add(target)
         except Exception as error:
             if not isinstance(error, errors):
                 raise
-            failure = UnconfirmedDelivery if confirm and isinstance(error, UnconfirmedSend) else DeliveryFailure
-            if relay_failed(str(error)):
-                ended.append(DeliveryFailure(target, str(error)))
+            ended_relay = relay_failed(str(error))
+            if confirm and isinstance(error, UnconfirmedSend) and not ended_relay:
+                failures.append(UnconfirmedDelivery(target, str(error)))
             else:
-                failures.append(failure(target, str(error)))
+                (ended if ended_relay else failures).append(DeliveryFailure(target, str(error)))
+                delivery_stops.record_failure(key, target)
     failures.extend(ended)
-    for missed in failures:
-        if not isinstance(missed, UnconfirmedDelivery):
-            delivery_stops.record(1, f"Review delivery {key}", 1)
     return failures
 
 
