@@ -1131,7 +1131,6 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 </script>"""
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
-        pages["for-you"] = for_you_page.PAGE_PATH
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1352,6 +1351,8 @@ addEventListener('DOMContentLoaded', async () => {
         routes = {**serve.CONSOLE_DOCUMENTS, **{f"/published/{leaf}": page for leaf, page in static_routes.items()}}
         routes[list_page.PAGE_PATH] = "studio"
         routes[studio_page.PAGE_PATH] = "studio"
+        # A window that opens the old For you page changes to the Studio.
+        del routes[for_you_page.PAGE_PATH]
         redirects = {
             list_page.PAGE_PATH: studio_page.PAGE_PATH,
             "/console/changes.html": review_page.PAGE_PATH,
