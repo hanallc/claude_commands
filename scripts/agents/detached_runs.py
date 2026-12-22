@@ -1354,21 +1354,34 @@ def _directory_identity(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
-def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: bool) -> None:
-    with _directory(name, parent) as directory:
-        info = os.fstat(directory)
-        if _directory_identity(info) != identity:
-            raise OSError(f"temporary directory identity changed: {name}")
-        if contents:
+def _restore_owner_access(directory: int) -> None:
+    from scripts.lib import removal_guard
+
+    device = os.fstat(directory).st_dev
+    try:
+        mount = removal_guard.mount_id(directory)
+        for path, _, _, folder in os.fwalk(".", dir_fd=directory, follow_symlinks=False):
+            info = os.fstat(folder)
+            if info.st_dev != device or removal_guard.mount_id(folder) != mount:
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), path)
             mode = stat.S_IMODE(info.st_mode)
             if info.st_uid == os.geteuid() and mode & 0o700 != 0o700:
-                os.fchmod(directory, mode | 0o700)
+                os.fchmod(folder, mode | 0o700)
+    except removal_guard.Refused as error:
+        raise OSError(str(error)) from error
+
+
+def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: bool) -> None:
+    import shutil
+
+    with _directory(name, parent) as directory:
+        if _directory_identity(os.fstat(directory)) != identity:
+            raise OSError(f"temporary directory identity changed: {name}")
+        if contents:
+            _restore_owner_access(directory)
             for entry in os.listdir(directory):
-                child = os.stat(entry, dir_fd=directory, follow_symlinks=False)
-                if stat.S_ISDIR(child.st_mode):
-                    if child.st_dev != info.st_dev:
-                        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), entry)
-                    _remove_owned_directory(directory, entry, _directory_identity(child), contents=True)
+                if stat.S_ISDIR(os.stat(entry, dir_fd=directory, follow_symlinks=False).st_mode):
+                    shutil.rmtree(entry, dir_fd=directory)
                 else:
                     os.unlink(entry, dir_fd=directory)
         if _directory_identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity:

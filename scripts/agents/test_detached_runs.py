@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import resource
 import select
 import shutil
 import signal
@@ -3014,7 +3015,23 @@ sys.exit(1)
             with contextlib.suppress(FileNotFoundError):
                 folder.chmod(0o700)
 
-        for folder in (nested, backup, private, outside):
+        # Both descriptor walks need one open folder per level.
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if limits[0] < 2048:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (2048, limits[1]))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+
+        def remove_deep_tree() -> None:
+            with contextlib.suppress(FileNotFoundError):
+                shutil.rmtree(private / "d")
+
+        self.addCleanup(remove_deep_tree)
+        bottom = private
+        for _ in range(1100):
+            bottom /= "d"
+            bottom.mkdir()
+        (bottom / "data").touch()
+        for folder in (bottom, nested, backup, private, outside):
             self.addCleanup(restore, folder)
             folder.chmod(0o500)
 
@@ -3032,6 +3049,15 @@ sys.exit(1)
         outside = external / "outside"
         outside.mkdir(parents=True)
         _ = (outside / "keep").write_text("original")
+        source = external / "source"
+        source.mkdir()
+        _ = (source / "keep").write_text("original")
+        self.addCleanup(source.chmod, 0o700)
+        source.chmod(0o500)
+        mounted = self.finished_run("mounted", pid=DEAD_PID)
+        target = self.reserve_temp(mounted) / "mount"
+        target.mkdir()
+        self.assertEqual(source.stat().st_dev, target.stat().st_dev)
         linked = self.finished_run("linked", pid=DEAD_PID)
         link = self.reserve_temp(linked)
         link.rmdir()
@@ -3062,10 +3088,14 @@ print(detached_runs.prune_finished(path.parent))
             if log := os.environ.get(name):
                 folder = str(Path(log).absolute().parent)
                 command.extend(["--bind", folder, folder])
+        command.extend(["--bind", str(source), str(target)])
         result = subprocess.run([*command, "--", sys.executable, "-c", script, str(child)],
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "['child']")
+        self.assertEqual(source.stat().st_mode & 0o7777, 0o500)
+        self.assertEqual((source / "keep").read_text(), "original")
+        self.assertIn(str(mounted), result.stderr)
         self.assertIn(str(linked), result.stderr)
         self.assertIn(str(changed), result.stderr)
         self.assertTrue(link.is_symlink())

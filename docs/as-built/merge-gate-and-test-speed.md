@@ -594,6 +594,7 @@ A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
 When a detached run ends, cleanup restores missing owner permissions on the user’s folders in its private `TMPDIR` before removal.
+Cleanup stops before removal if it finds another mount inside that folder.
 Pass close and the next start in that folder delete each delivered run's record and log.
 The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 
