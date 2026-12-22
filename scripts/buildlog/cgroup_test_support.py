@@ -3,6 +3,8 @@
 from pathlib import Path
 import subprocess
 
+from scripts.buildlog.cgroup_capture import UNAVAILABLE, Unavailable
+
 GIB = 2**30
 CPU = {"state": "measured", "usage_usec": 120000000, "user_usec": 90000000, "system_usec": 30000000}
 ZRAM_READING = {"state": "present", "data_bytes": 3 * GIB, "compressed_bytes": GIB}
@@ -32,6 +34,7 @@ def write_cgroup(path: Path, *, with_io: bool = True) -> None:
         "cpu.stat": "usage_usec 120000000\nuser_usec 90000000\nsystem_usec 30000000",
     }
     if with_io:
+        fields["io.pressure"] = "some avg10=0 total=750000\nfull avg10=0 total=125000"
         fields["io.stat"] = "\n".join(IO_LINES)
     for name, value in fields.items():
         written = (path / name).write_text(value + "\n")
@@ -39,9 +42,11 @@ def write_cgroup(path: Path, *, with_io: bool = True) -> None:
             raise AssertionError(f"empty cgroup fixture: {name}")
 
 
-def slice_reading(current: int, *, cpu: int = 0, identity: int = 42) -> dict[str, object]:
+def slice_reading(current: int, *, cpu: int = 0, identity: int = 42,
+                  io_stall_some_us: int | Unavailable = UNAVAILABLE, io_stall_full_us: int | Unavailable = UNAVAILABLE) -> dict[str, object]:
     return {
         "state": "present", "identity": identity, "current_bytes": current,
+        "io_stall_some_us": io_stall_some_us, "io_stall_full_us": io_stall_full_us,
         "swap_current_bytes": 2 * GIB, "max_bytes": 44 * GIB, "peak_bytes": 100 * GIB,
         "stat": {"anon": current // 4, "file": current // 2, "inactive_file": current // 4},
         "cpu": {"state": "measured", "usage_usec": cpu, "user_usec": cpu, "system_usec": 0},

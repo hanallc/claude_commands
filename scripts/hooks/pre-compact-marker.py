@@ -11,20 +11,14 @@ import fcntl
 import json
 import sys
 from datetime import UTC, datetime, timedelta
-from typing import Literal, TypedDict, cast
-
-
-class CompactionStart(TypedDict):
-    session_id: str
-    family: Literal["claude", "codex"]
-    started_at: str
+from typing import Literal, cast
 
 
 def main() -> int:
     try:
         from scripts.lib import conf
         from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
-        from scripts.hooks.compaction_marker import SESSION_ID_PATTERN, marker_folder
+        from scripts.hooks.compaction_marker import SESSION_ID_PATTERN, CompactionStart, marker_folder
 
         with conf.diagnostics(report=False) as diagnostics:
             retention = conf.read("compaction_marker").number("retention_hours")
