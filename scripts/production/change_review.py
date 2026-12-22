@@ -6821,24 +6821,6 @@ def _verdict_slots(path: Path, row: str, delivery: Path) -> delivery_state.Deliv
     return replace(slots, validation=validation)
 
 
-def _save_validation(path: Path, row: str, delivery: Path, cleared: str) -> None:
-    if item_changes.moved():
-        completed = cast(dict[str, str], json.loads(cleared)).get(COMPLETED_VALIDATION, "")
-
-        def edit(item: list_records.ListItem, key: str) -> list_records.ListItem:
-            details = cast(new_records.ChangeDetails, item.record_details[key]).copy()
-            pending = item_changes.pending_validation(details)
-            if not pending or pending.get("attempt", "") != completed:
-                return item
-            details["validation"] = {**pending, "completed_validation": completed}
-            return replace(item, record_details={**item.record_details, key: details})
-
-        write_text_atomic(delivery, cleared)
-        item_changes.edit_change(path, row, edit)
-    else:
-        write_text_atomic(delivery, cleared)
-
-
 @dataclass(frozen=True)
 class SavedValidationResult(VerdictAlreadyRecorded):
     clear_delivery: bool
@@ -6964,7 +6946,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             _edit(path, production, event.time.date(), lambda lines: _append_review_log(path, lines, local_row, event),
                   lambda _: f"review {local_row}", report_warning=warnings.append, row=local_row)
             with clear_change_later(path, local_row):
-                _save_validation(path, local_row, delivery, cleared)
+                write_text_atomic(delivery, cleared)
             return VerdictSaved(_validation_fault_output(shown), warnings)
         def publish(target: Path, text: str) -> None:
             assert isinstance(cleanup, PendingVerdictCleanup)
@@ -6982,7 +6964,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             result = _edit(path, production, day,
                            lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
                            lambda _: f'verdict {local_row}', publish=publish, row=local_row,
-                           report_warning=warnings.append)
+                           report_warning=warnings.append, validation=(attempt, verdict))
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report, validation_id=validation_id)
@@ -7045,8 +7027,10 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                 validation = slots.validation
                 attempt = "" if isinstance(validation, delivery_state.NoDelivery) else validation.attempt
                 verdict = ChangeVerdictKind.WORKS.value
+                # On an item, the attempt of an open check also names its verdict event and its result.
+                saved_attempt = attempt if attempt and item_changes.moved() else uuid4().hex
                 cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
-                                  list_target=LinkedVerdictTarget(keeper, identity, uuid4().hex, attempt))
+                                  list_target=LinkedVerdictTarget(keeper, identity, saved_attempt, attempt))
                 cleanup.save()
                 result = save_verdict(path, number, verdict, production, cleanup=cleanup)
                 if isinstance(result, VerdictRefused):
@@ -7054,7 +7038,7 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                     raise ChangeReviewError(result.reason)
                 if slots.validation_requested:
                     with clear_change_later(path, number):
-                        _save_validation(path, number, delivery, _cleared_validation(delivery, slots, linked=True))
+                        write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True))
             for warning in (*result.warnings, *cleanup.finish(lambda _: None)):
                 _print_warning(warning)
         except (ChangeReviewError, OSError, ValueError, VerdictDurabilityUnconfirmed) as error:

@@ -483,6 +483,38 @@ class ItemWrites(ListPageFixture):
             review.record_close_verdicts(MORTY.id, self.identity, [native])
         self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
 
+    def test_close_completes_an_open_check(self) -> None:
+        native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
+        validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
+        _ = delivery.write_text(json.dumps({"validation": validation}))
+        item = self.saved()
+        details = item.record_details[native] | {"validation": validation}
+        store = records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(item, record_details=item.record_details | {native: details}))
+        item_changes.drop_index()
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            review.record_close_verdicts(MORTY.id, self.identity, [native])
+        saved = self.saved()
+        self.assertEqual(saved.record_details[native].get("validation"),
+                         {**validation, "completed_validation": SLOT, "result": "works"})
+        event, = review_events.decode(item_changes.cells(saved, native)["Review log"])
+        day = event.time.date().isoformat()
+        for stage in ("closed", "withdrawn", "reopened"):
+            if stage == "withdrawn":
+                self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
+            elif stage == "reopened":
+                review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
+            with self.subTest(stage=stage):
+                before = self.saved()
+                result = review.save_verdict(self.path, native, "works", self.root, validation_id=SLOT)
+                assert isinstance(result, review.VerdictSaved)
+                self.assertIn(f"already has this verdict ({day})", result.lines[0])
+                self.assertEqual(self.saved(), before)
+
     def test_close_hidden(self) -> None:
         native = self.native()
         reason = "Only the test changes."
