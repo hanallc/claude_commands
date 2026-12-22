@@ -15787,16 +15787,34 @@ def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
 
 def _merge_command(ledger: Ledger, ticket: str) -> None:
     merged = ledger.ticket_merge(ticket)
-    if isinstance(merged, HeldReservationRelease):
-        print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
-        raise SystemExit(2)
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
     pending_holder = ""
-    if isinstance(merged, MergedWithPendingHolderRelease):
-        pending_holder = merged.line
-        merged = merged.not_built
-    for item in merged:
-        print(not_built_line(ledger.repo, item))
-    releases = ledger.release_merged_reservations(ticket)
+    blocked = None
+    releases: tuple[HeldReservationRelease, ...] = ()
+    if isinstance(merged, HeldReservationRelease):
+        if not rust:
+            print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
+            raise SystemExit(2)
+        blocked = merged.line
+    else:
+        if isinstance(merged, MergedWithPendingHolderRelease):
+            pending_holder = merged.line
+            merged = merged.not_built
+        for item in merged:
+            print(not_built_line(ledger.repo, item))
+        releases = ledger.release_merged_reservations(ticket)
+    if rust:
+        wake, lines, error = cast(tuple[bool, list[tuple[str, str]], str], _decision(
+            _inventory_writer(), "pipeline-merge-output", blocked, pending_holder,
+            [(r.line, r.still_held, r.holder_claim) for r in releases],
+            0 if blocked is not None else len(ledger.sync_waits())))
+        if wake:
+            _wake_sync_waiters(ledger.repo, ticket)
+        for stream, line in lines:
+            print(line, file=sys.stderr if stream == "stderr" else sys.stdout)
+        if error:
+            raise LedgerError(error)
+        return
     if ledger.sync_waits():
         _wake_sync_waiters(ledger.repo, ticket)
     release_errors: list[str] = []

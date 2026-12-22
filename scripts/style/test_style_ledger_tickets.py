@@ -3676,6 +3676,19 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 replies.append(self._held_output(copy))
                 self.assertEqual(replies[-1][0], 0)
 
+            with (mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)),
+                  mock.patch.object(copy, "ticket_merge", return_value=()),
+                  mock.patch.object(copy, "release_merged_reservations", return_value=()),
+                  mock.patch.object(style_ledger, "_wake_sync_waiters") as idle):
+                result = self.cli("ticket", "merge", "--id", "1")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                idle.assert_not_called()
+                with mock.patch.object(copy, "ticket_merge",
+                                       return_value=style_ledger.MergedWithPendingHolderRelease((), "waiting")):
+                    result = self.cli("ticket", "merge", "--id", "1")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", "style_ledger: waiting\n"))
+                idle.assert_not_called()
+
             with closing(sqlite3.connect(copy.database)) as db, db:
                 _ = db.execute("INSERT INTO sync_waits VALUES ('unit','now','token')")
             events: list[str] = []
