@@ -952,8 +952,37 @@ def _released_history(plan: family_move.Plan, proof: Proof) -> None:
     proof.check("a moved change has an old event to remove", False, 0)
 
 
+@contextmanager
+def _stored_row(plan: family_move.Plan) -> Generator[str]:
+    """Give one change with no item. Add a withdrawn row to a table when the List has no such change."""
+    stored = next((row["key"] for row in plan.records if row["item"] == family_move.STORED), "")
+    if stored:
+        yield stored
+        return
+    header = "| # | Change | Verdict |"
+    path = next(path for path in map(Path, dict.fromkeys(row["path"] for row in plan.records))
+                if header in path.read_text())
+    original = path.read_bytes()
+    lines = original.decode().split("\n")
+    start = next(index for index, line in enumerate(lines) if line.startswith(header))
+    columns = [cell.strip() for cell in lines[start].strip().strip("|").split("|")]
+    values = {"#": "C999999", "Change": "A stored change for the proof", "Verdict": change_review.WITHDRAWN, "Date": "2026-12-21"}
+    lines.insert(start + 2, "| " + " | ".join(values.get(column, "") for column in columns) + " |")
+    known = {key for key, _, _ in change_move.records()}
+    try:
+        _ = path.write_text("\n".join(lines))
+        key, = {key for key, _, _ in change_move.records()} - known
+        yield key
+    finally:
+        _ = path.write_bytes(original)
+
+
 def _stored_change(plan: family_move.Plan, proof: Proof, status: change_page.DeliveryStatus) -> None:
-    key = next(row["key"] for row in plan.records if row["item"] == family_move.STORED)
+    with _stored_row(plan) as key:
+        _send_stored(plan, proof, status, key)
+
+
+def _send_stored(plan: family_move.Plan, proof: Proof, status: change_page.DeliveryStatus, key: str) -> None:
     before = {item.id for item in the_list.records(plan.keeper, include_closed=True)}
     identity = send_hold.new_hold_id()
     words = "Check the archived change."
