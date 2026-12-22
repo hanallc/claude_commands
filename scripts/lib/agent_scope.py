@@ -45,7 +45,7 @@ def agent_scope_command() -> list[str]:
     systemd_run = os.environ.get("SYSTEMD_RUN", "systemd-run")
     settings = conf.read("codex_daemon")
     return [shutil.which(systemd_run) or systemd_run, "--user", "--scope", "--quiet", "--collect",
-            *process_stop.scope_slice_args(agents_slice(settings)), *agent_memory_properties(settings), "--"]
+            f"--slice={agents_slice(settings)}", *agent_memory_properties(settings), "--"]
 
 
 def agent_scope_prefix() -> tuple[list[str], str]:

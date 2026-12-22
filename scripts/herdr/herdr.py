@@ -55,7 +55,7 @@ from scripts.lib.agent_program import is_agent_process, is_claude_process as is_
 from scripts.lib import agent_scope
 from scripts.lib.agent_scope import agent_scope_command, agent_scope_prefix
 from scripts.lib import legacy_identity
-from scripts.lib import process_start
+from scripts.lib import process_start, process_stop
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import claude_transcript_candidates
@@ -6195,8 +6195,8 @@ def agent_base_environment(environment: dict[str, str], unset_environment: froze
                 or key in {"ANTHROPIC_API_KEY", "SHELL", "TMUX", "TMUX_PANE"}):
             del base_env[key]
     base_env.update(environment)
-    for identity in ("STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
-        _ = base_env.pop(identity, None)
+    for key in ("STAFF_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", process_stop.DETACHED_SLICE_ENV):
+        _ = base_env.pop(key, None)
     for key in unset_environment:
         _ = base_env.pop(key, None)
     return pane_reader.child_environment(base_env)
@@ -6441,7 +6441,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             removals = (prepared.unset_environment | {
                 "STAFF_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
                 "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
-                pane_launch.CLAUDE_FORK_NAME_ENV,
+                pane_launch.CLAUDE_FORK_NAME_ENV, process_stop.DETACHED_SLICE_ENV,
             }) - {"TERM", "COLORTERM"}
             script += ("for legacy_label in $(env); do case $legacy_label in SHOWRUNNER_*=*) "
                       'unset "${legacy_label%%=*}";; esac; done; '
