@@ -8616,82 +8616,93 @@ function releaseDraftRows(){
   retainedRows.delete(key);
   if(tableView.openItem===row) tableView.closeCard(key);
   row?.remove();
+  closedPending=pendingClosedRows(content);
+  if(closedPending.length) closedRowsVersion=null;
   tableView.replace();
   tableView.apply(false);
  }
 }
 reviewDraftsChanged=()=>queueMicrotask(releaseDraftRows);
+const sentWords=[];
 try{
  const saved=JSON.parse(sessionStorage.getItem(studioDraftKey) || '{}');
- for(const [key,draft] of saved.words ?? []) drafts.set(key,draft);
- for(const [key,draft] of saved.agents ?? []) agentDrafts.set(key,draft);
- for(const [key,edit] of saved.review ?? []) reviewDrafts.set(key,{edit,message:''});
- for(const [key,edit] of saved.linked ?? []) linkedReviewDrafts.set(key,{edit,message:''});
+ sentWords.push(...saved.sent ?? []);
+ for(const [key,draft] of saved.words ?? []){
+  if(draft.schedule?.requestId){
+   sentWords.push([key,draft.schedule,'schedule']);
+   delete draft.schedule;
+  }
+  if(draft.requestId){
+   sentWords.push([key,{requestId:draft.requestId,words:draft.words},'words']);
+   delete draft.requestId;
+   draft.words='';
+  }
+  if(hasText(draft)) drafts.set(key,draft);
+ }
+ for(const [key,draft] of saved.agents ?? []){
+  if(draft.requestId) sentWords.push([key,draft,'agents']);
+  else agentDrafts.set(key,draft);
+ }
+ for(const [kind,map] of [['review',reviewDrafts],['linked',linkedReviewDrafts]]){
+  for(const [key,edit] of saved[kind] ?? []){
+   if(edit.requestId) sentWords.push([key,edit,kind]);
+   else map.set(key,{edit,message:''});
+  }
+ }
 }catch{}
 addEventListener('pagehide',()=>{
  const edits=map=>[...map].filter(([,record])=>record.edit?.draft.feedback || record.edit?.draft.later)
   .map(([key,{edit}])=>[key,edit]);
  const fields=map=>[...map].filter(([,draft])=>hasText(draft)).map(([key,{words,stamp,schedule,requestId}])=>
   [key,{words,stamp,schedule,requestId}]);
- try{sessionStorage.setItem(studioDraftKey,JSON.stringify({words:fields(drafts),agents:fields(agentDrafts),
+ try{sessionStorage.setItem(studioDraftKey,JSON.stringify({sent:sentWords,words:fields(drafts),agents:fields(agentDrafts),
   review:edits(reviewDrafts),linked:edits(linkedReviewDrafts)}));}catch{}
 });
-function restoreStudioDrafts(){
- resumeReviewDrafts(reviewDrafts,(key,draft,result)=>{
-  reviewSaveOutcomeChanged(key,draft,result);
-  if(result.outcome==='refused') restoreMissingAnswers(rowIn(content,draft.edit.itemKey));
- });
- resumeReviewDrafts(linkedReviewDrafts,(key,draft,result)=>{
-  for(const frame of reviewDialog.querySelectorAll('iframe')) frame.reviewDraft?.settled(key,draft,result);
-  releaseDraftRows();
- });
- for(const map of [drafts,agentDrafts]) for(const [key,draft] of map){
-  const id=draft.requestId ?? draft.schedule?.requestId;
-  if(!id) continue;
-  const pending=saveOutbox.follow(id);
-  const agent=map===agentDrafts;
-  if(!pending){
-   delete (draft.schedule?.requestId===id ? draft.schedule : draft).requestId;
-   continue;
+function studioCopies(key){
+ return [...new Set([rowIn(content,key),activeListCard()?.item,activeDialogCard?.returnEditor?.card.item])]
+  .filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
+}
+function returnStudioWords([id,sent,kind],message){
+ const key=sent.itemKey ?? (kind==='agents' ? id.slice(0,id.lastIndexOf('/')) : id);
+ const copies=studioCopies(key);
+ if(kind==='linked'){
+  const record=returnReviewWords(linkedReviewDrafts,id,sent,message);
+  for(const frame of reviewDialog.querySelectorAll('iframe')) frame.reviewDraft?.returned(id,record);
+ }else if(kind==='review'){
+  const record=returnReviewWords(reviewDrafts,id,sent,message);
+  for(const item of copies) for(const form of recordDetails(item).querySelectorAll('[data-review-form]')){
+   if(reviewFormKey(form)===id) showReturnedReview(form,record);
   }
-  if(agent) draft.sending=draft.stored=true;
-  void pending.catch(()=>null).then(async response=>{
-   const result=await response?.json().catch(()=>null);
-   const saved=response?.ok && result && result.outcome!=='undone' && (result.applied!==false || result.words_saved);
-   const latest=map.get(key);
-   const itemKey=agent ? key.slice(0,key.lastIndexOf('/')) : key;
-   const item=rowIn(content,itemKey),detail=recordDetails(item);
-   if(agent){
-    const form=detail?.querySelector('[data-agent-reply="'+CSS.escape(key.slice(itemKey.length+1))+'"]');
-    delete draft.requestId;
-    draft.sending=draft.stored=false;
-    if(form) form.hidden=false;
-    if(saved && latest===draft){
-     map.delete(key);
-     if(form){form.elements.words.value='';form.elements.words.dispatchEvent(new Event('input'));}
-    }
-   }else{
-    const form=detail?.querySelector('[data-feedback-form]');
-    if(latest?.requestId===id){
-     delete latest.requestId;
-     if(saved){
-      form?.clearSentWords?.(draft.stamp,draft.words);
-      latest.words='';
-     }
-    }else if(latest?.schedule?.requestId===id){
-     delete latest.schedule.requestId;
-     if(saved){delete latest.schedule;form?.clearSchedule?.();}
-    }
-    if(form){
-     setCardSubmitting(form,false);
-     form.syncRepair?.();
-     syncPriorityButton(item,form);
-    }
-   }
-   restoreMissingAnswers(item);
-   releaseDraftRows();
-  });
+ }else if(kind==='agents'){
+  const words=appendWords(agentDrafts.get(id)?.words,sent.words);
+  agentDrafts.set(id,{words,error:message});
+  for(const item of copies){
+   const form=recordDetails(item).querySelector('[data-agent-reply="'+CSS.escape(id.slice(key.length+1))+'"]');
+   form?.restoreReply?.();
+  }
+ }else{
+  const latest=drafts.get(key);
+  const draft={...latest,stamp:(latest?.stamp ?? 0)+1,error:message};
+  if(kind==='schedule'){
+   draft.words??='';
+   draft.schedule={...sent,...latest?.schedule,words:appendWords(latest?.schedule?.words,sent.words)};
+   delete draft.schedule.requestId;
+  }else draft.words=appendWords(latest?.words,sent.words);
+  drafts.set(key,draft);
+  for(const item of copies) recordDetails(item).querySelector('[data-feedback-form]')?.restoreWords?.(draft);
  }
+ if(kind==='review' || kind==='agents') restoreMissingAnswers(copies[0]);
+}
+function restoreStudioDrafts(){
+ followSentWords(sentWords,(entry,message)=>{
+  if(message===null) return;
+  returnStudioWords(entry,message);
+  loadDraftRows();
+  tableView.apply(false);
+ });
+ loadDraftRows();
+}
+function loadDraftRows(){
  for(const key of new Set(draftKeys())){
   if(!pendingStudioRows.has(key) && !rowIn(content,key) && !missingRows.has(key)){
    missingRows.set(key,'');
@@ -9036,24 +9047,21 @@ function syncUnread(item,form,unread,unreadSort){
 const approvalStates=new WeakMap();
 const answerNotices=new Map();
 function restoreMissingAnswers(item){
- const detail=recordDetails(item),field=detail?.querySelector('[data-feedback-form] textarea[name=words]');
- if(!field || field.form.dataset.sending) return;
- const key=item.dataset.key,answers=[];
+ const detail=recordDetails(item);
+ if(!detail?.querySelector('[data-feedback-form] textarea[name=words]')) return;
+ const key=item.dataset.key;
  for(const [id,draft] of agentDrafts){
   if(!id.startsWith(key+'/') || draft.sending || draft.requestId ||
      detail.querySelector('[data-agent-reply="'+CSS.escape(id.slice(key.length+1))+'"]')) continue;
-  answers.push(draft.words);
+  returnStudioWords([key,draft,'words'],draft.error);
   agentDrafts.delete(id);
  }
- for(const [id,{edit}] of reviewDrafts){
+ for(const [id,{edit,message}] of reviewDrafts){
   if(edit?.itemKey!==key || edit.requestId || !edit.draft.feedback ||
      detail.querySelector('[data-studio-question-card="'+CSS.escape(id)+'"],[data-studio-change="'+CSS.escape(id)+'"]')) continue;
-  answers.push(edit.draft.feedback);
+  returnStudioWords([key,{words:edit.draft.feedback},'words'],message);
   reviewDrafts.delete(id);
  }
- if(!answers.length) return;
- field.value=[field.value,...answers].filter(Boolean).join('\n\n');
- field.dispatchEvent(new Event('input',{bubbles:true}));
 }
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
@@ -9575,7 +9583,7 @@ async function loadStudioQuestion(item,card,view){
 function bindStudioQuestion(item,card,form,view){
  const questionKey=card.dataset.studioQuestionCard;
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
- showNotice(tableView.actionNotice(item,questionKey));
+ showNotice(reviewDrafts.get(questionKey)?.message || tableView.actionNotice(item,questionKey));
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
@@ -10401,6 +10409,12 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
    if(repeatEdited) changes.repeat={choice,rule:customRule};
    if(Object.keys(changes).length) return {revision,number,...changes};
   },
+  restore:draft=>{
+   words.value=draft.words ?? savedWords;
+   if(draft.until!==undefined) until.value=pickerUntil=editedUntil=draft.until;
+   if(draft.repeat){choice=draft.repeat.choice;customRule=draft.repeat.rule;repeatEdited=true;}
+   update();
+  },
   clearWords:()=>{words.value=savedWords;update();},
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
   data:(action)=>{
@@ -10434,14 +10448,14 @@ function bindAgentReply(form,item,view){
  const sync=()=>{
   for(const button of form.querySelectorAll('[data-needs-words]')) button.disabled=!field.value.trim();
  };
- const draft=agentDrafts.get(key);
- if(draft){
-  field.value=draft.words;
-  notice.textContent=draft.error ?? '';
-  notice.hidden=!draft.error;
-  form.hidden=Boolean(draft.sending && draft.stored);
- }
- sync();
+ form.restoreReply=()=>{
+  const draft=agentDrafts.get(key);
+  field.value=draft?.words ?? '';
+  showActionFailure(notice,draft?.error);
+  form.hidden=Boolean(draft?.sending && draft.stored);
+  sync();
+ };
+ form.restoreReply();
  field.addEventListener('input',()=>{
   sync();
   if(field.value) agentDrafts.set(key,{words:field.value});
@@ -10788,17 +10802,24 @@ function bindFeedbackForm(form,view=tableView){
    if(retiredDraft || latest?.stamp>draftStamp) return;
    const schedule=waitingForm ? latest?.schedule : scheduleEditor?.draft();
    if(schedule && schedule.words===latest?.schedule?.words) schedule.requestId=latest?.schedule?.requestId;
-   drafts.set(key,{words:waitingForm ? latest?.words ?? '' : words.value,stamp:draftStamp,unconfirmed,schedule,
+   drafts.set(key,{error:latest?.stamp===draftStamp ? latest.error : undefined,words:waitingForm ? latest?.words ?? '' : words.value,stamp:draftStamp,unconfirmed,schedule,
     requestId:latest?.stamp===draftStamp ? latest.requestId : undefined});
    identity(matching() ?? fresh);
   };
   const retain=()=>{retainDraft();syncTell();};
   form.retainDraft=retainDraft;
-  form.clearSchedule=scheduleEditor?.clearWords;
+  form.restoreWords=latest=>{
+   draftStamp=latest.stamp;
+   words.value=latest.words;
+   if(latest.schedule) scheduleEditor?.restore(latest.schedule);
+   showActionFailure(notice,latest.error);
+   syncTell();
+  };
+  if(draft?.error) showActionFailure(notice,draft.error);
   bindActionWordsRetries(item,view);
   form.syncRepair=syncTell;
   form.applySavedState=applySavedState;
-  if(draft?.requestId || draft?.schedule?.requestId || (closedKeys.has(key) && !itemHasWords(key) && item.dataset.replyChip!=='answered') ||
+  if((closedKeys.has(key) && !itemHasWords(key) && item.dataset.replyChip!=='answered') ||
      clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
   syncPriorityButton(item,form);
   retain();

@@ -21,6 +21,7 @@ import sys
 import time
 import threading
 import unittest
+from itertools import product
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -1307,7 +1308,10 @@ window.fetch=async(url,options)=>{
  if(!new URLSearchParams(options.body).has('feedback')) return Response.json({});
  const id=new Headers(options.headers).get('X-Undo-Request');
  (parent.ids ??= []).push(id);
- return new Promise(resolve=>{window.completeSave=()=>resolve(Response.json({answer:'saved',words_saved:true,detail_closed:true}));});
+ return new Promise(resolve=>{
+  window.completeSave=refuse=>resolve(refuse ? Response.json({reason:'Try another layout.'},{status:400}) :
+   Response.json({answer:'saved',words_saved:true,detail_closed:true}));
+ });
 };
 """
         markup = markup.replace('const fixtureFetch=fetch', transport+'const fixtureFetch=fetch')
@@ -1327,27 +1331,40 @@ window.fetch=async(url,options)=>{
    location.reload();
    return;
   }
-  if(!send.disabled) failures.push('The restored card can submit a second save.');
+  if(send.disabled || form.elements.feedback.value) failures.push('Open an empty editor while the outbox sends.');
   await until(()=>window.completeSave,'The outbox did not resume.');
   const newer=NEWER;
   if(newer){
    form.elements.feedback.value=newer;
    form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   }
-  window.completeSave();
-  if(newer){
+  const refuse=REFUSE;
+  window.completeSave(refuse);
+  if(refuse){
+   await until(()=>form.elements.feedback.value.includes(words),'The refused words did not return.');
+   if(form.elements.feedback.value!==(newer?newer+'\n\n':'')+words || send.disabled)
+    failures.push('Keep both drafts in order.');
+   if(form.querySelector('[data-send-status]').textContent!=='Try another layout.') failures.push('Show the refusal.');
+  }else if(newer){
+   await until(()=>!JSON.stringify(sessionStorage).includes(words),'The sent words remain in storage.');
    await until(()=>send.isConnected && !send.disabled,'The edited card cannot send after recovery.');
    if(form.elements.feedback.value!==newer || !JSON.stringify(sessionStorage).includes(newer))
     failures.push('Keep the new words in the editor and storage.');
   }else await until(()=>!row() || !recordIsOpen(row()),'The saved card stayed open.');
   if(parent.ids.length!==2 || !parent.ids[0] || parent.ids[0]!==parent.ids[1]) failures.push('Keep one request ID. '+JSON.stringify(parent.ids));
-  if(JSON.stringify(sessionStorage).includes(words)) failures.push('The saved draft remains in storage.');
+  if(!refuse && JSON.stringify(sessionStorage).includes(words)) failures.push('The saved draft remains in storage.');
+  if(newer && !refuse){
+   form.requestSubmit(send);
+   await until(()=>parent.ids.length===3,'The newer words cannot send.');
+   if(parent.ids[2]===parent.ids[0]) failures.push('The newer words need a separate request.');
+   window.completeSave(false);
+  }
  }catch(error){failures.push(String(error));}
  await originalFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        for newer in ('', 'Send these new words.'):
-            with self.subTest(newer=newer):
-                script = probe.replace('NEWER', json.dumps(newer))
+        for newer, refuse in product(('', 'Send these new words.'), (False, True)):
+            with self.subTest(newer=newer, refuse=refuse):
+                script = probe.replace('NEWER', json.dumps(newer)).replace('REFUSE', json.dumps(refuse))
                 self.assertEqual(firefox_probe_results(markup.replace('</body>', script+'</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
