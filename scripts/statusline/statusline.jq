@@ -1,10 +1,12 @@
-# Render the assignment, path, account, model, usage and the adhoc review count.
-# statusline.sh supplies the shared rows of all sessions. A direct caller supplies the fields as arguments.
+# Render the assignment, path, account, model and usage.
+# statusline.sh supplies the staff file and the shared rows. A direct caller supplies the fields as arguments.
 
-# A session uses the shared rows for this many seconds before one new read starts (List 5965).
+# A draw starts one new read of the shared rows after this many seconds (List 5965).
 def shared_rows_seconds: 5;
-# The rows still show while that read runs. For older rows, the line waits for new rows.
+# A Codex footer shows its account label while that read runs. For an older label it waits for the read.
 def shared_rows_limit: 3 * shared_rows_seconds;
+# One draw in this many seconds can start a read, also after a read that failed. It is the time limit of a read.
+def shared_read_seconds: 30;
 
 def trim: gsub("^\\s+|\\s+$"; "");
 
@@ -90,8 +92,8 @@ def user_time($fmt):
 # alerts use. The response's own figure is a different counter and lags it.
 # That reading stands only while it is under 10 minutes old and its window has
 # not reset; otherwise the response's figure does, so the line never goes blank.
-def window($name; $live):
-  (($ARGS.named.labels // [])[0] // {} | .[(($ARGS.named.account // "") | gsub(" "; ""))] // {} | .[$name] // null) as $stored
+def window($account; $name; $live):
+  (($ARGS.named.labels // [])[0] // {} | .[($account | gsub(" "; ""))] // {} | .[$name] // null) as $stored
   | if ($stored | type) == "object"
        and ($stored.at | type) == "number" and (now - $stored.at) <= 600
        and (($stored.resets_at | type) != "number" or $stored.resets_at > now)
@@ -107,30 +109,53 @@ def usage($config; $label; $window; $fmt):
   | $label + " " + ("\($left)% left" | level_color($config; "left"; $left))
     + (if ($reset | type) == "number" then " until " + ($reset | user_time($fmt)) else "" end);
 
-# Select the fields of this session from the shared rows, with the state that statusline.sh acts on.
+# Give the staff rows of this machine. A missing or damaged file has no rows.
+def staff_rows:
+  [try ($ARGS.named.staff | fromjson | .rows[]) catch empty
+   | objects | select(.kind != "producer" and .kind != "test_producer" or (has("retired_producer") | not))];
+
+# Give the assignment text, its color role and the name of the review count file of one session.
+def session_fields($id):
+  staff_rows as $rows
+  | first(($rows[] | select(.current_session == $id)), null) as $row
+  | if $row == null then {assignment: "unassigned", role: "unassigned", count_file: $id}
+    else
+      ($row.name + " " + $row.kind) as $named
+      | first(($rows[] | select(.id == $row.parent) | " for " + .name), "") as $parent
+      | (if $row.kind | startswith("test_") then [$named, $row.kind]
+         elif $row.kind == "showrunner" then [$named, "showrunner"]
+         elif $row.kind == "worker" then ["worker", "worker"]
+         elif $row.kind == "producer" then [$row.name + " the producer", "producer"]
+         else [$row.name + " unit" + $parent, "unit-director"] end) as [$assignment, $role]
+      | {$assignment, $role, count_file: $row.id}
+    end;
+
+# Give the fields of this session, with the state that statusline.sh acts on.
 def shared_fields:
   .session_id as $id
+  | ($ENV.STATUSLINE_CODEX_HOME // "") as $codex_home
   | ($ARGS.named.shared | try fromjson catch null) as $shared
-  | (if ($shared | type) == "object" and $shared.key == $ARGS.named.key and ($shared.at | type) == "number"
-        and ($shared.sessions | type == "object"
-             and all(.[]; type == "array" and length == 3 and all(.[]; type == "string")))
-        and ($shared.codex_accounts | type == "object")
+  | (if ($shared | type) == "object" and ($shared.at | type) == "number" and ($shared.codex_accounts | type) == "object"
      then now - $shared.at else -1 end) as $age
-  | if $age >= 0 and $age <= shared_rows_limit then
-      ($shared.sessions[$id | strings] // ["unassigned", "unassigned", ""]) as [$assignment, $role, $adhoc]
-      | {state: (if $age <= shared_rows_seconds then "use" else "start \($shared.at)" end),
-         fields: {$assignment, $role, $adhoc,
-                  codex_account: ($shared.codex_accounts[$ENV.STATUSLINE_CODEX_HOME // ""] // "")}}
-    elif $ARGS.named.last == "" then {state: "wait"}
-    else {state: "none", fields: {}} end;
+  | session_fields($id | strings // "") as $fields
+  | (if $age >= 0 and $age <= shared_rows_seconds then "use"
+     elif $codex_home != "" and ($age < 0 or $age > shared_rows_limit) then
+       (if $ARGS.named.last == "" then "wait rows" else "none" end)
+     else "start \(now / shared_read_seconds | floor)" end) as $state
+  # A new session has no tokens. Its staff row can come after the first draw, from the SessionStart hook.
+  | {state: (if $codex_home == "" and $ENV.HERDR_ENV == "1" and $ARGS.named.last == ""
+                and $fields.role == "unassigned" and (.context_window.total_input_tokens? // 0) == 0
+             then "wait staff" else $state end),
+     fields: ($fields + {codex_account: ($shared.codex_accounts[$codex_home]? // "")})};
 
 (if type == "object" then . else error("Expected one status payload") end)
 | ($ARGS.named | has("shared")) as $from_shell
 | (if $from_shell then shared_fields else {state: "use", fields: $ARGS.named} end) as {$state, fields: $render}
-| if $state == "wait" then "wait\n" + tojson else
+| if $state | startswith("wait ") then "\($state)\n" + tojson else
 ($ARGS.named.colors // "" | color_config) as $colors
-| (if ($render.codex_account // "" | type) == "string" and ($render.codex_account // "") != "" then
-     $render.codex_account
+| (if ($ENV.STATUSLINE_CODEX_HOME // "") != "" then
+     # The label of the Claude config home never names a Codex account.
+     ($render.codex_account | strings // "")
    elif ($ARGS.named.legacy_home // "") == "1" then
      ($ARGS.named.home_config // "" | try (fromjson | .oauthAccount.emailAddress // "") catch "") as $login
      | if ($login | type) == "string" and $login != "" then ($ARGS.named.account // "") else "" end
@@ -165,21 +190,17 @@ def shared_fields:
         then level_color($colors; "tokens"; $context.total_input_tokens * 100 / $context.context_window_size)
         else . end),
      # The 5-hour window shows only when under 10% of it is left (user, 2026-10-18).
-     (window("five_hour"; .rate_limits.five_hour?) as $five_hour
+     (window($account; "five_hour"; .rate_limits.five_hour?) as $five_hour
       | select((remaining($five_hour) // 100) < 10)
       | usage($colors; "5-hour"; $five_hour; "%H:%M")),
-     usage($colors; "weekly"; window("weekly"; .rate_limits.seven_day?); "%a %H:%M")
+     usage($colors; "weekly"; window($account; "weekly"; .rate_limits.seven_day?); "%a %H:%M")
    ] | join(" | ")) as $second_line
-# List 1096 (nate, 2026-12-01): the Review row shows only the adhoc review items.
-| ($render.adhoc // ""
-   | if . == "" then ""
-     else "Review: " + (sub("(?<count>[0-9]+) (?<word>adhoc items?)";
-                            "\u001b[1m\(.count)\u001b[22m \(.word)" | color($colors; "counts.adhoc_items")))
-     end) as $review_row
-| [$first_line, $second_line, $review_row] | map(select(. != "")) | join("\n")
+| [$first_line, $second_line] | map(select(. != "")) | join("\n")
 | if $from_shell then
-    # The shell reads the branch of a unit's folder and adds it to the end of the first row.
+    # The shell adds the branch of a unit's folder to the end of the first row, and the review count as the last row.
     "\($state)\n"
+    + ($render.count_file | if test("\\A[A-Za-z0-9_-]+\\z") then . else "" end) + "\n"
+    + (" " | color($colors; "counts.adhoc_items") | .[:index(" ")]) + "\n"
     + (if ($render.role | . == "unit-director" or . == "test_unit") and ($d | contains("\n") | not) then $d else "" end)
     + "\n" + .
   else . end

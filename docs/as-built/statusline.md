@@ -1,51 +1,58 @@
 # Status line
 
-## Shared rows of all sessions
+## The own session: new at each draw
 
-One file holds the status line fields of every session: `~/.local/state/showrunner/counts/statusline/rows.json`.
-Each session reads this file, so 25 sessions cost one read of the sources and not 25 reads (List 5965).
-The file holds these fields.
+`statusline.sh` starts one `jq` process for each draw. These fields are as old as the draw, 0 seconds:
 
-- the assignment, the color role and the adhoc review count of each session,
-- the account label of each Codex home.
+- the assignment and its color role, which `statusline.jq` takes from the staff row of the session in `staff.json`,
+- the open review count, which the shell reads from `~/.local/state/adhoc_review/<staff id>`, or `<session id>` with no staff row,
+- the folder, the branch, the model, the usage and the account of a Claude session.
+
+Nothing draws an idle tab again. Its line stays as the last draw made it, until the next event of that session.
+A change by the session itself comes before the draw at the end of its turn, so the line is then correct.
+A session with no row in `staff.json` shows `unassigned`.
+
+The SessionStart hook writes the staff row of a new session, and the first draw can come before that write.
+A Claude session in Herdr with no staff row and no tokens draws again each second, for `staff_wait_seconds` (10 seconds) at most.
 
 The status line shows no For you row.
-The status line on natedev starts the comparison refresh that Studio and the Rebuilds page read.
-The Mac status line refreshes the comparison cache for its local review server.
-Both machines check the comparison cache without reading the rebuild requests.
 
-`statusline.sh` starts one `jq` process for each draw.
-The shared file must contain objects for `sessions` and `codex_accounts`.
-Each session entry must contain exactly three strings in an array.
-If the file has the wrong format, the line waits for new rows.
-If the read fails, the line keeps the local fields.
+## Shared rows of all sessions
 
-`statusline.jq` selects the session fields and checks the age of the rows.
+One file holds the account label of each Codex home: `~/.local/state/showrunner/counts/statusline/rows.json`.
+A Codex footer reads its label there. A session with `CONF_DIR` uses its own file, in a folder of that name below `statusline`.
+Only the owner can read the file.
 
-| Age of the rows | What the line does |
-| --- | --- |
-| Up to 5 seconds | It shows the rows. |
-| 5 to 15 seconds | It shows the rows once more. One session starts `assignment.py` in the background. |
-| More than 15 seconds, or no usable file | It waits for `assignment.py` to make new rows. |
-| No new rows after that wait | It omits the assignment and keeps the other local fields. |
+The read that makes the file also starts the comparison refresh. Studio and the Rebuilds page read that comparison on natedev.
+On the Mac, the local review server reads it. For this reason a Claude line starts the read too.
+
+| Age of the rows | A Claude line | A Codex footer |
+| --- | --- | --- |
+| Up to 5 seconds | It starts no read. | It shows the label. |
+| 5 to 15 seconds | It starts a read in the background. | It shows the label and starts a read in the background. |
+| More than 15 seconds, or no usable file | It starts a read in the background. | It waits for the read. |
+| No new rows after that wait | | The draw fails, and the footer server keeps its last good footer. |
 
 `shared_rows_seconds` in `statusline.jq` is the one value of the period. The limit of 15 seconds is three periods.
+A Codex footer never shows the label of the Claude config home.
 
 No service runs. `assignment.py` starts only when a session draws its line, and it ends after one read.
-A file `claim-<time>` beside the rows lets only one session start the background read. The read removes the claims.
+A file `claim-<period>` beside the rows lets only one session start the background read. A period has 30 seconds.
+A read that succeeds removes the claims that were there when it started. A claim that appears during the read stays for the next read.
+A read that fails leaves its claim, so the next try comes in the next period.
 `rows.lock` lets one read run at a time. A second read that waited uses the rows of the first read.
 A read that takes more than 30 seconds stops and releases the lock.
-The rows name their home, staff file and state folders. A session with other sources makes its own rows.
-
-The folder, the model, the account, the usage and the branch do not come from the shared rows. They are new at each draw.
 
 ## Codex
 
 Codex starts a Python MCP server for the status line.
 Each resource read supplies the displayed thread in `com.openai/codex-statusline-state`.
 The server uses the thread ID and working folder to identify the current reader.
-It runs `statusline.sh`, which reads the shared rows.
+It runs `statusline.sh`. The staff row and the review count are new at each run. The account label comes from the shared rows.
 
 The server keeps only the last styled footer.
 It reuses that footer for `REUSE_SECONDS` (5 seconds) when the thread, the folder, the payload and the minute match.
+With this reuse, the assignment and the review count in a footer are up to 5 seconds old.
+The account label is up to 20 seconds old: 15 seconds in the shared rows and 5 seconds of reuse.
+When draws fail, the server keeps the last good footer and adds its age to the first row (List 5670).
 After each reply, the server releases the input line and decoded request before it reads again.

@@ -1,8 +1,9 @@
 # shellcheck shell=sh
 # Source this file from the statusLine command with statusline set to this folder.
 # Read the account, colors, zone, quota labels and branch with shell builtins.
-# One file holds the rows of all sessions (List 5965). The shell only reads it, and jq tells how old it is.
-# assignment.py makes the file again, at most once in each period, and only while a session draws its line.
+# jq reads the staff row of the session, so the assignment is current at each draw. The shell reads the review count.
+# One shared file holds the Codex account labels (List 5965). assignment.py makes it again, at most once in each
+# period, and only while a session draws its line. It also starts the comparison refresh.
 
 : "${statusline:?}"
 
@@ -48,20 +49,21 @@ export TZ="${zone:-America/New_York}"
 # NixOS's glibc finds zone files only through TZDIR; a bare environment would get UTC.
 [ -n "${TZDIR:-}" ] || [ ! -d /etc/zoneinfo ] || export TZDIR=/etc/zoneinfo
 
-shared_folder="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}/counts/statusline"
+# A session with its own settings has its own shared file.
+shared_folder="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}/counts/statusline${CONF_DIR:+/$CONF_DIR}"
 shared="$shared_folder/rows.json"
-# A reader with other sources never uses the shared rows of this one.
-shared_key="$HOME|$staff|${CONF_DIR:-}|${SHOWRUNNER_STATE_DIR:-}"
+# A new session waits this many seconds for the SessionStart hook to write its staff row.
+staff_wait_seconds=10
 
 set -- -r --arg pwd "$PWD" --arg account "$account" --arg legacy_home "$legacy_home" --rawfile home_config "$home_config" \
-  --slurpfile labels "$labels" --arg key "$shared_key" \
+  --slurpfile labels "$labels" --rawfile staff "$staff" \
   --rawfile colors "$colors" -f "$statusline/statusline.jq"
 
 newline='
 '
 
-# Give the state of the shared rows on the first line. For "wait", the payload follows.
-# Else the folder of the branch follows, then the rows. The argument "last" gives rows in each state.
+# Give the state on the first line. After "wait", the payload follows. Else the name of the review count file,
+# the color of the review count, the folder of the branch and the rows follow. The argument "last" ends each wait.
 draw() {
   rows=$shared
   [ -r "$rows" ] || rows=/dev/null
@@ -69,7 +71,7 @@ draw() {
 }
 
 make_shared_rows() {
-  CONF_DIR="$config_dir" STAFF_FILE="$staff" STATUSLINE_SHARED_ROWS="$shared" STATUSLINE_SHARED_KEY="$shared_key" \
+  CONF_DIR="$config_dir" STATUSLINE_SHARED_ROWS="$shared" \
     "$statusline/../lib/py" --isolated "$statusline/assignment.py" </dev/null >/dev/null
 }
 
@@ -99,30 +101,65 @@ branch_of() {
   esac
 }
 
+# Print the open review count of the session. The writer keeps a whole number in the file.
+review_row() {
+  [ -n "$1" ] || return 0
+  count=
+  { read -r count < "$HOME/.local/state/adhoc_review/$1"; } 2>/dev/null
+  case $count in ''|*[!0-9]*) return 0 ;; esac
+  [ "$count" -gt 0 ] || return 0
+  word=items
+  [ "$count" -ne 1 ] || word=item
+  printf 'Review: %s\033[1m%s\033[22m adhoc %s' "$2" "$count" "$word"
+  [ -z "$2" ] || printf '\033[0m'
+  printf '\n'
+}
+
+# Move the first line of the drawn text to "line".
+next_line() {
+  line=${drawn%%"$newline"*}
+  drawn=${drawn#*"$newline"}
+}
+
 drawn=$(draw --arg last "" "$@") || exit 1
-state=${drawn%%"$newline"*}
-drawn=${drawn#*"$newline"}
-case $state in
-  wait)
-    make_shared_rows
-    drawn=$(printf '%s' "$drawn" | draw --arg last 1 "$@") || exit 1
-    drawn=${drawn#*"$newline"}
-    ;;
+next_line
+waited=0
+while [ "$line" = "wait staff" ]; do
+  sleep 1
+  waited=$((waited + 1))
+  last=
+  [ "$waited" -lt "$staff_wait_seconds" ] || last=1
+  drawn=$(printf '%s' "$drawn" | draw --arg last "$last" "$@") || exit 1
+  next_line
+done
+if [ "$line" = "wait rows" ]; then
+  make_shared_rows
+  drawn=$(printf '%s' "$drawn" | draw --arg last 1 "$@") || exit 1
+  next_line
+  # The Codex footer keeps its last good footer when this draw fails.
+  [ "$line" != none ] || exit 1
+fi
+case $line in
   "start "*)
-    # The first session that creates the claim starts one refresh. The refresh removes the claims.
-    if (set -C && : > "$shared_folder/claim-${state#start }") 2>/dev/null; then
+    # The first session that creates the claim starts one read. A read that succeeds removes the claims before it.
+    [ -d "$shared_folder" ] || mkdir -p "$shared_folder" 2>/dev/null
+    if (set -C && : > "$shared_folder/claim-${line#start }") 2>/dev/null; then
       # The refresh closes the output of this draw. A reader waits until each process that holds it ends.
       { exec >/dev/null 2>&1; make_shared_rows; } &
     fi
     ;;
 esac
-folder=${drawn%%"$newline"*}
-drawn=${drawn#*"$newline"}
+next_line
+count_file=$line
+next_line
+count_color=$line
+next_line
 branch=
-[ -z "$folder" ] || branch=$(branch_of "$folder")
+[ -z "$line" ] || branch=$(branch_of "$line")
 if [ -n "$branch" ]; then
   first=${drawn%%"$newline"*}
   printf '%s | %s%s\n' "$first" "$branch" "${drawn#"$first"}"
 else
   printf '%s\n' "$drawn"
 fi
+review_row "$count_file" "$count_color"
