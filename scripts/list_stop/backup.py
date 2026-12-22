@@ -153,8 +153,13 @@ def _restore_store(store: Store, wanted: Entries, copy: Path) -> None:
             write_bytes_atomic(path, (copy / name).read_bytes(), mode=entry["mode"])
 
 
+def size(folder: Path) -> int:
+    """Count the bytes of the files of a backup."""
+    return sum((Path(current) / name).lstat().st_size for current, _, names in os.walk(folder) for name in names)
+
+
 def remove(folder: Path) -> None:
-    """Remove a backup that no recovery needs."""
+    """Remove a backup that no recovery needs. Only a test or a proof calls this, for its own backup."""
     for current, _, _ in os.walk(folder):
         Path(current).chmod(0o700)
     shutil.rmtree(folder)

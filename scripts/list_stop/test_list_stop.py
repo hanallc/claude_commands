@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import date
 from pathlib import Path, PurePosixPath
 from typing import IO, cast, override
@@ -228,6 +228,18 @@ class ListStopTest(unittest.TestCase):
                 self.assertEqual(self.item.read_text(encoding="utf-8"), "old")
                 self.assertFalse(self.item.with_name("L2.md").exists())
                 self.assertFalse(admission.is_stopped())
+
+    def test_a_new_stop_keeps_the_backup_of_the_last_stop_and_names_its_path_and_size(self) -> None:
+        with list_stop.list_stop("first") as stop:
+            stop.back_up()
+        kept = stop.record.backup
+        before = {path: path.lstat().st_mode for path in kept.rglob("*")}
+        shown = io.StringIO()
+        with redirect_stdout(shown), list_stop.list_stop("second") as stop:
+            stop.back_up()
+        self.assertEqual({path: path.lstat().st_mode for path in kept.rglob("*")}, before)
+        self.assertEqual((kept / "list/owner/list/L1.md").read_text(encoding="utf-8"), "old")
+        self.assertRegex(shown.getvalue(), rf"^The backup of the last stop stays: {kept} \(0\.0 MB\)\. Remove it by hand\.\n$")
 
     def test_a_change_that_fails_gives_back_the_old_data(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "the change failed"):

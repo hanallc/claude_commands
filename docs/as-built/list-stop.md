@@ -79,7 +79,7 @@ A restore removes a named file that was absent at the backup. It changes no othe
 An `only.<name>` row selects the paths of a store. A restore changes no other path.
 The List caches read the stamp of each file, so a restored file is read again. They are not in the backup.
 A restore first checks the backup. Then it changes only the paths that are different, and checks the result.
-The next stop removes the backup of a released stop.
+The next stop keeps the backup of a released stop, and prints its path and size. A person removes it later by hand.
 
 ## The proof
 
