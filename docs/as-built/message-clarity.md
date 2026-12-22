@@ -216,27 +216,16 @@ If the wait expires before acceptance, Send checks the key again and saves the u
 Send reports `KEPT` after the save. The group timer controls delivery.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
-Send replaces a small `keys.json` atomically.
-For a large file, Send appends one line to `keys.changes` under the shared lock.
-Each line contains all changed records from one write. A null value removes a key.
-The last change for a key takes precedence over the base.
-A reader ignores an incomplete final line. The next writer removes that part.
+Send replaces `keys.json` atomically when the size limit is absent or the base is below the limit.
+At or above the limit, Send appends one line to `keys.changes` under the shared lock.
+Each line contains all edits from one write. A null value removes a key.
+Readers always apply the changes to the current base. The last edit for each key takes precedence.
+If the base changes during a read, the reader tries again up to three reads in total.
+Readers ignore an incomplete final line. The next writer removes that part.
 A strict reader reports damage to a complete line.
-If the base changes during a read, the reader tries again, up to three reads in total.
-Send reads `key_file_join_bytes` from `config/send.conf` at each use.
-Below this size, Send writes the full base. If the setting is unavailable during installation, Send also uses full writes.
-When the changes reach this size, Send replaces the base with the combined records before it removes the change file.
+When the changes reach the limit, Send combines both files.
+Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
 The same rules apply in `notice-recovery`.
-
-Readers apply the changes even if an older program replaces the base with a small file.
-Changes to different keys survive. If both programs change the same key, the change file takes precedence.
-The older program can lose its edit to that key.
-Send immediately joins the files when it clears `once_accepted` or `once_confirmed`. An older reader then sees the clear.
-For an unchanged acceptance from the base, Send writes `"base"` in the change record.
-Readers use the current base for that field. This preserves a clear from an older writer.
-Send saves the final edit before the join. A stop after replacement can leave both files.
-A reader can safely apply the same changes again.
-A full write includes the changes and removes the change file after replacement.
 
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.

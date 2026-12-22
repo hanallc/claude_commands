@@ -22,7 +22,7 @@ from typing import Callable, TextIO, cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, process_stop
+from scripts.lib import process_stop
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold
 from scripts.production import staff
@@ -831,7 +831,7 @@ class MessageKeyTests(unittest.TestCase):
         review_hold.prepare_message_keys(self.root)
 
     def limit(self, size: int) -> None:
-        _ = write_config_fixture(self.root / "send.conf", f"key_file_join_bytes={size}")
+        _ = (self.root / "send.conf").write_text(f"# whole: 1..\nkey_file_join_bytes={size}\n")
 
     def read(self) -> review_hold.MessageKeyRecords:
         records = review_hold.read_message_keys(self.root, require_readable=True)
@@ -892,16 +892,16 @@ class MessageKeyTests(unittest.TestCase):
         records = self.read()
         records["one"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
-        original = Path.open
+        original = cast(Callable[[Path], dict[str, object]], getattr(review_hold, "_read_changes"))
 
-        def replace_base(path: Path, mode: str) -> io.BufferedReader:
+        def replace_base(path: Path) -> dict[str, object]:
             if path == self.changes and replacement.exists():
                 os.replace(replacement, self.base)
-            return cast(io.BufferedReader, original(path, mode))
+            return original(path)
 
         replacement = self.root / "replacement"
         _ = replacement.write_bytes(b'{"replacement":{}}')
-        with mock.patch.object(Path, "open", replace_base):
+        with mock.patch.object(review_hold, "_read_changes", replace_base):
             self.assertEqual(review_hold.read_message_keys(self.root, require_readable=True),
                              {"replacement": {}, "one": {"last": {}}})
 
@@ -980,10 +980,12 @@ class MessageKeyTests(unittest.TestCase):
         records = self.read()
         records["new"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
-        with mock.patch.object(conf, "read", side_effect=conf.Unusable("install")):
+        _ = (self.root / "send.conf").write_text("")
+        with redirect_stderr(io.StringIO()) as errors:
             fresh = cast(dict[str, object], review_hold.read_message_keys(self.root, require_readable=True))
             self.assertEqual(fresh["new"], records["new"])
             review_hold.write_message_keys(self.root, fresh)
+        self.assertEqual(errors.getvalue(), "")
         self.assertFalse(self.changes.exists())
         self.assertEqual(json.loads(self.base.read_bytes()), fresh)
 

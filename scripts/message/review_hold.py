@@ -207,12 +207,12 @@ KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 
 
-def key_file_join_bytes() -> int:
-    try:
-        return conf.read("send").whole("key_file_join_bytes")
-    except conf.Unusable:
-        # Use full writes while the installed configuration lacks this setting.
-        return sys.maxsize
+def key_file_join_bytes() -> int | None:
+    config = conf.read("send")
+    key = "key_file_join_bytes"
+    if not isinstance(config.settings, dict) or config.effective_key(key) not in config.settings:
+        return None
+    return config.whole(key)
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -236,57 +236,27 @@ def _read_changes(path: Path) -> dict[str, object]:
     return changes
 
 
-def _receipt_fields(record: object, expected: object) -> set[str]:
-    if not isinstance(record, dict):
-        return set()
-    fields = cast(dict[str, object], record)
-    return {name for name in ("once_accepted", "once_confirmed") if fields.get(name) == expected}
-
-
-def _with_base_receipts(record: object, base: object) -> object:
-    """An unrelated change must not restore an acceptance that an old sender cleared."""
-    inherited = _receipt_fields(record, "base")
-    if not inherited:
-        return record
-    result = cast(dict[str, object], record).copy()
-    accepted = _receipt_fields(base, True)
-    for name in inherited:
-        if name in accepted:
-            result[name] = True
-        else:
-            del result[name]
-    return result
-
-
 class MessageKeyRecords(MutableMapping[str, object]):
     """Read a changed key first. Decode a base record only when a caller needs it."""
 
     def __init__(self, text: bytes, changes: dict[str, object]) -> None:
         self.text: bytes = text
         self.changes: dict[str, object] = changes
-        self.base_records: dict[str, object] = {}
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
-
-    def _base_record(self, key: str) -> object:
-        if not self.text:
-            return self.base_records.get(key)
-        prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
-        start = self.text.find(prefix)
-        if start < 0:
-            return None
-        end = self.text.index(b"\n", start + 1)
-        return cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
 
     def _locate(self, key: str) -> None:
         if key in self.before:
             return
         if key in self.changes:
             value = self.changes[key]
-            if _receipt_fields(value, "base"):
-                value = _with_base_receipts(value, self._base_record(key))
         else:
-            value = self._base_record(key)
+            prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
+            start = self.text.find(prefix)
+            value = None
+            if start >= 0:
+                end = self.text.index(b"\n", start + 1)
+                value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
         self.before[key] = value
         if value is not None:
             self.loaded[key] = deepcopy(value)
@@ -309,19 +279,12 @@ class MessageKeyRecords(MutableMapping[str, object]):
     @override
     def __iter__(self) -> Iterator[str]:
         if self.text:
-            self.base_records = cast(dict[str, object], json.loads(self.text))
+            records = cast(dict[str, object], json.loads(self.text))
+            records.update(self.changes)
+            self.changes = records
             self.text = b""
-        keys = dict.fromkeys(self.base_records)
-        for key, value in self.changes.items():
-            if value is None:
-                _ = keys.pop(key, None)
-            else:
-                keys[key] = None
-        for key in self.before:
-            if key in self.loaded:
-                keys[key] = None
-            else:
-                _ = keys.pop(key, None)
+        keys = dict.fromkeys(self.loaded)
+        keys.update(dict.fromkeys(key for key, value in self.changes.items() if value is not None and key not in self.before))
         return iter(keys)
 
     @override
@@ -335,31 +298,18 @@ class MessageKeyRecords(MutableMapping[str, object]):
         base = directory / "keys.json"
         path = directory / "keys.changes"
         # A stop after the rename can leave both files. They must agree on the last edit.
-        publish_clear = False
-        changes_to_save = updates.copy()
-        for key, value in updates.items():
-            prior = _receipt_fields(self.before[key], True)
-            if not prior:
-                continue
-            retained = _receipt_fields(value, True)
-            if prior - retained:
-                # An old reader cannot see a clear in the change file alone.
-                publish_clear = True
-            elif inherited := prior & _receipt_fields(self._base_record(key), True):
-                entry = cast(dict[str, object], value).copy()
-                entry.update(dict.fromkeys(inherited, "base"))
-                changes_to_save[key] = entry
-        size = _append_changes(path, changes_to_save)
         limit = key_file_join_bytes()
-        if publish_clear or size >= limit or base.stat().st_size < limit:
+        if limit is None:
+            write_message_keys(directory, dict(self))
+            self.before.update(deepcopy(updates))
+            return
+        size = _append_changes(path, updates)
+        if size >= limit or base.stat().st_size < limit:
             text = base.read_bytes()
             changes = _read_changes(path)
             if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
                 data = _joined_keys(text, changes)
                 write_bytes_atomic(base, data)
-                self.text = data
-                self.base_records.clear()
-                self.changes.clear()
             else:
                 records = cast(dict[str, object], json.loads(text))
                 _apply_changes(records, changes)
@@ -371,16 +321,12 @@ class MessageKeyRecords(MutableMapping[str, object]):
 def _joined_keys(text: bytes, changes: dict[str, object]) -> bytes:
     """Decode only the key on each line. Copy unchanged records intact."""
     decoder = json.JSONDecoder()
-    rows: list[bytes] = []
+    rows = [_key_line(key, value) for key, value in changes.items() if value is not None]
     for line in text[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n"):
         if line:
             key, _ = cast(tuple[str, int], decoder.raw_decode(line.decode("ascii")))
             if key not in changes:
                 rows.append(line)
-            elif _receipt_fields(changes[key], "base"):
-                original = cast(dict[str, object], json.loads(b"{" + line + b"}"))
-                changes[key] = _with_base_receipts(changes[key], original[key])
-    rows.extend(_key_line(key, _with_base_receipts(value, None)) for key, value in changes.items() if value is not None)
     return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
 
 
@@ -389,7 +335,7 @@ def _apply_changes(records: dict[str, object], changes: dict[str, object]) -> No
         if value is None:
             _ = records.pop(key, None)
         else:
-            records[key] = _with_base_receipts(value, records.get(key))
+            records[key] = value
 
 
 def _remove_changes(path: Path) -> None:
@@ -425,7 +371,8 @@ def prepare_message_keys(directory: Path) -> None:
     try:
         with path.open("rb") as stream:
             source = os.fstat(stream.fileno())
-            if source.st_size < key_file_join_bytes() or stream.read(len(KEY_HEADER)) == KEY_HEADER:
+            limit = key_file_join_bytes()
+            if limit is None or source.st_size < limit or stream.read(len(KEY_HEADER)) == KEY_HEADER:
                 return
             _ = stream.seek(0)
             records = cast(object, json.load(stream))
@@ -466,7 +413,8 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
                     continue
                 if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
                     continue
-                if source.st_size >= key_file_join_bytes() and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                limit = key_file_join_bytes()
+                if limit is not None and source.st_size >= limit and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
                     return MessageKeyRecords(data, changes)
                 decoded = cast(object, json.loads(data))
                 if changes:

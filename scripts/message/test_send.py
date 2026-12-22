@@ -3725,7 +3725,10 @@ class SendTests(SendFixture):
         self.session("id-1", "recipient")
         base = send.STATE / "keys.json"
         changes = send.STATE / "keys.changes"
-        _ = write_config_fixture(self.root / "config/send.conf", "key_file_join_bytes=512")
+        config = self.root / "config/send.conf"
+        _ = write_config_fixture(config)
+        lines = [line for line in config.read_text().splitlines() if not line.startswith("key_file_join_bytes=")]
+        _ = config.write_text("\n".join(lines) + "\n")
         for old_sends in (True, False):
             with self.subTest(old_sends=old_sends):
                 key = f"install-{old_sends}"
@@ -3738,7 +3741,7 @@ class SendTests(SendFixture):
                 else:
                     with send.key_states(require_readable=True) as states:
                         states[key]["notice_failures"] = 1
-                    self.assertIn(key, changes.read_text())
+                self.assertFalse(changes.exists())
                 old = cast(send.KeyStates, json.loads(base.read_bytes()))
                 if not old_sends:
                     del old[key]["once_accepted"]
@@ -3753,6 +3756,7 @@ class SendTests(SendFixture):
                     ]))
                 self.assertEqual(result.outcome, "sent", result.detail)
                 self.assertIn(key, [message.text for message in self.relayed])
+                self.assertFalse(changes.exists())
 
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
