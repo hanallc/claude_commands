@@ -932,15 +932,25 @@ The console badge can show a partial count from readable sources.
 Review requests For you rows with `for-you=1` on index requests.
 The server omits those rows from index responses to older tabs.
 
-`/console/review.html` is the Review navigation page.
-Old Questions and Investigations addresses redirect to Review with their type filter.
-The redirect retains the owner, filters, sort and open item.
-The old Changes address redirects to Review. A Changes address with a record key opens its card.
-Legacy `row` fields become `item` fields.
-Old Investigations links with `show=not-read`, `show=answer ready`, or `show=read` select Open.
-Old Investigations links with `show=open` select Open.
-Old Investigations links with `show=all` select All.
-Legacy investigation owner filters retain the exact record owner.
+`/console/review.html` accepts Review links, including old notices and evidence.
+The server checks the family route for each selected record.
+For a source family, Review handles the link.
+The old Questions and Investigations pages select the Review type.
+The old Changes page opens Review or the selected card.
+
+For a moved family, `old_addresses.py` reads the query or the saved place in the console address.
+A small page sends fragment fields to the same server on the same origin.
+The Review lookup uses the owner or source unit to select a short ID.
+A verified key opens its Studio item or stored question.
+An unfiled record opens the shared Studio card by full key.
+A missing or ambiguous ID shows a message and a link to Studio.
+
+Studio keeps the supported type, owner, search, Show, sort and selection fields.
+The source owner supplies the owner when the link has no owner.
+The server translates each key in a linked set to its Studio item key.
+It omits filters that have no Studio equivalent.
+A filter without a type or record opens Studio only when all five families use the List.
+The Review body, filed, index and version reads keep their response formats.
 The Review navigation entry uses the Lucide `inbox` icon.
 Selected-row snapshots retain their signed legacy forms.
 
@@ -2671,7 +2681,7 @@ The review card shows its own title above its metadata.
 Opening a review from the State cell expands that item.
 Close and Escape restore the open item's position in the viewport after a refresh.
 They return focus to the source link and scroll it into view if necessary.
-Review links outside a List item keep their Review page destination.
+Review links outside a List item follow the route of the record family.
 The metadata shows the Waiting reason and urgency when available.
 The header reserves a 52 px row for the save status and Show updates.
 A revision conflict keeps the current body and draft until the user selects Show updates.

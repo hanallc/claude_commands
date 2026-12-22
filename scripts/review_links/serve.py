@@ -65,7 +65,7 @@ from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyPro
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import family_routes, for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
+from scripts.review_links import family_routes, for_you_page, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -1973,6 +1973,26 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == f"/{change_page.CONSOLE_FOLDER}":
             self.redirect(f"/{change_page.CONSOLE_FOLDER}/" + (f"?{route.query}" if route.query else ""))
             return None
+        if old_addresses.navigation(route.path, route.query):
+            try:
+                with server.staff_read_scope():
+                    if moved := old_addresses.moved_families():
+                        if self.is_page_load() and old_addresses.needs_fragment(route.path, route.query, moved):
+                            self.html_response(200, old_addresses.FRAGMENT_PAGE)
+                            return None
+                        target = old_addresses.resolve_moved(root, route.path, route.query, server.review_cache.get(), moved)
+                        if isinstance(target, (old_addresses.Studio, old_addresses.Card)):
+                            self.redirect(target.url)
+                            return None
+                        if isinstance(target, old_addresses.Message):
+                            self.html_response(404, change_page.document(
+                                f'<p>{html.escape(target.text)}</p><a href="{page_frame.STUDIO_PAGE_PATH}">Open Studio</a>',
+                                'Review'))
+                            return None
+            except (OSError, ValueError) as error:
+                print(f"review-links old address: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document("<p>The server cannot open this link.</p>", "Review"))
+                return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             fields = parse_qs(route.query)
             saved_link = ""
@@ -2245,6 +2265,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         filters = parse_qs(route.query, keep_blank_values=True)
                         show = filters.get('show', filters.get('state', ['open']))[0]
                         page = snapshot.render(show=show or 'open')
+                        if old_addresses.FRAGMENT in filters:
+                            page = page.replace(b"<head>", b"<head>" + old_addresses.RESTORE_PLACE, 1)
                         content = owned_document(page, "review")
                         prepared = snapshot.page_gzip if page is snapshot.page and content is page else b""
                         cache_gzip = True
