@@ -1169,7 +1169,7 @@ def codex_resume_thread(pid: int) -> str:
     raise ValueError(launch.reason)
 
 
-_CODEX_VALUE_OPTIONS = {"-c", "--config", "--enable", "--disable", "-m", "--model",
+_CODEX_VALUE_OPTIONS = {"-c", "--config", "--enable", "--disable", "--env", "-m", "--model",
                         "-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
                         "--local-provider", "-i", "--image", "--add-dir", "--remote", "--remote-auth-token-env"}
 
