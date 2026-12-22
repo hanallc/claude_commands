@@ -11001,8 +11001,7 @@ done
             return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
-            if isinstance(permission.run, wire.NoRun) and not (
-                    isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned)):
+            if isinstance(self._permission_run(permission, _permission_holder(placing)), wire.NoRun):
                 # The first waiting run keeps the pin past the permission's end, until its assignment takes it.
                 self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
@@ -11198,35 +11197,37 @@ done
         for key, permission in list(self.machine_permissions.items()):
             if not permission_covers(permission, member_id, staff_id):
                 continue
-            if isinstance(permission.run, wire.RunIdentity):
-                if run == permission.run:
-                    return key, permission
-                if not self._run_alive(permission.run):
-                    del self.machine_permissions[key]
-                    changed = True
-            elif now >= permission.until:
-                # A run that the permission pinned and that waits keeps it past the end (fusion 17:50 +07 Dec 18).
-                if isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned):
-                    if run == permission.pinned:
-                        return key, permission
-                    continue
-                del self.machine_permissions[key]
-                changed = True
-            elif run == permission.pinned:
+            owner = self._permission_run(permission, run)
+            if run == owner:
                 # The pinned run keeps the permission, also when a new grant found it in line (L3116).
                 return key, permission
+            if isinstance(owner, wire.RunIdentity):
+                continue
+            if isinstance(permission.run, wire.RunIdentity) or now >= permission.until:
+                del self.machine_permissions[key]
+                changed = True
             elif unused is None and not self._in_line_at_grant(request, permission):
                 unused = key, permission
         if changed:
             self.persist()
         return unused
 
+    def _permission_run(self, permission: wire.MachinePermission, caller: wire.RunIdentity | wire.NoRun
+                        ) -> wire.RunIdentity | wire.NoRun:
+        """The live run that owns the permission: the run that took it, or the run that it pinned and that waits.
+
+        The end time does not change the owner (fusion 17:50 +07 Dec 18). No other run gets the permission while the owner lives.
+        The caller lives, because it asks.
+        """
+        run = permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+        return run if isinstance(run, wire.RunIdentity) and (run == caller or self._run_alive(run)) else wire.NO_RUN
+
     def _untaken_permission(self, member_id: str, staff_id: str, request: wire.PlacementRequest) -> str:
         """Why a permission of the caller's member does not cover this run, or empty when the member has none (L3116)."""
         for permission in self.machine_permissions.values():
             if not permission_covers(permission, member_id, staff_id):
                 continue
-            if isinstance(permission.run, wire.RunIdentity):
+            if isinstance(self._permission_run(permission, _permission_holder(request)), wire.RunIdentity):
                 return (f" Producer {permission.producer} gave {permission.member} a {permission.machine} permission, "
                         + "and another run of it holds the permission.")
             if self._in_line_at_grant(request, permission):
@@ -11319,8 +11320,9 @@ done
         older = records.run_owner(run.pid, run.start_time) if isinstance(run, wire.RunIdentity) else ""
         waiting = [permission for permission in self.machine_permissions.values()
                    if permission_covers(permission, role.member_id, role.staff_id)
-                   and not isinstance(permission.run, wire.RunIdentity) and now < permission.until
-                   and (run == permission.pinned or not older or older not in permission.older)]
+                   and not isinstance(permission.run, wire.RunIdentity)
+                   and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
+                        else now < permission.until and (not older or older not in permission.older))]
         if not waiting:
             return wire.MachinePin("")
         return wire.MachinePin(waiting[0].machine, waiting[0].producer, waiting[0].words)
