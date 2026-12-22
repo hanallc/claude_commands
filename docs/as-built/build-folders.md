@@ -129,9 +129,13 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
   A resume can use the staff worktree or follow the move journal to the new path.
   The move renames the Claude transcript and session temp folders to the project name for the new checkout.
   It refuses an occupied project destination unless it is a link to the source.
+  A unit rename keeps both folders if the old and new paths both contain real project or temp folders.
   It leaves previous links at the source in place.
   It refuses a live session that can use a project folder.
-  It also refuses a working directory or an open file in an old session temp folder.
+  A unit rename lets the live director keep its project and temp folders at their old paths.
+  Another live session can still prevent the move.
+  The move refuses a working directory or an open file in an old session temp folder.
+  A unit rename skips this check for temp folders that it keeps in place.
   A failed publication restores the project folders and replaced links.
   A retry resumes from the move record.
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.

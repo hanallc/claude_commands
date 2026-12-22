@@ -61,6 +61,8 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.production.development_roles import is_test_kind
 from scripts.list_stop import admission as list_admission
+from scripts.review_links import accounts_ready
+from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
@@ -918,6 +920,7 @@ class NoAccountsRender(Enum):
 class AccountsPageCache:
     """Keep the last good page and allow one render at a time."""
 
+    render_page: Callable[[], accounts_page.AccountsRender] = field(default=lambda: accounts_page.render_with_facts())
     page: bytes = b""
     rendered_at: float = 0.0
     page_revision: AccountsRevision | None = None
@@ -1029,7 +1032,7 @@ class AccountsPageCache:
 
     def _replace(self, attempt: AccountsRenderAttempt) -> bytes:
         try:
-            rendered = accounts_page.render_with_facts()
+            rendered = self.render_page()
             with self.condition:
                 self.render_failed = False
                 self.recent_times.append(rendered.seconds)
@@ -1069,10 +1072,6 @@ def journal_line(line: str) -> None:
 class ServerMode(Enum):
     LIVE = "live console"
     LIST_FIXTURE = "List fixture"
-
-
-class ModuleStampUnavailable(Enum):
-    UNREADABLE = "unreadable"
 
 
 class ReviewSaveAttemptState(StrEnum):
@@ -1714,30 +1713,7 @@ def first_changed_module(stamps: Mapping[Path, ModuleStamp], recorded: Mapping[P
 
 
 def loaded_module_stamps() -> dict[Path, ModuleStamp]:
-    checkout = Path(__file__).resolve().parents[2]
-    stamps: dict[Path, ModuleStamp] = {}
-    resolved_directories: dict[Path, Path] = {}
-    for module in list(sys.modules.values()):
-        filename = getattr(module, "__file__", None)
-        if not isinstance(filename, str):
-            continue
-        module_path = Path(filename)
-        directory = module_path.parent
-        if directory not in resolved_directories:
-            resolved_directories[directory] = directory.resolve()
-        path = resolved_directories[directory] / module_path.name
-        try:
-            if module_path.name == ".." or path.is_symlink():
-                path = path.resolve()
-        except OSError:
-            path = module_path.resolve()
-        if path.is_relative_to(checkout):
-            try:
-                stat = path.stat()
-                stamps[path] = (stat.st_mtime_ns, stat.st_size)
-            except OSError:
-                stamps[path] = ModuleStampUnavailable.UNREADABLE
-    return stamps
+    return accounts_ready.loaded_module_stamps(Path(__file__).resolve().parents[2])
 
 
 def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
@@ -2088,7 +2064,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         current = the_list.list_record_keys()
                 except (OSError, ValueError) as error:
                     print(f"review-links Delivered refresh: {error}", file=sys.stderr)
-                    current = frozenset[str]()
+                    current = None
                 # The old page keeps its drafts until it sees a new script version.
                 upgrade = (f'<meta http-equiv="refresh" content="0; url={STUDIO_DELIVERED_PLACE}">'
                            + '<meta data-page-status data-script-version="studio-delivered">'
@@ -4228,7 +4204,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(404, {"reason": "The pause action is unavailable."})
             return
         if result["state"] != "running":
-            server.accounts_cache = AccountsPageCache()
+            server.reset_accounts_cache()
             server.clear_staff_snapshot()
         self.json_response(200, dict(result))
 
@@ -4774,10 +4750,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             elif not studio_delivery and not attempt:
                 result.update(held_delivery_result(outcome, not pending))
             result['delivery_pending'] = False
-            if pending:
-                self.publish_review_delivery(server, key)
-            else:
+            # A closed Review row shows no delivery. Its reply does not wait for the lock of the Review writes.
+            publish_after_reply = pending and result.get('detail_closed') is True
+            if not pending:
                 result['no_message'] = True
+            elif not publish_after_reply:
+                self.publish_review_delivery(server, key)
             if isinstance(hold_id, str) and replay:
                 result = {'review_save_record': True, **result}
             else:
@@ -4789,6 +4767,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.report_review_failure(failure.message, fields, failure.failure_attempt)
                 elif not pending or isinstance(outcome, change_page.DeliveryConfirmed):
                     self.clear_review_save_fault(self.review_save_page())
+                if publish_after_reply:
+                    self.publish_review_delivery(server, key)
             return
         result.update(receipt.reply_fields())
         if studio_answer_receipt:
@@ -5279,7 +5259,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return
             payload = pending
         if isinstance(request, console.AccountsMoveSubmission):
-            server.accounts_cache = AccountsPageCache()
+            server.reset_accounts_cache()
             server.clear_staff_snapshot()
         self.json_response(200, payload)
 
@@ -5358,7 +5338,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             reply: dict[str, object] = {"reason": result.reason}
             if not isinstance(result.live, conf.UnavailableValue):
                 reply["credit_use"] = isinstance(result.live, agent_accounts.CreditsOn)
-                server.accounts_cache = AccountsPageCache()
+                server.reset_accounts_cache()
             self.json_response(503, reply)
         elif isinstance(result, accounts_page.ContextWindowSaved):
             window = 0 if result.window is models_registry.AutomaticWindow.AUTO else result.window
@@ -5374,7 +5354,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.json_response(status, {"reason": result.reason})
         else:
-            server.accounts_cache = AccountsPageCache()
+            server.reset_accounts_cache()
             self.json_response(200, {"state": "saved"})
 
     def list_counts(self, *, include_counts: bool, include_linked_reviews: bool) -> None:
@@ -5741,6 +5721,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Write the ledger record, close the ask and send the Go. A Go from any device counts, natedev included."""
         server = cast(ReviewLinksServer, self.server)
         client = self.client_address[0]
+        label = "Go"
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
@@ -5762,6 +5743,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, result)
                 return
             carries_words = bool(new_item_dialog.optional_feedback(fields.get("words", [""])[0]))
+            label = "answer" if "answer" in fields else "Go"
             with server.list_store_access(), server.staff_save_scope():
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    review_records=server.list_review_records())
@@ -5769,18 +5751,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(400, str(error), error)
             return
         except list_page.GoSavedUnsent as error:
-            self.browser_failure(503, "The Go is saved. It is sent at the next server start.", error)
+            self.browser_failure(503, f"The {label} is saved. It is sent at the next server start.", error)
             return
         except OSError as error:
-            self.browser_failure(503, "The Go could not be saved. Try again.", error)
+            self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
             return
         reply: dict[str, object] = {"state": "sent", **({"detail_unavailable": True} if current is None else current)}
+        if "answer" in fields:
+            reply["saved_answer"] = fields["answer"][0]
         if not carries_words and self.headers.get("X-Review-Delivery-Result") == "go":
             try:
                 reply.update(held_delivery_result(list_page.deliver_go(server.store_folder, go_id)))
             except (OSError, ValueError) as error:
                 print(f"review-links List Go delivery: {error}", file=sys.stderr)
-                reply["send_failure"] = "The server saved the Go but could not confirm delivery."
+                reply["send_failure"] = f"The server saved the {label} but could not confirm delivery."
             self.json_response(200, reply)
             return
         with server.item_delivery(carries_words) as check:
@@ -6880,6 +6864,8 @@ class ImageReadResult:
 
 
 class ReviewLinksServer(ThreadingHTTPServer):
+    accounts_program: ReadyProgram | accounts_page.RenderMode = accounts_page.RenderMode.ON_DEMAND
+
     def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
                  initialize_review: bool = False) -> None:
         settings = conf.read("review_links")
@@ -6993,7 +6979,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._image_requests_started: deque[str] = deque(maxlen=256)
         with self.list_store_access(wait=True):
             self.send_holds.recover()
-            self.publish_list_projections()
+            if mode is ServerMode.LIST_FIXTURE:
+                self.publish_list_projections()
             try:
                 _ = self.image_answer_maintenance.refresh(images.images_root(self.root))
             except (OSError, ValueError) as error:
@@ -7056,6 +7043,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self._startup_workers.append(capture_recovery)
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
+
+        self.refresh_list_projections()
 
     def start_image_request(self, request_id: str) -> None:
         with self._image_request_lock:
@@ -7607,8 +7596,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.verified_tailscale_address = address
             return address
 
+    def reset_accounts_cache(self) -> None:
+        self.accounts_cache = AccountsPageCache(render_page=self.accounts_cache.render_page)
+
     @override
     def server_close(self) -> None:
+        if isinstance(self.accounts_program, ReadyProgram):
+            self.accounts_program.close()
         self._stopping.set()
         deadline = time.monotonic() + self._shutdown_timeout
         with self._capture_workers_lock:
@@ -7714,6 +7708,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     @override
     def service_actions(self) -> None:
+        if isinstance(self.accounts_program, ReadyProgram):
+            self.accounts_program.reap()
         now = time.monotonic()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
@@ -7842,6 +7838,10 @@ def main(arguments: list[str]) -> int:
                               CHANGE_REVIEW_DIR="reviews", REBUILD_NEEDS_DIR="rebuild-needs")
             service = ReviewLinksServer(address, root, mode=ServerMode.LIST_FIXTURE)
         with service as server:
+            if fixture is None:
+                server.accounts_program = ReadyProgram(accounts_page.CHILD)
+                server.accounts_program.prepare()
+                server.accounts_cache.render_page = lambda: accounts_page.render_with_facts(server.accounts_program)
             server.verified_tailscale_address = address[0]
             print(f"review-links: serving {root} on {address[0]}:{server.server_port}", flush=True)
             try:

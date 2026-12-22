@@ -15,7 +15,7 @@ from scripts.build_queue import admission_state, admission_wire, kill_action, li
 from scripts.buildlog import store
 from scripts.for_you.action import ActionNotFound, ActionStore
 from scripts.lib import conf
-from scripts.production import change_review, list_exchange, list_records, staff, the_list, update_registration
+from scripts.production import change_review, list_exchange, list_records, queue_order, staff, the_list, update_registration
 from scripts.review_links import (
     answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
     list_page, list_question_delivery, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
@@ -259,7 +259,15 @@ def _list_action(root: Path, fields: dict[str, str], request_id: str) -> Receipt
         if isinstance(extra.priority, list_records.PriorityWordsRequest):
             result.update(priority_request=fields["request"], priority_outcome="saved")
         return Done(result)
-    if notice is not None and notice.action != ("tell" if action == "queue-start" else action):
+    # These saves add their name to the request. Their notice carries the words of the action.
+    named = action in ("answer-question", "turn-into")
+    if named:
+        if not _has_request(item, action + "/" + request, action):
+            return NotDone()
+        former = the_list.feedback_requests(item).get(request + "-former")
+        if former is not None and former.state != "sent":
+            return Partly("owner-message")
+    elif notice is not None and notice.action != ("tell" if action == "queue-start" else action):
         return NotDone()
     if action == "queue-start" and notice is None:
         if item.state != list_records.ItemState.WORKING:
@@ -287,8 +295,14 @@ def _list_action(root: Path, fields: dict[str, str], request_id: str) -> Receipt
     elif action in ("sequence-add", "sequence-unlink") and words:
         if not _sequence_saved(keeper, item, request, action, words):
             return NotDone()
-    elif notice is None and not _has_request(item, request, action):
+    elif notice is None and not named and not _has_request(item, request, action):
         return NotDone()
+    if action in ("add-to-queue", "work-on-now") and not isinstance(item.owner, list_records.UnassignedOwner):
+        # A stop between the item and the queue leaves one of them old. The next send repairs it.
+        queued = item.id in queue_order.read(item.owner)
+        if (item.state is list_records.ItemState.QUEUED and not queued
+                or item.state is list_records.ItemState.WORKING and queued):
+            return NotDone()
     if notice is not None and notice.state != "sent":
         return Partly("owner-message")
     if isinstance(extra, list_records.PageFeedback) and (extra.state != "sent" or extra.action_words_unconfirmed):
@@ -303,7 +317,7 @@ def _list_action(root: Path, fields: dict[str, str], request_id: str) -> Receipt
         reply["not_fixed_receipt"] = {"request": request, "state": "delivered"}
     if action == "top" and words:
         reply.update(priority_request=fields["request"], priority_outcome="saved")
-    if isinstance(extra, list_records.PageFeedback):
+    if isinstance(extra, list_records.PageFeedback) and not named and action != "work-on-now":
         reply.update(serve.words_delivery_result(change_page.DeliveryConfirmed()))
     return Done(reply)
 
@@ -359,6 +373,9 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
         return NotDone()
     if not ask.go_id:
         return NotDone()
+    if "answer" in fields and (not isinstance(ask.status, list_records.ChoiceAnswered)
+                               or ask.status.answer != fields["answer"]):
+        return NotDone()
     entry = go_ledger.read(root, ask.go_id)
     if entry["ask"] != ask.ask_id or entry["item"] != f"{keeper}/{item.id}":
         return NotDone()
@@ -370,6 +387,8 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
     if not all(entry["sent"].values()) or entry.get("words_unconfirmed"):
         return Partly("owner-message")
     reply: dict[str, object] = {"state": "sent", "detail_unavailable": True}
+    if "answer" in fields:
+        reply["saved_answer"] = fields["answer"]
     if entry.get("feedback"):
         delivery = serve.words_delivery_result(change_page.DeliveryConfirmed())
         if fields.get("delivery-mode") in ("retry", "status"):

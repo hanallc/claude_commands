@@ -260,6 +260,7 @@ Without `--all`, ACCOUNT filters saved rows by their last session's account.
 An unknown ACCOUNT prints one error and returns status 2 before any stop.
 Without ACCOUNT, selection and role accounts stay unchanged.
 `--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+To restart one live session, use `--all --only ID`; `--only ID` alone starts only a stopped session.
 If a stop includes the caller, restart continues in a detached process before the first stop.
 The caller prints the restart log path and returns.
 Other restarts run in the caller's process.
