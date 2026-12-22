@@ -6252,12 +6252,17 @@ class Ledger:
                 result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
                 if result.returncode:
                     raise GitReadFailed(command, result.returncode, result.stderr.strip())
-                return cast(object, json.loads(result.stdout))
+                reply = {"result": cast(object, json.loads(result.stdout))}
         except (OSError, style_reader.ReaderError) as error:
             raise _reader_start_failure(command, error) from error
         if "refusal" in reply:
             raise GitReadFailed(command, 2, text(reply["refusal"]))
-        return reply["result"]
+        answer = reply["result"]
+        if isinstance(answer, dict):
+            failure = cast(dict[str, object], answer)
+            raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], failure["git"])),
+                                cast(int, failure["status"]), text(failure["stderr"]))
+        return answer
 
     def _pipeline_snapshot(self, pair: dict[str, object]) -> None:
         """Capture local work only for a branch that the unit has checked out."""

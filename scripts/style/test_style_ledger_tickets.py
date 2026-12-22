@@ -4193,24 +4193,32 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         seed.ticket_add("1003", ticket_owner_id("read"), "read", "names", ".", [self.sources[0]], [rule])
         missing = "f" * 40
 
+        replies: list[tuple[str, str]] = []
+
         def exercise(copy: style_ledger.Ledger) -> None:
             with closing(sqlite3.connect(copy.database)) as db:
                 with db:
                     _ = db.execute("UPDATE tickets SET state='dropped',checkpoint=? WHERE id='1003'", (missing,))
                     _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1002','1003')")
                 before = self.ledger_contents(copy)
-                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed):
+                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed) as pipeline:
                     copy.check_ticket_pipeline("1002")
                 self.assertEqual(self.ledger_contents(copy), before)
                 with db:
                     _ = db.execute("UPDATE tickets SET state='checkpointed' WHERE id='1003'")
                 before = self.ledger_contents(copy)
-                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed):
+                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed) as failure:
                     _ = copy.ticket_merge("1001")
                 self.assertEqual(self.ledger_contents(copy), before)
             copy.tip_done(self.initial_tip)
+            replies.append((str(failure.exception), str(pipeline.exception)))
+            for error in (failure.exception, pipeline.exception):
+                self.assertEqual(error.status, 128)
+                self.assertIn(missing, error.command)
+                self.assertTrue(error.stderr)
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pipeline_gate(self) -> None:
