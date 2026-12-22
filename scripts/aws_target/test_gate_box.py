@@ -789,6 +789,12 @@ curl() {
                 with self.subTest(checkout=worktree.name, reader='git'):
                     self.assertEqual(gate_source.git(worktree, 'remote', 'get-url', 'origin'), links['origin'])
 
+            relative = root / 'relative'
+            relative.mkdir()
+            origin = '--cache/project.git'
+            local = gate_box.restore_current_files(relative, {**links, 'origin': origin}, request, get)
+            self.assertEqual(gate_source.git(local, 'remote', 'get-url', 'origin'), origin)
+
             missing = root / 'missing'
             missing.mkdir()
             with self.assertRaises(gate_box.GuestSourceRejected):

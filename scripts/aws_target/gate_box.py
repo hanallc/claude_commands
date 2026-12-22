@@ -600,7 +600,7 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
                 _ = (checkout / '.git/objects/info/alternates').write_text(str(repo.resolve() / '.git/objects') + '\n')
                 _ = (checkout / '.git/shallow').write_text(shallow)
             if not cargo_source:
-                _ = git(checkout, 'remote', 'add', 'origin', links['origin'])
+                _ = git(checkout, 'remote', 'add', '--', 'origin', links['origin'])
             _ = git(checkout, 'update-ref', 'refs/remotes/origin/main', origin_main)
             _ = git(checkout, 'checkout', '--detach', commit)
         return root / 'changed' if request.get('task') == 'paired' else repo

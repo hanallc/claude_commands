@@ -203,24 +203,34 @@ class CargoBoxTests(unittest.TestCase):
             self.assertFalse(list(failed.rglob(gate_source.SOURCE_ARCHIVE)))
         self.assertEqual(task['cargo_commit'], gate_source.git(repo, 'rev-parse', 'HEAD'))
         self.assertEqual(task['cargo_tree'], gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'))
-        for name, prefix, pack in (('guest', '', folder), ('cargo', 'cargo_', folder / 'cargo')):
-            archive = pack / gate_source.SOURCE_ARCHIVE
-            links = {'commit': str(task[prefix + 'commit']), 'tree': str(task[prefix + 'tree']),
-                     'source_sha256': gate_source.archive_sha256(archive)}
-            revision: dict[str, object] = {'origin_main': links['commit'], 'origin_main_tree': links['tree']}
-            if name == 'guest':
-                links['origin'] = str(task['origin'])
-            def download(_name: str, destination: Path, path: Path = archive) -> None:
-                _ = shutil.copyfile(path, destination)
-            box = root / (name + '-box')
+        def download(name: str, destination: Path) -> None:
+            pack = {'source': folder, 'cargo_source': folder / 'cargo'}[name]
+            _ = shutil.copyfile(pack / gate_source.SOURCE_ARCHIVE, destination)
+
+        links = {'commit': str(task['commit']), 'tree': str(task['tree']), 'origin': str(task['origin']),
+                 'source_sha256': gate_source.archive_sha256(folder / gate_source.SOURCE_ARCHIVE)}
+        guest = root / 'guest-box'
+        guest.mkdir()
+        checkout = gate_box.restore_current_files(guest, links, task, download)
+        self.assertEqual((checkout / 'guest').read_text(), 'guest')
+        with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
+            _ = gate_box.restore_current_files(guest, {**links, 'source_sha256': 'bad'}, task, download)
+
+        def restore_cargo(box: Path, checksum: str) -> Path:
             box.mkdir()
-            checkout = gate_box.restore_current_files(box, links, revision, download, cargo_source=name == 'cargo')
-            self.assertEqual((checkout / name).read_text(), name)
-            if name == 'cargo':
-                self.assertEqual(gate_source.git(checkout, 'remote'), '')
-            with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
-                _ = gate_box.restore_current_files(box, {**links, 'source_sha256': 'bad'}, revision, download,
-                                                   cargo_source=name == 'cargo')
+            config = box / 'repo/config'
+            config.mkdir(parents=True)
+            _ = shutil.copyfile(Path(__file__).resolve().parents[2] / 'config/cloud_gate.conf', config / 'cloud_gate.conf')
+            cargo_links = {'cargo_sha256': checksum, 'expires': '4102444800', 'module_time_limit_s': '30'}
+            with mock.patch.object(cargo_box, 'run', return_value={}):
+                _ = cargo_box.run_guest(box, task, cargo_links, download)
+            return box / 'cargo/repo'
+
+        cargo = restore_cargo(root / 'cargo-box', gate_source.archive_sha256(folder / 'cargo' / gate_source.SOURCE_ARCHIVE))
+        self.assertEqual((cargo / 'cargo').read_text(), 'cargo')
+        self.assertEqual(gate_source.git(cargo, 'remote'), '')
+        with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
+            _ = restore_cargo(root / 'bad-cargo-box', 'bad')
 
     def test_nextest(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
