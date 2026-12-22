@@ -1167,10 +1167,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.record(rule, source, self.initial_tip)
         self.write(path, "pub fn changed() {}\n")
         self.set_tip(self.commit("Change one judged input"))
+        self.write(current, (self.repo / current).read_text() + "\n// New comment\n")
+        commented = self.commit("Add a comment to a judged file")
         seed = self.ledger()
 
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)
+            definition = copy._rule(rule)
+            tip = copy._synced_tip()
+            for name, expected in ((path, "stale"), (current, "current")):
+                self.assertEqual(copy._judgment_state(definition, name, tip)[0], expected)
+            row = copy._judgments(rule, current)[0]
+            self.assertTrue(copy._finding_rule_matches(row.rule_blob, definition, compared_blob=definition.blob))
+            self.assertFalse(copy._judged_commit_missing(row.commit))
+            removed = replace(row, verdict="removed", commit=commented)
+            for present, retained in ((True, ()), (False, (removed, row))):
+                self.assertEqual(copy._rows_after_removals((removed, row), commented, lambda commit: present), retained)
+            for judgment in (row, replace(row, reads=style_ledger.ReadFiles((current,)))):
+                for family in ("names", "modules"):
+                    self.assertEqual(copy._judgment_inputs_match(judgment, copy._tip(commented),
+                                     style_ledger.CellInputScope.FILE, current, cast(rules.Family, family)), family == "modules")
             self._check_coverage_rollback(copy, lambda: tuple(copy.cells(rule)))
             for _ in range(2):
                 cells = tuple(copy.cells(rule))
