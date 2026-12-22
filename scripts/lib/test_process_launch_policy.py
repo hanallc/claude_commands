@@ -68,7 +68,7 @@ ALLOWED_LAUNCHES = (
     LaunchException(LaunchSite("lib/test_fork_test_support.py", "test_failed_session_start_reaps_the_child_and_closes_the_pipe",
                                "fork_test_support.GroupStreams"),
                     "_fork_session kills and reaps each failed start. The test checks that no child remains."),
-    LaunchException(LaunchSite("production/checkpoint_run_test_support.py", "Popen", "GroupStreams"),
+    LaunchException(LaunchSite("production/checkpoint_run_test_support.py", "fork_bump_gate", "GroupStreams"),
                     "stop_bump_gates stops and reaps recorded live gates. "
                     + "run_with_descendant_cleanup stops and reaps survivors even before the fixture records a gate."),
     LaunchException(LaunchSite("lib/test_hang_guard_behavior.py", "test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree", "subprocess.Popen"),
