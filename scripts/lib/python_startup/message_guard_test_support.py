@@ -17,15 +17,23 @@ from types import ModuleType
 
 TYPE_CHECKING = False
 
-if TYPE_CHECKING or __package__:
+if TYPE_CHECKING:
     from .message_paths import MessagePaths
-else:
-    # Isolated commands load this file without a package or a checkout search path.
+
+
+def _paths_type() -> type[MessagePaths]:
+    if __package__:
+        from .message_paths import MessagePaths
+
+        return MessagePaths
+
+    # An isolated command has no package search path.
     from importlib.machinery import SourceFileLoader
 
-    _paths = ModuleType("_guard_paths")
-    SourceFileLoader(_paths.__name__, os.path.join(os.path.dirname(__file__), "message_paths.py")).exec_module(_paths)
-    MessagePaths = _paths.MessagePaths
+    module = ModuleType("_guard_paths")
+    SourceFileLoader(module.__name__, os.path.join(os.path.dirname(__file__), "message_paths.py")).exec_module(module)
+    return module.MessagePaths
+
 
 _MAC = os.uname().sysname == "Darwin"
 _WRITE = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC | os.O_CREAT
@@ -44,6 +52,7 @@ _failure_flag: mmap.mmap
 _report = os.environ.get(_REPORT, "")
 _owner = 0
 _ticket = ""
+_READY_FD = "DEVTOOLS_TEST_MESSAGE_READY_FD"
 _descriptor = -1
 _write = os.write
 _fstat = os.fstat
@@ -141,6 +150,13 @@ def _ready() -> None:
     if _ticket:
         _append("=" + _ticket)
         _ticket = ""
+        if channel := os.environ.pop(_READY_FD, ""):
+            descriptor = int(channel)
+            try:
+                if _write(descriptor, b"1") != 1:
+                    raise AssertionError("Incomplete guard startup signal")
+            finally:
+                _close(descriptor)
 
 
 def share_report() -> None:
@@ -509,9 +525,6 @@ def _native_startup(environment: Mapping[str, str]) -> bool:
     # Keep that name only when startup installs the same guard and report.
     if not environment.get("DEVTOOLS_TEST_MESSAGE_GUARD") or environment.get(_REPORT) != _report:
         return False
-    state = environment.get(_LIVE_STATE)
-    if state is None or not set(_live).issubset(_roots(state, environment.get(_LIVE_PAUSE, ""), environment.get("DEVTOOLS_TEST_MESSAGE_ROOT"))):
-        return False
     startup = environment.get("PYTHONPATH", "").split(os.pathsep, 1)[0]
     if not os.path.isabs(startup) or not os.path.isfile(os.path.join(startup, "sitecustomize.py")):
         return False
@@ -524,6 +537,10 @@ def _native_startup(environment: Mapping[str, str]) -> bool:
                     with open(os.path.join(directory, name), "rb") as source:
                         if candidate.read() != source.read():
                             return False
+        state = environment.get(_LIVE_STATE)
+        if state is None or not set(_live).issubset(_roots(
+                state, environment.get(_LIVE_PAUSE, ""), environment.get("DEVTOOLS_TEST_MESSAGE_ROOT"))):
+            return False
         return _file_identity(_report) == _identity
     except OSError:
         return False
@@ -536,7 +553,7 @@ class LaunchRequest:
         self.ticket: str = ticket
 
 
-def _python_command(command: object, executable: object, environment: Mapping[str, str]) -> LaunchRequest:
+def _python_command(command: object, executable: object, environment: Mapping[str, str], *, inherit: bool = False) -> LaunchRequest:
     from typing import cast
 
     if isinstance(command, (str, bytes, os.PathLike)):
@@ -595,7 +612,7 @@ def _python_command(command: object, executable: object, environment: Mapping[st
         index += 1
     if _identity == (0, 0):
         share_report()
-    if all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
+    if not inherit and all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
         return _native_request(request, name)
     ticket = _register(name + " " + mode)
     context = (_guard_path, _live, _report, _identity, ticket, _configured_state, _configured_pause)
@@ -642,7 +659,7 @@ def _guard_replacements() -> None:
                 return operation(executable, arguments, *args, **kwargs)
             supplied = args[0] if args else kwargs.get("env")
             environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
-            request = _python_command(arguments, executable, environment)
+            request = _python_command(arguments, executable, environment, inherit=operation.__name__ == "execv")
             try:
                 if request.environment is not environment:
                     if operation.__name__ == "execv":
@@ -706,19 +723,44 @@ def _guard_test_children() -> None:
             child[_LIVE_PAUSE] = _configured_pause
             if not marked or not inherited:
                 child["PYTHONPATH"] = hook + (os.pathsep + inherited if inherited else "")
-        if child is not environment:
-            if positional:
-                args = (*args[:position], child, *args[position + 1:])
-            else:
-                options["env"] = child
+        reader = writer = -1
         token = _inside_popen.set(True)
         try:
+            if request.ticket:
+                # A caller can stop the child as soon as Popen returns.
+                reader, writer = os.pipe()
+                child = dict(child, **{_READY_FD: str(writer)})
+                close_fds = args[7] if len(args) > 7 else options.get("close_fds", True)
+                supplied_fds = args[16] if len(args) > 16 else options.get("pass_fds", ())
+                if close_fds or supplied_fds:
+                    descriptors = (*cast(Sequence[int], supplied_fds), writer)
+                    if len(args) > 16:
+                        args = (*args[:16], descriptors)
+                    else:
+                        options["pass_fds"] = descriptors
+                else:
+                    os.set_inheritable(writer, True)
+            if child is not environment:
+                if positional:
+                    args = (*args[:position], child, *args[position + 1:])
+                else:
+                    options["env"] = child
             initialize(self, *args, **options)
         except BaseException:
+            if reader >= 0:
+                _close(reader)
             _cancel_launch(request)
             raise
         finally:
             _inside_popen.reset(token)
+            if writer >= 0:
+                _close(writer)
+        if reader >= 0:
+            try:
+                # EOF leaves the ticket incomplete. Preserve the child's diagnostic.
+                _ = os.read(reader, 1)
+            finally:
+                _close(reader)
 
     setattr(subprocess.Popen, "__init__", launch)
 
@@ -738,7 +780,7 @@ def install() -> None:
         _identity = int(device), int(inode)
     if _startup is Startup.TestReady and _LIVE_STATE in os.environ and _LIVE_PAUSE in os.environ:
         return
-    paths = MessagePaths(os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME", ""))
+    paths = _paths_type()(os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME", ""))
     _configured_state = os.environ.setdefault(_LIVE_STATE, os.path.realpath(os.path.dirname(paths.state)))
     _configured_pause = os.environ.setdefault(_LIVE_PAUSE, os.path.realpath(paths.pause_holds))
     roots = _roots(_configured_state, _configured_pause, os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"))
@@ -749,7 +791,7 @@ def install() -> None:
 
 
 def _roots(configured: str, pause: str, extra: str | None) -> tuple[str, ...]:
-    account = MessagePaths(pwd.getpwuid(os.getuid()).pw_dir, "")
+    account = _paths_type()(pwd.getpwuid(os.getuid()).pw_dir, "")
     roots = [account.state, account.pause_holds]
     if configured:
         roots.append(os.path.join(configured, "message"))
