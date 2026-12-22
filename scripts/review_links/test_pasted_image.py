@@ -47,6 +47,7 @@ class PastedImageTests(unittest.TestCase):
         self.assertEqual(saved.read_bytes(), PNG)
         self.assertEqual(review_submissions.save_pasted_image("image/png", data), saved)
         self.assertEqual(review_submissions.pasted_image_file(saved.name), saved)
+        self.assertEqual(review_submissions.save_picture_bytes("image/png", PNG), saved)
 
     def test_a_pasted_image_must_be_a_listed_type_that_matches_its_data(self) -> None:
         data = base64.b64encode(PNG).decode()

@@ -10,6 +10,7 @@ import json
 from scripts.review_links import new_item_dialog
 
 PATH = "/console/pasted-image"
+PICTURE_PATH = "/console/save-picture"
 ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
