@@ -7213,11 +7213,11 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             # List 6034: the entry shows the words of its unit before main moves. A line that waits for a step or
             # for its image stays for the scan after the push. So does each line after a failed fill: the entry is
             # on its item already, so the push goes on.
-            own = [replace(change, entry_fill=True) for change in changes_of(_valid_unit_commits(write_commits))
-                   if isinstance(change.item.readiness, ReadyNow)]
             try:
+                own = [replace(change, entry_fill=True) for change in changes_of(_valid_unit_commits(write_commits))
+                       if isinstance(change.item.readiness, ReadyNow)]
                 settled.extend(write_changes(own))
-            except ReviewListWriteFailed as error:
+            except (ChangeReviewError, OSError, ValueError) as error:
                 print(f"change review: {short}: the unit's lines wait for the scan after the push: {error}", file=sys.stderr)
         elif isinstance(selection, AddBeforePush) and (fills := _entry_fills(merge, selection.fills, write_commits)):
             # The entries are on their items now, so the unit's lines fill them in a second write.
