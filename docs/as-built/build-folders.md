@@ -746,6 +746,7 @@ The approval words for `retired-unit-run` are `retired unit runs`.
 The sweep lists the whole run folder once when the recorded owner has no staff row.
 A missing worktree alone does not qualify. Open phases, staff run pointers and active workers keep the folder.
 Process use, recent changes and unsaved Git work also keep the folder.
+The sweep checks every folder level for unsaved Git work.
 Remove mode requires `retired-unit-run-removal-proof.json` and nate's approval of `retired-unit-run`.
 The sweep checks the run again before removal.
 The sweep only lists `scratch` and `dataclass-code`. Neither kind has a proof record, so `approve` refuses both.

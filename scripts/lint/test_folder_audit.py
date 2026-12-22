@@ -488,6 +488,13 @@ class FolderAuditTests(unittest.TestCase):
                                   proc=str(self.root / "proc"), sockets=str(self.root / "unix"),
                                   mac=mac, free_space=lambda _: free_space)
 
+    def test_audit_keeps_unsaved_work_five_levels_down(self) -> None:
+        root = self.temp / "deep"
+        repo = folder(root / "a/b/c/d/repo")
+        git(repo, "init", "-q")
+        age(root, 8)
+        self.assertEqual(self.judge_clones([root], removing=False)[root], tmp_sweep.UNSAVED_WORK)
+
     def test_clone_age_comes_from_runtime_config_without_changing_other_folders_limits(self) -> None:
         old = self.clone_folder("old", 3)
         young = self.clone_folder("young", 2)

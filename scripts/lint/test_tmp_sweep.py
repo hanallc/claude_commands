@@ -2995,6 +2995,41 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         _ = write(run / "detached_runs" / "run.json", json.dumps({"cwd": str(cwd), "status": run_status}))
         return run
 
+    def test_sweep_checks_a_clone_five_levels_down(self) -> None:
+        repo = self.clone("deep")
+        root = repo.parent
+        parent = root / "a/b/c/d"
+        parent.mkdir(parents=True)
+        repo = repo.rename(parent / "repo")
+        self.assertIn(str(root), [row["path"] for row in self.sweep().review])
+        _ = write(repo / "file", "local edit")
+        with self.subTest(check="idle_run_data"):
+            self.assertEqual(tmp_sweep.idle_run_data(root, self.now, tmp_sweep.ProcessUsesKnown([])),
+                             tmp_sweep.KeptEntry(str(root), tmp_sweep.UNSAVED_WORK))
+        with self.subTest(check="judge_entries"):
+            self.assertIn(str(root), self.sweep().kept.get(tmp_sweep.UNSAVED_WORK, []))
+        with self.subTest(check="clone tier"):
+            self.assertTrue(tmp_sweep.holds_git(root))
+
+    def test_git_work_beyond_the_recursion_limit(self) -> None:
+        root = self.tmp / "deep"
+        root.mkdir()
+        # Keep the chain within the Mac path limit.
+        if sys.platform == "darwin":
+            self.addCleanup(sys.setrecursionlimit, sys.getrecursionlimit())
+            sys.setrecursionlimit(300)
+        folder = root
+        try:
+            for _ in range(sys.getrecursionlimit() + 1):
+                child = folder / "d"
+                child.mkdir()
+                folder = child
+            self.assertIs(tmp_sweep.git_work(root), tmp_sweep.GitWork.SAVED)
+        finally:
+            while folder != root:
+                folder.rmdir()
+                folder = folder.parent
+
     def test_dirty_clone_without_worker_stays_and_plan_names_unsaved_work(self) -> None:
         repo = self.clone("dirty")
         _ = write(repo / "file", "unsaved edit\n")

@@ -2241,8 +2241,6 @@ class _SweepGitWork(Protocol):
 class _SweepRemoval(Protocol):
     """Use the sweep's saved-work check."""
     @property
-    def GIT_DEPTH(self) -> int: ...
-    @property
     def GIT_TIMEOUT_SECONDS(self) -> float: ...
     def git_work(self, path: Path, *, verified_repos: tuple[Path, ...]) -> _GitWorkAssessment: ...
     @property
@@ -2661,14 +2659,14 @@ def check_removal_work(path: Path, request: TaskRemoval | SelectedCopyRemoval | 
             if tree is None:
                 work = sweep.git_work(path, verified_repos=verified_repos)
                 return RemovalWorkSaved() if work.name == "SAVED" else KeptFolder(path, work.value)
-            for repo in _checked_repos(path, tree, sweep.GIT_DEPTH, ()):
+            for repo in _checked_repos(path, tree, RepositoryDepth.ALL, ()):
                 if repo not in verified_repos:
                     with _open_review_folder(repo) as checkout:
                         if checkout is None:
                             return KeptFolder(path, f"{repo}: no checked checkout")
                         if not _expired_checked_repo_is_saved(checkout, sweep.GIT_TIMEOUT_SECONDS):
                             return KeptFolder(path, sweep.GitWork.UNSAVED.value)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, RecursionError, ValueError, subprocess.TimeoutExpired) as error:
         return KeptFolder(path, f"cannot inspect saved work: {error}")
     return RemovalWorkSaved()
 
@@ -3409,11 +3407,18 @@ def _run_git(cwd: Path, arguments: tuple[str, ...], *, input: str | None = None,
                           errors="surrogateescape", check=False, env=_git_read_environment(), timeout=timeout)
 
 
+class RepositoryDepth(Enum):
+    ALL = "all"
+
+
 def repos(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[Path]:
     """Find repositories to the configured depth. Exclude configured folder names and symbolic links."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    depth, skipped = scratch_settings.whole("repo_depth"), scratch_settings.words("repo_skip")
+    return _find_repos(path, scratch_settings.whole("repo_depth"), scratch_settings.words("repo_skip"))
+
+
+def _find_repos(path: Path, depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     with _open_review_folder(path) as tree:
         if tree is not None:
             return _checked_repos(path, tree, depth, skipped)
@@ -3421,34 +3426,48 @@ def repos(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue 
 
 
 def _checked_repos(path: Path, tree: build_folders.AuthorizedRemovalParent,
-                   depth: int, skipped: tuple[str, ...]) -> list[Path]:
+                   depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     if tree.contains(".git"):
         return [path]
     found: list[Path] = []
     if depth:
+        remaining = depth - 1 if isinstance(depth, int) else depth
         for name in sorted(os.listdir(tree.directory)):
             if name in skipped:
                 continue
             info = tree.check_entry(name)
             if stat.S_ISDIR(info.st_mode):
                 with tree.open_child(name, info) as child:
-                    found.extend(_checked_repos(path / name, child, depth - 1, skipped))
+                    found.extend(_checked_repos(path / name, child, remaining, skipped))
     return found
 
 
-def _repos(path: Path, depth: int, skipped: tuple[str, ...]) -> list[Path]:
-    if os.path.lexists(path / ".git"):
-        return [path]
-    if depth == 0:
-        return []
+def _repos(path: Path, depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     found: list[Path] = []
-    try:
-        entries = sorted(path.iterdir())
-    except OSError:
-        return []
-    for entry in entries:
-        if entry.name not in skipped and entry.is_dir() and not entry.is_symlink():
-            found.extend(_repos(entry, depth - 1, skipped))
+    if depth is RepositoryDepth.ALL and path.is_symlink():
+        raise ValueError(f"{path}: cannot inspect a symbolic link")
+    pending = [(path, depth)]
+    while pending:
+        folder, limit = pending.pop()
+        try:
+            try:
+                _ = (folder / ".git").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                found.append(folder)
+                continue
+            if limit == 0:
+                continue
+            remaining = limit - 1 if isinstance(limit, int) else limit
+            with os.scandir(folder) as entries:
+                children = [Path(entry.path) for entry in entries
+                            if entry.name not in skipped and entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            if depth is RepositoryDepth.ALL:
+                raise
+            continue
+        pending.extend((child, remaining) for child in sorted(children, reverse=True))
     return found
 
 
@@ -3833,8 +3852,8 @@ def repo_problem(repo: Path) -> str | None:
 def _removal_work(path: Path, scratch_settings: conf.ConfigRead, *,
                   publication: PublicationCheck) -> RemovalWorkSaved | KeptFolder:
     try:
-        repositories = tuple(repos(path, scratch_settings=scratch_settings))
-    except (OSError, ValueError) as error:
+        repositories = tuple(_find_repos(path, RepositoryDepth.ALL, scratch_settings.words("repo_skip")))
+    except (OSError, RecursionError, ValueError) as error:
         return KeptFolder(path, f"cannot inspect source: {error}")
     for repo in repositories:
         try:

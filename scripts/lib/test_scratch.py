@@ -3702,6 +3702,24 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                     self.assertFalse(scratch.ended(record.task, 1_000_020.0 + lifetime - 1))
                     self.assertTrue(scratch.ended(record.task, 1_000_020.0 + lifetime))
 
+    def test_removal_keeps_unsaved_work_five_levels_down(self) -> None:
+        root = self.base / "deep"
+        repo = root / "a/b/c/d/repo"
+        repo.mkdir(parents=True)
+        self.git(repo, "init", "-q")
+        _ = (repo / "edit").write_text("local work")
+        settings = conf.read("scratch")
+        with self.subTest(check="unsaved_work"):
+            self.assertEqual(scratch.unsaved_work(root), f"{repo}: it has uncommitted changes")
+        for held in (False, True):
+            with self.subTest(held=held), ExitStack() as locks:
+                if held:
+                    self.assertTrue(locks.enter_context(scratch.removal_lock(root)))
+                result = scratch.check_removal_work(
+                    root, scratch.ExpiredFolderRemoval(time.time()), settings,
+                    publication=scratch.RemoteInspection.LOCAL_ONLY, check=scratch.RemovalWorkCheck.STANDARD)
+                self.assertEqual(result, scratch.KeptFolder(root, "it holds unsaved git work"))
+
     def test_repository_scan_reads_each_setting_once_across_recursive_folders(self) -> None:
         root = self.base / "repos"
         repositories = [root / name / "nested" for name in ("first", "second")]

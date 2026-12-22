@@ -74,8 +74,8 @@ paused workers), and runs using a live or paused session worktree. These runs al
 detached_runs/*.json records. Empty detached_runs files are not records. Pending files are not read.
 A live or paused worker thread keeps its session temp parent. The sweep checks old temp entries inside it.
 An unreadable worker record keeps scratch entries and top-level /tmp/claude entries, and names
-the record in the log. Before the sweep lists an idle entry, a git check searches
-three folder levels without following links. A dirty work tree, a stash, or a failed Git check keeps the entry.
+the record in the log. Before the sweep lists an idle entry, a Git check searches
+every folder level without following links. A dirty work tree, a stash, or a failed Git check keeps the entry.
 Every own commit must be reachable from the main branch of a named remote, or master if that remote has no main.
 For a file remote, use the source branch. Git commands have a timeout and never fetch.
 Timed and manual cleanup use the same checks. The roots stay.
@@ -246,7 +246,6 @@ PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
 WORKER_USES = "a live worker uses it"
 UNSAVED_WORK = "it holds unsaved git work"
-GIT_DEPTH = 3
 GIT_TIMEOUT_SECONDS = 10
 NO_PROC = "no /proc or lsof to show which processes use it"
 PROCESS_SCAN_INCOMPLETE = "process use scan is incomplete"
@@ -1610,22 +1609,31 @@ def repo_git_work(repo: Path) -> GitWork:
     return GitWork.UNSAVED if remaining.strip() else GitWork.SAVED
 
 
-def git_work(path: Path, depth: int = GIT_DEPTH, *, verified_repos: tuple[Path, ...] = ()) -> GitWork:
-    """Check that each worktree down to a fixed depth has its work on a main branch. Skip links."""
-    try:
-        if path.is_symlink() or not path.is_dir():
-            return GitWork.SAVED
-        if (path / ".git").is_symlink():
-            return GitWork.UNREADABLE
-        if os.path.lexists(path / ".git") and path not in verified_repos:
-            result = repo_git_work(path)
-            if result is not GitWork.SAVED:
-                return result
-        if depth:
-            for entry in path.iterdir():
+def git_folders(path: Path) -> Iterator[Path]:
+    """Find Git folders at every level, including inside other worktrees."""
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        return
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        children: list[Path] = []
+        with os.scandir(folder) as entries:
+            for entry in entries:
                 if entry.name == ".git":
-                    continue
-                result = git_work(entry, depth - 1, verified_repos=verified_repos)
+                    yield folder
+                elif entry.is_dir(follow_symlinks=False):
+                    children.append(Path(entry.path))
+        pending.extend(reversed(children))
+
+
+def git_work(path: Path, *, verified_repos: tuple[Path, ...] = ()) -> GitWork:
+    """Check that each worktree has its work on a main branch."""
+    try:
+        for repo in git_folders(path):
+            if (repo / ".git").is_symlink():
+                return GitWork.UNREADABLE
+            if repo not in verified_repos:
+                result = repo_git_work(repo)
                 if result is not GitWork.SAVED:
                     return result
         return GitWork.SAVED
@@ -2058,15 +2066,10 @@ def scratchpad_reason(roots: Roots, inner: tuple[str, ...], root: str, path: str
     return f"{IDLE_AND_UNUSED} for 7 days; tier {tier.value}; session {session}"
 
 
-def holds_git(path: Path, depth: int = GIT_DEPTH) -> bool:
-    """Whether a .git entry lies in path down to depth folder levels. Links are not followed, and an
-    unreadable folder counts as Git inside."""
+def holds_git(path: Path) -> bool:
+    """Count an unreadable folder as a possible Git worktree."""
     try:
-        if path.is_symlink() or not path.is_dir():
-            return False
-        if os.path.lexists(path / ".git"):
-            return True
-        return depth > 0 and any(holds_git(entry, depth - 1) for entry in path.iterdir())
+        return any(git_folders(path))
     except OSError:
         return True
 
