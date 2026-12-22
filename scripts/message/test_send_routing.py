@@ -475,7 +475,8 @@ class SendTests(SendFixture):
                 with (mock.patch("sys.stdin", io.StringIO(payload)), redirect_stderr(io.StringIO()) as errors,
                       mock.patch.object(review_hold, "_start_release") as launch):
                     main()
-                    launch.assert_not_called()
+                    launch.assert_called_once()
+                    self.assertEqual(launch.call_args.args[0][-2:], ["_release-director-groups", row.id])
                 self.assertIn("cannot start the group retry timer", errors.getvalue())
                 self.assertEqual(review_hold.reserved_batch(old_key), batch)
             finally:
