@@ -4,7 +4,7 @@ Run ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move.py with on
 
 plan FAMILY    show the counts and the items that get words; change nothing
 move FAMILY    stop the List, move the family, check it and set its route; the List stays stopped until a person releases it
-check FAMILY   show the source count, the destination count, the history check and the route check; change nothing
+check FAMILY   check the sources, destinations, history, question number links and routes
 
 A move keeps each old file as it is. The saved plan holds the checksum and the destination of each old record,
 so each later check compares the live records with the records at the time of the move.
@@ -166,10 +166,11 @@ def missing_history(item: list_records.ListItem, record: the_list.MovedQuestion)
 def _same_words(held: list_exchange.Exchange, source: list_exchange.Exchange) -> bool:
     if (held.question, held.asked_at, held.asker) != (source.question, source.asked_at, source.asker):
         return False
-    if not isinstance(source.answer, list_exchange.ExchangeAnswer):
-        return True
+    if isinstance(source.answer, list_exchange.QuestionWithoutAnswer):
+        # Keep a reply that only the item holds.
+        return isinstance(held.answer, list_exchange.ExchangeAnswer) or held.answer is source.answer
     return isinstance(held.answer, list_exchange.ExchangeAnswer) and (
-        (held.answer.text, held.answer.time) == (source.answer.text, source.answer.time))
+        (held.answerer, held.answer.text, held.answer.time) == (source.answerer, source.answer.text, source.answer.time))
 
 
 def missing_words(plan: Plan) -> dict[str, the_list.MovedQuestion]:
@@ -195,6 +196,8 @@ def check(family: Family) -> list[CheckLine]:
     source_faults: list[str] = []
     destination_faults: list[str] = []
     history_faults: list[str] = []
+    link_faults: list[str] = []
+    registered = 0
     route_faults: list[str] = []
     for planned in plan.records:
         path = Path(planned["path"])
@@ -216,12 +219,19 @@ def check(family: Family) -> list[CheckLine]:
             record = _moved_record(plan, planned, row.item, members)
             if missing_history(row.item, record) or record.registration and not row.item.question_registration:
                 history_faults.append(f"{planned['key']}: {planned['item']} does not hold the same history")
+            if row.item.question_registration or record.registration:
+                registered += 1
+                link = update_registration.question_link(update_registration.read_question_record(path))
+                expected = f"{plan.keeper}/{planned['item']}.md"
+                if not link.is_file() or link.read_bytes().strip() != expected.encode():
+                    link_faults.append(f"{planned['key']}: {link} must name {expected}")
     route = list_settings.read_routes(list_records.folder(plan.keeper))[family]
     if route is not Route.MOVED:
         route_faults.append(f"the route of the {family} is: {route}")
     total, moved = len(plan.records), len(plan.moved())
     return [_line("source count", total, source_faults), _line("destination count", moved, destination_faults),
-            _line("history check", moved, history_faults), _line("route check", total, route_faults)]
+            _line("history check", moved, history_faults), _line("number link check", registered, link_faults),
+            _line("route check", total, route_faults)]
 
 
 def _line(name: str, expected: int, faults: list[str]) -> CheckLine:

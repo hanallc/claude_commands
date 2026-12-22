@@ -2289,13 +2289,25 @@ def conversation_source(
 def moved_question(record: update_registration.QuestionRecord, item: list_records.ListItem,
                    destination: list_destination.ListDestination, members: staff.StaffSnapshot, *, was_open: bool
                    ) -> the_list.MovedQuestion:
-    """Read the history of an old question for its item. A question that was open and still waits gets its registration."""
+    """Read the question history with the status from the plan."""
+    # The moved route reports every old file as closed. Keep the original status for the history check.
+    record = replace(record, status="open" if was_open else "closed")
     origin = _native_question_origin(record)
     saved = tuple(row for row in item.filed_exchanges if row.source_key == origin.source_key)
     verified = ExchangeVerifier(record, user_zone(), members, saved).resolve(origin.source_key, (destination,))
     held = {row.exchange_id: row.asked_at for row in saved}
     current = tuple(_with_source_zone(list_exchange.FiledExchange.from_exchange(exchange), record, held.get(exchange.exchange_id))
                     for exchange in verified)
+    # A closed submission can keep the original question without a reply pair.
+    fields = record.item
+    if (not was_open and "review_submission" in fields and not fields.get("followups")
+            and not current):
+        initial = list_exchange.FiledExchange(
+            Source.SCOPED_REPLY, origin.source_key, "followup:1", Direction.ANSWER_TO_NATE,
+            fields.get("question", fields["text"]), datetime.fromisoformat(fields["since"]),
+            Nate.USER, record.owner, QuestionWithoutAnswer.CLOSED,
+            binding=ExchangeBinding(QuestionRecord("followup:1"), ReplyWithoutEvent.NO_ANSWER))
+        current = (_with_source_zone(initial, record, held.get(initial.exchange_id)),)
     words = {entry.answer.text for entry in (*saved, *current) if isinstance(entry.answer, ExchangeAnswer)}
     if lost := [entry for entry in review_events.decode(record.item.get("review_log", ""))
                 if _answer_event(entry) and entry.words.partition(": ")[2] not in words]:

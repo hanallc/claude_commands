@@ -557,6 +557,40 @@ Its contract calls for a notice on `open` and retirement on `given`, `closed_in_
 
 The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
 
+## Move old questions to List items
+
+Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts three commands for questions.
+
+- `plan questions` reads the old files and finds their items. It lists the items that need exchanges or a registration.
+- `move questions` starts a List stop. It makes a new plan and a backup before it writes to the List.
+- `check questions` compares the old files and the items with the saved plan. It reads the route and prints sample links.
+
+The plan includes every `issues/question-*.md` file in hanadocs and every Markdown file in each owner's `questions` folder.
+A file without a Review number still counts. A closed question without an item stays in its old file.
+An open question without an item stops the move.
+
+The tool saves the keeper and each file's key, path, checksum, destination and open state in `family-moves/questions.json` under the showrunner state folder.
+It adds missing exchanges to existing items. A closed submission without a reply keeps its question as closed.
+For a first time without a zone, the move keeps a matching saved time or uses the first log entry's zone.
+If neither gives a zone, the time stays unrecorded.
+
+An open question that still needs an answer on its question item gets a conversation, a registration and a link by question number.
+The move keeps each item's state, type, owner, queue position, marks and update time. It sends no messages.
+The old files stay unchanged.
+
+The tool sets `questions` to `moved` in the List folder's `.routes.json` during the stop.
+It checks source checksums, destinations, history and routes.
+The history check compares reply authors and the open or closed state of unanswered questions.
+The number link check reads `list-question-links/<owner>/Q<n>` for each registered question in the plan.
+Each link must name the planned item as `<keeper>/L<n>.md`.
+A successful move leaves the List stopped.
+After approval, `scripts/list_stop/list_stop.py release` resumes work with the new route.
+Before release, `scripts/list_stop/list_stop.py recover` restores the backup after an interruption or a decision to restore.
+
+Run `scripts/production/family_move_proof.py questions` only inside a sealed List copy.
+The proof interrupts the move after one item, restores the backup and compares the data.
+It then runs the full move and checks that each simulated fault causes the expected check to fail.
+
 ## Closed imports
 
 Studio shows the saved verdict and the available fields from each live review on an imported Closed item.

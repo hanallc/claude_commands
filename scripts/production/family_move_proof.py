@@ -21,7 +21,7 @@ from scripts.list_copy.box import SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
-from scripts.production import family_move, list_records, list_settings, staff, the_list
+from scripts.production import family_move, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
 
 CODE = Path(__file__).resolve().parents[2]
@@ -40,6 +40,22 @@ def items(keeper: str) -> dict[str, tuple[dict[str, str], str]]:
         fields, body = store.parse_text(path.stem, path.read_text(encoding="utf-8"))
         found[path.stem] = ({name: value for name, value in fields.items() if name not in MOVED_FIELDS}, body)
     return found
+
+
+def unchanged_items(keeper: str, before: dict[str, tuple[dict[str, str], str]]) -> bool:
+    """Report each changed field without printing the words of the item."""
+    after = items(keeper)
+    for identity in sorted(before.keys() ^ after.keys()):
+        print(f"{identity}: {'added' if identity in after else 'missing'}")
+    for identity in sorted(before.keys() & after.keys()):
+        old, old_body = before[identity]
+        new, new_body = after[identity]
+        for name in sorted(old.keys() | new.keys()):
+            if old.get(name) != new.get(name):
+                print(f"{identity}: {name} changed")
+        if old_body != new_body:
+            print(f"{identity}: body changed")
+    return after == before
 
 
 def die(family: Family) -> None:
@@ -67,7 +83,7 @@ def fails(family: Family, name: str, path: Path, change: Callable[[], None]) -> 
 
 
 def faults(family: Family, proof: Proof) -> None:
-    """Prove that the check finds a missing record, a changed history and a wrong route."""
+    """Test each line of the move check with a fault in the copy."""
     plan = family_move.read_plan(family)
     moved = plan.moved()[0]
     source = Path(moved["path"])
@@ -76,6 +92,8 @@ def faults(family: Family, proof: Proof) -> None:
     path = store.path(item.id)
     routes = list_records.folder(plan.keeper) / list_settings.ROUTES_FILE
     saved_plan = family_move.plan_path(family)
+    registered = next(row for row in plan.moved() if list_records.load(plan.keeper, row["item"]).question_registration)
+    link = update_registration.question_link(update_registration.read_question_record(Path(registered["path"])))
 
     def change_history() -> None:
         fields, body = store.read(item.id)
@@ -90,6 +108,7 @@ def faults(family: Family, proof: Proof) -> None:
             ("a changed old file", "source count", source, lambda: _append(source)),
             ("a missing item", "destination count", path, path.unlink),
             ("a changed history", "history check", path, change_history),
+            ("a missing question number link", "number link check", link, link.unlink),
             ("a wrong route setting", "route check", routes,
              lambda: list_settings.write_routes(routes.parent, {family: Route.SOURCE})),
             ("an old link to a wrong item", "route check", saved_plan, change_destination)):
@@ -120,7 +139,7 @@ def main() -> int:
     proof.timed("the data after the recovery is the old data", lambda: content() == before)
     proof.timed("the full move with its check", lambda: family_move.move(family))
     proof.check("the List stays stopped after the move", admission.is_stopped(), 0)
-    proof.timed("no other field of an item is different", lambda: items(keeper) == old_items)
+    proof.timed("no other field of an item is different", lambda: unchanged_items(keeper, old_items))
     proof.timed("release", lambda: list_stop.main(["release"]) == 0)
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))

@@ -2415,6 +2415,9 @@ def question_request(record: QuestionRecord) -> reply_proofs.StaffQuestionReques
 
 
 def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner: str = "") -> int:
+    if not list_question_path(path) and list_settings.is_moved(list_settings.Family.QUESTIONS):
+        # The move keeps the old note unchanged. Do not start a proof journal for it.
+        return 0
     owner = staff.StaffId(legacy_owner)
     if not owner:
         try:
@@ -3015,11 +3018,19 @@ class KeyedStaffQuestion:
 _QUESTION_FROM_STAFF = QuestionFromStaff()
 
 
+def _prefer_registered_questions(matches: list[QuestionRecord]) -> list[QuestionRecord]:
+    """Keep the List record when the move saved both copies of one question."""
+    if len(matches) < 2 or not list_settings.is_moved(list_settings.Family.QUESTIONS):
+        return matches
+    registered = [record for record in matches if list_question_path(record.path)]
+    return registered or matches
+
+
 def keyed_question(production: QuestionScope, identities: QuestionStaff, key: reply_proofs.StaffQuestionRequestKey) -> QuestionRecord | None:
     records = native_question_records(production, identities, strict=True)
     if any("request_key" in record.item for record in records):
         raise RegistrationFailure("ask", "Move the question proofs before retrying a staff question.")
-    matches = [record for record in records if question_request(record) == key]
+    matches = _prefer_registered_questions([record for record in records if question_request(record) == key])
     if len(matches) > 1:
         raise RegistrationFailure("ask", "More than one question for this request.")
     return matches[0] if matches else None
@@ -3341,6 +3352,7 @@ def _find_question(owner: staff.StaffId, identity: str, action: QuestionAction, 
     paths = _known_question_paths(owner, *folders, document=document, strict=True)
     issues = [fields for fields, number in _question_ids(owner, paths) if number == identity]
     found = [record for record in _question_records(issues, legacy_owner=owner) if _question_request_id(record) == request_id]
+    found = _prefer_registered_questions(found)
     if len(found) > 1:
         raise RegistrationFailure(action, f"{owner}/{identity}: more than one Question has this ID")
     return found[0] if found else None
