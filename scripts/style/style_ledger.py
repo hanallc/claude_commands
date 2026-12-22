@@ -6909,7 +6909,9 @@ class Ledger:
                 raise LedgerError(f"{id}: expected a {required_state} ticket, found {ticket['state']}")
             if target in ("dropped", "merged"):
                 self._check_publication_mutation(id)
-            if target == "checkpointed":
+            if target == "checkpointed" and self._ticket_writer is not None:
+                _ = _decision(self._ticket_writer, "checkpoint", {"publication": [id, ticket["branch"], commit, reservation]})
+            elif target == "checkpointed":
                 publication = self.pending_publication(ticket["branch"])
                 if (isinstance(publication, PendingPublication) and publication.ticket == id
                         and (commit, *reservation) != (publication.commit, publication.session_dir, publication.phase)):
@@ -6926,7 +6928,9 @@ class Ledger:
             if already:
                 return True
             if target == "checkpointed":
-                if ticket["state"] == "checkpointed" and ticket["checkpoint"] != commit:
+                if self._ticket_writer is not None:
+                    _ = self._history(self._ticket_writer, {"progress": [id, ticket["state"], ticket["checkpoint"], commit, ticket["branch"]]})
+                elif ticket["state"] == "checkpointed" and ticket["checkpoint"] != commit:
                     if not self._is_ancestor(ticket["checkpoint"], commit):
                         raise LedgerError(f"{id}: checkpointed at {ticket['checkpoint']}")
                     branch_tip = _git(self.repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}")
@@ -6967,9 +6971,12 @@ class Ledger:
             proofs: tuple[dict[str, object], ...] = ()
             if target == "merged":
                 at_checkpoint = False
-                if findings and self._ticket_snapshot_available():
-                    proofs, at_checkpoint = self._merge_proofs(findings, checkpoint, self._style_branch_name())
-                if not at_checkpoint:
+                if self._ticket_writer is not None:
+                    branch_name = self._style_branch_name()
+                    if findings:
+                        proofs, at_checkpoint = self._merge_proofs(findings, checkpoint, branch_name)
+                    _ = self._history(self._ticket_writer, {"merge_branch": [id, checkpoint, branch_name, at_checkpoint]})
+                else:
                     style_branch, branch_tip = self._style_branch_tip()
                     if not branch_tip or not self._is_ancestor(checkpoint, branch_tip):
                         raise LedgerError(f"{id}: checkpoint {checkpoint[:7]} is not on {style_branch or 'the style branch'}")
@@ -6983,8 +6990,12 @@ class Ledger:
                     prepared = self._decode_reservation(saved)
             if target == "checkpointed" and prepared is None:
                 plan = self.open_ticket_reservation(ticket)
-                base = ticket["base"] or plan.base
-                if checkpoint != base:
+                if self._ticket_writer is not None:
+                    base, inspect_paths = self._checkpoint_base(self._ticket_writer, ticket, plan, checkpoint, False)
+                else:
+                    base = ticket["base"] or plan.base
+                    inspect_paths = checkpoint != base
+                if inspect_paths:
                     actual = self.ticket_changed_paths({**ticket, "base": base}, checkpoint)
             if proofs:
                 checks = tuple((finding.finding_id, self._built_evidence(row))
@@ -7022,7 +7033,20 @@ class Ledger:
                             and (self.latest_ticket_judgments(id) != restamps.latest
                                  or self._removals(restamps.latest) != restamps.removals))):
                     raise ChangedBeforeLock(f"{id}: the ticket changed while it became {target}; rerun")
-                if target == "merged":
+                if target == "merged" and self._ticket_writer is not None:
+                    release_error = None
+                    try:
+                        pending = self._capture_holder_releases(ticket)
+                    except _HolderReleaseCheckRefused as error:
+                        pending = None
+                        release_error = str(error)
+                    action, holder_release_pending = cast(tuple[str, str], _decision(
+                        self._ticket_writer, "pipeline-release", id, pending is not None, release_error))
+                    if action == "defer":
+                        assert pending is not None
+                        self._connection.rollback()
+                        return pending
+                elif target == "merged":
                     try:
                         pending = self._capture_holder_releases(ticket)
                     except _HolderReleaseCheckRefused as error:
@@ -7102,7 +7126,10 @@ class Ledger:
             return tuple(not_built)
 
         result = retry_on_change(attempt)
-        if target == "dropped" and required_state != "queued":
+        if target == "dropped" and self._ticket_writer is not None:
+            if _decision(self._ticket_writer, "pipeline-cleanup", id, required_state == "queued"):
+                self._drop_ticket_phases(self._ticket(id))
+        elif target == "dropped" and required_state != "queued":
             ticket = self._ticket(id)
             if ticket["branch"]:
                 self._drop_ticket_phases(ticket)
@@ -7119,6 +7146,11 @@ class Ledger:
                       for item in carry.findings],
         })
         return failures
+
+    @staticmethod
+    def _checkpoint_base(writer: style_reader.TicketWriter, ticket: TicketRecord, plan: TicketReservation,
+                         commit: str, publish: bool) -> tuple[str, bool]:
+        return cast(tuple[str, bool], _decision(writer, "checkpoint", {"base": [ticket["base"], plan.base, commit, publish]}))
 
     def _checkpoint_request(self, ticket: TicketRecord, checkpoint: str, reservation: tuple[str, str],
                             previous: TicketReservation, actual: frozenset[str],
@@ -7355,6 +7387,11 @@ class Ledger:
 
     def skip_refused_ticket(self, id: str, reason: str) -> None:
         """Release a refused queued ticket and report its reason."""
+        if self._ticket_writer is not None:
+            plan = json_object(_decision(self._ticket_writer, "pipeline-refill", id, reason))
+            self.ticket_drop(id, queued_only=bool(plan["queued_only"]))
+            print(text(plan["message"]))
+            return
         self.ticket_drop(id, queued_only=True)
         print(f"skipped {id}: {reason}")
 
@@ -7409,12 +7446,17 @@ class Ledger:
         ticket = self._ticket(id)
         reservation = (session_dir, phase)
         # A reference may need resolving, but the stored hash and reservation prove an exact repeat without Git.
-        previous = ticket["checkpoint"] if ticket["state"] == "checkpointed" else commit
-        if self._ticket_arrived(ticket, "checkpointed", previous, reservation=reservation) and commit == previous:
+        if self._ticket_writer is not None:
+            repeat, resolve = cast(tuple[bool, bool], _decision(self._ticket_writer, "checkpoint", {"probe": [id, commit, reservation]}))
+        else:
+            previous = ticket["checkpoint"] if ticket["state"] == "checkpointed" else commit
+            repeat = self._ticket_arrived(ticket, "checkpointed", previous, reservation=reservation) and commit == previous
+            resolve = not ticket["checkpoint"] or commit != ticket["checkpoint"]
+        if repeat:
             _ = self.open_ticket_reservation(ticket)
             self.check_blocked_needs(ticket)
             return
-        if not ticket["checkpoint"] or commit != ticket["checkpoint"]:
+        if resolve:
             commit = _git(self.repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
         _ = self._ticket_transition(id, "checkpointed", commit, reservation=reservation)
 
@@ -7814,7 +7856,11 @@ class Ledger:
             if not valid:
                 raise LedgerError(f"{id}: ticket changed during verification; repeat checkpoint")
             self._check_checkpoint_cells(id, publication.commit)
-            actual = self.ticket_changed_paths({**ticket, "base": ticket["base"] or checked_plan.base}, publication.commit)
+            if self._ticket_writer is not None:
+                base, _ = self._checkpoint_base(self._ticket_writer, ticket, checked_plan, publication.commit, True)
+            else:
+                base = ticket["base"] or checked_plan.base
+            actual = self.ticket_changed_paths({**ticket, "base": base}, publication.commit)
             if self._ticket_source is style_config.ReaderSource.RUST:
                 updated = self._reservation_change(ticket, checked_plan, locked=True, checkpoint=publication.commit,
                                                    actual=sorted(actual))

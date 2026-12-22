@@ -3243,6 +3243,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 _ = copy.ticket_merge("1")
             _ = self.git("branch", "-f", "style/main", later)
             self.assertEqual(copy.ticket_merge("1"), ())
+            self.assertEqual(copy.ticket_merge("1"), ())
 
         self.compare_ticket_writers(ledger, ("merge",), exercise)
 
@@ -3514,6 +3515,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             self.assertEqual(copy.pending_publication(branch), publication)
             copy.ticket_checkpoint("1", checkpoint, str(self.root), "7")
             copy.ticket_checkpoint("1", checkpoint)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "checkpointed holding the reservation"):
+                copy.ticket_checkpoint("1", checkpoint, str(self.root), "8")
             copy.finish_publication(publication)
             copy.finish_publication(publication)
             self.assertEqual({row.commit for row in copy.latest_ticket_judgments("1")}, {checkpoint})
