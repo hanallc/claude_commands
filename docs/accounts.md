@@ -430,7 +430,14 @@ Run these in a terminal:
 | `codex1` | Use codex1. `codex1 update` updates the shared install on both machines. |
 | `codex2` | Use codex2. `codex2 update` updates the shared install on both machines. |
 
-The showrunner installs these aliases in the shell configuration on Linux and the Mac after this change merges. In a shell without them, run:
+The shell commands `codex`, `codex1`, and `codex2` start interactive Codex without the background program.
+`codex queue` and `codex remote-control` cannot reach these sessions.
+Outside Herdr, these local sessions have no pane report or daemon thread.
+The roster cannot list them, and `send.py` cannot reach them.
+Even `codex1 resume <id>` gives the roster no delivery route outside Herdr.
+A start with `--remote` keeps its server.
+
+In a shell without these aliases, use the commands below.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py exec claude

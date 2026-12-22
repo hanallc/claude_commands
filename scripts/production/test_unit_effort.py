@@ -147,7 +147,7 @@ class UnitEffortTests(unittest.TestCase):
             "review: would send",
             "trunk: would send",
             "widget: skipped — a draft is in its input line",
-            "registry: production.director would be opus:high (now opus:xhigh)",
+            "registry: unit would be opus:high (now opus:xhigh)",
         ])
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.director_row(), "unit=claude:opus:xhigh")
@@ -162,7 +162,7 @@ class UnitEffortTests(unittest.TestCase):
                 with probe.active(os.environ):
                     code, output, errors = self.run_main("high", "--check")
                 self.assertEqual((code, errors), (0, ""))
-                self.assertIn("registry: production.director would be " + expected, output)
+                self.assertIn("registry: unit would be " + expected, output)
                 self.assertEqual(probe.total(), 1, probe.reads())
         self.assertEqual(self.sent(), [])
 
@@ -189,7 +189,7 @@ class UnitEffortTests(unittest.TestCase):
                 code, out, _ = self.run_main("high")
                 self.assertEqual(code, 0)
                 self.assertEqual(out.splitlines()[-1],
-                                 "registry: production.director is now opus:high (was opus:xhigh)")
+                                 "registry: unit is now opus:high (was opus:xhigh)")
                 self.assertIn("widget: skipped — a draft is in its input line", out)
                 self.assertEqual(self.sent(), [["--session", "review", "agent", "prompt", "w1:p1", "/effort high"],
                                                ["--session", "trunk", "agent", "prompt", "w3:p1", "/effort high"]])

@@ -74,7 +74,8 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
     entry = list_page.ListRecord(keeper, item)
     waiting = item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
     agent = the_list.has_open_question_to_nate(item)
-    approval = bool(the_list.answerable_asks(item, members))
+    approval = bool(the_list.needs_me_asks(item, members))
+    needs_me = the_list.needs_nate(item, members, parked=False, asked_after_park=False)
     names = staff_names.StaffNames(members, read_colors=False)
     note = list_page.question_answering_note(entry, names) if waiting else ""
     if conversation.turn is list_exchange.ConversationTurn.CLOSED:
@@ -96,23 +97,27 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
         expected = chip.value
     counts: dict[str, Counter[str]] = {facet.name: Counter() for facet in list_page.FILTER_FACETS}
     followup = the_list.has_open_followup(item)
-    assert list_page.count_list_row(entry, chip, {"show": "all"}, counts, open_ask=approval,
+    assert list_page.count_list_row(entry, chip, {"show": "all"}, counts, needs_me=needs_me, open_ask=approval,
                                     agent_question=agent, open_followup=followup, parked=False, matches_tags=True)
-    assert counts["show"] == Counter({"all": 1, expected: 1}), (item.id, counts["show"])
+    chips = [expected]
+    if expected != "needs-me" and (expected == "question" or approval or (
+            list_records.ItemMark.NEEDS_ME in item.marks and item.question_kind is list_records.NoQuestionItem.ORDINARY)):
+        chips.append("needs-me")
+    assert counts["show"] == Counter(["all", *chips]), (item.id, counts["show"])
     return {"marks": json.dumps(list_records.ordered_marks(item.marks)), "id": item.id, "state": item.state.value, "replyChip": reply.chip.value,
             "conversationChip": reply.chip.value if list_page.conversation_membership(item) else "",
             "agentQuestion": str(agent).lower(), "openAsk": str(approval).lower(),
-            "openFollowup": str(followup).lower(), "expected": expected}
+            "openFollowup": str(followup).lower(), "needsMe": str(needs_me).lower(), "expected": json.dumps(chips)}
 
 
 def check_filters(root: Path, rows: list[dict[str, str]]) -> None:
-    start = list_page.SCRIPT.index("function listRowChip(")
+    start = list_page.SCRIPT.index("let stopQuestions=")
     end = list_page.SCRIPT.index("const questionType=", start)
     page = root / "filters.html"
     constants = "\n".join(line for line in list_page.SCRIPT.splitlines() if line.startswith((
         "const deliveryParking=", "const chipByState=", "const isParked=", "const itemMarks=", "const chipByMark=")))
     _ = page.write_text("<body><script>" + constants + list_page.SCRIPT[start:end] + "const rows=" + json.dumps(rows) + """
-const failures=rows.filter(row=>JSON.stringify(listFilterChips(row))!==JSON.stringify([row.expected]));
+const failures=rows.filter(row=>JSON.stringify(listFilterChips(row))!==JSON.stringify(JSON.parse(row.expected)));
 document.body.textContent=failures.length ? JSON.stringify(failures) : "filters passed";
 </script></body>""")
     browser = PageChrome("google-chrome", ())

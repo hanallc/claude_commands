@@ -267,22 +267,55 @@ done
     def test_default_models_model_sweep_keeps_migrated_director_profiles(self) -> None:
         result = self.default_models("gpt-b")
         self.assert_ok(result)
-        self.assertIn("task=production.director family=claude agent=opus effort=high", result.stdout)
-        self.assertIn("task=production.showrunner family=claude agent=opus effort=high", result.stdout)
-        self.assertIn("task=direct.impl family=codex agent=gpt-b effort=high", result.stdout)
+        self.assertIn("task=unit family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=showrunner family=claude agent=opus effort=high", result.stdout)
+        self.assertIn("task=worker.implement family=codex agent=gpt-b effort=high", result.stdout)
         self.assertEqual(self.value("roles", "unit"), "claude:opus:high")
         self.assertEqual(self.value("roles", "showrunner"), "claude:opus:high")
         self.assertEqual(self.value("roles", "designer"), "codex:gpt-b:high")
         self.assertEqual(self.value("roles", "design_reviewer"), "codex:gpt-b:high")
+
+    def test_default_models_lists_roles_and_limits_each_query_to_its_scope(self) -> None:
+        workers = ["worker.implement", "worker.test", "worker.fix", "worker.review"]
+        roles = ["producer", "showrunner", "unit", *workers, "designer", "design_reviewer"]
+        for name in ["", "worker", *roles]:
+            with self.subTest(name=name):
+                result = self.default_models(name) if name else self.default_models()
+                self.assert_ok(result)
+                rows = [line.split()[0][5:] for line in result.stdout.splitlines() if line.startswith("task=")]
+                if not name:
+                    self.assertEqual(rows, [*roles, "cli.interactive", "cli.merge_branch"])
+                else:
+                    self.assertEqual(set(rows), set(workers) if name == "worker" else {name})
 
     def test_default_models_skills_lists_the_migrated_cli(self) -> None:
         result = self.default_models("skills")
         self.assert_ok(result)
         self.assertEqual(result.stdout.splitlines().count("cli"), 1)
 
+        self.assertCountEqual(result.stdout.splitlines(), [
+            "producer", "showrunner", "unit", "worker", "worker.implement", "worker.test", "worker.fix",
+            "worker.review", "designer", "design_reviewer", "cli", "message_review",
+        ])
+
+    def test_default_models_refuses_unknown_names_without_writes(self) -> None:
+        _ = write_registry(self.registry, {"codex.agents": {"gpt-6.1-sol": "low,high,max"}}, update=True)
+        before = self.approved_defaults()
+        names = ("missing", "missing.role", "direct", "direct.impl", "production", "production.director",
+                 "producer_defaults", "producer_defaults.model", "design_roles", "design_roles.reviewer",
+                 "cli.missing", "cli.interactive\nmerge_branch")
+        for arguments in (*((name, "fast") for name in names), ("missing", "claude"), ("missing", "opus"),
+                          ("gpt-6.1-sol",)):
+            with self.subTest(arguments=arguments):
+                result = self.default_models(*arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unknown role", result.stderr)
+                self.assertIn("worker.implement", result.stderr.splitlines())
+                self.assertEqual(self.approved_defaults(), before)
+
     def test_default_models_keeps_the_ordinary_unit_profile_on_claude(self) -> None:
         candidate = self.approved_defaults()
-        for arguments in (("production", "gpt-b"), ("production.director", "gpt-b:high")):
+        for arguments in (("unit", "gpt-b"), ("unit", "gpt-b:high")):
             with self.subTest(arguments=arguments):
                 result = self.default_models(*arguments)
                 self.assertNotEqual(result.returncode, 0, result.stdout)

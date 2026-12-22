@@ -4105,12 +4105,13 @@ worker.{row.id}=320000
         self.assertEqual(self.staff_state(), before)
         self.assertEqual(self.world.launches, [])
 
-    def test_unknown_role_cli_names_the_cause_without_creating_a_backend(self) -> None:
-        with patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}):
-            code, output, errors = self.command("start-or-resume", "new", "--role", "missing-role")
-        self.assertEqual((code, output), (worker_panes.ExitCode.REFUSED, ""))
-        self.assertIn("unknown role", errors)
-        self.assertIn("missing-role", errors)
+    def test_cli_refuses_an_unknown_role_and_the_old_design_roles(self) -> None:
+        for role in ("missing-role", "astra-designer", "astra-reviewer"):
+            with self.subTest(role=role), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as stopped:
+                    _ = worker_panes.main(["start-or-resume", "new", "--role", role])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(f"argument --role: invalid choice: '{role}'", errors.getvalue())
         self.assertEqual(self.world.launches, [])
 
     def test_worker_caller_cannot_admit_another_worker(self) -> None:
