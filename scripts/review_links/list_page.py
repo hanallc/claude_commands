@@ -41,7 +41,7 @@ from scripts.review_links import image_store, images, item_links, new_item_dialo
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
-from scripts.review_links import picture_links, question_record
+from scripts.review_links import picture_links, question_record, schedule_controls
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
 from scripts.statusline import rebuild_row
 
@@ -1123,6 +1123,14 @@ def state_pill_hidden(item: list_records.ListItem | list_records.ListSummary) ->
     return not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
 
 
+def row_marks(item: list_records.ListItem | list_records.ListSummary, pill: ListChip | None, *,
+              new_answer: bool) -> tuple[list_records.ItemMark, ...]:
+    """Give the marks that a row shows. A reply pill replaces each mark except New answer."""
+    marks = item.marks if pill is None or state_pill_hidden(item) else list_records.NO_ITEM_MARKS
+    marks -= {list_records.ItemMark.NEW_ANSWER}
+    return tuple(list_records.ordered_marks(marks | {list_records.ItemMark.NEW_ANSWER} if new_answer else marks))
+
+
 class ItemBadgeLocation(Enum):
     SUMMARY = "summary"
     SEQUENCE = "Sequence"
@@ -1144,8 +1152,8 @@ def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pi
         pills.append(f'<span class="list-state {MARK_TONES[primary]}">{html.escape(definition.word(primary))}</span>')
     elif not hides_state:
         pills.append(state_badge(item.state, definition=definition))
-    for mark in list_records.ordered_marks(item.marks):
-        if mark is primary or (mark is list_records.ItemMark.NEW_ANSWER and not show_saved_answer):
+    for mark in row_marks(item, pill, new_answer=show_saved_answer and list_records.ItemMark.NEW_ANSWER in item.marks):
+        if mark is primary:
             continue
         answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is list_records.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{html.escape(definition.word(mark))}</span>')
@@ -1155,6 +1163,11 @@ def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pi
 def new_answer_html(definition: workflow.Definition) -> str:
     label = html.escape(definition.word(list_records.ItemMark.NEW_ANSWER))
     return question_path.NEW_ANSWER_HTML.replace(question_path.NEW_ANSWER, label)
+
+
+def shows_new_answer(item: list_records.ListItem, reply: ListReply, replies: UnreadItemReplies) -> bool:
+    """Tell if the row shows New answer. The search uses the same answer."""
+    return reply.chip is ListChip.ANSWERED or (item.conversation is not None and bool(replies.list_ids))
 
 
 def state_note_html(item: list_records.ListItem) -> str:
@@ -1394,18 +1407,10 @@ def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
     return f'<template data-saved-words-retries{restriction}>' + signed_form_fields(entry, secret) + '</template>'
 
 
-REPEAT_CHOICES = (
-    ("none", "Does not repeat"), ("daily", "Daily"), ("weekly", "Weekly"),
-    ("monthly", "Monthly"), ("yearly", "Annually"),
-    ("weekdays", "Every weekday (Monday to Friday)"), ("custom", "Custom…"),
-)
-
-
 def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
                     members: staff.StaffSnapshot, key: str, zone: ZoneInfo) -> str:
     owner = html.escape(owner_name(members, entry.item.owner))
     producer = html.escape(owner_name(members, entry.item.producer))
-    options = ''.join(f'<option value="{value}">{label}</option>' for value, label in REPEAT_CHOICES)
     attributes = f' data-revision="{list_records.schedule_revision(entry.item.schedule)}"'
     words = ""
     if isinstance(schedule, (UpcomingSeriesRun, ExhaustedSeries)):
@@ -1430,15 +1435,12 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
         start = schedule.start.astimezone(zone).strftime("%Y-%m-%dT%H:%M")
         attributes += f' data-start="{start}"'
         words = schedule.words
-    return (f'<div class="list-schedule-fields" data-schedule-fields{attributes}>'
+    return (f'<div class="list-schedule-fields schedule-fields" data-schedule-fields{attributes}>'
             + f'<label for="schedule-words-{key}">At that time, do this</label>'
             + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words {pasted_image.ATTRIBUTE}>'
             + html.escape(words) + '</textarea>'
             + f'<small>Goes to {owner}, the owner. A copy goes to {producer}, the producer.</small>'
-            + f'<label data-repeat-field for="repeat-{key}" hidden>Repeat</label>'
-            + f'<select id="repeat-{key}" data-repeat hidden>{options}</select>'
-            + '<button type="button" data-edit-custom hidden>Edit custom repeat</button>'
-            + '<p role="status" data-schedule-status></p></div>')
+            + schedule_controls.repeat_fields(f"repeat-{key}") + '</div>')
 
 
 def top_button(mark: TopPriorityMark) -> str:
@@ -4119,6 +4121,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attributes["answer-failures"] = json.dumps(answer_failures(pictures.root, ids, names.members, source_stamps))
     if conversation_membership(item) is not None:
         attributes["conversation-chip"] = reply.chip.value
+    if item.conversation is not None:
+        attributes["has-conversation"] = "true"
     if delivery := delivered_key(key, item.state, facts["state_entered"]):
         attributes["delivery-key"] = delivery
     for name, active in (
@@ -4167,7 +4171,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if late_reason:
         attributes["late-reason"] = late_reason
         state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
-    if reply.chip is ListChip.ANSWERED or (item.conversation is not None and replies.list_ids):
+    if shows_new_answer(item, reply, replies):
         state += new_answer_html(definition)
     if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
@@ -4777,12 +4781,16 @@ def start(address: ListActionRequest, *, work_on_now: bool
         started = the_list.work_on_now(keeper, identity, address.request)
         feedback = the_list.action_words_notice(started, address.request)
     else:
-        started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
-        if isinstance(started.owner, list_records.UnassignedOwner):
-            return change_page.NoMessageDelivery()
-        feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-            address.request, the_list.start_words(keeper, started), recipient=started.owner,
-            origin=list_records.PageNoticeOrigin.STUDIO))
+        started = list_records.load(keeper, identity)
+        feedback = the_list.feedback_requests(started).get(address.request)
+        if feedback is None:
+            if started.state is not list_records.ItemState.WORKING:
+                started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
+            if isinstance(started.owner, list_records.UnassignedOwner):
+                return change_page.NoMessageDelivery()
+            feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
+                address.request, the_list.start_words(keeper, started), recipient=started.owner,
+                origin=list_records.PageNoticeOrigin.STUDIO))
     if not isinstance(feedback, list_records.PageFeedback) or feedback.state != "pending":
         return change_page.NoMessageDelivery()
     return ListFeedbackDelivery(keeper, identity, feedback.request)
@@ -6055,12 +6063,12 @@ class ListQuery:
                    item, first("reveal") == "1")
 
     def eligible(self, entry: ListRecord, text: SearchText, search: str, labels: SearchLabels, *, parked: bool,
-                 pill: ListChip | None = None) -> bool:
+                 pill: ListChip | None = None, new_answer: bool = False) -> bool:
         item = entry.item
         if self.keys and entry.key not in self.keys:
             return False
         if search:
-            marks = list_records.ordered_marks(item.marks) if pill is None or state_pill_hidden(item) else ()
+            marks = row_marks(item, pill, new_answer=new_answer)
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
                              "state": labels.states[shown_state(item, pill)],
                              "marks": " ".join(labels.marks[mark] for mark in marks),
@@ -6667,7 +6675,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         late_reason = the_list.late_reason(entry.item, today, zone=zone)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
-            and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill)
+            and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill,
+                                   new_answer=shows_new_answer(entry.item, reply, replies))
             and count_list_row(entry, chip, selection.selected, chip_totals, needs_me=needs_me, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
                                parked=parked and not asked_after_park,
@@ -6839,46 +6848,9 @@ DIALOGS = (VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
            + '<div data-list-card-undo aria-live="polite"></div></dialog>'
            + record_table.render_inline_detail())
 
-SCHEDULE_TEMPLATES = """
-<template id="list-custom-repeat">
-<dialog class="list-schedule-dialog" aria-label="Custom recurrence" data-custom-repeat>
-<h3>Custom recurrence</h3>
-<div class="list-repeat-line">
-<label>Repeat every <input data-repeat-interval type="number" min="1" max="2147483647" value="1"></label>
-<select data-repeat-frequency aria-label="Repeat unit">
-<option value="DAILY">day</option><option value="WEEKLY">week</option>
-<option value="MONTHLY">month</option><option value="YEARLY">year</option>
-</select>
-</div>
-<div data-repeat-week class="list-repeat-line" role="group" aria-label="Repeat on" hidden>
-<span>Repeat on</span>
-""" + ''.join(
-    f'<button type="button" data-weekday="{day}" aria-label="{day.name.title()}" aria-pressed="false">'
-    + day.name[0] + '</button>'
-    for day in (repeat_rule.Weekday.SUNDAY, *tuple(repeat_rule.Weekday)[:6])
-) + """
-</div>
-<label data-repeat-month hidden>Repeat on
-<select data-repeat-month-day><option value="date"></option><option value="weekday"></option></select></label>
-<fieldset><legend>Ends</legend>
-<label><input type="radio" name="repeat-end" value="never" checked> Never</label>
-<div class="list-repeat-line">
-<label><input type="radio" name="repeat-end" value="date"> On a date</label>
-<input type="date" aria-label="End date" data-repeat-end-date>
-</div>
-<div class="list-repeat-line">
-<label><input type="radio" name="repeat-end" value="count"> After</label>
-<label><input type="number" min="1" max="2147483647" value="13" data-repeat-count aria-label="Occurrences"> occurrences</label>
-</div>
-</fieldset>
-<p role="status" data-repeat-start-status></p>
-<p role="status" data-dialog-status></p>
-<div class="list-repeat-buttons"><button type="button" data-change-start hidden>Change start date</button>
-<button type="button" data-cancel>Cancel</button>
-<button type="button" class="primary" data-done>Done</button></div>
-</dialog></template>
+SCHEDULE_TEMPLATES = schedule_controls.ASSETS + """
 <template id="list-repeat-scope">
-<dialog class="list-schedule-dialog" aria-labelledby="list-scope-title">
+<dialog class="schedule-dialog" aria-labelledby="list-scope-title">
 <h3 id="list-scope-title">Change the repeated item</h3>
 <fieldset aria-label="Which runs">
 <label data-scope-this><input type="radio" name="scope-choice" value="this"> This run</label>
@@ -6887,7 +6859,7 @@ SCHEDULE_TEMPLATES = """
 </fieldset>
 <p data-scope-rule hidden>To change the repeat rule, select future runs or all runs.</p>
 <p id="list-scope-park" data-scope-park hidden>Parking applies to the item.</p>
-<div class="list-repeat-buttons"><button type="button" data-cancel>Cancel</button>
+<div class="schedule-buttons"><button type="button" data-cancel>Cancel</button>
 <button type="button" class="primary" data-done>OK</button></div>
 </dialog></template>
 """
@@ -7276,35 +7248,12 @@ overflow-wrap:anywhere}
 .list-park [data-later-menu] [data-later-preset]{display:block;width:calc(100% - 12px);margin:6px 6px 4px}
 .list-park [data-later-custom]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px;align-items:start}
 .list-park[data-park-only] [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
+.list-park [data-later-custom][data-schedule-picker]:not([hidden]){width:min(390px,calc(100vw - 54px));grid-template-columns:minmax(0,1fr);gap:12px}
 .list-park .later-save{grid-column:1 / -1}
+.list-table [data-state="Scheduled"] .list-eta-text{white-space:normal;overflow:visible}
 .list-schedule-fields{display:grid;gap:6px;min-width:0}
 .list-schedule-fields small{color:var(--ink-2);contain:inline-size;overflow-wrap:anywhere}
 .list-schedule-fields textarea{width:100%;box-sizing:border-box;margin:0;resize:vertical}
-:is(.list-schedule-fields,.list-schedule-dialog) :is(select,input:not([type=radio])){
- font:inherit;padding:5px 7px;min-width:0;max-width:100%;border:1px solid var(--line);
- border-radius:8px;background:var(--bg);color:var(--ink)
-}
-.list-schedule-dialog{width:min(26rem,calc(100vw - 32px));max-height:calc(100dvh - 32px);
- box-sizing:border-box;overflow:auto;padding:16px;border:1px solid var(--line);
- border-radius:12px;color:var(--ink);background:var(--card);box-shadow:0 10px 32px #0006}
-.list-schedule-dialog::backdrop{background:#0005}
-@media(min-width:1100px){
- .list-schedule-dialog[data-beside-picker]{margin:0;inset:auto;left:var(--schedule-left);top:var(--schedule-top)}
-}
-.list-table [data-state="Scheduled"] .list-eta-text{white-space:normal;overflow:visible}
-.list-schedule-dialog [hidden]{display:none!important}
-.list-schedule-dialog h3{margin:0 0 12px;font-size:1rem}
-.list-schedule-dialog fieldset{display:grid;gap:8px;margin:12px 0;padding:0;border:0}
-.list-schedule-dialog [data-scope-this]:has(input:disabled){opacity:.6}
-.list-schedule-dialog legend{padding:0 0 6px;color:var(--ink-2)}
-.list-repeat-line,.list-repeat-buttons{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
-.list-repeat-buttons{justify-content:flex-end;margin-top:12px}
-.list-schedule-dialog button{font:inherit;border:1px solid var(--line);border-radius:8px;min-height:34px;
- padding:4px 10px;background:var(--bg);color:var(--ink);cursor:pointer}
-.list-schedule-dialog :is(.primary,[aria-pressed=true]){background:var(--accent);color:#fff}
-.list-schedule-dialog [type=number]{width:4rem}
-.list-schedule-dialog [data-weekday]{border-radius:50%;min-width:34px}
-:is([data-schedule-status],[data-dialog-status],[data-repeat-start-status]):empty{display:none}
 @media(max-width:1100px){
  .list-park [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
 }
@@ -8141,6 +8090,17 @@ function listFilterChips(data){
  }
  return chips;
 }
+const newAnswerMark=''' + json.dumps(list_records.ItemMark.NEW_ANSWER) + r''';
+const showsNewAnswer=data=>listRowChip(data)==='answered' ||
+ Boolean(data.hasConversation || data.conversationChip) && data.unreadAnswer==='true';
+// Give the reply pill and the marks that a row shows. The row and the search use them.
+function rowMarks(data){
+ const saved=itemMarks(data),hiddenState=statePillHidingMarks.find(mark=>saved.includes(mark));
+ const reply=hiddenState ? undefined : replyPills[data.replyPill];
+ const marks=reply ? [] : saved.filter(mark=>mark!==newAnswerMark);
+ if(showsNewAnswer(data)) marks.push(newAnswerMark);
+ return {reply,hiddenState,marks};
+}
 const questionType=''' + json.dumps(type_value(list_records.ItemType.QUESTION)) + r''';
 const replyPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
 const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
@@ -8935,11 +8895,8 @@ function loadRowSearch(active){
 function matchesWords(data,search){
  // Most short searches match the title. Avoid reading the other fields for these rows.
  if(data.title?.includes(search)) return true;
- const savedMarks=itemMarks(data);
- const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
- const pill=hiddenStateMark ? undefined : replyPills[data.replyPill];
- const marks=pill ? [] : savedMarks;
- const state=pill?.[0] ?? primaryMark(data.state,marks) ?? hiddenStateMark ?? data.state;
+ const {reply,hiddenState,marks}=rowMarks(data);
+ const state=reply?.[0] ?? primaryMark(data.state,marks) ?? hiddenState ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
   field==='state' ? stateSearchText[state] :
   field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') :
@@ -9037,7 +8994,7 @@ function syncSuggestedAction(item,form){
 function syncNewAnswer(item){
  const state=item.querySelector('.list-row [data-label="State"]');
  const answerMark=state.querySelector('[data-new-answer]');
- if(listRowChip(item.dataset)==='answered' || (item.dataset.conversationChip && item.dataset.unreadAnswer==='true')){
+ if(showsNewAnswer(item.dataset)){
   if(!answerMark){
    const after=state.querySelector('[data-list-waits]') ?? [...state.querySelectorAll('.list-state')].at(-1);
    after.insertAdjacentHTML('afterend',newAnswerMarkup);
@@ -9318,7 +9275,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','agentQuestion','workQuestion','openFollowup','replyChip','replyPill','conversationChip','questionUpdate',
+        'waitingForAnswer','openAsk','agentQuestion','workQuestion','openFollowup','replyChip','replyPill','conversationChip','hasConversation','questionUpdate',
         'questionReadUpdates','unparkReplyChip','unparkReplyPill']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
@@ -9410,10 +9367,8 @@ function showListState(item,value,marks=item.dataset.marks){
  if(marks!==undefined) item.dataset.marks=marks;
  if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
  const cell=item.querySelector('.list-row [data-label="State"]');
- const savedMarks=itemMarks(item.dataset);
- const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
- const visibleReply=hiddenStateMark ? undefined : replyPills[item.dataset.replyPill];
- const primary=primaryMark(value,savedMarks);
+ const {reply:visibleReply,hiddenState:hiddenStateMark,marks:shownMarks}=rowMarks(item.dataset);
+ const primary=primaryMark(value,shownMarks);
  const pills=document.createDocumentFragment();
  if(primary || !hiddenStateMark){
   const pill=document.createElement('span');
@@ -9421,8 +9376,8 @@ function showListState(item,value,marks=item.dataset.marks){
   pill.textContent=''' + pill_text("visibleReply?.[0] ?? primary ?? value") + r''';
   pills.append(pill);
  }
- for(const mark of visibleReply ? [] : savedMarks){
-  if(mark===primary || mark==='New answer') continue;
+ for(const mark of shownMarks){
+  if(mark===primary || mark===newAnswerMark) continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
   pill.textContent=''' + pill_text("mark") + r''';
@@ -9440,9 +9395,9 @@ function showListState(item,value,marks=item.dataset.marks){
  }
  cell.prepend(pills);
  const note=cell.querySelector('[data-state-note]');
- if(note) note.hidden=Boolean(visibleReply) || !savedMarks.includes(note.dataset.stateNote);
+ if(note) note.hidden=!shownMarks.includes(note.dataset.stateNote);
  const waits=cell.querySelector('[data-list-waits]');
- if(waits) waits.hidden=!savedMarks.includes('Blocked');
+ if(waits) waits.hidden=!itemMarks(item.dataset).includes('Blocked');
  syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[5]=(visibleReply?.[0] ?? primary ?? hiddenStateMark ?? value).toLowerCase();
@@ -10092,131 +10047,8 @@ function listPickerSummary(zone){
   return parts.month+' '+parts.day+' '+parts.hour+':'+parts.minute+' '+parts.timeZoneName;
  };
 }
-const weekdays=['SU','MO','TU','WE','TH','FR','SA'];
-const ordinalNames=['','first','second','third','fourth'];
-const weekdayName=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',weekday:'long'});
-const monthDayName=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'long',day:'numeric'});
-function scheduleDate(wall){
- const date=parseDateTimeDraft(wall)?.date;
- if(!date) return null;
- const day=date.getUTCDate(),weekday=weekdays[date.getUTCDay()];
- const last=new Date(date);last.setUTCDate(day+7);
- const ordinal=last.getUTCMonth()!==date.getUTCMonth() ? -1 : Math.ceil(day/7);
- return {date,day,weekday,ordinal,monthly:(ordinal===-1 ? 'last' : ordinalNames[ordinal])+' '+weekdayName.format(date)};
-}
-function repeatChoices(start){
- return {
-  none:['Does not repeat',''],
-  daily:['Daily','FREQ=DAILY'],
-  weekly:['Weekly on '+weekdayName.format(start.date),'FREQ=WEEKLY;BYDAY='+start.weekday],
-  monthly:['Monthly on the '+start.monthly,'FREQ=MONTHLY;BYDAY='+start.ordinal+start.weekday],
-  yearly:['Annually on '+monthDayName.format(start.date),'FREQ=YEARLY'],
-  weekdays:['Every weekday (Monday to Friday)','FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR'],
- };
-}
-function repeatParts(rule){
- return Object.fromEntries(rule.split(';').filter(Boolean).map(part=>part.split('=')));
-}
-function repeatEndEpoch(until){
- return Date.parse(until.replace(/(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/,'$1-$2-$3T$4:$5:$6Z'));
-}
-function dateInZone(zone,epoch){
- const {year,month,day}=zoneParts(zone,epoch);
- return [year,month,day].map((value,index)=>String(value).padStart(index===0 ? 4 : 2,'0')).join('-');
-}
-function listScheduleDialog(template,parent){
- const dialog=document.getElementById(template).content.firstElementChild.cloneNode(true);
- parent.append(dialog);
- dialog.addEventListener('close',()=>dialog.remove(),{once:true});
- dialog.addEventListener('keydown',event=>{
-  event.stopPropagation();
-  if(event.key==='Enter' && event.target.matches('input')){
-   event.preventDefault();dialog.querySelector('[data-done]').click();
-  }
- });
- dialog.querySelector('[data-cancel]').onclick=()=>dialog.close();
- return dialog;
-}
-function customRepeat(parent,start,rule,zone){
- const dialog=listScheduleDialog('list-custom-repeat',parent);
- const field=name=>dialog.querySelector('[data-repeat-'+name+']');
- const parts=repeatParts(rule),frequency=field('frequency'),interval=field('interval');
- const days=[...field('week').querySelectorAll('button')],monthDay=field('month-day');
- const endDate=field('end-date'),count=field('count');
- const endRadio=value=>dialog.querySelector('[name=repeat-end][value="'+value+'"]');
- frequency.value=parts.FREQ ?? 'WEEKLY';interval.value=parts.INTERVAL ?? '1';
- const weeklyDays=parts.FREQ==='WEEKLY' && parts.BYDAY ? parts.BYDAY.split(',') : [start.weekday];
- for(const button of days) button.setAttribute('aria-pressed',String(weeklyDays.includes(button.dataset.weekday)));
- monthDay.options[0].textContent='Monthly on day '+start.day;
- monthDay.options[1].textContent='Monthly on the '+start.monthly;
- monthDay.value=parts.FREQ==='MONTHLY' && parts.BYDAY ? 'weekday' : 'date';
- const startDate=start.date.toISOString().slice(0,10);
- endDate.value=startDate;
- if(parts.UNTIL){
-  endDate.value=dateInZone(zone,repeatEndEpoch(parts.UNTIL));
-  endRadio('date').checked=true;
- }else if(parts.COUNT){
-  count.value=parts.COUNT;endRadio('count').checked=true;
- }
- const end=()=>dialog.querySelector('[name=repeat-end]:checked').value;
- const done=dialog.querySelector('[data-done]'),changeStart=dialog.querySelector('[data-change-start]');
- const startStatus=dialog.querySelector('[data-repeat-start-status]');
- const selectedDays=()=>days.filter(button=>button.getAttribute('aria-pressed')==='true').map(button=>button.dataset.weekday);
- const showFields=()=>{
-  field('week').hidden=frequency.value!=='WEEKLY';
-  field('month').hidden=frequency.value!=='MONTHLY';
-  endDate.disabled=end()!=='date';count.disabled=end()!=='count';
-  const selected=selectedDays(),weekly=frequency.value==='WEEKLY';
-  done.disabled=weekly && !selected.includes(start.weekday);
-  changeStart.hidden=!done.disabled || !selected.length;
-  startStatus.textContent=!weekly ? '' : !selected.length ? 'Select at least one repeat day.'
-   : done.disabled ? 'The start date must fall on a selected repeat day.' : '';
- };
- for(const button of days) button.onclick=()=>{
-  button.setAttribute('aria-pressed',String(button.getAttribute('aria-pressed')==='false'));
-  showFields();
- };
- dialog.addEventListener('change',showFields);
- showFields();
- return new Promise(resolve=>{
-  let result=null;
-  dialog.addEventListener('close',()=>resolve(result),{once:true});
-  const save=changeDate=>{
-   const status=dialog.querySelector('[data-dialog-status]');
-   const rule=['FREQ='+frequency.value];
-   if(!interval.value || !interval.validity.valid || end()==='count' && (!count.value || !count.validity.valid)){
-    status.textContent='Enter a positive whole number.';return;
-   }
-   if(interval.valueAsNumber!==1) rule.push('INTERVAL='+interval.valueAsNumber);
-   if(frequency.value==='WEEKLY'){
-    const order=[...weekdays.slice(1),weekdays[0]];
-    const selected=selectedDays();
-    rule.push('BYDAY='+order.filter(day=>selected.includes(day)).join(','));
-   }
-   if(frequency.value==='MONTHLY') rule.push(monthDay.value==='date' ? 'BYMONTHDAY='+start.day : 'BYDAY='+start.ordinal+start.weekday);
-   if(end()==='count') rule.push('COUNT='+count.valueAsNumber);
-   if(end()==='date'){
-    if(!endDate.value || endDate.value<startDate){status.textContent='Choose an end date on or after the start.';return;}
-    const date=new Date(endDate.value+'T00:00:00Z');
-    const local=zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),24*60)-1000;
-    rule.push('UNTIL='+new Date(local).toISOString().replace(/[-:]|\.\d{3}/g,''));
-   }
-   result={rule:rule.join(';'),changeDate};
-   dialog.close();
-  };
-  done.onclick=()=>save(false);
-  changeStart.onclick=()=>save(true);
-  dialog.showModal();
-  const picker=parent.getBoundingClientRect(),box=dialog.getBoundingClientRect();
-  if(innerWidth-picker.right>=box.width+32){
-   dialog.dataset.besidePicker='';
-   dialog.style.setProperty('--schedule-left',(picker.right+16)+'px');
-   dialog.style.setProperty('--schedule-top',Math.max(16,Math.min(picker.top,innerHeight-box.height-16))+'px');
-  }
- });
-}
 function chooseScheduleScope(parent,{number,canEditFollowing,removing,parking,changingRule}){
- const dialog=listScheduleDialog('list-repeat-scope',parent);
+ const dialog=scheduleControls.dialog('list-repeat-scope',parent);
  if(removing) dialog.querySelector('h3').textContent='Close the repeated item';
  const thisRun=dialog.querySelector('[data-scope-this] input');
  const following=dialog.querySelector('[data-scope-following] input');
@@ -10297,16 +10129,12 @@ function trackParkMenu(menu,onClose=()=>{}){
 }
 function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  const panel=form.querySelector('[data-schedule-template]').content.firstElementChild.cloneNode(true);
- const words=panel.querySelector('[data-schedule-words]'),select=panel.querySelector('[data-repeat]');
+ const words=panel.querySelector('[data-schedule-words]');
  const menu=form.querySelector('[data-later-menu]'),status=panel.querySelector('[data-schedule-status]');
  const picker=menu.querySelector('[data-later-custom]'),save=picker.querySelector('.later-save');
- const calendar=document.createElement('div');
- calendar.append(...[...picker.children].filter(child=>child!==save));
- picker.prepend(calendar);
- trackParkMenu(menu,()=>{panel.remove();onParkClose?.();});
- const custom=panel.querySelector('[data-edit-custom]');
- const label=panel.querySelector('[data-repeat-field]');
- const {start='',rule='',repeatStart,repeatText,repeatZone,repeatOffset,revision}=panel.dataset;
+ let datePicker;
+ trackParkMenu(menu,()=>{datePicker?.close();panel.remove();onParkClose?.();});
+ const {start='',rule='',revision}=panel.dataset;
  const number=Number(panel.dataset.run || 0);
  const savedWords=words.value;
  const currentDraft=draft?.revision===revision && draft.number===number ? draft : undefined;
@@ -10315,103 +10143,36 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  let pickerUntil=until.value,editedUntil=currentDraft?.until;
  const draftUntil=()=>until.value===pickerUntil ? editedUntil : until.value;
  const startChanged=()=>!start || (draftUntil()!==undefined && start!==until.value);
- const initialDay=scheduleDate(start)?.date.getTime();
- const savedChoices=repeatStart ? repeatChoices(scheduleDate(repeatStart)) : {};
- const savedPreset=Object.keys(savedChoices).find(key=>savedChoices[key][1]===rule);
- let choice=currentDraft?.repeat?.choice ?? (savedPreset || (rule==='FREQ=WEEKLY' ? 'weekly' : rule ? 'custom' : 'none'));
- let customRule=currentDraft?.repeat?.rule ?? rule;
- let repeatEdited=Boolean(currentDraft?.repeat);
- const preset=(at,value)=>repeatChoices(at)[value]?.[1];
- const datePreset=()=>['weekly','monthly','yearly'].includes(choice);
- const savedOption=new Option(repeatText,'saved');
- savedOption.disabled=true;
- const customOption=select.querySelector('[value=custom]');
- function repeatChange(at){
-  if(!at) return undefined;
-  const candidate=choice==='custom' ? customRule : preset(at,choice);
-  const dateRuleChanged=datePreset() && repeatChoices(at)[choice][0]!==repeatText;
-  if(repeatEdited){
-   if(candidate!==rule || (rule && repeatZone!==zone) || dateRuleChanged) return candidate;
-  }else if(dateRuleChanged && startChanged() && at.date.getTime()!==initialDay){
-   return candidate;
-  }
- }
- function repeatStartError(repeat,changedStart){
-  if(!changedStart && repeat===undefined) return '';
-  const nextRule=repeatParts(repeat ?? rule);
-  if(!nextRule.BYDAY && !nextRule.BYMONTHDAY && !nextRule.UNTIL) return '';
-  const epoch=dateTimeDraftEpoch(zone,changedStart ? until.value : start);
-  if(!Number.isFinite(epoch)) return '';
-  if(nextRule.UNTIL && epoch>repeatEndEpoch(nextRule.UNTIL))
-   return 'Choose an end date on or after the start.';
-  const day=repeat!==undefined ? dateInZone(zone,epoch)
-   : repeatZone ? dateInZone(repeatZone,epoch)
-   : new Date(epoch+Number(repeatOffset)*1000).toISOString().slice(0,10);
-  const at=scheduleDate(day+'T00:00');
-  if(nextRule.FREQ==='WEEKLY' && nextRule.BYDAY && !nextRule.BYDAY.split(',').includes(at.weekday))
-   return 'The start date must fall on a selected repeat day.';
-  if(nextRule.FREQ==='MONTHLY'){
-   const ordinal=nextRule.BYDAY?.startsWith('-') ? at.ordinal : Math.ceil(at.day/7);
-   if((nextRule.BYMONTHDAY && Number(nextRule.BYMONTHDAY)!==at.day) ||
-      (nextRule.BYDAY && nextRule.BYDAY!==ordinal+at.weekday))
-    return 'The start date must match the monthly repeat day.';
-  }
-  return '';
- }
- function update(){
-  const at=scheduleDate(until.value);
-  select.hidden=label.hidden=!words.value.trim() || !at;
-  custom.hidden=select.hidden || choice!=='custom';
-  const repeat=repeatChange(at);
-  status.textContent=select.hidden ? '' : repeatStartError(repeat,startChanged());
-  if(!at) return;
-  const choices=repeatChoices(at);
-  for(const [value,[label]] of Object.entries(choices)) select.querySelector('[value='+value+']').textContent=label;
-  customOption.textContent=choice==='custom' && rule && customRule===rule ? 'Custom · '+repeatText : 'Custom…';
-  const showSaved=datePreset() && repeat===undefined && choices[choice][0]!==repeatText;
-  if(showSaved) select.prepend(savedOption);
-  else savedOption.remove();
-  select.value=showSaved ? 'saved' : choice;
-  select.querySelector('[value=weekdays]').disabled=['SU','SA'].includes(at.weekday) && choice!=='weekdays';
- }
- update();
+ const recurrence=scheduleControls.bindRepeat(panel,until,()=>zone,edit,()=>datePicker.openCalendar(),startChanged);
+ recurrence.restore(currentDraft?.repeat);
  words.addEventListener('input',()=>{
-  update();edit();
+  datePicker.setCompact(Boolean(words.value.trim()));
+  recurrence.update();edit();
   const summary=menu.querySelector('[data-later-summary]');
   summary.textContent=summary.textContent.replace(/^(Starts|Parks until) /,words.value.trim() ? 'Starts ' : 'Parks until ');
  });
  until.addEventListener('input',event=>{
   if(event.detail?.edited!==false && until.value!==pickerUntil) editedUntil=until.value;
   pickerUntil=until.value;
-  update();
- });
- const openCustom=async()=>{
-  const at=scheduleDate(until.value);
-  const saved=await customRepeat(menu,at,choice==='custom' ? customRule : preset(at,choice),zone);
-  if(saved){choice='custom';customRule=saved.rule;repeatEdited=true;edit();}
-  update();
-  if(saved?.changeDate) calendar.querySelector('[tabindex="0"]').focus();
-  else select.focus({preventScroll:true});
- };
- custom.addEventListener('click',openCustom);
- select.addEventListener('change',()=>{
-  status.textContent='';
-  if(select.value==='custom') void openCustom();
-  else{choice=select.value;repeatEdited=true;update();edit();}
+  recurrence.update();
  });
  return {
-  attach:()=>save.before(panel),
+  attach:control=>{
+   datePicker=control;
+   save.before(panel);
+   control.setCompact(Boolean(words.value.trim()));
+  },
   draft:()=>{
    const date=draftUntil();
    const changes={};
    if(date!==undefined && date!==start) changes.until=date;
    if(words.value!==savedWords) changes.words=words.value;
-   if(repeatEdited) changes.repeat={choice,rule:customRule};
+   if(recurrence.edited()) changes.repeat=recurrence.draft();
    if(Object.keys(changes).length) return {revision,number,...changes};
   },
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
   data:(action)=>{
-   const repeat=action==='schedule' ? repeatChange(scheduleDate(until.value)) : undefined;
+   const repeat=action==='schedule' ? recurrence.change() : undefined;
    return {number,revision,scope:'',repeat,words:words.value.trim(),startChanged:startChanged()};
   },
   applySeriesRepeat:data=>{
@@ -10419,7 +10180,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
     data.repeat=undefined;
     return true;
    }
-   status.textContent=repeatStartError(data.repeat,data.startChanged);
+   status.textContent=recurrence.error(data.repeat,data.startChanged);
    return !status.textContent;
   },
   scheduled:!!(start || rule),
@@ -10428,7 +10189,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
   scope:(action,data)=>chooseScheduleScope(menu.hidden ? form : menu,
    {number,canEditFollowing:panel.hasAttribute('data-following'),removing:action==='remove',
     parking:action==='park' || action==='park-until-delivered',
-    changingRule:action==='schedule' && repeatEdited && data.repeat!==undefined}),
+    changingRule:action==='schedule' && recurrence.edited() && data.repeat!==undefined}),
   showError:message=>{status.textContent=message;},
  };
 }
@@ -10924,7 +10685,7 @@ function bindFeedbackForm(form,view=tableView){
     if(!parkingTime){showActionFailure(notice,'Choose a future parking time.');return;}
    }else if(action==='schedule'){
     if(!retry && (action==='schedule' || !/^\d{4}-\d{2}-\d{2}$/.test(parkingTime))){
-     const at=dateTimeDraftEpoch(zone,parkingTime);
+     const at=dateTimeDraftEpoch(zone,parkingTime,true);
      if(!(at>Date.now())){showActionFailure(notice,'Choose a future start time.');return;}
      parkingTime=new Date(at).toISOString();
     }
@@ -12347,7 +12108,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   return;
  }
  const held=()=>!saveAllowsApply() || editorHoldsRefresh() ||
-  document.querySelector('.list-schedule-dialog[open]') ||
+  document.querySelector('.schedule-dialog[open]') ||
   parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
    !hasStudioQuestionUpdate(tableView.openItem,fresh && tableView.openItem &&
@@ -12772,6 +12533,7 @@ function closeActiveDialogCard(options){
 bindConsoleDialog(reviewDialog,closeActiveDialogCard);
 reviewDialog.addEventListener('keydown',event=>{
  if(activeListCard() && event.key==='Escape' && !event.target.closest('[data-title-editor],[data-description-editor]')){
+  if(reviewDialog.querySelector('.schedule-dialog[open],[data-schedule-picker] :popover-open,:is([data-repeat]:open)')) return;
   event.preventDefault();
   closeActiveDialogCard();
  }

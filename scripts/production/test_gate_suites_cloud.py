@@ -229,6 +229,26 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                     self.assertEqual(run_local.call_count, int(bool(types)))
 
     @gate_suites("hooks")
+    def test_a_placed_gate_uses_the_saved_early_selection(self) -> None:
+        from scripts.build_queue import first_step
+
+        self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + "\n")
+        _ = self.commit(self.checkout, "Change one module")
+        assignment_file = self.state / "early-assignment.json"
+        early = affected_modules.EarlySelection("fixture inputs", ("scripts/hooks/test_first.py",))
+        selected = affected_modules.AffectedSelection(affected_modules.CertifiedBase("a" * 40, "2026-01-15T00:00:00+00:00"),
+                                                      (), (self.checkout / early.modules[0],), inputs=early.inputs)
+        affected_modules.write_early_selection(first_step.early_selection_file(assignment_file), self.checkout, selected)
+        tree = gate.head_test_tree(self.checkout)
+        with (mock.patch.dict(os.environ, {**self.environment, "BUILDLOG_PLACEMENT_FILE": str(assignment_file),
+                                           "BUILDLOG_PLACEMENT_EPISODE": "fixture"}),
+              mock.patch.object(gate, "routed_gate_tree", return_value=gate.RoutedGateTree(self.checkout, tree.tree)),
+              mock.patch.object(gate, "select_affected", return_value=selected) as select,
+              contextlib.redirect_stdout(io.StringIO())):
+            _ = gate.select_targeted_modules(self.checkout, tree, discover_test_modules(self.checkout))
+        self.assertEqual(select.call_args.kwargs["early"], early)
+
+    @gate_suites("hooks")
     def test_refused_empty_selection_does_not_record_a_pass(self) -> None:
         from scripts.aws_target import cloud_gate_run
 

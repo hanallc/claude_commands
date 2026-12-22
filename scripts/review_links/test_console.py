@@ -82,6 +82,7 @@ class ConsoleTests(unittest.TestCase):
         for stem in ("console", "review_links", "change_review"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
                                          self.configuration / f"{stem}.conf")
+        _ = write_config_fixture(self.configuration / "user_zone.conf")
         _ = write_config_fixture(self.configuration / "console.conf",
             "page.accounts.label=Accounts\npage.accounts.title=Accounts\npage.accounts.icon=users\n"
             + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
@@ -413,6 +414,10 @@ window.fetch=(url,options)=>{
         self.assertIn("new_item.max_images", errors.getvalue())
 
     def test_publication_reuses_the_changes_link_and_inlines_only_local_icons(self) -> None:
+        registry = Path(__file__).resolve().parents[2] / "config" / "console.conf"
+        workflow = "".join(line for line in registry.read_text().splitlines(keepends=True)
+                           if line.startswith("page.workflow."))
+        _ = write_config_fixture(self.configuration / "console.conf", workflow)
         output = self.root / "snapshots/aws"
         output.mkdir(parents=True)
         _ = (output / machines_page.PAGE_NAME).write_text("<title>AWS Machines</title>", encoding="utf-8")
@@ -427,11 +432,11 @@ window.fetch=(url,options)=>{
         markup = ConsoleMarkup()
         markup.feed(source)
         self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
-                                        "placement_disk", "review", "studio", "settings"])
+                                        "placement_disk", "review", "studio", "workflow", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 26)
-        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
-        self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
+        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 12)
+        self.assertEqual(source.count('<span class="new-mark" hidden>'), 11)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)

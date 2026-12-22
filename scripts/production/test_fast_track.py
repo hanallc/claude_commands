@@ -1,10 +1,19 @@
 """Run fast-track commands against private Git origins and checked tool replies."""
 from __future__ import annotations
 
-from typing import cast, final
+from contextlib import redirect_stdout
+import io
+import os
+from pathlib import Path
+import tempfile
+from typing import cast, final, override
+from unittest.mock import patch
 import shutil
 import unittest
 
+from scripts.lib import conf
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.production import fast_track
 from scripts.production.checkpoint_run_test_support import FastTrackFixture, MODULE
 from scripts.production.cli_fixture import process_boundary
 
@@ -160,6 +169,79 @@ class FastTrackTests(FastTrackFixture):
         path = "scripts/agents/shutdown.py"
         self.write(self.unit, path, "from add_unit import VALUE\n")
         self.assert_refused(self.fast_track(path), "refused path")
+
+
+@final
+class PatchTests(unittest.TestCase):
+    repo: Path = Path()
+    runner: fast_track.GitRunner = fast_track.GitRunner()
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(root)
+        env["FAST_TRACK_STATE_DIR"] = str(root / "state")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, env, clear=True)))
+        self.repo = root / "repo"
+        self.runner = fast_track.GitRunner()
+        _ = self.runner.git(root, "init", "--quiet", "repo")
+
+    def test_pending_shows_files_outside_the_current_folder(self) -> None:
+        folder = self.repo / "sub"
+        folder.mkdir()
+        _ = (self.repo / "outside").write_text("root file\n")
+        _ = (folder / "inside").write_text("nested file\n")
+        commit = commit_repository(self.repo, "Add both files")
+        _ = self.runner.git(self.repo, "config", "diff.relative", "true")
+        with fast_track.record_lock():
+            fast_track.save_records([fast_track.PushRecord(
+                unit="alpha", commit=commit, review="pending", why="test", time="", patch_sha256="",
+                repo=str(self.repo), paths=["outside", "sub/inside"], review_pass="")])
+        with redirect_stdout(io.StringIO()) as review:
+            fast_track.pending(self.runner, folder, "alpha", conf.read("fast_track"))
+        self.assertIn("+++ b/outside", review.getvalue())
+        self.assertIn("+++ b/sub/inside", review.getvalue())
+
+    def test_patch_bytes_ignore_git_settings(self) -> None:
+        folder = self.repo / "sub"
+        folder.mkdir()
+        order = self.repo / "order"
+        _ = order.write_text("sub/z\n")
+        _ = (folder / ".gitattributes").write_text("a diff=sample\n")
+        _ = (folder / "a").write_text("b\na\nc\na\n\na\nc\nc\nb\na\n\nc\nc\na\na\n\n")
+        _ = (folder / "z").write_text("old\n\n1\n2\n3\n4\n5\n6\n7\nold\n")
+        _ = (folder / "é").write_text("old\n")
+        nested = folder / "nested"
+        _ = self.runner.git(folder, "init", "--quiet", "nested")
+        _ = commit_repository(nested, "Start nested repository", allow_empty=True)
+        _ = commit_repository(self.repo, "Start patch")
+        _ = commit_repository(nested, "Move nested HEAD", allow_empty=True)
+        _ = (folder / "a").write_text("a\na\n\nc\na\nc\nc\n\nc\na\nc\n\n\nb\nc\na\n")
+        _ = (folder / "z").write_text("new\n\n1\n2\n3\n4\n5\n6\n7\nnew\n")
+        _ = (folder / "é").write_text("new\n")
+        paths = ["a", "z", "é", "nested"]
+        _ = self.runner.git(folder, "add", "--", *paths)
+        original = self.runner.run_bytes(folder, "diff", "--cached", "--binary", "--full-index",
+                                         "--no-renames", "HEAD", "--", *paths)
+        self.assertEqual(original.returncode, 0, original.stderr)
+        expected = fast_track.patch_for(self.runner, folder, paths)
+        self.assertEqual(expected, original.stdout)
+        self.assertIn(b"diff --git a/sub/a b/sub/a", expected)
+        self.assertIn(b"Subproject commit", expected)
+        for key, value in {
+            "diff.noPrefix": "true", "diff.mnemonicPrefix": "true", "diff.srcPrefix": "old/",
+            "diff.dstPrefix": "new/", "diff.external": "true", "color.ui": "always",
+            "diff.context": "0", "diff.algorithm": "histogram", "diff.relative": "true",
+            "diff.orderFile": str(order), "diff.sample.textconv": "true", "core.quotePath": "false",
+            "diff.suppressBlankEmpty": "true", "diff.interHunkContext": "5", "diff.indentHeuristic": "false",
+            "diff.ignoreSubmodules": "all", "diff.submodule": "log",
+            "GIT_DIFF_OPTS": "-u0", "GIT_EXTERNAL_DIFF": "true",
+        }.items():
+            settings = {key: value} if key.startswith("GIT_") else {
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value,
+            }
+            with self.subTest(setting=key), patch.dict(os.environ, settings):
+                self.assertEqual(fast_track.patch_for(self.runner, folder, paths), expected)
 
 
 if __name__ == "__main__":
