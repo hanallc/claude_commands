@@ -38,6 +38,8 @@ from scripts.lib.test_berth_board import envelope as board_envelope
 
 HOOK = Path(__file__).with_name("pre-tool-use-berth.py")
 SHELL_HOOK = Path(__file__).with_name("post-tool-use-berth.py")
+# A copy of tests/fixtures/reader_compat/post-tool-use.json of cargo-berth b366cb7692.
+ENGINE_ANSWER = Path(__file__).with_name("fixtures") / "cargo_berth_post_tool_use.json"
 DIRECTOR = fixture_runtime_id("sid-director")
 RESERVATION = "01a13f9c-0000-7000-8000-000000000001"
 RUN = "01a13f9c-0000-7000-8000-0000000000aa"
@@ -831,33 +833,63 @@ class BerthHookTests(unittest.TestCase):
                                  [["hook", "post-tool-use"], ["board", "--json"], ["check", "src/module/new.rs", "--json"]])
         self.assertEqual(self.state(), AWAITING)
 
-    def quiet_answer(self, held: list[str] | None) -> None:
-        """A newer cargo-berth has nothing to report; None is an answer that did not check the files."""
-        verdict: dict[str, object] = {"stop": False} if held is None else {"stop": False, "foreign_held_files": held}
-        self.hook_reply({"continue": True, "hookSpecificOutput": {"hookEventName": "PostToolUse", "berth": verdict}})
+    def quiet_answer(self) -> None:
+        """The real answer without its message: a newer cargo-berth has nothing new to report."""
+        answer = cast(dict[str, object], json.loads(ENGINE_ANSWER.read_text()))
+        del answer["systemMessage"]
+        del cast(dict[str, object], answer["hookSpecificOutput"])["additionalContext"]
+        self.hook_reply(answer)
 
-    def test_a_quiet_answer_names_the_files_of_other_units(self) -> None:
-        # List 5974: the stated list decides. Without the list, the board decides.
+    def test_the_real_answer_of_cargo_berth_reaches_the_worker_as_context(self) -> None:
+        answer = cast(dict[str, object], json.loads(ENGINE_ANSWER.read_text()))
+        self.hook_reply(answer)
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line = answer["systemMessage"]
+        self.assertEqual(json.loads(result.stdout), {
+            "systemMessage": line, "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}})
+
+    def test_a_quiet_answer_keeps_the_stop_for_a_file_that_two_worktrees_hold(self) -> None:
+        # List 5974: this worktree and product-1 both hold the file. The empty list of cargo-berth does not name it.
         new = "src/module/new.rs"
+        own = json.dumps(self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")).replace("product-1", "own-1")
+        board = board_envelope()
+        self.board_entries(board).extend(self.board_entries(cast(dict[str, object], json.loads(own))))
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board))
         self.answer(envelope("blocked_by_overlap", f"{new} is held by reservation product-1"))
         (self.repo / "src" / "module").mkdir()
         _ = (self.repo / new).write_text("fn b() {}\n")
-        blocked, free = board_envelope(), self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")
-        for held, board, stops in (([new], free, True), ([], blocked, False), (None, blocked, True), (None, free, False)):
-            with self.subTest(held=held, stops=stops):
-                self.quiet_answer(held)
-                _ = (self.root / "answer.json.board").write_text(json.dumps(board))
-                before = len(self.berth_calls())
-                result = self.shell_hook()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual('"decision": "block"' in result.stdout, stops, result.stdout)
-                self.assertEqual([call["argv"] for call in self.berth_calls()][before:],
-                                 [["hook", "post-tool-use"], ["board", "--json"], *([["check", new, "--json"]] if stops else [])])
-                self.assertEqual(self.state(), AWAITING)
-                self.forget_checked_files()
+        self.quiet_answer()
+        self.assert_board_stop(new)
+
+    def test_a_quiet_answer_after_a_told_stop_starts_the_silent_check(self) -> None:
+        # List 5974: cargo-berth tells each stop one time. Its next answer has `berth.stop` false and no message.
+        new = "src/module/new.rs"
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))
+        self.answer(envelope("blocked_by_overlap", f"{new} is held by reservation product-1"))
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / new).write_text("fn b() {}\n")
+        self.hook_answer(f"INCURSION: reservation own-1 entered {new}, held by product-1. STOP.", stop=True)
+        self.assertIn('"decision": "block"', self.shell_hook().stdout)
+        self.assertEqual([call["argv"] for call in self.berth_calls()], [["hook", "post-tool-use"]])
+        self.quiet_answer()
+        self.assert_board_stop(new)
+
+    def board_entries(self, board: dict[str, object]) -> list[object]:
+        data = cast(dict[str, dict[str, dict[str, list[object]]]], board["payload"])["data"]
+        return data["ready_now"]["entries"]
+
+    def assert_board_stop(self, path: str) -> None:
+        """The board names the holder, and the check of this path stops the turn."""
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["decision"], "block")
+        self.assertEqual([call["argv"] for call in self.berth_calls()][-3:],
+                         [["hook", "post-tool-use"], ["board", "--json"], ["check", path, "--json"]])
+        self.assertEqual(self.state(), AWAITING)
 
     def test_a_quiet_answer_keeps_the_other_checks_of_a_silent_one(self) -> None:
-        self.quiet_answer([])
+        self.quiet_answer()
         lib = self.repo / "src" / "lib.rs"
         _ = lib.write_text("fn b() {}\n")
         self.assert_silent_success_claims_nothing(self.released_now(), write=False)
