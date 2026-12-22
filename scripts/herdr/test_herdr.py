@@ -47,7 +47,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.lib.agent_scope import agent_memory_properties, agents_slice
 from scripts.lib.agent_scope_test_support import fake_current_scope, run_scope_preamble, split_scope_preamble
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import agent_scope, installed_tools, models_registry, nix_env, operation_deadline, session_folder, transcripts
+from scripts.lib import agent_scope, installed_tools, models_registry, nix_env, operation_deadline, process_stop, session_folder, transcripts
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -5177,6 +5177,24 @@ with open({str(published)!r}, 'w') as output:
                     self.assertIn("CODEX_HOME=/account", sourced[-1])
                     self.assertIn("cd -- /tmp", sourced[-1])
 
+    def test_existing_pane_clears_the_detached_slice(self) -> None:
+        key = process_stop.DETACHED_SLICE_ENV
+        for inherited in (True, False):
+            with self.subTest(inherited=inherited), patch.dict(os.environ, {"HOME": str(self.root)}, clear=True):
+                if inherited:
+                    os.environ[key] = "builds-detached-test.slice"
+                client = Mock(spec=herdr.Herdr)
+                cast(Mock, client.panes).return_value = [{"pane_id": "worker", "terminal_id": "terminal-one"}]
+                sourced = capture_sourced(client)
+                env = herdr.agent_base_environment({}, frozenset())
+                prepared = herdr.PreparedAgentEnvironment(self.root, env)
+                with (patch.object(herdr, "Herdr", return_value=client),
+                      patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+                    _ = herdr.launch_prepared_agent("agents", herdr.ExistingPane("worker", "terminal-one"),
+                        prepared, "codex", [], herdr.NoOpeningPrompt(), 5000, agent="worker")
+                self.assertNotIn(f"{key}=", sourced[-1])
+                self.assertIn(key, sourced[-1].split(" && export ")[0].split())
+
     def test_existing_pane_removes_legacy_labels_in_a_private_shell(self) -> None:
         client = Mock(spec=herdr.Herdr)
         cast(Mock, client.panes).return_value = [{"pane_id": "worker", "terminal_id": "terminal-one"}]
@@ -8399,6 +8417,22 @@ class HerdrTests(unittest.TestCase):
             self.assertIn("--slice=app-custom.slice", wrapper)
             scope = Path("/app.slice/app-custom.slice/run-p11.scope")
             self.assertEqual(pane_reader.pane_scopes([("0", scope)], agents_slice()), [("0", scope)])
+
+    def test_detached_run_keeps_the_agent_slice_for_wrapper_and_restart(self) -> None:
+        wrapper = self.root / "home/.local/state/herdr/pane-shell"
+        wrapper.parent.mkdir(parents=True, exist_ok=True)
+        _ = wrapper.write_text("old")
+        with patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"}):
+            self.assertEqual(herdr.refresh_pane_shell(), "")
+            pane = herdr.ScopedRestartPane.for_agent("worker", "terminal-one", "id", "retry")
+            command = pane.command(["codex"])
+            with patch.object(os, "execvp") as execute:
+                _ = agent_scope.main(command[command.index("run"):])
+            args = cast(list[str], execute.call_args.args[1])
+            for source, text in (("wrapper", wrapper.read_text()), ("restart", shlex.join(args))):
+                with self.subTest(source=source):
+                    self.assertIn("--slice=app-agents.slice", text)
+                    self.assertNotIn("builds-detached-test.slice", text)
 
     def test_upkeep_rewrites_an_old_wrapper_with_the_memory_limit(self) -> None:
         wrapper = self.root / "home/.local/state/herdr/pane-shell"
