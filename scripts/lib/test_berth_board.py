@@ -87,6 +87,15 @@ class BerthBoardTests(unittest.TestCase):
         self.assertEqual((outstanding.lifecycle, outstanding.protected_tip), ("outstanding", "34de61b0d"))
         self.assertEqual(reservations["released-1"].protected_tip, "")
 
+    def test_last_activity_is_read_when_the_board_states_it(self) -> None:
+        freshness = {"status": "fresh", "last_activity_at": "1970-01-01T00:00:01.582Z"}
+        for value, expected in ((snapshot("holder"), None), ({**snapshot("holder"), "freshness": freshness}, 1_582_000_000)):
+            with self.subTest(expected=expected):
+                result = self.read_snapshot(value)
+                if not isinstance(result, Board):
+                    self.fail(str(result))
+                self.assertEqual([entry.last_activity_ns for entry in result.reservations()], [expected])
+
     def read_snapshot(self, reservation: dict[str, object]) -> Board | BoardUnavailable:
         value = envelope(populated=False)
         payload = cast(dict[str, object], value["payload"])
