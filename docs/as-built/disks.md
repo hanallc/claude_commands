@@ -13,7 +13,7 @@ When Disks cannot read a current report, `size_report_state` gives one of three 
 Both `not_on_yet` and `fault` show the last complete sizes when available.
 Only a missing report starts the service check.
 The report folder name gives the service name and the folder under `/var/lib`.
-The installer records the first good report in `/var/lib/cargo-tonnage/service-turned-on`.
+After the first good report, the person who installs the service writes `/var/lib/cargo-tonnage/service-turned-on` by hand.
 Disks checks this record first. Only a “no such file” result permits the next check.
 Disks runs `systemctl show -p LoadState --value cargo-tonnage.service` with a two-second timeout.
 Only exit status zero and the exact output `not-found` permit `not_on_yet`.
