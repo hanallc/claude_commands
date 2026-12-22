@@ -3203,24 +3203,25 @@ const until=async(test,message)=>{
         studio = self.enterContext(patch.object(list_page, "waiting_updates", return_value=frozenset({"L1"})))
         now = 100.0
         _ = self.enterContext(patch.object(console, "monotonic", side_effect=lambda: now))
+        _ = self.enterContext(patch.object(console, "menu_version", return_value="menu-1"))
         seconds = conf.read("review_links").number("page_refresh_seconds")
 
-        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": []}'))
+        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": [], "menu": "menu-1"}'))
         seen = self.root / change_page.CONSOLE_FOLDER / console.SEEN_NAME
         initial = seen.read_bytes()
         written_at = seen.stat().st_mtime_ns
         questions.return_value = frozenset({"q1", "q2"})
         now += seconds - 1
-        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": []}'))
+        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": [], "menu": "menu-1"}'))
         self.assertEqual((questions.call_count, studio.call_count), (1, 1))
         self.assertEqual(seen.read_bytes(), initial)
         self.assertEqual(seen.stat().st_mtime_ns, written_at)
 
         now += 1
-        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": ["review"]}'))
+        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": ["review"], "menu": "menu-1"}'))
         self.assertEqual(seen.read_bytes(), initial)
-        self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": []}'))
-        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": []}'))
+        self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": [], "menu": "menu-1"}'))
+        self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": [], "menu": "menu-1"}'))
         self.assertEqual((questions.call_count, studio.call_count), (2, 2))
         decoded = cast(dict[str, list[str]], json.loads(seen.read_bytes()))
         self.assertEqual(decoded["review"], ["q1", "q2"])
@@ -3228,25 +3229,25 @@ const until=async(test,message)=>{
         # The Rebuilds page names no open page; the marks still follow new items.
         questions.return_value = frozenset({"q1", "q2", "q3"})
         now += seconds
-        self.assertEqual(self.post("/console/news", "open="), (200, b'{"new": ["review"]}'))
-        self.assertEqual(self.post("/console/news", "open=settings"), (200, b'{"new": ["review"]}'))
+        self.assertEqual(self.post("/console/news", "open="), (200, b'{"new": ["review"], "menu": "menu-1"}'))
+        self.assertEqual(self.post("/console/news", "open=settings"), (200, b'{"new": ["review"], "menu": "menu-1"}'))
         studio_items, review_questions = {"L1"}, {"q1", "q2", "q3"}
         for body, item, question in (("open=studio", "L2", "q4"), ("open=list", "L3", "q5")):
             with self.subTest(body=body):
-                self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": []}'))
+                self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": [], "menu": "menu-1"}'))
                 studio_items.add(item)
                 studio.return_value = frozenset(studio_items)
                 now += seconds
-                self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": ["studio"]}'))
+                self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": ["studio"], "menu": "menu-1"}'))
                 review_questions.add(question)
                 questions.return_value = frozenset(review_questions)
                 now += seconds
-                self.assertEqual(self.post("/console/news", body), (200, b'{"new": ["review"]}'))
+                self.assertEqual(self.post("/console/news", body), (200, b'{"new": ["review"], "menu": "menu-1"}'))
         for body in ("open=nowhere", "", "open=images&open=review"):
             with self.subTest(body=body):
                 self.assertEqual(self.post("/console/news", body)[0], 400)
         self.assertEqual(self.request("/console/" + console.SEEN_NAME).status, 404)
-        self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": []}'))
+        self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": [], "menu": "menu-1"}'))
 
     def test_concurrent_console_news_shares_one_read_and_leaves_the_seen_lock_free(self) -> None:
         tabs = threading.Barrier(4)
@@ -3270,6 +3271,7 @@ const until=async(test,message)=>{
             patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}),
             patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
             patch.object(console, "monotonic", return_value=100.0),
+            patch.object(console, "menu_version", return_value="menu-1"),
             patch.object(self.server.news_items, "report", report_together),
             patch.object(list_page, "waiting_updates", side_effect=hold_items) as read,
             ThreadPoolExecutor(max_workers=4) as workers,
@@ -3285,7 +3287,7 @@ const until=async(test,message)=>{
             finally:
                 release.set()
             for request in requests:
-                self.assertEqual(request.result(timeout=TEST_HANG_GUARD_SECS), (200, b'{"new": []}'))
+                self.assertEqual(request.result(timeout=TEST_HANG_GUARD_SECS), (200, b'{"new": [], "menu": "menu-1"}'))
             read.assert_called_once()
 
     def test_old_investigations_page_redirects_and_studio_reads_list_changes(self) -> None:

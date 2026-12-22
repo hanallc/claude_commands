@@ -1028,7 +1028,7 @@ def _submission_reference(saved: review_submissions.SavedSubmission) -> str:
     if isinstance(saved.record, investigation.Investigation) and isinstance(
             saved.record.list_destination, list_destination.ListDestination):
         return f"List item {saved.record.list_destination.number}"
-    return f"“{review_submissions.submission_title(saved.words, word_cut=saved.kind == new_item_dialog.SubmissionKind.BUG)}”"
+    return f"“{review_submissions.title_for_kind(saved.kind, saved.words)}”"
 
 
 def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
@@ -1049,10 +1049,7 @@ def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: r
     evidence = studio_card_place(key)
     words = saved.words
     keeper = route["keeper"]
-    # An Enhancement or a Feature saves with words that start with its type, as in "Feature:".
-    word_cut = (saved.kind == new_item_dialog.SubmissionKind.BUG
-                or list_records.title_type(words.lstrip()) in (list_records.ItemType.ENHANCEMENT, list_records.ItemType.FEATURE))
-    title = review_submissions.submission_title(words, word_cut=word_cut)
+    title = review_submissions.title_for_kind(saved.kind, words)
     named = list_records.title_type(title)
     requester = (the_list.filing_requester(route["author"], members) if "author" in route
                  else list_records.RequestedBy.NATE)
