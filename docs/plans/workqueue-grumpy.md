@@ -742,14 +742,17 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 
 **Spec:** Step 35, List 2287 Phase 4, functions 11, 23, 24, 29, 31, 32 and 34. Remove only the Review shell, its menu entry in `config/console.conf` and the endpoints that only it uses. Keep the shared cards, the receipts and the old GET redirects. Studio carries the attention mark; compare the counts before the removal. Move a browser test of a shared part to the page that has it now. Remove a test of the old shell. Keep the authorization tests. `herdr/test_deny_rule_reach.py` names the old POST; correct it.
 
+Remove the commands `/next efficiency` and `/next proposal` (simone, Dec 23). After Phases 15 and 16 both always show 0, because their cards are on the List. Before this code, workqueue confirms with simone that the approval of nate covers these two commands.
+
 **Files:**
+- `commands/next.md`, `scripts/production/next_item.py` and `scripts/production/test_next_item.py` — the two commands
 - `config/console.conf`, `scripts/review_links/console.py` — the menu entry and the attention mark
 - `scripts/review_links/serve.py`, `scripts/review_links/review_page.py` — the shell and its endpoints
 - `scripts/review_links/test_console.py`, `test_review_page.py`, `test_review_page_filters.py`, `test_review_repairs.py`, `test_for_you_page.py`, `test_serve_actions.py`, `test_serve_studio.py`, `scripts/herdr/test_deny_rule_reach.py` — tests
 - `docs/as-built/review-links.md` — the pages of the console
 
 **Workers:** 2 writers
-- `impl` — `serve.py`, `review_page.py`, `console.py`, `config/console.conf`, the as-built text; hub: `serve.py`
+- `impl` — `serve.py`, `review_page.py`, `console.py`, `config/console.conf`, `commands/next.md`, `next_item.py`, the as-built text; hub: `serve.py`
 - `test` — opens as impl: the test files
 
 **State:** none
