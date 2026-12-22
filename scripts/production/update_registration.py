@@ -1345,17 +1345,24 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
                         "asked_by": [str(fields["asked_by"])], "registration": [json.dumps(fields)]})
 
 
-def _allocate_question(record: QuestionRecord, members: staff.StaffSnapshot) -> QuestionRecord:
+def _allocate_question(record: QuestionRecord, members: staff.StaffSnapshot, form_key: str = "") -> QuestionRecord:
     if record_store.list_keeper(conf.read_or_repository("console"), members) is None:
         store = list_records.UnallocatedQuestions(record.owner)
         return replace(record, path=store.path("L" + record.assigned_id[1:]))
-    allocate = cast(Callable[[staff.StaffId, staff.StaffSnapshot], Path], _list_module().allocate_question)
-    return replace(record, path=allocate(record.asker, members))
+    allocate = cast(Callable[[staff.StaffId, staff.StaffSnapshot, str], Path], _list_module().allocate_question)
+    return replace(record, path=allocate(record.asker, members, form_key))
+
+
+def question_form_key(record: QuestionRecord) -> str:
+    """Use the same exchange key for reservation and publication."""
+    details = new_item_dialog.read_submission(record.item.get("review_submission"))
+    return f"submission/question/{details.request_id}"
 
 
 def _reserve_list_question(record: QuestionRecord, members: staff.StaffSnapshot) -> QuestionRecord:
     """Use the reserved item number for the registration and all reply proofs."""
-    filed = _allocate_question(record, members)
+    form_key = question_form_key(record) if "review_submission" in record.item else ""
+    filed = _allocate_question(record, members, form_key)
     return replace(filed, item={**record.item, "review_id": QuestionId(filed.path.stem)})
 
 
@@ -1725,6 +1732,13 @@ def _question_sequence(*, wait: bool = True) -> AbstractContextManager[record_st
     return question_numbers() if wait else question_numbers(wait=False)
 
 
+def _publish_question_proof(filed: QuestionRecord, identity: reply_proofs.NoteIdentity,
+                            proof: reply_proofs.NoteProof, *, moved: bool) -> AbstractContextManager[None]:
+    if moved:
+        return reply_proofs.publishing(identity, proof, published=filed.path.is_file)
+    return reply_proofs.publishing(identity, proof)
+
+
 def _file_question(record: QuestionRecord,
                    before_write: Callable[[str, Path], None] = lambda _id, _path: None, *,
                    reply_proof: reply_tokens.ReplyProof = reply_tokens.MISSING_REPLY_PROOF
@@ -1754,7 +1768,8 @@ def _file_question(record: QuestionRecord,
                         filed.path, identity, record.owner, folder=folder, new_record=True,
                         before_write=lambda path=filed.path: before_write(identity, path)))
                 details = new_item_dialog.read_submission(filed.item.get("review_submission"))
-                with reply_proofs.publishing(details.proof_identity(identity), reply_proofs.NoteProof(reply=reply_proof)):
+                with _publish_question_proof(filed, details.proof_identity(identity), reply_proofs.NoteProof(reply=reply_proof),
+                                             moved=numbers is None):
                     _create_question(filed, members)
         except record_store.ReusedReviewRecord:
             filed = find_review_question_in_folder(QuestionFolder(folder, record.owner),
@@ -2571,6 +2586,8 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
         if numbers is not None:
             names = {path.name for path in _known_question_paths(owner, folder.path, strict=True)}
         new_questions: list[QuestionRecord] = []
+        filed_questions = {(record.asker, record.item["text"]): record for record in existing
+                           if numbers is None and record.status == "open" and list_question_path(record.path)}
         ceiling = numbers.high_water if numbers is not None else 0
 
         def plan(record: QuestionRecord) -> None:
@@ -2589,6 +2606,12 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
             selected = current.get(item.get("review_id", ""))
             if selected is None and (id(entry) not in final_items or isinstance(request, reply_proofs.NoStaffQuestionRequest)):
                 selected = legacy.get((row.id, item["text"]))
+            if selected is None and "review_id" not in item and id(entry) not in final_items:
+                if filed := filed_questions.get((row.id, item["text"])):
+                    # A previous run saved the item before it could remove the JSON entry.
+                    retained.add(filed.path)
+                    entry["review_id"] = filed.assigned_id
+                    continue
             if selected is None and numbers is None:
                 record = _reserve_list_question(QuestionRecord(folder.path, owner, row.id, item, "open"), identities.record)
                 entry["review_id"] = record.assigned_id
@@ -2623,9 +2646,9 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
 
         for record, text in plans:
             write(record, text)
-        write_list()
         for record in new_questions:
             _create_question(record, identities.record)
+        write_list()
         for record, text in final:
             if record.path.exists():
                 write(record, text)
@@ -2636,7 +2659,8 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
                 if isinstance(request, reply_proofs.NoStaffQuestionRequest):
                     _create_question(filed, identities.record)
                 else:
-                    with reply_proofs.publishing(_staff_question_identity(filed), reply_proofs.NoteProof(request=request)):
+                    with _publish_question_proof(filed, _staff_question_identity(filed), reply_proofs.NoteProof(request=request),
+                                                 moved=numbers is None):
                         _create_question(filed, identities.record)
 
 

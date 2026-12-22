@@ -976,7 +976,9 @@ The old record key identifies the file. A submission uses the exchange key `subm
 Different questions or different replies at the same exchange stop the move before the first write.
 The move keeps an item-only reply with its time, author and evidence.
 The source supplies the asker and time. A time with a zone keeps its zone.
-For a time without a zone, the move uses the first log entry's zone, then a saved time with the same clock reading.
+For a question time without a zone, the move first uses the open time of the item, when the item was opened 0 to 3 minutes later.
+For each time without a zone, it then uses the first log entry's zone when that zone is not UTC, then a saved time with the same clock reading.
+A later answer of nate to a question that nate filed is one more message of nate.
 If neither gives a zone, the time stays unrecorded.
 
 An open question that still needs an answer on its question item gets a conversation, a registration and a link by question number.

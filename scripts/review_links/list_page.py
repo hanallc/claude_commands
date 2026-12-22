@@ -139,6 +139,14 @@ def studio_link(match: item_links.ItemUrlMatch) -> StudioLink:
         if key:
             if len(key) != 1:
                 return StudioLink(match.text)
+            if field != "body":
+                from scripts.review_links import old_addresses
+
+                # Keep the owner, filters and linked set for the server.
+                kind = old_addresses.page_kind("review", old_addresses.place_fields(route.query, route.fragment))
+                family = old_addresses.reference_family(key[0], kind)
+                if family is not None and list_settings.is_moved(family):
+                    return StudioLink(match.text)
             shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
             place = review_actions.studio_card_url(key[0], shown_id=shown_id)
             if field == "body" and query.get("view") == ["card"] and (copy := query.get("list-copy")):
