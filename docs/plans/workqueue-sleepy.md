@@ -112,7 +112,7 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 
 **Ruled out:** `admission.operation()` directly in `unit_queue.py`: `@admitted` also permits a sandbox that cannot write the state folder.
 
-### Phase 4 — The plan tool and the plan commands (step 26A)  · status: todo
+### Phase 4 — The plan tool and the plan commands (step 26A)  · status: done
 
 **Depends on:** Phase 1, Phase 2, Phase 3
 
@@ -139,7 +139,9 @@ Take the rest of commit `a897fe2e50`: `plan_tool.py`, its tests, the Work Order 
 - `scripts/direct/test_plan_tool.py` — cases 1 to 4 and 8 to 11 of rule 12, and the owner in `show`
 - `scripts/berth/work_order.py` — the Item heading
 - `scripts/berth/tests/test_work_order.py` — its test
+- `scripts/direct/plan_sequence.py`, `scripts/direct/test_plan_sequence.py` — the number of an unread line
 - `docs/direct_plan_format.md` — the section "Sequenced plan"
+- `docs/as-built/staff-accessors.md` — the plan tool
 - `docs/direct/compose_work_order.md` — the item as the phase id
 - `commands/plan/phase_review.md`, `commands/plan/shrink.md`, `commands/plan/to_as_built.md`, `commands/plan/to_phased_plan.md`, `commands/unit/direct.md` — the sequenced format
 
