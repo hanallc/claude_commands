@@ -494,6 +494,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/plan_document.py` | read | Only the `StaffId` type is used, for the producer of the Plan. |
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_mapping.py` | read | local_snapshot, resolve_member_reference and by_path identify the owner. The staff row supplies the document and open run. |
+| `scripts/production/owner_transfer.py` | read | local_snapshot, resolve_member_reference and by_path identify the owner. by_id and page_name identify members. caller_identity and by_current_session identify the author. |
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/owner_report.py` | read | snapshot, by_id, page_name, qualified_name and the row types find what the Unit value of each open item means |
 | `scripts/production/not_before.py` | read | `snapshot` and `by_id` find the owner for the start notice. |

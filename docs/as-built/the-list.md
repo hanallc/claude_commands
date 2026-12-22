@@ -914,6 +914,46 @@ A List restore keeps the mapping. These commands change no old source or List re
 A second read keeps reviews for unchanged entries and reports new and missing keys.
 A change to the words or After reference replaces the old key with a new one.
 
+### Owner transfer
+
+1. Run `scripts/production/owner_transfer.py run <owner>` after the review.
+2. Review any entries that the command lists for review.
+3. Repeat the command after you mark those entries.
+4. Let simone read `<staff ID>-report.md` in the mapping folder.
+5. Use `release <owner>` to keep the move or `restore <owner>` to reverse it.
+
+The command locks the unit queue and stops the List.
+It reads the sources again and applies the mapping rules.
+Each queue entry needs a mark, even when a removal names it.
+Choose an open container for each Plan and an item with an owner for each question.
+If an entry needs review, the command releases the stop without a move.
+Otherwise, the command saves a backup before it changes the List.
+Each Plan gets a new `<plan stem>-list.md` document beside the old plan.
+The command preserves existing files and reports a name conflict for review.
+It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
+The List calculates the displayed state from the lines.
+Each new Working line starts without an ETA.
+A Working Task stays Working. The Blocked mark and the next step identify open work that it needs.
+A queue entry with a question title becomes an Enhancement.
+Existing items keep their order, including items without a saved place.
+New Queued Plan lines precede new queue entries.
+The tool saves the queue map last.
+A second run reports the stop or gives the report path after release.
+
+The tool checks the items, queue map and work of the owner.
+It prints the report and saves Markdown and JSON copies.
+The List stays stopped until release or restore.
+Neither command takes the queue lock. A queue command can hold that lock while it waits for the List.
+A restore returns the old records and removes new documents and the new map.
+If the tool stops unexpectedly, use `scripts/list_stop/list_stop.py recover` before you try again.
+
+Use `owner_transfer.py answer <owner> <entry> --text "<answer>"` for a late answer.
+The command saves the full answer in `<staff ID>-answers.json` before it writes one line in the item log.
+A retry completes missing writes without duplicates.
+The log names the author and any open question. Nate decides the question.
+The item that holds the work receives the note, including a duplicate entry or work that Nate queued.
+An answer starts no work.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
