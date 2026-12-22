@@ -5,6 +5,7 @@ import base64
 import binascii
 import gzip
 import hashlib
+import html
 import json
 import re
 import sys
@@ -21,7 +22,8 @@ from uuid import UUID, uuid4
 
 from scripts.review_links.console_paths import console_place_url
 from scripts.lib import conf
-from scripts.production import staff
+from scripts.production import staff, workflow
+from scripts.production.item_words import ItemType
 from scripts.production.record_store import SubmissionConflict, SubmissionError
 from scripts.review_links import page_frame, reply_proofs, reply_tokens
 
@@ -1007,10 +1009,12 @@ def read_request(value: object, *, has_capture: bool = False, limits: NewItemLim
     if page_state is not None and (
             not page or kind != SubmissionKind.BUG or
             not (isinstance(evidence, PageDataEvidence) or isinstance(evidence, NoEvidence) and page_state.title)):
-        raise SubmissionError("Send page state from a console Bug dialog.")
+        label = workflow.read().word(ItemType.BUG)
+        raise SubmissionError(f"Send page state from a console {label} dialog.")
     if page_state is not None and len(json.dumps(
             evidence_fields(evidence), ensure_ascii=False, separators=(",", ":")).encode()) > limits.page_data.bytes:
-        raise SubmissionError("The Bug page data exceeds its size limit.")
+        label = workflow.read().word(ItemType.BUG)
+        raise SubmissionError(f"The {label} page data exceeds its size limit.")
     images = tuple(
         PastedImage(_text(image.get("media_type"), "Image type", 32),
                     _text(image.get("base64_data"), "Image data", limits.base64_image_chars))
@@ -1247,7 +1251,8 @@ SCHEDULED_DRAFT_ID = re.compile(r"s1-[0-9a-f]{32}")
 
 class ScheduledDraftRequired(SubmissionConflict):
     def __init__(self) -> None:
-        super().__init__("This draft ID is invalid for Scheduled. Start a new Scheduled draft.")
+        label = workflow.read().word(ItemType.SCHEDULED)
+        super().__init__(f"This draft ID is invalid for {label}. Start a new {label} draft.")
 
 
 @dataclass(frozen=True)
@@ -1289,7 +1294,8 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
     if producer_route:
         allowed.add("assignee_id")
     if set(fields) - allowed:
-        raise SubmissionError("Send the instruction, start, and repeat for a Scheduled item.")
+        label = workflow.read().word(ItemType.SCHEDULED)
+        raise SubmissionError(f"Send the instruction, start, and repeat for a {label} item.")
     recipient = staff.StaffId(_text(fields.get("recipient_id"), "Recipient ID", 128))
     check_recipient_id(recipient)
     return ScheduledSubmission(read_scheduled_draft_id(fields.get("request_id")), recipient,
@@ -1297,14 +1303,14 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
                                _read_assignment(fields.get("assignee_id")))
 
 
-KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
-         ("enhancement", "Enhancement", "sparkles"),
-         ("feature", "Feature", "zap"),
-         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
-         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
-         (SubmissionKind.QUESTION, "Question", "circle-help"),
-         (SCHEDULED_KIND, "Scheduled", "clock-alert"),
-         ("task", "Task", "list-checks"))
+KINDS = ((SubmissionKind.BUG, ItemType.BUG, "bug"),
+         ("enhancement", ItemType.ENHANCEMENT, "sparkles"),
+         ("feature", ItemType.FEATURE, "zap"),
+         (SubmissionKind.INVESTIGATION, ItemType.INVESTIGATION, "microscope"),
+         (SubmissionKind.PROPOSAL, ItemType.PROPOSAL, "lamp"),
+         (SubmissionKind.QUESTION, ItemType.QUESTION, "circle-help"),
+         (SCHEDULED_KIND, ItemType.SCHEDULED, "clock-alert"),
+         ("task", ItemType.TASK, "list-checks"))
 
 
 NEW_ITEM_PATH = '/console/review/new-item'
@@ -1318,18 +1324,24 @@ def render_studio() -> str:
     return render_dialog(STUDIO_NEW_ITEM_PATH)
 
 
-def render_unavailable_page() -> str:
-    return render_dialog(NEW_ITEM_PATH, studio_endpoint=STUDIO_NEW_ITEM_PATH)
+def render_unavailable_page(definition: workflow.Definition | Literal["read"] = "read") -> str:
+    return render_dialog(NEW_ITEM_PATH, studio_endpoint=STUDIO_NEW_ITEM_PATH, definition=definition)
 
 
-def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
+def render_dialog(endpoint: str, *, studio_endpoint: str = "",
+                  definition: workflow.Definition | Literal["read"] = "read") -> str:
     """Render the dialog for the page owner and Builds row buttons."""
     settings = read_new_item_limits()
-    chips = "".join(
-        f'<label class="new-item-chip" data-kind="{kind}" title="{label}">'
-        + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'
-        + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>'
-        for kind, label, icon in KINDS)
+    words = workflow.read() if definition == "read" else definition
+
+    def chip(kind: str, member: ItemType, icon: str) -> str:
+        label = html.escape(words.word(member))
+        return (
+            f'<label class="new-item-chip" data-kind="{kind}" title="{label}">'
+            + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'
+            + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>')
+
+    chips = "".join(chip(*row) for row in KINDS)
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
                          "captureDocumentBytes": settings.capture.document_bytes,

@@ -7,12 +7,14 @@ from types import MappingProxyType
 from typing import Literal
 
 from scripts.lib import cancellation, conf
+from scripts.production.item_words import ItemMark, ItemState, ItemType
 
 type Section = Literal["states", "marks", "types"]
-_KEYS: Mapping[Section, tuple[str, ...]] = {
-    "states": ("new", "queued", "working", "answered", "scheduled", "delivered", "closed"),
-    "marks": ("needs_me", "waiting_on_question", "new_answer", "blocked", "paused"),
-    "types": ("bug", "enhancement", "feature", "investigation", "proposal", "question", "task", "scheduled", "plan"),
+type Member = ItemState | ItemMark | ItemType
+_SECTIONS: Mapping[Section, tuple[Member, ...]] = {
+    "states": tuple(ItemState),
+    "marks": tuple(ItemMark),
+    "types": tuple(ItemType),
 }
 
 
@@ -23,6 +25,20 @@ class Definition:
     def shown(self, section: Section, key: str) -> str:
         return self._words[section, key]
 
+    def word(self, member: Member) -> str:
+        if isinstance(member, ItemState):
+            return self.shown("states", member.name.lower())
+        if isinstance(member, ItemMark):
+            return self.shown("marks", member.name.lower())
+        return self.shown("types", member.name.lower())
+
+
+# Standalone helpers and the base browser script use the saved words without a file read.
+FIXED = Definition(MappingProxyType({
+    (section, member.name.lower()): member.value
+    for section, members in _SECTIONS.items() for member in members
+}))
+
 
 def read() -> Definition:
     """Use conf.read so a missing file or key gives a warning even in a private config folder."""
@@ -31,9 +47,10 @@ def read() -> Definition:
     words: dict[tuple[Section, str], str] = {}
     with cancellation.deferred_stops(), conf.one_read_per_file():
         names: dict[tuple[Section, str], str] = {}
-        for section, keys in _KEYS.items():
+        for section, members in _SECTIONS.items():
             cancellation.check()
-            for key in keys:
+            for member in members:
+                key = member.name.lower()
                 cancellation.check()
                 names[section, key] = f"{section}.{key}.shown"
         try:
