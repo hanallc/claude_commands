@@ -3670,6 +3670,11 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         headers[review_page.SAVE_ATTEMPT_HEADER] = second
         self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
                          (202, 'held', {'hold': hold_id, 'seconds': 30}))
+        headers[review_page.SAVE_ATTEMPT_HEADER] = first
+        with patch.object(self.server.send_holds, 'answering', side_effect=send_hold.HoldsStopped):
+            # A late repeat of the first try cannot cancel the accepted hold.
+            status, _, _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+        self.assertEqual(status, 503)
         for attempt in (first, second):
             self.assertEqual(self.review_save_report(form, attempt, lost), (202, {'outcome': 'pending'}))
         with patch.object(change_page, 'send_to_staff'):
@@ -3683,6 +3688,18 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertEqual(self.review_save_report(form, attempt, lost),
                                      (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
         self.assertEqual(self.save_alerts[1:], ['Review saves work again since 7:30 AM.'])
+
+    def test_a_send_with_two_request_ids_does_not_follow_a_hold(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')
+        attempt, hold_id = secrets.token_hex(16), send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
+                   send_hold.REQUEST_HEADER: hold_id, send_hold.REQUEST_HEADER.lower(): hold_id,
+                   review_page.SAVE_ATTEMPT_HEADER: attempt}
+        self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[0], 400)
+        attempts = self.server.review_attempts
+        attempts.finish(hold_id, serve.SavedReviewAttempt(True))
+        self.assertIsInstance(attempts.outcome(attempt, self.server.delivery_status), serve.RefusedReviewSave)
 
     def test_review_failed_retries_share_an_alert_and_update_both_hold_attempts(self) -> None:
         _, owner, form, _, attempts, hold_id, original_key, retry = self.failed_delivery_on_one_hold()

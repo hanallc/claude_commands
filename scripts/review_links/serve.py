@@ -1477,12 +1477,17 @@ class ReviewSaveAttempts:
                         or isinstance(receipt, (HeldReviewSave, ReservedResponseSave))):
                     self._remember(record, outcome)
 
-    def refuse_hold(self, attempt: str, request_id: str, refused: RefusedReviewSave) -> None:
+    def refuse_hold(self, attempt: str, request_id: str, refused: RefusedReviewSave,
+                    has_hold: Callable[[str], bool]) -> None:
         """Record a refused admission. If a different attempt gets this hold, the refused attempt follows the hold."""
-        if attempt and send_hold.valid_hold_id(request_id):
+        if attempt:
             with self._lock:
-                if self._record(attempt)[1] is ReviewSaveAdmission.UNRECORDED:
+                record, receipt = self._record(attempt)
+                if receipt is ReviewSaveAdmission.UNRECORDED and send_hold.valid_hold_id(request_id):
                     self._remember(attempt, ReviewAttemptHoldReference(request_id, refused))
+                    return
+                if record != attempt and has_hold(record):
+                    # An accepted hold still saves. A late refusal must not replace its record.
                     return
         self.finish(attempt, refused)
 
@@ -4489,7 +4494,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         refused = RefusedReviewSave(status, reason, attempt)
         try:
             if hold_admission:
-                server.review_attempts.refuse_hold(attempt, self.hold_request_id(), refused)
+                server.review_attempts.refuse_hold(attempt, self.hold_request_id(), refused, server.send_holds.has_hold)
             else:
                 server.review_attempts.finish(attempt, refused)
         except (OSError, ValueError) as receipt_error:
@@ -5966,7 +5971,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return True
 
     def hold_request_id(self) -> str:
-        return self.headers.get(send_hold.REQUEST_HEADER, '')
+        """Return the request ID. A repeated header names no hold."""
+        request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
+        return request_ids[0] if len(request_ids) == 1 else ''
 
     def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
         """Keep the attempt ID so the page can report an Undo refusal."""
@@ -5976,7 +5983,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             try:
                 with server.list_store_access():
                     server.review_attempts.refuse_hold(attempt, self.hold_request_id(),
-                                                       RefusedReviewSave(status, reason, attempt))
+                                                       RefusedReviewSave(status, reason, attempt),
+                                                       server.send_holds.has_hold)
             except OSError as error:
                 print(f"review-links hold refusal {attempt}: {error}", file=sys.stderr)
             fields['failure_attempt'] = attempt
