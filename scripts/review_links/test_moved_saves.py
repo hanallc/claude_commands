@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -10,14 +12,16 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import family_move, list_records, list_settings, staff, the_list, update_registration
+from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, new_item_dialog
-from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_submissions, save_receipts, send_hold
+from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_save_bug
+from scripts.review_links import review_submissions, save_receipts, send_hold
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.test_review_submissions import PNG
 
@@ -166,6 +170,105 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIn("Answer", opening.words)
         self.assertIn(review_page.card_url(key), opening.words)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_owner_leaves_before_the_question_lock(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        key = case.question("Choose a size.")
+        record = update_registration.read_question_record(case.question_path(key))
+        update_registration.write_question_record(replace(record, status="closed"))
+        members = staff.snapshot()
+        self.assertIsNotNone(members.by_id(record.owner))
+        self.assertNotEqual(record.owner, row.keeper)
+        remaining = replace(members, rows=tuple(member for member in members.rows if member.id != record.owner))
+        locks = investigation.recipient_locks
+
+        @contextmanager
+        def after_departure(*owners: staff.StaffId) -> Generator[None]:
+            with locks(*owners), staff.supplied_snapshot(remaining):
+                yield
+
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        form = case.body(key, "answer", "Use the small size.")
+        headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+        with (patch.object(investigation, "recipient_locks", after_departure),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(self.post(review_page.PAGE_PATH, form, headers=headers), (status, body))
+            sent.assert_called_once()
+            self.assertEqual(sent.call_args.args[0], row.keeper)
+            self.assertIn("Use the small size.", cast(str, sent.call_args.args[2]))
+        item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        self.assertIn(item.id, cast(dict[str, str], json.loads(body))["studio_url"])
+        self.assertEqual((item.item_type, item.state, item.owner),
+                         (list_records.ItemType.QUESTION, list_records.ItemState.WORKING, row.keeper))
+        assert item.conversation is not None
+        opening, = item.conversation.messages
+        self.assertIn("Use the small size.", opening.words)
+
+    def test_old_form_retries_missing_keeper_and_list_address(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        key = case.question("Choose the menu color.")
+        record = update_registration.read_question_record(case.question_path(key))
+        update_registration.write_question_record(replace(record, status="closed"))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\nsave.retry_seconds=1\n")
+        producer = review_submissions.list_producer
+        receipt = review_actions.submission_list_receipt
+        for fault, words in (("keeper", "Use blue."), ("address", "Use green.")):
+            failures = 0
+
+            def read_keeper(settings: conf.ConfigRead, members: staff.StaffSnapshot
+                            ) -> staff.StaffRow | review_submissions.PageOwnerUnavailable:
+                nonlocal failures
+                if fault == "keeper" and failures < 2:
+                    failures += 1
+                    return review_submissions.PageOwnerUnavailable()
+                return producer(settings, members)
+
+            def read_item(saved: review_submissions.SavedSubmission, members: staff.StaffSnapshot) -> dict[str, object]:
+                nonlocal failures
+                if fault == "address" and failures < 2:
+                    failures += 1
+                    with patch.object(list_records, "load", side_effect=OSError("List read interrupted.")):
+                        return receipt(saved, members)
+                return receipt(saved, members)
+
+            before = {item.id for item in the_list.records(row.keeper)}
+            request = send_hold.new_hold_id()
+            headers = {send_hold.REQUEST_HEADER: request, review_page.SAVE_ATTEMPT_HEADER: send_hold.action_id(request),
+                       "Content-Type": "application/x-www-form-urlencoded"}
+            if fault == "address":
+                headers[send_hold.HOLD_HEADER] = "1"
+            with (self.subTest(fault=fault), patch.object(review_submissions, "list_producer", read_keeper),
+                  patch.object(review_actions, "submission_list_receipt", read_item),
+                  patch.object(review_save_bug, "_send", return_value="sent to save-holder"),
+                  patch.object(review_save_bug, "save_failed", wraps=review_save_bug.save_failed) as failed,
+                  patch.object(review_save_bug, "save_succeeded", wraps=review_save_bug.save_succeeded) as succeeded,
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+                form = case.body(key, "answer", words).encode()
+                status, hold, reply = self.held_http("POST", review_page.PAGE_PATH, form, headers=headers)
+                self.assertEqual((status, hold, reply.get("hold")), (202, "held", request), reply)
+                if fault == "address":
+                    self.assertTrue(self.server.send_holds.send_now(request))
+                result = self.server.send_holds.result(request, wait=TEST_HANG_GUARD_SECS)
+                self.assertIsInstance(result, send_hold.HeldResponse)
+                self.assertEqual(failures, 2)
+                self.assertEqual([call.args[3] for call in failed.call_args_list], [send_hold.action_id(request)] * 2)
+                succeeded.assert_called_once_with(review_save_bug.SavePage.REVIEW)
+                status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{request}")
+                self.assertEqual(status, 200, reply)
+                self.assertNotIn("reason", reply)
+                self.assertNotIn("save_fault", reply)
+                self.assertTrue(reply["words_saved"])
+                sent.assert_called_once()
+                self.assertEqual(sent.call_args.args[0], record.owner)
+                self.assertIn(words, cast(str, sent.call_args.args[2]))
+                item, = [item for item in the_list.records(row.keeper) if item.id not in before]
+                self.assertIn(item.id, str(reply["studio_url"]))
+                assert item.conversation is not None
+                opening, = item.conversation.messages
+                self.assertEqual(opening.words.count(words), 1)
 
     def test_failed_message_enters_the_server_retry(self) -> None:
         case, key, row = self.filed_studio_team_question()

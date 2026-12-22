@@ -204,8 +204,6 @@ class InitialDelivery:
 class MovedQuestionDelivery(InitialDelivery):
     """Use the owner of the stored record for a question from an old form."""
 
-    route: ListFilingRoute = field(kw_only=True)
-
 
 @dataclass(frozen=True)
 class NoInitialDelivery:
@@ -874,6 +872,13 @@ class SubmissionLookup:
     bind_draft: Callable[[], None] = lambda: None
 
 
+@dataclass(frozen=True)
+class MovedQuestionLookup(SubmissionLookup):
+    """The locked recipient and route use the same staff record."""
+
+    route: ListFilingRoute = field(kw_only=True)
+
+
 @contextmanager
 def _locked_request(address: SubmissionAddress, members: staff.StaffSnapshot | None = None, *,
                     for_send: bool = False, page: str = "", draft_fingerprint: str = "",
@@ -1375,6 +1380,12 @@ def _stage_initial_delivery(folder: Path, address: SubmissionAddress,
             _write_request_file(path, {"kind": address.kind, "request_id": address.request_id,
                                        "evidence_origin": delivery.evidence_origin})
         atomic_file.sync_folder(folder)
+
+
+class ReportRoute(Protocol):
+    keeper: staff.StaffId
+    producer: staff.StaffId
+    unit: str
 
 
 class ListFilingRoute(TypedDict):
@@ -2337,21 +2348,32 @@ def _locked_browser_request(address: SubmissionAddress, members: staff.StaffSnap
 @contextmanager
 def _locked_browser_recipient(address: SubmissionAddress, page: str, page_recipient: new_item_dialog.PageRecipient,
                               *, moved_question: bool = False) -> Generator[SubmissionLookup]:
-    owners = {address.recipient_id}
+    owners = {address.recipient_id} if address.recipient_id else set[staff.StaffId]()
     while True:
         with investigation.recipient_locks(*owners):
             current = staff.snapshot()
+            keeper = None
             if moved_question:
-                recipient = current.by_id(address.recipient_id)
-                if recipient is None:
-                    raise SubmissionConflict("The question owner changed. Send the form again.")
+                keeper = list_producer(conf.read_or_repository("console"), current)
+                if not isinstance(keeper, staff.StaffRow):
+                    raise OSError("The List owner is unavailable.")
+                recipient = current.by_id(address.recipient_id) or keeper
             else:
                 recipient = _send_recipient(address, page, current, page_recipient)
             if recipient.id not in owners:
                 owners.add(recipient.id)
                 continue
             target = SubmissionAddress(address.kind, recipient.id, f"{address.request_id}-{address.kind}-{recipient.id}")
-            yield SubmissionLookup(_request_hint(target), NoNativeSubmission(), current, target, recipient)
+            if keeper is None:
+                yield SubmissionLookup(_request_hint(target), NoNativeSubmission(), current, target, recipient)
+                return
+
+            report_route = cast(Callable[[staff.StaffId, staff.StaffSnapshot], ReportRoute],
+                                import_module("scripts.production.the_list").report_route)
+            planned = report_route(recipient.id, current)
+            route = ListFilingRoute(keeper=planned.keeper, producer=planned.producer, unit=planned.unit,
+                                    owner=recipient.id, source="nate via New item")
+            yield MovedQuestionLookup(_request_hint(target), NoNativeSubmission(), current, target, recipient, route=route)
             return
 
 
@@ -2723,7 +2745,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             capture_target: ScopedSubmissionKey | new_item_dialog.NoBoundCaptureTarget,
             initial_delivery: InitialDelivery | NoInitialDelivery,
             list_preview: ListPreviewRequest = NoRequestedListPreview.ABSENT) -> SavedSubmission:
-    check_recipient_id(request.recipient_id)
+    # An old form can have no recorded owner. Resolve it under the keeper lock.
+    if request.recipient_id or not isinstance(initial_delivery, MovedQuestionDelivery):
+        check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
     listed = new_item_dialog.list_kind(request.kind)
@@ -2897,10 +2921,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             if kind == SubmissionKind.PROPOSAL and isinstance(destination, NoNativeFolder):
                 raise SubmissionError("Select a recipient with a native proposal folder.")
             route: ListFilingRoute | ListFilingUnavailable | NoListFiling = NoListFiling()
-            if isinstance(initial_delivery, MovedQuestionDelivery):
-                route = initial_delivery.route
-                if not moved_question or route["owner"] != recipient.id:
-                    raise SubmissionConflict("The question owner changed. Send the form again.")
+            if isinstance(lookup, MovedQuestionLookup):
+                route = lookup.route
             elif producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
