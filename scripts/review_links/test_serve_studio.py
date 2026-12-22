@@ -35,7 +35,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
@@ -767,6 +767,35 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
 </script>"""
         self.assertEqual(firefox_probe_results(probe.replace("REASON", json.dumps(serve.LIST_STOP_WAIT)).encode()),
                          [[serve.LIST_STOP_WAIT]])
+
+    def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
+        case, recipient, body = self.held_new_item()
+        self.server.verified_tailscale_address = "127.0.0.1"
+        _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=1\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
+            with self.list_stop():
+                status, _, first = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
+                self.assertEqual(status, 202, first)
+                _ = self.enterContext(patch.object(self.server, "new_item_token", "new token"))
+                for path in serve.NEW_ITEM_PATHS:
+                    self.assertEqual(self.held_http("POST", path, body)[::2], (
+                        403, {"code": "stale_token", "error": serve.STALE_NEW_ITEM_TOKEN}))
+                fresh = json.dumps({**json.loads(body), "token": self.server.new_item_token}).encode()
+                status, _, second = self.held_http("POST", review_page.NEW_ITEM_PATH, fresh, headers=headers)
+                self.assertEqual(status, 202, second)
+                self.assertEqual(first["hold"], second["hold"])
+                self.assertEqual(investigation.records(recipient.id), [])
+            for held in (first, second):
+                result = self.server.send_holds.result(str(held["hold"]), wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse)
+                self.assertEqual(result.status, 200, result.body)
+            self.finish_new_item_posts()
+            self.assertEqual(len(investigation.records(recipient.id)), 1)
+            send.assert_called_once()
 
     def test_a_direct_save_in_a_list_stop_applies_one_time_after_a_restart(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"
@@ -1607,6 +1636,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         case = self.review_fixture()
         key = case.question()
         started = threading.Event()
+        release = threading.Event()
         prepare = review_page.prepare_review_questions
         assemble = review_page.build_snapshot
 
@@ -1614,6 +1644,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             if root == case.root:
                 self.assertEqual(threading.current_thread().name, 'review-snapshot')
                 started.set()
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
             return prepare(root, question_queue=question_queue)
 
         def build(root: Path, *, prepared: review_page.PreparedReviewQuestions) -> review_page.ReviewSnapshot:
@@ -1625,7 +1656,17 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
               patch.object(review_page, 'build_snapshot', side_effect=build),
               started_review_server(('127.0.0.1', 0), case.root, initialize_review=True) as server,
               patch.object(self.server, 'review_cache', server.review_cache)):
-            self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                waiting = self.request(review_page.PAGE_PATH + "?show=open")
+                self.assertEqual(waiting.status, 200)
+                self.assertIn(b'http-equiv="refresh" content="2"', waiting.body)
+                for query in ("index=1", "version=1", urlencode({"body": key}), urlencode({"filed": key})):
+                    result = self.request(review_page.PAGE_PATH + "?" + query)
+                    self.assertEqual((result.status, json.loads(result.body)), (503, {"code": "starting"}))
+            finally:
+                release.set()
+            server.review_cache.synchronize()
             reply = self.request(review_page.PAGE_PATH + '?index=1')
         self.assertEqual(reply.status, 200)
         rows = test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))
@@ -3794,6 +3835,62 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
 
     def test_response_recovery_confirms_delivery_before_sending_an_alert(self) -> None:
         self.check_response_delivery_with_lost_receipt(preparation_fails=False)
+
+    def check_response_after_native_result_loss(self, *, sent: bool, receipt_fails: bool) -> None:
+        """Lose the native delivery result and the reply. Then restart and recover."""
+        _, case, cache = self.review_save_fault_fixture()
+        key, owner, snapshot = self.answered_review_submission(case, cache)
+        form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
+        attempt = secrets.token_hex(16)
+        _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=0\ndelivery_tries=1\n')
+        folder = self.server.review_attempts.folder
+        write_closeout = case.status.write_closeout
+
+        def lose_result(path: Path, fields: change_page.StoredDeliveryCloseout) -> None:
+            dispatch = fields.get('review_dispatch')
+            if dispatch is not None and dispatch['state'] == 'finished':
+                raise OSError('The delivery result cannot be written.')
+            write_closeout(path, fields)
+
+        handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
+        respond = handler.json_response
+
+        def lose_reply(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                       hold: send_hold.HoldHeader | None = None) -> None:
+            if active.path == review_page.PAGE_PATH and status == 200:
+                active.close_connection = True
+            else:
+                respond(active, status, fields, hold=hold)
+
+        receipts = self.lost_completed_receipts() if receipt_fails else nullcontext()
+        with (patch.object(case.status, 'write_closeout', side_effect=lose_result),
+              receipts,
+              patch.object(change_page, 'send_to_staff', side_effect=None if sent else OSError('The owner is offline.'),
+                           return_value='sent') as original,
+              patch.object(handler, 'json_response', lose_reply)):
+            with self.assertRaises(RemoteDisconnected):
+                _ = self.post(review_page.PAGE_PATH, form,
+                              headers={send_hold.HOLD_HEADER: '1', review_page.SAVE_ATTEMPT_HEADER: attempt})
+            self.assertTrue(self.review_posts.wait_until_none_run())
+        self.assertEqual(len(self.save_alerts), 0 if sent else 1)
+        case.status.startup_recovery_pending.set()
+        saved = (200, {'outcome': 'saved', 'words_saved': True})
+        with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
+              patch.object(change_page, 'send_to_staff', return_value='skipped' if sent else 'sent') as send):
+            if not (sent and not receipt_fails):
+                self.assertEqual(self.review_save_report(form, attempt, 'The save reply was lost.'),
+                                 (202, {'outcome': 'pending'}))
+            change_page.recover_pending(case.status)
+            case.status.startup_recovery_pending.clear()
+            send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original.call_args.kwargs['key'])
+            for _ in range(2):
+                self.assertEqual(self.review_save_report(form, attempt, 'The save reply was lost.'), saved)
+        self.assertEqual(len(self.save_alerts), 0 if sent else 1)
+
+    def test_review_restart_after_native_result_loss(self) -> None:
+        for sent, receipt_fails in ((True, False), (True, True), (False, False)):
+            with self.subTest(sent=sent, receipt_fails=receipt_fails):
+                self.check_response_after_native_result_loss(sent=sent, receipt_fails=receipt_fails)
 
     def test_review_restart_can_retry_when_the_delivery_result_write_fails(self) -> None:
         _, case, cache = self.review_save_fault_fixture()

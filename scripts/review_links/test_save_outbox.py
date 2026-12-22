@@ -81,7 +81,14 @@ class SaveOutboxTests(unittest.TestCase):
 
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                if self.path == "/answer?item=7":
+                if self.path == "/console/studio/new-item":
+                    request = self.headers["X-Undo-Request"]
+                    case.posts.append((request, self.headers["Content-Type"], body, "New item"))
+                    if json.loads(body)["token"] != "fresh":
+                        self.reply('{"code":"stale_token"}', 403)
+                    else:
+                        self.reply('{"saved":true}')
+                elif self.path == "/answer?item=7":
                     request = self.headers["X-Undo-Request"]
                     case.posts.append((request, self.headers["Content-Type"], body, self.headers["X-Action"]))
                     if len(case.posts) == 1:
@@ -153,6 +160,23 @@ check();
         self.assertEqual(set(self.posts), {(request, "application/x-www-form-urlencoded;charset=UTF-8",
                                             b"words=These+words+must+survive.", "answer")})
         self.assertEqual(self.confirmations[0][0], f"/send-hold/{request}/confirm")
+
+    def test_new_item_renews_the_token_on_the_same_request(self) -> None:
+        path = "/console/studio/new-item"
+        self.pages[path] = '{"token":"fresh"}'
+        self.pages["/send"] = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+void heldFetch('/console/studio/new-item',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({request_id:'draft',words:'Keep the title.',token:'old'})},null)
+ .then(response=>response.json()).then(reply=>{if(reply.saved) document.title='saved';});
+</script>"""
+        with self.browser.page(self.origin + "/send", 1000, 760):
+            self.until("document.title==='saved' && !localStorage.length")
+        first, second = self.posts
+        self.assertEqual(first[0], second[0])
+        self.assertEqual([json.loads(post[2]) for post in self.posts],
+                         [{"request_id": "draft", "words": "Keep the title.", "token": token}
+                          for token in ("old", "fresh")])
+        self.assertEqual([row[0] for row in self.confirmations], [f"/send-hold/{first[0]}/confirm"])
 
     def test_outage_beyond_both_old_limits(self) -> None:
         self.outages = 48

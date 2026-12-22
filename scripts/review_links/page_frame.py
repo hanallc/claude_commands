@@ -649,6 +649,14 @@ _DETAIL_SUFFIX = _DETAIL_BODY_START + _DETAIL_END
 DETAIL_END_SCRIPT = ('\nconst studioDetailEnd=' + json.dumps(STUDIO_DETAIL_END)
                      + ';\nconst studioDetailSuffix=' + json.dumps(_DETAIL_SUFFIX.decode()) + r''';
 function hasDetailEnd(text){return text.endsWith(studioDetailEnd);}
+async function readReviewPage(url,options,newSignal){
+ for(;;){
+  const response=await fetch(url,options);
+  if(response.status!==503 || (await response.clone().json().catch(()=>null))?.code!=='starting') return response;
+  await new Promise(resolve=>setTimeout(resolve,2000));
+  options={...options,signal:newSignal()};
+ }
+}
 async function readCompleteDetail(response,unavailable){
  const text=await response.text();
  if(!hasDetailEnd(text)) throw new Error(unavailable);

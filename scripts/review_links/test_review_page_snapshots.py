@@ -956,6 +956,7 @@ class ReviewPageTests(ReviewPageFixture):
   if(query.has('body')){
    const saved=query.has('saved');
    if(!saved) bodyReads++;
+   if(firstLoad && bodyReads===1) return Promise.resolve(Response.json({code:'starting'},{status:503}));
    const body=unavailable || saved ? CARD_ERROR : fixtureBodies[query.get('body')].replace(studioDetailEnd,
     (recovered ? '<p>The saved question is now available.</p>' : '')+studioDetailEnd);
    const answer=new Response(body,{headers:{'X-Review-Version':version}});
@@ -982,6 +983,7 @@ class ReviewPageTests(ReviewPageFixture):
   row.querySelector('.list-toggle').click();
   if(firstLoad){
    await until(()=>!error()?.hidden,'The first load did not report the unavailable body.');
+   check(bodyReads===2,'The page must retry the first build before it reports an unavailable body.');
    check(error().textContent.includes('The item body is unavailable.') &&
     !detail()?.querySelector('[data-review-card-unavailable]') && !detail()?.querySelector('form'),
     'The first load reports the error without installing the HTTP 200 error body.');

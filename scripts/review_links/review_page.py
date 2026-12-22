@@ -1883,6 +1883,10 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                                           read_at=read_at), started)
 
 
+class ReviewStarting(ValueError):
+    """The worker still builds the first Review snapshot."""
+
+
 @dataclass(frozen=True)
 class SnapshotUnavailable:
     """No complete snapshot has passed its first read."""
@@ -2016,6 +2020,16 @@ class ReviewSnapshotCache:
         self._wake.set()
         if isinstance(self.watch, SourceWatch):
             self.watch.notify()
+
+    def for_page(self) -> ReviewSnapshot:
+        """Allow a short first build to finish before the browser needs a retry."""
+        with self._condition:
+            if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive() and self.initialize_on_start:
+                if not self._condition.wait_for(
+                        lambda: isinstance(self._snapshot, ReviewSnapshot) or not (self._busy or self._wake.is_set()),
+                        timeout=0.5):
+                    raise ReviewStarting()
+        return self.get()
 
     def get(self) -> ReviewSnapshot:
         with self._condition:
@@ -4639,7 +4653,7 @@ const reviewSaveReports=window.frameElement?.linkedReviewSaveReports ??
 const flushReviewSaveReports=reviewSaveReports.flush;
 addEventListener('online',()=>void flushReviewSaveReports());
 async function reviewFetch(url,options){
- const response=await fetch(url,options);
+ const response=await readReviewPage(url,options,reviewRequestSignal);
  void flushReviewSaveReports();
  return response;
 }
@@ -5099,7 +5113,8 @@ const firstReviewCard=(()=>{
  if(pending || !index.has(key)) return null;
  const version=document.querySelector('[data-review]').dataset.version;
  // Start the linked card request before the save report handler is available.
- const result=requestReviewCard(key,version,false,fetch);
+ const result=requestReviewCard(key,version,false,(url,options)=>readReviewPage(url,options,
+  ()=>AbortSignal.timeout(Number(document.querySelector('[data-review]').dataset.requestTimeoutSeconds)*1000)));
  void result.catch(()=>{});
  return {key,version,result};
 })();
@@ -6135,7 +6150,7 @@ function followItemLink(options){
   const query=new URLSearchParams({filed:linkedItem});
   if(index.has(linkedKey)) query.set('indexed','1');
   if(recordItemKind(linked,reviewRecordLinks)==='id') query.set('item-kind','id');
-  void fetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
+  void reviewFetch(location.pathname+'?'+query,{cache:'no-store',signal:reviewRequestSignal()})
     .then(response=>response.ok ? response.json() : null)
     .then(filed=>{
       if(filed?.url && view.itemLinkKey()===linkedKey) location.replace(filed.url);

@@ -65,6 +65,21 @@ SCRIPT = r'''window.saveOutbox || (() => {
      const json=state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
      const reply=json && response.status!==204 ? JSON.parse(body) : null;
      code=reply?.code;
+     if(stage==='post' && response.status===403 && code==='stale_token' &&
+        ['/console/review/new-item','/console/studio/new-item'].includes(entry.path)){
+      const fresh=await fetch(entry.path,{cache:'no-store',signal:AbortSignal.timeout(entry.timeout)});
+      if(fresh.ok){
+       const {token}=await fresh.json();
+       const draft=JSON.parse(entry.body);
+       if(!token || draft.token===token) return response;
+       draft.token=token;
+       options.body=entry.body=JSON.stringify(draft);
+       update(entry);
+       continue;
+      }
+      if(fresh.status<500) return response;
+      throw new Error();
+     }
      if(response.status<500 || stage==='result' && code!=='console_down' && reply?.send_failure)
       return response;
     }

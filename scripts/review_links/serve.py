@@ -1638,7 +1638,9 @@ class ReviewSaveAttempts:
         with self._lock:
             record, receipt = self._record(attempt)
             if isinstance(receipt, SavedReviewAttempt) and not isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress):
-                return receipt
+                if (receipt.delivery_outcome is ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE or record in self._active
+                        or not isinstance(receipt.response_delivery, ResponseFeedbackDeliveryTarget)):
+                    return receipt
             if isinstance(receipt, (ReviewSaveAttemptState, RefusedReviewSave)):
                 return receipt
             if record in self._active:
@@ -1652,10 +1654,17 @@ class ReviewSaveAttempts:
         if isinstance(target, ReviewDeliveryRetryAbsent) or not isinstance(delivery_id, str):
             return ReviewSaveAttemptState.PENDING
         outcome = target.native_outcome(status, delivery_id)
-        if outcome is ReviewSaveAttemptState.PENDING:
-            return outcome
         saved = receipt.confirmed_save() if isinstance(receipt, ReservedResponseSave) else receipt
         running = saved.delivery_outcome
+        if isinstance(running, ReviewDeliveryFailure):
+            if outcome is ReviewSaveAttemptState.PENDING and status.startup_recovery_pending.is_set():
+                return outcome
+            if not isinstance(outcome, change_page.DeliveryConfirmed):
+                return saved
+            # Startup recovery delivered the message after this failure.
+            running = ReviewDeliveryInProgress(running.failure_attempt)
+        if outcome is ReviewSaveAttemptState.PENDING:
+            return outcome
         if not isinstance(running, ReviewDeliveryInProgress):
             return saved
         unconfirmed = isinstance(outcome, change_page.DeliveryUnconfirmed)
@@ -2222,7 +2231,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             media = "text/html; charset=utf-8"
             filed: dict[str, object] | None = None
             try:
-                snapshot = server.review_cache.get()
+                snapshot = server.review_cache.for_page()
                 if 'filed' in fields:
                     item = fields['filed'][0]
                     url = snapshot.saved_item_url(item)
@@ -2295,6 +2304,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         content = owned_document(page, "review")
                         prepared = snapshot.page_gzip if page is snapshot.page and content is page else b""
                         cache_gzip = True
+            except review_page.ReviewStarting:
+                self.review_starting(body=bool(fields.keys() & {"body", "filed", "index", "version"}))
+                return None
             except review_page.OpenStudioReport as target:
                 location = target.url
             except (OSError, ValueError) as error:
@@ -3891,6 +3903,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         return self.attachment_response(content, media)
 
+    def review_starting(self, *, body: bool) -> None:
+        if body and not self.may_open_document() and self.headers.get("Sec-Fetch-Dest") != "iframe":
+            self.json_response(503, {"code": "starting"})
+        else:
+            self.html_response(200, change_page.document('<meta http-equiv="refresh" content="2">', "Review"))
+
     def studio_card_document(self, query: str) -> None:
         """Read the card or inline question for a Studio item."""
         fields = parse_qs(query, keep_blank_values=True)
@@ -3898,11 +3916,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             key = fields["stored-question"][0]
             started = time.monotonic()
             try:
-                snapshot = cast(ReviewLinksServer, self.server).review_cache.get()
+                snapshot = cast(ReviewLinksServer, self.server).review_cache.for_page()
                 question = snapshot.stored_question(key)
                 if question is None:
                     raise LookupError(key)
                 body = snapshot.render_list_history(question, review_page.list_review_copy(question))
+            except review_page.ReviewStarting:
+                self.review_starting(body=True)
             except LookupError:
                 self.send_detail(key, b"Question unavailable.", started, status=404)
             except (OSError, ValueError):
@@ -3932,7 +3952,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         media = "text/html; charset=utf-8"
         saved_link = ""
         try:
-            snapshot = server.review_cache.get()
+            snapshot = server.review_cache.for_page()
             if item is None and list_copy is None and list_item is None and self.may_open_document():
                 saved_link = snapshot.saved_item_url(key)
                 if saved_link and self.is_document_navigation():
@@ -3953,6 +3973,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     body = snapshot.linked_card(server.review_cache.root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
                                                 allow_shown_id=allow_shown_id, selection=selection,
                                                 list_item=list_item or "", surface=review_page.CardSurface.STUDIO_LINKED)
+        except review_page.ReviewStarting:
+            self.review_starting(body=True)
+            return
         except review_page.OpenStudioReport as target:
             self.redirect(target.url)
             return
@@ -6283,7 +6306,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with ExitStack() as work:
                 try:
                     with holds.admission_lock:
-                        original_body = body
+                        original_body = self.save_identity(route.path, body, token)
                         key = holds.request_key(request, self.path, original_body)
                         if request and request != key:
                             body = self.distinct_action(route.path, body, key)
@@ -6306,6 +6329,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.saved_reply(direct)
         finally:
             self.rfile = original
+
+    @staticmethod
+    def save_identity(path: str, body: bytes, token: object) -> bytes:
+        """A new token for the same New item draft keeps its original hold."""
+        if path not in NEW_ITEM_PATHS or token is None:
+            return body
+        draft = cast(dict[str, object], json.loads(body))
+        del draft["token"]
+        return json.dumps(draft, sort_keys=True).encode()
 
     def distinct_action(self, path: str, body: bytes, key: str) -> bytes:
         """Keep the signed prefix of a List request. Give different words their own action receipt."""
@@ -6361,6 +6393,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise ValueError("The send is incomplete.")
             token = self.json_token(body)
             if token is not None and not self.valid_request_token(token):
+                if route.path in NEW_ITEM_PATHS:
+                    self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
+                    return
                 raise PermissionError("The console token expired. Refresh the page.")
             if route.path == for_you_page.CLEAR_PATH:
                 _ = self.for_you_clear_form(body)
@@ -6368,7 +6403,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 request = self.hold_request_id()
                 if request and not send_hold.valid_hold_id(request):
                     request = ""
-                original = body
+                original = self.save_identity(route.path, body, token)
                 key = server.send_holds.request_key(request, self.path, original)
                 if request and key != request:
                     body = self.distinct_action(route.path, body, key)
@@ -6454,8 +6489,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except ValueError as error:
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
-        original = body
-        token = self.json_token(original)
+        token = self.json_token(body)
         if route.path == kill_action.PATH:
             token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
         if token is not None and not self.valid_request_token(token):
@@ -6466,6 +6500,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.hold_admission_refusal(route.path, 403, "The console token expired. Refresh the page.")
             return
+
+        original = self.save_identity(route.path, body, token)
 
         def list_body() -> str:
             if size > the_list.LIST_POST_MAX_BYTES:
