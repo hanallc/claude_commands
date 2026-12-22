@@ -1928,8 +1928,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             with reply_lock:
                 self.assertTrue(original_holds.stop_if_idle())
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
-        guard = send_hold.released_file(send_hold.REPLAY_GUARD_RESPONSE)
-        atomic_file.write_text_atomic(folder / f'{held["hold"]}.json', json.dumps(guard))
+        legacy = send_hold.failed("The send may have left. Check before you send again.")
+        atomic_file.write_text_atomic(folder / f'{held["hold"]}.json', json.dumps(send_hold.released_file(legacy)))
         if list_saved:
             with capture_sender("send_to_staff") as send:
                 status, result = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
@@ -1939,7 +1939,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         attempts_folder = self.server.review_attempts.folder
         reopened = serve.ReviewSaveAttempts(attempts_folder)
         replay = Mock()
-        holds = send_hold.Holds(folder, replay, record_replay=reopened.record_hold_replay)
+        holds = serve.StudioSendHolds(folder, replay, record_replay=reopened.record_hold_replay)
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         replay.assert_not_called()

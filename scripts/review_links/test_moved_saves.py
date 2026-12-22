@@ -1,0 +1,350 @@
+"""Test old forms and late attachments across the change of route."""
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import cast
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import family_move, list_records, list_settings, staff, the_list, update_registration
+from scripts.production.list_destination import ListDestination
+from scripts.production.question_test_support import legacy_question_store
+from scripts.production.production_doc import read_production
+from scripts.production.list_settings import Family, Route
+from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, new_item_dialog
+from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_submissions, save_receipts, send_hold
+from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
+from scripts.review_links.test_review_submissions import PNG
+
+
+class MovedSaveTests(ReviewLinksServerFixture):
+    def test_new_questions_after_move_use_list_paths(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        members = staff.snapshot()
+        keeper = review_submissions.list_producer(conf.read("console"), members)
+        assert isinstance(keeper, staff.StaffRow)
+        list_settings.write_routes(list_records.folder(keeper.id), {Family.QUESTIONS: Route.MOVED})
+        scope = read_production(owner, members)
+        identities = update_registration.QuestionStaff.for_record(members)
+        folder = update_registration.question_folder(scope.doc, identities)
+        assert isinstance(folder, update_registration.QuestionFolder)
+        with patch.object(update_registration, "review_open_question",
+                          return_value=update_registration.ReviewedQuestion("Checked", "Checked")):
+            title = "Which color should the page use?"
+            entry = update_registration.QuestionForReview(title, "", title)
+            update_registration.replace_outstanding(scope, update_registration.outstanding_path(scope),
+                update_registration.ReplaceOutstanding((entry,)), identities=identities)
+            for unit, title in ((case.fixture.unit.id, "Which layout should the page use?"),
+                                ("", "Which font should the page use?")):
+                parts = update_registration.QuestionParts(ask=title, context="Both choices fit the page.",
+                                                          items=[], recommend="", choices=[])
+                update_registration.ask(scope, title, parts, unit, update_registration.Ranking(), identities=identities)
+        refusal = case.file_refusal(case.fixture.unit)
+        page = review_submissions.submit(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        paths = {record.path for record in update_registration.question_records(scope, identities)}
+        self.assertEqual(len(paths), 5)
+        self.assertIn(refusal.path, paths)
+        self.assertIn(page.path, paths)
+        self.assertEqual(paths, {list_records.item_store(keeper.id).path(item.id) for item in the_list.records(keeper.id)})
+        self.assertEqual(list(folder.path.glob("*.md")), [])
+
+    def test_old_browser_after_staff_close(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        path = case.question_path(key)
+        before = path.read_bytes()
+        planned = family_move.PlannedRecord(key=key, path=str(path), digest="", item=row.item.id,
+                                             open=True, group="history")
+        family_move.write_plan(family_move.Plan(Family.QUESTIONS, row.keeper, (planned,)))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        closed = the_list.close(row.keeper, row.item.id, "Finished the work.", source=case.fixture.unit.name,
+                                assigned_to=the_list.ListCloseCaller(case.fixture.unit, True))
+        self.assertIs(closed.state, list_records.ItemState.CLOSED)
+        action = "/console/changes.html"
+        body = case.body(key, "answer", "Keep this width.")
+        request = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: request}
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            status, result = self.post(action, body, headers=headers)
+            self.assertEqual(status, 200, result[:100])
+            sent.assert_called_once()
+        receipt = save_receipts.check(action, headers, body.encode(), request)
+        self.assertIsInstance(receipt, save_receipts.Done)
+        item = list_records.load(row.keeper, row.item.id)
+        self.assertIs(item.state, list_records.ItemState.CLOSED)
+        self.assertIn("Keep this width.", the_list.feedback_requests(item)[request].words)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_release_saves_to_the_closed_item_after_the_move(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        form = case.body(key, "answer", "Keep this layout.")
+        held = "d" * 24
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: held,
+                   review_page.SAVE_ATTEMPT_HEADER: "e" * 32}
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        first = "a" * 24
+        prior = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: first,
+                 review_page.SAVE_ATTEMPT_HEADER: "b" * 32}
+        early = case.body(key, "answer", "Keep the title.") + "&revision=old"
+        status, body = self.post(review_page.PAGE_PATH, early, origin=f"http://127.0.0.1:{self.port}", headers=prior)
+        self.assertEqual(status, 202, body)
+        with self.list_stop():
+            status, body = self.post(review_page.PAGE_PATH, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+            self.assertEqual(status, 202, body)
+        before = the_list.close(row.keeper, row.item.id, "Finished the work.", source=case.fixture.unit.name,
+                                assigned_to=the_list.ListCloseCaller(case.fixture.unit, True))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            self.assertTrue(self.server.send_holds.send_now(first))
+            status, _, initial = self.held_http("GET", f"{send_hold.HOLD_PATH}/{first}")
+            self.assertEqual(status, 200, initial)
+            self.assertTrue(self.server.send_holds.send_now(held))
+            status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{held}")
+            self.assertEqual(status, 200, result)
+            self.assertIn("reveal=1", str(result["studio_url"]))
+            self.assertEqual(initial["studio_url"], result["studio_url"])
+            self.assertEqual([call.args[0] for call in sent.call_args_list], [before.owner, before.owner])
+        item = list_records.load(row.keeper, row.item.id)
+        self.assertIs(item.state, list_records.ItemState.CLOSED)
+        self.assertEqual((item.owner, item.marks), (before.owner, before.marks))
+        earlier, notice = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
+        self.assertEqual(earlier.request, first)
+        self.assertIn("Keep the title.", earlier.words)
+        self.assertEqual(notice.request, held)
+        self.assertIn("Keep this layout.", notice.words)
+
+    def test_restart_sends_the_pending_message_once(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(self.server, "deliver_list_notice"):
+            status, body = self.post(review_page.PAGE_PATH, case.body(key, "answer", "Use blue."))
+            self.assertEqual(status, 200, body)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            list_page.recover_pending(case.root)
+            list_page.recover_pending(case.root)
+            sent.assert_called_once()
+            self.assertIn("Use blue.", cast(str, sent.call_args.args[2]))
+        item = list_records.load(row.keeper, row.item.id)
+        notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
+        self.assertEqual(notice.state, "sent")
+
+    def test_closed_record_files_one_task(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        key = case.question("Choose the other layout.")
+        path = case.question_path(key)
+        record = update_registration.read_question_record(path)
+        update_registration.write_question_record(replace(record, status="closed"))
+        original = path.read_bytes()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        form = case.body(key, "answer", "Use green.")
+        request = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: request}
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(self.post(review_page.PAGE_PATH, form, headers=headers), (status, body))
+            receipt = save_receipts.check(review_page.PAGE_PATH, headers, form.encode(), request)
+            assert isinstance(receipt, save_receipts.Done)
+            self.assertEqual(receipt.response["studio_url"], cast(dict[str, str], json.loads(body))["studio_url"])
+            sent.assert_called_once()
+            self.assertEqual(sent.call_args.args[0], row.keeper)
+        item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        self.assertIn(f"L{item.number}", cast(dict[str, str], json.loads(body))["studio_url"])
+        assert isinstance(item.report, list_records.ListReport)
+        self.assertEqual(item.report.words.count("Use green."), 1)
+        self.assertIn("Answer", item.report.words)
+        self.assertIn(review_page.card_url(key), item.report.words)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_failed_message_enters_the_server_retry(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as failed:
+            status, body = self.post(review_page.PAGE_PATH, case.body(key, "answer", "Use blue."))
+            self.assertEqual(status, 200, body)
+            failed.assert_called_once()
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            self.server.retry_studio_notices()
+            self.server.retry_studio_notices()
+            sent.assert_called_once()
+        notice, = the_list.feedback_requests(list_records.load(row.keeper, row.item.id)).values()
+        self.assertEqual(notice.state, "sent")
+
+    def test_studio_answer_to_registered_question_after_move(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        members = staff.snapshot()
+        keeper = review_submissions.list_producer(conf.read("console"), members)
+        assert isinstance(keeper, staff.StaffRow)
+        list_settings.write_routes(list_records.folder(keeper.id), {Family.QUESTIONS: Route.MOVED})
+        scope = read_production(owner, members)
+        identities = update_registration.QuestionStaff.for_record(members)
+        title = "Which layout should the page use?"
+        parts = update_registration.QuestionParts(ask=title, context="Both choices fit the page.",
+                                                  items=[], recommend="", choices=[])
+        with patch.object(update_registration, "review_open_question",
+                          return_value=update_registration.ReviewedQuestion("Checked", "Checked")):
+            update_registration.ask(scope, title, parts, case.fixture.unit.id, update_registration.Ranking(),
+                                    identities=identities)
+        record, = update_registration.question_records(scope, identities)
+        key = review_items.question_record_key(record)
+        _ = self.enterContext(patch.object(self.server, "delivery_status", case.status))
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = self.enterContext(patch.object(self.server, "review_cache", cache))
+        form = case.refusal_answer(cache.get(), key, "Keep the draft.")
+        headers = {review_page.SAVE_ATTEMPT_HEADER: "a" * 32, review_page.DELIVERY_RESULT_HEADER: "1"}
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200, body)
+            sent.assert_called_once()
+        item = list_records.load(keeper.id, record.path.stem)
+        self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
+        assert item.conversation is not None
+        self.assertEqual(item.conversation.messages[-1].request, "review/" + "a" * 32)
+        self.assertFalse(the_list.has_open_question_to_nate(item))
+
+    def test_close_registered_refusal_after_move(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        record = case.file_refusal(case.fixture.unit)
+        key = review_items.question_record_key(record)
+        card = "close-refusal/" + key.split("/", 1)[1] + "/" + update_registration.staff_question_exchange_id(record.item)
+        form = urlencode({"card": card, "token": self.server.new_item_token})
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff") as sent:
+            status, body = self.post(for_you_page.CLEAR_PATH, form, origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual(status, 200, body)
+            sent.assert_not_called()
+        self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
+
+    @legacy_question_store()
+    def test_close_before_move_needs_no_message(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        record = case.file_refusal(case.fixture.unit)
+        key = review_items.question_record_key(record)
+        card = "close-refusal/" + key.split("/", 1)[1] + "/" + update_registration.staff_question_exchange_id(record.item)
+        form = urlencode({"card": card, "token": self.server.new_item_token})
+        request = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: request}
+        with (patch.object(review_link, "review_root", return_value=self.server.root),
+              self.server.send_holds.direct(for_you_page.CLEAR_PATH, headers, form.encode(), request) as pending):
+            assert isinstance(pending, send_hold.DirectSave)
+            for_you.clear_card(card)
+            list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+            self.assertIsInstance(save_receipts.check(for_you_page.CLEAR_PATH, headers, form.encode(), request),
+                                  save_receipts.Done)
+            later = save_receipts.decide(self.server.root, for_you_page.CLEAR_PATH, {"card": card},
+                                         key, request, "", float("inf"))
+            self.assertIsInstance(later.receipt, save_receipts.NotDone)
+            pending.result = send_hold.HeldResponse(200, "application/json", b"{}")
+
+    def test_question_alias_uses_the_planned_item(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        saved = self.staged_legacy_question(request)
+        key = update_registration.staff_question_source_key(update_registration.read_question_record(saved.path))
+        planned = family_move.PlannedRecord(key=key, path=str(saved.path), digest="", item=row.item.id,
+                                             open=True, group="history")
+        family_move.write_plan(family_move.Plan(Family.QUESTIONS, row.keeper, (planned,)))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for name in (key, "submission/question/" + saved.request_id, saved.key):
+                page = self.request(review_page.PAGE_PATH + "?" + urlencode({"filed": name}))
+                url = cast(dict[str, str], json.loads(page.body))["url"]
+                self.assertIn(row.item.id, url)
+                status, body = self.post(review_page.PAGE_PATH, case.body(name, "answer", "Use blue."))
+                self.assertEqual(status, 200, body)
+                self.assertEqual(cast(dict[str, str], json.loads(body))["studio_url"], url)
+            self.assertEqual(sent.call_count, 3)
+        self.assertEqual(len(the_list.records(row.keeper)), 1)
+
+    def test_close_item_keeps_the_refusal_open(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        record = case.file_refusal(case.fixture.unit)
+        key = review_items.question_record_key(record)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        identity = f"L{route.destination.number}"
+        before = list_records.load(row.keeper, identity)
+        card = "close-refusal/" + key.split("/", 1)[1] + "/" + update_registration.staff_question_episode_id("previous")
+        form = urlencode({"card": card, "token": self.server.new_item_token})
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        request = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: request}
+        self.assertIsInstance(save_receipts.check(for_you_page.CLEAR_PATH, headers, form.encode(), request),
+                              save_receipts.NotDone)
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            for _ in range(2):
+                status, body = self.post(for_you_page.CLEAR_PATH, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+                self.assertEqual(status, 200, body)
+                self.assertIn(identity, cast(dict[str, str], json.loads(body))["studio_url"])
+            sent.assert_called_once()
+        receipt = save_receipts.check(for_you_page.CLEAR_PATH, headers, form.encode(), request)
+        assert isinstance(receipt, save_receipts.Done)
+        self.assertIn(identity, str(receipt.response["studio_url"]))
+        after = list_records.load(row.keeper, identity)
+        self.assertEqual((after.state, after.marks, after.owner), (before.state, before.marks, before.owner))
+        notice, = [entry.what for entry in after.log if isinstance(entry.what, list_records.PageFeedback)]
+        self.assertIn("Close item", notice.words)
+        self.assertIn(review_page.card_url(key), notice.words)
+
+    def test_late_screenshot_uses_the_original_submission(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        saved = self.staged_legacy_question(request)
+        history = self.staged_legacy_question(replace(
+            case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),
+            page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        stored = self.staged_legacy_question(replace(
+            case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),
+            page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED))
+        record = update_registration.read_question_record(saved.path)
+        review_actions.ensure_submission_list_item(saved.address)
+        item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        moved = answer_sources.moved_question(record, item, ListDestination(row.keeper, item.number),
+                                             staff.snapshot(), was_open=True)
+        the_list.save_moved_history(row.keeper, item.id, moved)
+        review_actions.ensure_submission_list_item(history.address)
+        linked, = [entry for entry in the_list.records(row.keeper) if entry.id not in (row.item.id, item.id)]
+        proof, _, _ = self.put_legacy_reply_proof_in_note(saved)
+        original = saved.path.read_bytes()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        run = reply_proofs.ProofMoveRun(dry_run=False, configured_vaults=lambda: ())
+        self.assertEqual(update_registration.move_reply_proof(saved.path, run=run), 0)
+        self.assertEqual(reply_proofs.read(saved.details.proof_identity(saved.id)).reply, proof)
+        scoped = new_item_dialog.read_submission_key(saved.key)
+        for expected in (review_submissions.ScreenshotAttachment.ATTACHED,
+                         review_submissions.ScreenshotAttachment.ALREADY_ATTACHED):
+            self.assertIs(review_submissions.attach_submission_screenshot(scoped, base64.b64decode(PNG)), expected)
+        current = update_registration.read_question_record(list_records.item_store(row.keeper).path(item.id))
+        self.assertIn(review_submissions.PAGE_SCREENSHOT, update_registration.review_submission(current).images)
+        self.assertEqual(saved.path.read_bytes(), original)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for old in (history, stored):
+                before = old.path.read_bytes()
+                target = new_item_dialog.read_submission_key(old.key)
+                for expected in (review_submissions.ScreenshotAttachment.ATTACHED,
+                                 review_submissions.ScreenshotAttachment.ALREADY_ATTACHED):
+                    self.assertIs(review_submissions.attach_submission_screenshot(target, base64.b64decode(PNG)), expected)
+                self.assertEqual(old.path.read_bytes(), before)
+            self.assertEqual(sent.call_count, 2)
+            review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
+            review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
+            self.assertEqual(sent.call_count, 4)
+        messages = the_list.feedback_requests(list_records.load(row.keeper, linked.id))
+        self.assertIn(history.words, messages[history.request_id].words)
+        picture = messages["screenshot/" + history.request_id].words.splitlines()[-1]
+        self.assertEqual(Path(picture).read_bytes(), base64.b64decode(PNG))
+        tasks = [entry.report for entry in the_list.records(row.keeper) if isinstance(entry.report, list_records.ListReport)]
+        self.assertEqual(sum(picture in report.words for report in tasks), 1)

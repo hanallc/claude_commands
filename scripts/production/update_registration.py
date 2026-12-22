@@ -39,7 +39,7 @@ if __name__ == "__main__":
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_destination, list_records
+from scripts.production import list_destination, list_records, list_settings
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
@@ -1248,6 +1248,10 @@ def question_metadata(record: QuestionRecord) -> str:
     fields = dict(record.item)
     for name in ("question", "followup", "followups"):
         _ = fields.pop(name, None)
+    # The proof store uses the same identity for the old note and the registration.
+    _ = fields.pop("request_key", None)
+    if "review_submission" in record.item:
+        fields["review_submission"], _, _ = reply_proofs.extract_submission(record.item["review_submission"])
     return json.dumps([record.owner, record.status, fields], ensure_ascii=False)
 
 
@@ -1284,30 +1288,37 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
         status = "closed"
     replies = conversation.replies()
     asks = {message.id: message for message in conversation.messages
-            if message.action is list_exchange.ConversationAction.ASK and message.recipient is not None}
+            if message.action is list_exchange.ConversationAction.ASK and message.sender is list_exchange.Nate.USER}
     pending = next((message for message in reversed(asks.values())
-                    if message.id not in replies and message.id not in conversation.cancelled), None)
+                    if message.recipient is not None and message.id not in replies and message.id not in conversation.cancelled), None)
     if pending is not None and isinstance(pending.time, datetime):
         if pending is not conversation.messages[0]:
             fields["waiting_why"] = pending.words
         fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(timespec="minutes"), "recipient": pending.recipient}
     else:
         _ = fields.pop("followup", None)
-    exchanges = [{"followup": asks[key].words, "reply": reply.words,
+    pairs = [(ask, replies[key]) for key, ask in asks.items() if key in replies]
+    exchanges = [{"followup": ask.words, "reply": reply.words,
+                  **({"replied_at": reply.time.isoformat()} if isinstance(reply.time, datetime) else {}),
                   **({"review_unavailable": reply.review_unavailable} if reply.review_unavailable else {}),
-                  **({"question_id": asks[key].source_slot} if asks[key].source_slot else {})}
-                 for key, reply in replies.items() if key in asks]
+                  **({"question_id": ask.source_slot} if ask.source_slot else {})}
+                 for ask, reply in pairs]
     if exchanges:
         fields["followups"] = exchanges
         events = list(review_events.decode(str(fields.get("review_log", ""))))
         slots: dict[str, int] = {}
-        for key, reply in replies.items():
-            if key not in asks or not isinstance(reply.time, datetime):
+        for index, (ask, reply) in enumerate(pairs):
+            if not isinstance(reply.time, datetime):
                 continue
-            event = review_events.ReviewLog(reply.time, owner, "Answer: " + reply.words)
-            if event not in events:
-                events.append(event)
-            slots[str(len(slots))] = events.index(event)
+            author = reply.sender.name if isinstance(reply.sender, list_exchange.RecordedAnswerer) else reply.sender
+            words = "Answer: " + reply.words
+            position = next((i for i, entry in enumerate(events) if i not in slots.values()
+                             and entry.time == reply.time and entry.who == author and entry.words == words
+                             and (not ask.source_slot or not entry.feedback_request_id
+                                  or entry.feedback_request_id.removeprefix("answer:") == ask.source_slot)), len(events))
+            if position == len(events):
+                events.append(review_events.ReviewLog(reply.time, author, words))
+            slots[str(index)] = position
         fields["review_log"] = review_events.encode(tuple(events))
         fields["reply_log_positions"] = slots
         latest = next(reply for key, reply in reversed(replies.items()) if key in asks)
@@ -1434,6 +1445,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
                               index_only: bool = False) -> list[QuestionRecord]:
     """Select by status and owner before decoding the question registration."""
     def wanted(issue: Issue) -> bool:
+        nonlocal moved
         production = record_store.record_owner(record_store.RecordKind.QUESTION, issue, owner)
         if issue.value("record_type") != "question":
             return False
@@ -1441,7 +1453,11 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
             return False
         if owner_ids is not None:
             owner_ids.add(production)
-        if statuses and issue.value("status") in ("open", "closed") and issue.value("status") not in statuses:
+        status = issue.value("status")
+        if statuses and status == "open" and not list_question_path(issue.path):
+            moved = list_settings.is_moved(list_settings.Family.QUESTIONS, sources=sources) if moved is None else moved
+            status = "closed" if moved else status
+        if statuses and status in ("open", "closed") and status not in statuses:
             return False
         if not shown_id:
             return True
@@ -1452,6 +1468,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
         identity = cast(dict[str, object], fields).get("review_id", issue.path.stem) if isinstance(fields, dict) else ""
         return isinstance(identity, str) and identity.casefold() == shown_id
 
+    moved: bool | None = None
     issues: list[Issue] = []
     keys = frozenset(("record_type", "status", "production_id"))
     if shown_id:
@@ -1472,7 +1489,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
             fields = record_store.read_header(path, sources=sources, keys=keys, select=wanted)
         if fields:
             issues.append(Issue(path, fields))
-    return _question_records(issues, legacy_owner=owner)
+    return _question_records(issues, legacy_owner=owner, sources=sources)
 
 
 def question_records_for_owner(owner: staff.StaffId, *, statuses: tuple[str, ...] = (),
@@ -1492,9 +1509,11 @@ def unowned_question_records(identities: QuestionStaff, *, statuses: tuple[str, 
     return records
 
 
-def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[QuestionRecord]:
-    """Read canonical question fields from their issue records."""
+def _question_records(issues: list[Issue], *, legacy_owner: str = "",
+                      sources: list[Path] | None = None) -> list[QuestionRecord]:
+    """Read canonical question fields. After the move of the questions, each old file is a closed record."""
     records: list[QuestionRecord] = []
+    moved: bool | None = None
     for issue in issues:
         if issue.value("record_type") != "question":
             continue
@@ -1520,6 +1539,9 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         status = issue.value("status")
         if status not in {"open", "closed"}:
             raise RegistrationFailure("questions", f"{path}: question status must be open or closed")
+        if status == "open" and not list_question_path(path):
+            moved = list_settings.is_moved(list_settings.Family.QUESTIONS, sources=sources) if moved is None else moved
+            status = "closed" if moved else status
         closed_by = issue.value("closed_by") or fields.get("closed_by", "")
         if not isinstance(closed_by, str) or "\n" in closed_by or "\r" in closed_by:
             raise RegistrationFailure("questions", f"{path}: invalid question closer")
@@ -2278,6 +2300,8 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                 if record.status == "closed":
                     committed.append(record.path)
         return
+    if list_settings.is_moved(list_settings.Family.QUESTIONS, writing=True):
+        raise RegistrationFailure("questions", f"{record.path}: the List item holds this question. The old file is read only.")
     write = write_text_atomic if write is None else write
     with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
         if identity := _numbered_question_id(record):
@@ -2427,6 +2451,14 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner
             proofs.append((identity, reply_proofs.NoteProof(reply=removal.proof.reply)))
         if not isinstance(removal.proof.request, reply_proofs.NoStaffQuestionRequest):
             proofs.append((_staff_question_identity(record), reply_proofs.NoteProof(request=removal.proof.request)))
+        if not list_question_path(path) and list_settings.is_moved(list_settings.Family.QUESTIONS):
+            # The registration and the old note use the same proof identity. Keep the note intact.
+            if not run.dry_run:
+                for proof_key, proof in proofs:
+                    if reply_proofs.read(proof_key) == reply_proofs.NoteProof():
+                        with reply_proofs.publishing(proof_key, proof, moving=True):
+                            pass
+            return 0
         return run.apply(path, text, removal, proofs,
                          # TEMPORARY: removed in List 2973 phase 2
                          lambda changed: _write_question_text(record, changed, write=write_locked_atomic,
@@ -3002,11 +3034,20 @@ class KeyedStaffQuestion:
 _QUESTION_FROM_STAFF = QuestionFromStaff()
 
 
+def _prefer_registered_questions(matches: list[QuestionRecord]) -> list[QuestionRecord]:
+    """Keep the List record when the move saved both copies of one question."""
+    if len(matches) < 2 or not list_settings.is_moved(list_settings.Family.QUESTIONS):
+        return matches
+    registered = [record for record in matches if list_question_path(record.path)]
+    return registered or matches
+
+
 def keyed_question(production: QuestionScope, identities: QuestionStaff, key: reply_proofs.StaffQuestionRequestKey) -> QuestionRecord | None:
     records = native_question_records(production, identities, strict=True)
-    if any("request_key" in record.item for record in records):
+    if any("request_key" in record.item and (list_question_path(record.path)
+           or not list_settings.is_moved(list_settings.Family.QUESTIONS)) for record in records):
         raise RegistrationFailure("ask", "Move the question proofs before retrying a staff question.")
-    matches = [record for record in records if question_request(record) == key]
+    matches = _prefer_registered_questions([record for record in records if question_request(record) == key])
     if len(matches) > 1:
         raise RegistrationFailure("ask", "More than one question for this request.")
     return matches[0] if matches else None
@@ -3328,6 +3369,7 @@ def _find_question(owner: staff.StaffId, identity: str, action: QuestionAction, 
     paths = _known_question_paths(owner, *folders, document=document, strict=True)
     issues = [fields for fields, number in _question_ids(owner, paths) if number == identity]
     found = [record for record in _question_records(issues, legacy_owner=owner) if _question_request_id(record) == request_id]
+    found = _prefer_registered_questions(found)
     if len(found) > 1:
         raise RegistrationFailure(action, f"{owner}/{identity}: more than one Question has this ID")
     return found[0] if found else None
@@ -3663,8 +3705,8 @@ def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuesti
         item["list_withdrawal"] = fields
         item["closed_by"] = withdrawal.source
         saved = replace(current, item=item, status="closed")
-        if list_question_path(current.path):
-            # The caller saves the registration with the close under the List lock.
+        if list_question_path(current.path) or list_settings.is_moved(list_settings.Family.QUESTIONS):
+            # The caller saves the withdrawal with the close under the List lock.
             return saved
         if current.status == "closed":
             text = current.path.read_text(encoding="utf-8", newline="")
