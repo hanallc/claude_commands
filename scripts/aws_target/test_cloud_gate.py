@@ -8742,14 +8742,15 @@ print('200', end='')
                             side_effect=AssertionError('AWS dispatch status must not create a nightly red result')))
                         local = isolated.enter_context(mock.patch.object(gate, 'run_suites'))
                         notice = isolated.enter_context(mock.patch.object(nightly_run, 'tell_not_run'))
+                        if command is nightly:
+                            from scripts.production.nightly_test_support import nightly_gate
+                            _ = isolated.enter_context(nightly_gate())
                         reader, writer = os.pipe()
                         os.environ[copies.PREPARED_GATE_FD] = str(reader)
                         try:
                             with os.fdopen(writer, 'wb') as token:
                                 _ = token.write(f'{os.getpid()}\n'.encode('ascii'))
-                            from scripts.production.nightly_test_support import nightly_gate
-                            with nightly_gate():
-                                actual = gate.main(command)
+                            actual = gate.main(command)
                         finally:
                             if os.environ.pop(copies.PREPARED_GATE_FD, None) is not None:
                                 os.close(reader)
