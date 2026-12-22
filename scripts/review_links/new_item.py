@@ -1136,7 +1136,8 @@ class ResendArguments(argparse.Namespace):
 def resend_reply(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="new_item.py resend-reply",
                                      description="Send the reply command of a waiting item to its current owner.",
-                                     epilog="The command refuses closed items and unknown IDs.")
+                                     epilog="The command refuses completed requests and unknown IDs. "
+                                     + "It sends the waiting old form of a moved proposal, also when its item is Closed.")
     _ = parser.add_argument("item", help="the native item ID or full submission key")
     args = parser.parse_args(arguments, namespace=ResendArguments())
     try:

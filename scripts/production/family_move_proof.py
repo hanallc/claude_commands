@@ -635,6 +635,7 @@ class NateView:
     review_page: frozenset[str]
     for_you: int
     hidden: int
+    visible: frozenset[str]
 
     @classmethod
     def read(cls, family: Family) -> NateView:
@@ -647,7 +648,9 @@ class NateView:
             doc = record_store.local_document(row)
             if doc is None or not doc.is_file():
                 continue
-            answers[row.name] = next_item.show(kind, "urgent", doc)
+            # The command also pins the item that it shows. This read leaves the pins as they are.
+            entries = next_item.read_queue(kind, doc, record=members).entries
+            answers[row.name] = entries[0].item if entries else f"no {kind} is waiting for you"
             status[row.name] = count(doc, record=members)
         root = review_link.review_root()
         cards = review_items.read(root, members=members, kinds=(kind,), show="active")
@@ -655,12 +658,13 @@ class NateView:
         if payload["available"] is not True:
             raise ValueError("The For you count is not available.")
         return cls(answers, status, frozenset(item.key for item in review_items.read_open(root) if item.type is kind),
-                   payload["count"], sum(review_items.on_list(item) for item in cards))
+                   payload["count"], sum(review_items.on_list(item) for item in cards),
+                   frozenset(item.key for item in cards if not review_items.on_list(item)))
 
     def show(self, step: str) -> None:
         print(f"NATE SEES | {step} | /next {dict(Counter(self.next_answers.values()))}"
               + f" | status line {sum(self.status_line.values())} | Review page {len(self.review_page)}"
-              + f" | For you {self.for_you} | hidden cards on the List {self.hidden}")
+              + f" | For you {self.for_you} | hidden cards on the List {self.hidden} | active cards on Review {sorted(self.visible)}")
 
 
 def main() -> int:
@@ -717,6 +721,8 @@ def main() -> int:
         with subprocess.Popen([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, target, family],
                               cwd=CODE) as process:
             _ = process.communicate()
+        # The stopped program can leave a line without its end.
+        print(flush=True)
         record = admission.read()
         late = point in ("route", "release")
         expected = (StopState.SWITCHED if late or point == "route-temp" else
@@ -791,7 +797,7 @@ def main() -> int:
     if not proof.passed:
         return 1
     if seen is not None:
-        # A record with no item shows before the move. Its new item hides it after the move, as each other item does.
+        # A record that did not name its item shows before the move. Its item hides it after the move, as each other item does.
         after_move = NateView.read(family)
         seen.show("before the move")
         after_move.show("after the release")
@@ -805,7 +811,8 @@ def main() -> int:
         else:
             proof.check("/next gives the same answer in each production", seen.next_answers == after_move.next_answers, 0)
             proof.check("The status line gives the same counts", seen.status_line == after_move.status_line, 0)
-        proof.check("The List still holds the hidden cards", after_move.hidden == seen.hidden + len(new) > 0, 0)
+        proof.check("Each active card is hidden, and its item is on the List",
+                    not after_move.visible and after_move.hidden == seen.hidden + len(seen.visible) > 0, 0)
     moved_parent = list_records.load(plan.keeper, claim.parent)
     check_released(family, proof)
     if family is Family.QUESTIONS:
