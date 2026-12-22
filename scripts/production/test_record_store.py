@@ -188,7 +188,7 @@ class NumberedRecordsTests(unittest.TestCase):
         settings = Path(os.environ["CONF_DIR"]) / "production.conf"
         _ = write_config_fixture(settings, "record_store.history_cache_entries=0\n")
         self.assertTrue(tuple(record_store.historical_issue_folders(doc)))
-        self.assertEqual(loop_objects(lambda: record_store.historical_issue_folders(doc)), 0)
+        self.assertEqual(loop_objects(lambda: tuple(record_store.historical_issue_folders(doc))), 0)
 
     def test_history_follows_branches_and_detached_worktree_heads(self) -> None:
         doc = self.git_history_fixture()
