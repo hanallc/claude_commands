@@ -3480,7 +3480,12 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
         if disposition in (RestartDisposition.HELD, RestartDisposition.REMOVED):
             return
         if report is not None and base_kind(holder.kind) != "worker":
-            report.finish(holder.id)
+            if select_only and disposition is RestartDisposition.RESTORED:
+                report.row_status[holder.id] = (
+                    "The session already runs, so this command did not restart it. "
+                    + f"To restart it, run agents restart --all --only {holder.id}")
+            else:
+                report.finish(holder.id)
         started.extend(member for member in members if staff.StaffId(member) not in blocked_by_holder[holder.id])
         if disposition is RestartDisposition.STARTED and isinstance(holder.worktree, staff.PresentWorktree):
             restarted.add(holder.worktree.path)

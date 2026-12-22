@@ -1183,6 +1183,8 @@ An unknown ACCOUNT prints one error and returns status 2 before any stop.
 Without ACCOUNT, the existing selection and role accounts apply.
 
 `--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+`--only` without `--all` starts a stopped session and restarts no live one.
+For a live session, the report says that the command did not restart it, and it gives the `--all --only` command.
 An `--only` run observes only the requested rows as restart candidates.
 It judges workers only for selected worker rows and their parents.
 It retains incomplete evidence and anomaly lines for a selected worker.

@@ -3529,6 +3529,29 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertNotIn(self.rows[1].name + ":", output.getvalue())
         self.assertNotIn(self.rows[2].name + ":", output.getvalue())
 
+    def test_only_all_restarts_a_live_row_whose_folder_moved(self) -> None:
+        row = self.rows[0]
+        old = self.root / "old-name"
+        moved = self.root / ".claude2/projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl"
+        worktree_links.conversation_move(str(row.current_session), old).apply()
+        conversation = moved.parent.with_name(worktree_links.project_folder(old)) / moved.name
+        self.assertTrue(conversation.exists())
+        environment = cast(Mock, herdr.prepare_session_environment)
+        for command, stops in ((["restart", "--only", str(row.id)], []),
+                               (["restart", "--all", "--only", str(row.id)], [str(row.id)])):
+            with self.subTest(command=command), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(shutdown.main(command), 0)
+                self.assertEqual(self.stops, stops)
+                self.assertEqual([name for name, _pane in self.launches], [row.name] * len(stops))
+                self.assertEqual(moved.exists(), bool(stops))
+                self.assertEqual(conversation.exists(), not stops)
+                if stops:
+                    self.assertEqual(environment.call_args.args[1], str(self.root))
+                else:
+                    self.assertEqual(output.getvalue().splitlines()[1:], [
+                        "agents restart: 0 of 1 sessions back.",
+                        f"{row.name}: The session already runs, so this command did not restart it. To restart it, run agents restart --all --only {row.id}."])
+
     def test_restart_account_without_all_filters_saved_session_accounts(self) -> None:
         self.account_processes()
         self.running.clear()

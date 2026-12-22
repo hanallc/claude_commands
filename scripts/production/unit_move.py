@@ -505,7 +505,7 @@ def rename_notice_path(identity: staff.StaffId) -> Path:
 
 def _report_live_move(row: staff.StaffRow, source: Path, destination: Path) -> None:
     """Print the restart command and prepare one delivery for each member."""
-    print(f"{row.name}: the folder moved while its session runs; run agents restart --only {row.id}", flush=True)
+    print(f"{row.name}: the folder moved while its session runs; when it is idle, run agents restart --all --only {row.id}", flush=True)
     path = rename_notice_path(row.id)
     if not path.exists():
         return
@@ -521,8 +521,8 @@ def _report_live_move(row: staff.StaffRow, source: Path, destination: Path) -> N
         "The old path is gone. Use the new path for each command and each file. "
         "Do not create the old folder again. "
         "Continue your work in the new folder. "
-        f"Only the director needs a restart, one time: agents restart --only {row.id}. "
-        "The agent that ran the rename runs it. No member restarts its own session. "
+        f"Only the director needs a restart, one time: agents restart --all --only {row.id}. "
+        "The agent that ran the rename runs it while the director is idle. No member restarts its own session. "
         "If the director ran the rename, or has no restart when its current work ends, "
         "the director asks its showrunner to run that command.")
     write_json(path, fields)
