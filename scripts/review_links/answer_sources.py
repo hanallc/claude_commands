@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
@@ -2311,11 +2311,24 @@ def _source_time(stamp: str | datetime, log: tuple[ReviewLog, ...],
     value = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
     if value.tzinfo is not None:
         return value
-    if log and log[0].time.tzinfo is not None:
+    # A program can write the first event later in UTC, so UTC does not prove the zone of a local time.
+    if log and log[0].time.utcoffset():
         return value.replace(tzinfo=log[0].time.tzinfo)
     if isinstance(held, datetime) and held.replace(tzinfo=None) == value:
         return held
     return TimeNotRecorded.ABSENT
+
+
+def _question_time(stamp: str, opened: list_records.Timestamp) -> str:
+    """Add the zone to the local time of a question, when the item was opened 0 to 3 minutes after it."""
+    if not stamp or not isinstance(opened, datetime) or datetime.fromisoformat(stamp).tzinfo is not None:
+        return stamp
+    value = datetime.fromisoformat(stamp)
+    for hours in range(-12, 15):
+        placed = value.replace(tzinfo=timezone(timedelta(hours=hours)))
+        if timedelta() <= opened - placed <= timedelta(minutes=3):
+            return placed.isoformat()
+    return stamp
 
 
 @dataclass(frozen=True)
@@ -2327,7 +2340,7 @@ class SourceHistory:
 
 
 def source_messages(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
-                    previous: tuple[list_exchange.FiledExchange, ...]) -> SourceHistory:
+                    previous: tuple[list_exchange.FiledExchange, ...], opened: list_records.Timestamp) -> SourceHistory:
     """Read the old fields and log independently of ExchangeVerifier and the List converter."""
     fields = record.item
     log = review_events.decode(fields.get("review_log", ""))
@@ -2348,7 +2361,8 @@ def source_messages(record: update_registration.QuestionRecord, members: staff.S
     reserved = set(positions_by_pair.values())
     if len(reserved) != len(positions_by_pair):
         raise list_records.ListError(f"{record.path.name}: repeated reply position.")
-    initial_time = _source_time(fields["since"], log)
+    since = _question_time(fields["since"], opened)
+    initial_time = _source_time(since, log)
     initial_pair = submission and first == initial and bool(pairs or pending)
     if initial_pair and pairs:
         # A separate logged ask precedes its own reply. It is not the submission.
@@ -2371,7 +2385,7 @@ def source_messages(record: update_registration.QuestionRecord, members: staff.S
         old = saved.get(identity)
         held = old.answer.time if old and isinstance(old.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
         reply = ExchangeAnswer(event.words[8:], _source_time(event.time, log, held), AnswerRead.NOT_TRACKED)
-        turns.append(SourceTurn(identity, initial, asked(identity, fields["since"]), record.asker, Nate.USER,
+        turns.append(SourceTurn(identity, initial, asked(identity, since), record.asker, Nate.USER,
                                 reply, ExchangeBinding(QuestionRecord(identity), LoggedReply(position, event_digest(event)))))
 
     if not submission:
@@ -2384,12 +2398,12 @@ def source_messages(record: update_registration.QuestionRecord, members: staff.S
                 add_answer(f"{identity}:answer:{position}", position, answers[position])
             add_answer(identity, positions[-1], answers[positions[-1]])
         if current not in episodes:
-            turns.append(SourceTurn(current, initial, asked(current, fields["since"]), record.asker, Nate.USER,
+            turns.append(SourceTurn(current, initial, asked(current, since), record.asker, Nate.USER,
                                     unanswered, ExchangeBinding(QuestionRecord(current), ReplyWithoutEvent.NO_ANSWER)))
     elif not initial_pair:
         # A different first pair does not contain the original submission.
         identity = "initial" if first else "followup:1"
-        turns.append(SourceTurn(identity, initial, asked(identity, fields["since"]), Nate.USER, record.owner,
+        turns.append(SourceTurn(identity, initial, asked(identity, since), Nate.USER, record.owner,
                                 QuestionWithoutAnswer.CLOSED if first else unanswered,
                                 ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER)))
 
@@ -2422,7 +2436,7 @@ def source_messages(record: update_registration.QuestionRecord, members: staff.S
         if starts:
             last_prompt = starts[0]
             used_prompts.add(last_prompt)
-        start = fields["since"] if original else prompts[starts[0]].time if starts else ""
+        start = since if original else prompts[starts[0]].time if starts else ""
         old = saved.get(identity)
         old_time = old.answer.time if old and isinstance(old.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
         author: staff.StaffId | RecordedAnswerer = list_exchange.UNRECORDED_ANSWERER
@@ -2445,7 +2459,7 @@ def source_messages(record: update_registration.QuestionRecord, members: staff.S
 
     if pending:
         identity = f"followup:{len(pairs) + 1}"
-        turns.append(SourceTurn(identity, pending["text"], asked(identity, pending["sent"]), Nate.USER,
+        turns.append(SourceTurn(identity, pending["text"], asked(identity, since if initial_pair and not pairs else pending["sent"]), Nate.USER,
                                 pending.get("recipient", record.owner), unanswered,
                                 ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER)))
         matches = [i for i, prompt in prompts.items() if i > last_prompt and _same_prompt(prompt.text, pending["text"])
@@ -2463,8 +2477,11 @@ def source_messages(record: update_registration.QuestionRecord, members: staff.S
         turns.append(SourceTurn(identity, prompt.text, asked(identity, prompt.time), Nate.USER, record.owner,
                                 QuestionWithoutAnswer.CLOSED, ExchangeBinding(prompt.origin, ReplyWithoutEvent.NO_ANSWER)))
     if submission:
+        # The user asked the initial question, so a later answer event is one more message of the user.
         for position, event in answers.items():
-            add_answer(f"initial:answer:{position}", position, event)
+            turns.append(SourceTurn(f"log:{position}", event.words[8:], _source_time(event.time, log), Nate.USER, record.owner,
+                                    QuestionWithoutAnswer.CLOSED,
+                                    ExchangeBinding(QuestionEvent(position), ReplyWithoutEvent.NO_ANSWER)))
     if replies and not pairs and not submission and len(prompts) == len(replies) == 1:
         position, event = next(iter(replies.items()))
         start, prompt = next(iter(prompts.items()))
@@ -2486,7 +2503,7 @@ def source_messages(record: update_registration.QuestionRecord, members: staff.S
         questions += int(not initial_pair) + len(answers)
     else:
         questions += len(answers) + int(current not in episodes)
-    return SourceHistory(tuple(turns), questions, max(staff_replies, len(pairs)), len(answers))
+    return SourceHistory(tuple(turns), questions, max(staff_replies, len(pairs)), 0 if submission else len(answers))
 
 
 def moved_question(record: update_registration.QuestionRecord, item: list_records.ListItem,
@@ -2497,7 +2514,7 @@ def moved_question(record: update_registration.QuestionRecord, item: list_record
     origin = _native_question_origin(record)
     exchange_key = origin.source_key
     saved = tuple(row for row in item.filed_exchanges if row.source_key == exchange_key)
-    messages = source_messages(record, members, saved).turns
+    messages = source_messages(record, members, saved, item.opened).turns
     verified = ExchangeVerifier(record, ZoneInfo("UTC"), members).resolve(exchange_key, (destination,))
     if verified.conflicting_ids:
         raise list_records.ListError(f"{item.id}: conflicting exchanges {sorted(verified.conflicting_ids)}.")

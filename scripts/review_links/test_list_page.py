@@ -446,10 +446,12 @@ class ListPageTests(ListPageFixture):
                 delivery, state = list_page.save_action(root, urlencode(fields), include_detail=True)
                 if choice in (list_records.FoundWorkAnswer.START, list_records.FoundWorkAnswer.QUEUE):
                     fields["request"] += "." + "a" * 32
-                    fields["words"] = "Different words after a reload."
                     retry, _ = list_page.save_action(root, urlencode(fields))
                     self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
                     self.assertEqual(retry, delivery)
+                    fields["words"] = "Different words after a reload."
+                    with self.assertRaises(list_records.ActionChanged):
+                        _ = list_page.save_action(root, urlencode(fields))
                 assert state is not None
                 self.assertIn(choice.label, state.get("detail_html", ""))
                 self.assertEqual(state.get("work_question"), "false")
