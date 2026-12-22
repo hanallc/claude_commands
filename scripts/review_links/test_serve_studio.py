@@ -1253,7 +1253,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         try:
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
-                            self.fail(f"The console probe stopped at this step. {step}")
+                            self.fail(browser.probe_failure(f"The console probe stopped at this step. {step}"))
                         if isinstance(result, FirefoxExited):
                             with browser.log.open("rb") as stream:
                                 _ = stream.seek(log_start)
@@ -1503,6 +1503,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 link = self.request(review_page.PAGE_PATH + "?" + urlencode({"item": key}))
                 self.assertEqual((link.status, link.headers["location"]), (303, review_page.card_url(key)))
 
+    def assert_page_facts(self, browser: MarionetteFirefox, script: str, expected: list[object]) -> None:
+        """Wait for the expected facts. The load command returns before the page is ready."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (facts := browser.script(script, [])) != expected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(facts, expected)
+
     def test_browser_old_action_filters_open_review(self) -> None:
         case = self.review_fixture()
         _ = case.question()
@@ -1519,15 +1526,15 @@ return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribut
 """
         with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
             with browser.page(review + "#type=for-you&jump=rebuild%2Fmac", 1440, 900, dark=True):
-                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
                 for script, show in (("location.hash='type=for-you&filter-key=rebuild%2Fmac&show=all'", "all"),
                                      ("window.consoleNavigate('?type=for-you&item=action%2F" + str(uuid4()) + "')", "open")):
                     _ = browser.command("WebDriver:ExecuteAsyncScript", {
                         "script": "const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});" + script,
                         "args": []})
-                    self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", show, "", True, True])
+                    self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", show, "", True, True])
             with browser.page(saved, 1440, 900, dark=True):
-                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
 
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:
         case = self.review_fixture()
