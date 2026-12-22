@@ -1,10 +1,8 @@
 """Check Mac outage recovery with private transport and admission fixtures."""
 
 from __future__ import annotations
-
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import replace
 import fcntl
 import os
 from pathlib import Path
@@ -16,40 +14,91 @@ import time
 from typing import cast
 import unittest
 from unittest import mock
-
-from scripts.build_queue import admission_protocol as wire, execution_identity, placement
+from scripts.mac_test import command_capture
+from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.build_queue.placement_test_support import local_candidate, placement_request
+from scripts.direct import runner_result
+from scripts.lib import build_folders, test_hang_guard
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
-from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
-from scripts.mac_test.offload_test_support import OffloadCommandFixture, RemoteClaimRecord, hold_fixture_offload_folder
+from scripts.mac_test.offload_test_commands import write_shell
+from scripts.mac_test.offload_test_support import RemoteClaimRecord
+from scripts.mac_test.mac_return_test_support import MacReturnFixture
 
 
-class MacReturnTests(OffloadCommandFixture):
-    def lose_mac_run(self) -> RemoteClaimRecord:
-        _ = (self.stub_directory / "boot_id").write_text("first-boot\n")
-        self.fixture["run_lines"] = [{"stream": "stdout", "text": "running tests before the outage"}]
-        self.fixture["run_status_reported"] = False
-        self.fixture["run_ssh_status"] = 143
-        self.set_leftover_answer("ssh_error")
+class MacReturnTests(MacReturnFixture):
+    def test_berth_install_builds_the_fetched_main(self) -> None:
+        home = Path(self.environment["HOME"])
+        origin = self.root / "liner-origin"
+        checkout = home / "rust/cargo-liner"
+        checkout.parent.mkdir(parents=True)
 
-        interrupted = self.process_command(separate_stderr=True)
+        def git(*arguments: str, cwd: Path = self.root) -> None:
+            _ = subprocess.run(["git", *arguments], cwd=cwd, capture_output=True, check=True,
+                               timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
 
-        self.assertEqual(interrupted.returncode, 75, interrupted.stdout + interrupted.stderr)
-        self.assertIn("running tests before the outage", interrupted.stdout)
-        self.assert_wire("lost", "cleanup_unconfirmed")
-        self.assert_claim_is_kept()
-        self.assert_claimed_commands()
-        cleanup, = self.leftover_events()
-        self.assertEqual(cleanup["args"][-2], "mac")
-        return self.remote_claim()
+        git("init", "-b", "main", str(origin))
+        source = origin / "source"
+        _ = source.write_text("old main\n")
+        git("add", "source", cwd=origin)
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-m", "Source", cwd=origin)
+        git("clone", str(origin), str(checkout))
+        git("switch", "-c", "local-work", cwd=checkout)
+        _ = source.write_text("new main\n")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-am", "Update source", cwd=origin)
 
-    def set_transport_outage(self) -> None:
-        self.fixture["probe_lines"].append("dispatch_mac_id=11111111-2222-3333-4444-555555555555")
-        self.fixture["run_lines"] = [{"stream": "ssh_stderr", "text": "Timeout, server mac not responding."}]
-        self.fixture["run_status_reported"] = False
-        self.fixture["run_ssh_status"] = 255
-        self.sync_fixture()
+        installer = home / ".claude/scripts/berth/install/install.sh"
+        installer.parent.mkdir(parents=True, exist_ok=True)
+        write_shell(installer, '''set -eu
+test "$PWD" = "$1"
+test "${PWD##*/}" = cargo-liner
+test "$MAC_PLACEMENT" = fixture/attempt
+test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)"
+cat source > "$HOME/installed-berth-source"
+''')
+        socket = home / "admission.sock"
+        temporary = self.root / "berth-tmp"
+        temporary.mkdir()
+
+        def capture(arguments: Sequence[str], *, stdin: int, environment: Mapping[str, str]) -> offload.CommandOutput:
+            self.assertEqual(Path(arguments[1]).name, "mac_queue_run.py")
+            self.assertIn("install", arguments)
+            self.assertIn(str(checkout), arguments)
+            self.assertEqual(environment["CLAUDE_SESSION_NAME"], "cargo-liner")
+            self.assertEqual(environment["ADMISSION_SOCKET"], str(socket))
+            command = arguments[arguments.index("--") + 1:]
+            result = subprocess.run(command, cwd=checkout, stdin=stdin,
+                                    env={**self.environment, "MAC_PLACEMENT": "fixture/attempt", "TMPDIR": str(temporary)},
+                                    capture_output=True,
+                                    text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+
+        with (mock.patch.object(offload.ProcessController, "capture", side_effect=capture),
+              mock.patch.dict(os.environ, {"HOME": str(home)})):
+            self.assertEqual(offload.refresh_cargo_berth(offload.ProcessController(), socket), "")
+        self.assertEqual((home / "installed-berth-source").read_text(), "new main\n")
+        self.assertEqual((checkout / "source").read_text(), "old main\n")
+        self.assertEqual(list(temporary.iterdir()), [])
+
+    def test_berth_install_with_the_live_socket_does_not_name_it(self) -> None:
+        # The installed scripts refuse ADMISSION_SOCKET, so the live service sends no socket (bob 04:01 +07 Dec 17).
+        from scripts.build_hold import shared_state_defaults
+
+        seen: list[Mapping[str, str]] = []
+
+        def capture(arguments: Sequence[str], *, stdin: int, environment: Mapping[str, str]) -> offload.CommandOutput:
+            self.assertEqual(Path(arguments[1]).name, "mac_queue_run.py")
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            seen.append(dict(environment))
+            return offload.CommandOutput(0, "", "")
+
+        with (mock.patch.object(offload.ProcessController, "capture", side_effect=capture),
+              mock.patch.dict(os.environ, {"ADMISSION_SOCKET": "/elsewhere.sock"})):
+            self.assertEqual(offload.refresh_cargo_berth(offload.ProcessController(),
+                                                         shared_state_defaults.DEFAULT_ADMISSION_SOCKET), "")
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("ADMISSION_SOCKET", seen[0])
 
     def test_native_lost_run_saves_its_fence_until_the_next_claim_writer(self) -> None:
         self.set_transport_outage()
@@ -59,6 +108,10 @@ class MacReturnTests(OffloadCommandFixture):
         self.assertEqual((wire_result["mac"], wire_result["reason"], wire_result["outage"]),
                          ("lost", "cleanup_unconfirmed", "MAC_STATUS_MISSING"))
         self.assertGreater(float(wire_result["outage_since"]), 0.0)
+        receipt = runner_result.read_result(self.result_path, result.returncode, True)
+        self.assertIsInstance(receipt, runner_result.UsableRunnerResult)
+        assert isinstance(receipt, runner_result.UsableRunnerResult)
+        self.assertEqual((receipt.word, receipt.reason), ("lost", "unreachable"))
         self.assertEqual(self.leftover_events(), [])
 
         with mock.patch.dict(os.environ, self.environment, clear=True):
@@ -90,7 +143,7 @@ class MacReturnTests(OffloadCommandFixture):
 
         def disconnect(controller: offload.ProcessController, arguments: Sequence[str],
                        cleanup_limit: offload.CleanupAfterVerdict | offload.CleanupOnly
-                       | offload.NoCommandTimeLimit = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                       | command_capture.NoCommandTimeLimit = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             result = stream(controller, arguments, cleanup_limit)
             paths = claim_state.state_paths("mac")
             with claim_state.locked(paths.lock):
@@ -128,24 +181,57 @@ class MacReturnTests(OffloadCommandFixture):
             self.assertEqual(claim_state.read_lost_mac_fences(paths), ())
 
     def test_native_reconnect_checks_the_original_attempt_before_the_deadline(self) -> None:
-        self.set_transport_outage()
-        self.fixture["run_lines"] = [{"stream": "ssh_stderr", "text": "client_loop: send disconnect: Broken pipe"}]
-        self.sync_fixture()
-        self.set_leftover_answer("clean")
-        machine_id = "11111111-2222-3333-4444-555555555555"
-        write_shell(self.bin_directory / "ioreg", f"""printf '%s\n' '"IOPlatformUUID" = "{machine_id}"'""")
+        self.install_boot_transport()
         run = cast(Callable[..., subprocess.CompletedProcess[bytes]], subprocess.run)
 
-        for finished in (True, False):
-            with self.subTest(finished=finished):
-                checks: list[str] = []
+        # Only the forked launcher changes the outage reply for a retry.
+        self.fixture.update(run_lines=[{"stream": "ssh_stderr", "text": "client_loop: send disconnect: Broken pipe"}],
+                            run_status_reported=False, run_ssh_status=255)
+        self.set_leftover_answer("clean")
+        admission = caller_admission(self, self.root, self.environment)
+        outage_wait = eligibility.unreachable_wait_seconds()
+        scenarios = ("finished", "live_then_finished", "live_at_deadline", "identity_missing", "slow", "restart",
+                     "live_then_no_reply", "live_then_fetch", "restart_cleanup_timeout", "restart_folder_held")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                self.reset_leftover_case()
+                self.set_fixture_boot(self.first_boot)
+                probes = 0
+                cleanups = 0
                 offset = 0.0
 
                 def advance(seconds: float) -> None:
                     nonlocal offset
-                    offset += seconds
+                    end_wait = (scenario in ("live_at_deadline", "identity_missing", "slow")
+                                or scenario == "live_then_no_reply" and probes == 2)
+                    offset += outage_wait if end_wait else seconds
 
                 def reconnect(command: Sequence[str], **options: object) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal probes, cleanups
+                    if command[0] == "ssh" and "the saved build folder could not be cleared" in command[-1]:
+                        cleanups += 1
+                        if cleanups == 1 and scenario in ("restart_cleanup_timeout", "restart_folder_held"):
+                            kept = self.remote_claim()
+                            self.assertEqual(kept.get("mac_watch_origin", {}).get("restart_boot_session_uuid"),
+                                             self.second_boot)
+                            checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+                            if scenario == "restart_cleanup_timeout":
+                                marker = self.stub_directory / "stall-restart-cleanup"
+                                marker.touch()
+                                try:
+                                    return run(command, **{**options, "timeout": 0.5})
+                                finally:
+                                    marker.unlink()
+                            lock = checkout.with_name(checkout.name + ".lock")
+                            with lock.open("r") as holder:
+                                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                keep = build_folders.copy_keep_file(checkout)
+                                saved_folder = keep.read_text()
+                                answer = run(command, **options)
+                                self.assertNotIn(b"dispatch_start_settled=", answer.stdout)
+                                self.assertIn(b"the build folder is still held", answer.stderr)
+                                self.assertEqual(keep.read_text(), saved_folder)
+                                return answer
                     if command[0] != "ssh" or "dispatch_reconnect=" not in command[-1]:
                         return run(command, **options)
                     record = claim_state.read_run(self.claim_file)
@@ -157,152 +243,110 @@ class MacReturnTests(OffloadCommandFixture):
                     timeout = options["timeout"]
                     assert isinstance(timeout, float)
                     self.assertGreater(timeout, 0)
-                    self.assertLessEqual(timeout, eligibility.unreachable_wait_seconds())
-                    checks.append(identity.attempt)
+                    self.assertLessEqual(timeout, outage_wait)
+                    probes += 1
+                    self.assertEqual(record.get("mac_watch_origin", {}).get("boot_session_uuid"), self.first_boot)
+                    if scenario == "identity_missing":
+                        self.set_fixture_boot("")
+                        return run(command, **options)
+                    if scenario in ("slow", "restart", "restart_cleanup_timeout", "restart_folder_held"):
+                        self.set_fixture_boot(self.second_boot)
+                        reply = run(command, **options)
+                        self.fixture.update(run_lines=[], run_status_reported=True, run_ssh_status=0)
+                        self.sync_fixture()
+                        if scenario == "slow":
+                            raise subprocess.TimeoutExpired(command, timeout, output=reply.stdout)
+                        return reply
+                    if scenario == "live_then_no_reply" and probes == 2:
+                        marker = self.stub_directory / "unanswered-reconnect"
+                        marker.touch()
+                        try:
+                            return run(command, **options)
+                        finally:
+                            marker.unlink()
                     with ExitStack() as locks:
-                        if finished:
+                        if scenario == "finished" or scenario in ("live_then_finished", "live_then_fetch") and probes == 2:
                             prepare = offload.prepare_start_fence_command(identity, "mac", scope_key=scope)
                             key = offload.pending_start_key(identity)
+                            status = "0" if scenario == "live_then_fetch" else "42"
                             report = shlex.join([sys.executable, "-B", "-c", offload.MAC_VERDICT_REPORTER,
-                                                 str(relative), key, "42"])
-                            finish = offload.fenced_start_command(identity, "mac", report, scope_key=scope)
+                                                 str(relative), key, status])
+                            finish = offload.fenced_start_command(identity, "mac", report, scope_key=scope,
+                                                                  retain_fence=scenario == "live_then_fetch")
                             complete = run(["/bin/sh", "-c", prepare + "\n" + finish],
                                            capture_output=True, check=True, timeout=5)
-                            self.assertIn(b"mac_exit=42\n", complete.stdout)
+                            self.assertIn(f"mac_exit={status}\n".encode(), complete.stdout)
                         else:
                             lock_path = (Path(self.environment["HOME"]) / relative).with_suffix(".lock")
                             lock_path.parent.mkdir(parents=True, exist_ok=True)
                             lock = locks.enter_context(lock_path.open("ab"))
                             fcntl.flock(lock, fcntl.LOCK_EX)
-                        return run(["/bin/sh", "-c", command[-1]], **options)
+                        return run(command, **options)
 
                 clock = mock.Mock(wraps=time, monotonic=lambda: time.monotonic() + offset, sleep=advance)
+                handle = admission.server.handle_request
+                losses: list[placement.PlacementAssignment] = []
+
+                def record_loss(request: wire.Request,
+                                connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                                ) -> list[wire.Reply]:
+                    if isinstance(request, wire.ExecutionReport) and isinstance(request.outcome, placement.AttemptLost):
+                        losses.append(request.assignment)
+                    return handle(request, connection)
+
                 with (mock.patch.object(offload, "time", clock),
-                      mock.patch.object(subprocess, "run", side_effect=reconnect)):
-                    result = self.command(separate_stderr=True)
-                self.assertEqual(len(checks), 1, result.stdout + result.stderr)
+                      mock.patch.object(subprocess, "run", side_effect=reconnect),
+                      mock.patch.object(admission.server, "handle_request", side_effect=record_loss)):
+                    options = ("--fetch", "report") if scenario == "live_then_fetch" else ()
+                    result = self.process_command(separate_stderr=True, runner_options=options)
+                reconnects = [event["claim"] for event in self.events_for("ssh")
+                              if "dispatch_reconnect=" in event["args"][-1] and "claim" in event]
+                checks = [record["attempt"] for record in reconnects]
+                self.assertEqual(len(checks), 2 if scenario in ("live_then_finished", "live_then_no_reply",
+                                                               "live_then_fetch") else 1, result.stdout + result.stderr)
                 wire_result = self.result_path.read_text().splitlines()
                 self.assertFalse(any(line.startswith("outage=") for line in wire_result))
-                if finished:
+                if scenario in ("finished", "live_then_finished"):
                     self.assertIn("mac=failed", wire_result)
                     self.assertEqual(result.returncode, 42)
                     self.assertFalse(self.claim_file.exists())
-                else:
+                    self.assertEqual(len(set(checks)), 1)
+                elif scenario == "live_at_deadline":
                     self.assertIn("mac=lost", wire_result)
                     self.assertTrue(self.claim_file.exists())
                     kept = self.remote_claim()
                     self.assertEqual(checks, [kept["attempt"]])
-
-    def reboot_fixture_mac(self) -> None:
-        # The Mac selector reads processes. The fixture exposes an empty table after reboot.
-        boot = self.stub_directory / "boot_id"
-        selectors = self.stub_directory / "selectors"
-        selectors.mkdir()
-        write_shell(selectors / "pgrep",
-                    f'[[ $(cat {shlex.quote(str(boot))}) == second-boot ]] || exit 2\n' + SELECTOR_STUB)
-        for tool in ("lsof", "sleep"):
-            write_shell(selectors / tool, SELECTOR_STUB)
-        _ = boot.write_text("second-boot\n")
-        self.fixture.update(selector_shell="sh", run_lines=[], run_status_reported=True, run_ssh_status=0)
-        self.set_leftover_answer("clean")
-        self.clear_events()
-
-    def test_next_run_checks_and_releases_the_kept_claim_after_reboot(self) -> None:
-        kept = self.lose_mac_run()
-        self.reboot_fixture_mac()
-
-        self.assertEqual(self.remote_claim(), kept)
-        takeover = self.command("--no-fail-fast")
-
-        self.assertEqual(takeover.returncode, 75, takeover.stdout + takeover.stderr)
-        self.assert_wire("declined", "busy")
-        cleanup, = self.leftover_events()
-        self.assertEqual(cleanup["args"][-2], kept["remote_host"])
-        self.assertTrue(cleanup["claimed"])
-        assert "claim" in cleanup
-        self.assertEqual(cleanup["claim"]["claim_id"], kept["claim_id"])
-        self.assertNotEqual(cleanup["claim"]["pid"], kept["pid"])
-        self.assertEqual(self.events_for("rsync"), [])
-        self.assertIn("leftovers=0", (self.stub_directory / "selector-answer").read_text())
-        with mock.patch.dict(os.environ, self.environment, clear=True):
-            paths = claim_state.state_paths("mac")
-            self.assertEqual(claim_state.read_claims(paths), ())
-            self.assertEqual(mac_test.free_now(paths, self.config_path, self.repository), "free")
-
-        result = self.command("--no-fail-fast")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assert_wire("passed", "")
-
-    # The probe finds no process and keeps the claim for the next run (F1a).
-    # A kept claim holds no work, so the Mac stays free and allowed.
-    def test_service_observation_after_reboot_keeps_the_claim_and_leaves_the_mac_free(self) -> None:
-        kept = self.lose_mac_run()
-        self.reboot_fixture_mac()
-        admission = caller_admission(self, self.root, self.environment)
-
-        with admission.loop_turn(), mock.patch.dict(os.environ, self.environment, clear=True):
-            request = admission.server.placement_requests[kept["episode"]]
-            destination = request.constraints.candidates[0].destination
-            key = admission.server.host_evidence_key(request, destination)
-            admission.server.host_requests[key] = request
-            evidence = admission.server.read_provider_evidence(key)
-            admission.server.publish_host_evidence(evidence)
-            _ = admission.run_pass()
-            paths = claim_state.state_paths("mac")
-            remaining = claim_state.read_claims(paths)
-            free = mac_test.free_now(paths, self.config_path, self.repository)
-
-        assert isinstance(evidence, placement.FreshHostEvidence)
-        (reference, observation), = evidence.executions
-        self.assertEqual({
-            "eligibility": evidence.eligibility,
-            "observed claim": reference.claim_id,
-            "observation": type(observation),
-            "selector answer": (self.stub_directory / "selector-answer").read_text(),
-            "rsync calls": self.events_for("rsync"),
-            "free": free,
-            "kept claims": [claim.record["claim_id"] for claim in remaining],
-            "claims holding work": [claim.record["claim_id"] for claim in remaining
-                                    if mac_test.run_holds_work(claim.record)],
-        }, {
-            "eligibility": placement.AllowedHost(),
-            "observed claim": kept["claim_id"],
-            "observation": execution_identity.ExecutionEvidenceUnavailable,
-            "selector answer": "",
-            "rsync calls": [],
-            "free": "free",
-            "kept claims": [kept["claim_id"]],
-            "claims holding work": [],
-        })
-
-    def test_placement_uses_natedev_when_the_mac_probe_fails(self) -> None:
-        self.fixture.update(probe_status=255, probe_lines=[], probe_error="fixture Mac is off")
-        self.sync_fixture()
-        admission = caller_admission(self, self.root, self.environment)
-
-        with admission.loop_turn(), mock.patch.dict(os.environ, self.environment, clear=True):
-            request = placement_request(admission)
-            mac, = request.constraints.candidates
-            local = local_candidate(admission)
-            request = replace(request, constraints=replace(request.constraints,
-                repository=str(self.repository), candidates=(mac, local)))
-            for candidate in request.constraints.candidates:
-                key = admission.server.host_evidence_key(request, candidate.destination)
-                admission.server.host_requests[key] = request
-                evidence = admission.server.read_provider_evidence(key)
-                if candidate == mac:
-                    self.assertIsInstance(evidence, placement.FreshHostEvidence)
-                    assert isinstance(evidence, placement.FreshHostEvidence)
-                    self.assertEqual(evidence.eligibility, placement.TemporaryExclusion("unreachable"))
-                admission.server.publish_host_evidence(evidence)
-            reply, = admission.server.handle_request(request)
-
-        self.assertIsInstance(reply, wire.LocalPlacementGranted)
-        assert isinstance(reply, wire.LocalPlacementGranted)
-        self.assertEqual(reply.assignment.destination, local.destination)
-        self.assertEqual((reply.assignment.episode, reply.assignment.since), (request.episode, request.since))
-        self.assertFalse(self.claim_file.exists())
-        self.assertEqual(self.events_for("rsync"), [])
+                elif scenario == "live_then_fetch":
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    receipt = runner_result.read_result(self.result_path, result.returncode, True)
+                    self.assertIsInstance(receipt, runner_result.UsableRunnerResult)
+                    assert isinstance(receipt, runner_result.UsableRunnerResult)
+                    self.assertEqual(receipt.fetch, "fetched")
+                    self.assertEqual((self.state_directory / "fetched/call-17/report/shot.png").read_text(), "image bytes")
+                elif scenario == "live_then_no_reply":
+                    self.assert_wire("declined", "busy")
+                    self.assertEqual(checks, [self.remote_claim()["attempt"]] * 2)
+                elif scenario in ("restart", "restart_cleanup_timeout", "restart_folder_held"):
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assert_wire("passed", "")
+                    episode = reconnects[0]["episode"]
+                    old, = checks
+                    with admission.loop_turn():
+                        attempts = [saved for saved in admission.server.assignments.values()
+                                    if saved.assignment.episode == episode]
+                    previous, = (saved for saved in attempts if saved.assignment.attempt == old)
+                    retry, = (saved for saved in attempts if saved.assignment.attempt != old)
+                    self.assertIsInstance(previous.terminal_report, placement.TerminalAttemptReport)
+                    assert isinstance(previous.terminal_report, placement.TerminalAttemptReport)
+                    self.assertIsInstance(previous.terminal_report.outcome, placement.AttemptLost)
+                    self.assertEqual(losses, [previous.assignment])
+                    self.assertIsInstance(retry.permission, placement.PermissionConsumed)
+                    self.assertEqual(retry.assignment.since, previous.assignment.since)
+                    self.assert_exact_folder_cleared()
+                else:
+                    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                    self.assert_wire("declined", "busy")
+                    self.assertEqual(checks, [self.remote_claim()["attempt"]])
 
     def test_retry_repairs_an_interrupted_mirror_copy(self) -> None:
         rsync = shutil.which("rsync")
@@ -310,7 +354,6 @@ class MacReturnTests(OffloadCommandFixture):
             self.fail("The mirror fixture requires local rsync")
         mirror = self.root / "mirror"
         mirror.mkdir()
-        hold_fixture_offload_folder(self, mirror)
         _ = (self.repository / "copied").write_bytes(b"copied before cutoff")
         _ = (self.repository / "remaining").write_bytes(b"copied on retry")
         damaged = self.repository / "same-time"
@@ -320,43 +363,69 @@ class MacReturnTests(OffloadCommandFixture):
         controller.claim_identity = claim_state.ClaimIdentity("claim", "mirror-retry", "attempt")
         request = offload.OffloadRequest(self.repository, "hana", "mirror-retry",
                                          offload.NO_RESULT_FILE, (), owner="verify", holder_session="fixture")
-        capture = controller.capture
+        capture = offload.ProcessController.capture
         destinations: list[str] = []
+        restarted = False
 
-        def fixture_copy(arguments: Sequence[str],
-                         deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT
-                         ) -> offload.CapturedCommandResult:
+        def fixture_copy(active: offload.ProcessController, arguments: Sequence[str],
+                         deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT, *,
+                         stdin: int | None = None, environment: Mapping[str, str] | None = None, errors: str = "strict"
+                         ) -> command_capture.CapturedCommandResult:
             if arguments[0] != "rsync":
-                return capture(arguments, deadline)
+                return capture(active, arguments, deadline, stdin=stdin, environment=environment, errors=errors)
             destinations.append(arguments[-1])
             if len(destinations) == 1:
                 _ = shutil.copyfile(self.repository / "copied", mirror / "copied")
                 _ = (mirror / damaged.name).write_bytes(b"lost")
                 stamp = damaged.stat()
                 os.utime(mirror / damaged.name, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                if restarted:
+                    self.set_fixture_boot(self.second_boot)
+                    self.assertEqual((mirror / damaged.name).read_bytes(), b"lost")
                 return offload.CommandOutput(20, "", "fixture interrupted transfer")
             # Use the production options with a local destination.
             options = list(arguments[1:-2])
             relay = options.index("-e")
             del options[relay:relay + 2]
             options = [option for option in options if not option.startswith("--rsync-path=")]
-            return capture([rsync, *options, arguments[-2], f"{mirror}/"], deadline)
+            return capture(active, [rsync, *options, arguments[-2], f"{mirror}/"], deadline)
 
-        with (mock.patch.dict(os.environ, self.environment, clear=True),
-              mock.patch.object(controller, "capture", side_effect=fixture_copy)):
-            config = eligibility.read_config(self.config_path)
-            repository = eligibility.KnownRepository("hana")
-            self.assertFalse(offload.copy_tree(controller, config, request, repository))
-            self.assertIn("fixture interrupted transfer", controller.copy_failure_detail)
-            self.assertEqual({path.name for path in mirror.iterdir()}, {"copied", "same-time", "removed"})
-            self.assertEqual((mirror / damaged.name).read_bytes(), b"lost")
-            self.assertTrue(offload.copy_tree(controller, config, request, repository))
+        token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(mirror))
+        try:
+            with (mock.patch.dict(os.environ, self.environment, clear=True),
+                  mock.patch.object(offload.ProcessController, "capture", autospec=True, side_effect=fixture_copy)):
+                config = eligibility.read_config(self.config_path)
+                repository = eligibility.KnownRepository("hana")
+                self.assertFalse(offload.copy_tree(controller, config, request, repository))
+                self.assertIn("fixture interrupted transfer", controller.copy_failure_detail)
+                self.assertEqual({path.name for path in mirror.iterdir()}, {"copied", "same-time", "removed"})
+                self.assertEqual((mirror / damaged.name).read_bytes(), b"lost")
+                self.assertTrue(offload.copy_tree(controller, config, request, repository))
+        finally:
+            offload.offload_fixed_folder.reset(token)
 
         first, retry = destinations
         self.assertEqual(first, f"{config.host}:{mirror}/")
         self.assertEqual(first, retry)
         self.assertEqual({path.name: path.read_bytes() for path in mirror.iterdir()},
                          {path.name: path.read_bytes() for path in self.repository.iterdir() if path.is_file()})
+
+        self.install_boot_transport()
+        restarted = True
+        destinations.clear()
+        _ = (mirror / "removed").write_bytes(b"absent from source")
+        (mirror / "remaining").unlink()
+        with mock.patch.object(offload.ProcessController, "capture", autospec=True, side_effect=fixture_copy):
+            result = self.command(direct_placement=True, separate_stderr=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_wire("passed", "")
+        first, retry = destinations
+        checkout = (self.stub_directory / "fixed-checkout").read_text().strip()
+        self.assertEqual(first, f"{config.host}:{checkout}/")
+        self.assertEqual(retry, first)
+        self.assertEqual({path.name: path.read_bytes() for path in mirror.iterdir()},
+                         {path.name: path.read_bytes() for path in self.repository.iterdir() if path.is_file()})
+        self.assert_exact_folder_cleared()
 
 
 if __name__ == "__main__":

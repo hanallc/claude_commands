@@ -9,6 +9,7 @@ FILE = "alerts"
 KEY = "off"
 # The value when no alert is switched off: a conf value cannot be empty.
 NONE = "none"
+SWITCHED_OFF_EXIT = 3
 
 
 def switched_off() -> frozenset[int] | None:
@@ -36,11 +37,14 @@ def changed(off: frozenset[int], number: int, on: bool) -> str:
 
 
 def main(arguments: list[str]) -> int:
-    """`allowed N` exits 0 when alert N may send and 1 when the page switched it off."""
+    """`allowed N` returns 0 when alert N may send and SWITCHED_OFF_EXIT when it is off.
+
+    Python can exit with status 1 on an uncaught error. Only SWITCHED_OFF_EXIT means Off.
+    """
     if len(arguments) != 2 or arguments[0] != "allowed" or not arguments[1].isdigit():
         print("usage: switch.py allowed <alert number>", file=sys.stderr)
         return 2
-    return 0 if allowed(int(arguments[1])) else 1
+    return 0 if allowed(int(arguments[1])) else SWITCHED_OFF_EXIT
 
 
 if __name__ == "__main__":

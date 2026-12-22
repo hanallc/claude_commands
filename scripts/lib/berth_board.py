@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
 
@@ -83,6 +84,13 @@ class Reservation:
     protected_tip: str = ""
     merge_extent: MergeExtent = MergeEmpty()
     source_kind: str = "explicit"
+    # The time of the last claim, widen, renewal or plain release, in ns since the epoch; None when the board states
+    # none or a wrong one. A cargo-berth can omit the time of a kept or an abandoned release.
+    last_activity_ns: int | None = None
+
+    def covers(self, path: str | Path) -> bool:
+        """Whether a scope has this path, in every stage; a released reservation blocks nothing and still covers it."""
+        return _blocks(self.scopes, path)
 
     def blocks(self, path: str | Path) -> bool:
         return self.edit_blocking_status == "blocking" and _blocks(self.scopes, path)
@@ -234,6 +242,18 @@ def _merge_extent(value: object) -> MergeExtent:
     return _live_merge_extent(fields)
 
 
+def _last_activity_ns(value: object) -> int | None:
+    if not isinstance(value, dict):
+        return None
+    stated = cast(dict[str, object], value).get("last_activity_at")
+    if not isinstance(stated, str):
+        return None
+    try:
+        return (datetime.fromisoformat(stated) - datetime.fromtimestamp(0, UTC)) // timedelta(microseconds=1) * 1000
+    except (ValueError, TypeError, OverflowError):  # Not a time, or a time with no zone. The rest of the reservation is still correct.
+        return None
+
+
 def _reservation(value: dict[str, object]) -> Reservation:
     holder = _object(value["holder"])
     branch = holder["branch"]
@@ -260,6 +280,7 @@ def _reservation(value: dict[str, object]) -> Reservation:
         _string(value["reservation_id"]), _string(target), Path(_string(holder["worktree_root"])),
         _string(branch), _scopes(value["scopes"], declared=True), _string(lifecycle), status, protected_tip,
         merge_extent=_merge_extent(value["merge_extent"]), source_kind=_string(_object(value["source"])["kind"]),
+        last_activity_ns=_last_activity_ns(value.get("freshness")),
     )
 
 

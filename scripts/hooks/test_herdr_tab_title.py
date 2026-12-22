@@ -20,7 +20,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
 from scripts.agents import pane_record
-from scripts.herdr import herdr  # noqa: E402
+from scripts.herdr import pane_reader, herdr  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.hooks import herdr_tab_title  # noqa: E402
 from scripts.hooks.herdr_tab_title import StopPayload  # noqa: E402
@@ -57,7 +57,7 @@ class HerdrTabTitleTests(unittest.TestCase):
         self.record(41, "session-a", "showrunner-fixer")
         self.record(42, "session-b", "send-relay", entrypoint="sdk-cli")
         self.retitled, self.fault = [], False
-        _ = self.enterContext(patch.object(herdr.Herdr, "panes", return_value=[{
+        _ = self.enterContext(patch.object(pane_reader.HerdrReader, "panes", return_value=[{
             "pane_id": "w3:p7", "tab_id": "w3:t2", "workspace_id": "w3", "label": "original"}]))
         _ = self.enterContext(patch.object(herdr.Herdr, "retitle", autospec=True, side_effect=self.fake_retitle))
 
@@ -122,7 +122,7 @@ class HerdrTabTitleTests(unittest.TestCase):
         runner = staff.update_current_session(runner.current_session, staff.native_id(fixture_runtime_id("runner-after-clear")))
         self.record(41, runner.current_session, "typed-production")
         before = self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns
-        with redirect_stderr(io.StringIO()) as errors, patch.object(herdr.Herdr, "panes", return_value=[
+        with redirect_stderr(io.StringIO()) as errors, patch.object(pane_reader.HerdrReader, "panes", return_value=[
                 {"pane_id": "w3:p7", "tab_id": "w3:t2"}, {"pane_id": "w3:p8", "tab_id": "w3:t2"}]):
             self.assertTrue(herdr_tab_title.sync({"session_id": runner.current_session},
                 {"HERDR_PANE_ID": "w3:p7", "HERDR_SESSION": "agents", "SHOWRUNNER_" + "UNIT_ID": "wrong-unit"}))
@@ -156,7 +156,7 @@ class HerdrTabTitleTests(unittest.TestCase):
         self.record(41, worker.current_session, "typed-worker")
         environment = {"HERDR_PANE_ID": "w3:p7", "HERDR_SESSION": "agents",
                        "STAFF_ID": str(unit.id), "SHOWRUNNER_" + "UNIT_ID": "render-unit"}
-        pane: herdr.PaneIdentity = {"pane_id": "w3:p7", "label": "typed-worker",
+        pane: pane_reader.PaneIdentity = {"pane_id": "w3:p7", "label": "typed-worker",
                                    "workspace_id": "w3", "session_id": worker.current_session}
         before = self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns
 
@@ -172,9 +172,9 @@ class HerdrTabTitleTests(unittest.TestCase):
             return {"panes": [pane]}
 
         with (patch.object(herdr.Herdr, "retitle", new=REAL_RETITLE),
-              patch.object(herdr.Herdr, "result", autospec=True, side_effect=result),
+              patch.object(pane_reader.HerdrReader, "result", autospec=True, side_effect=result),
               patch.object(herdr.Herdr, "save_layout"),
-              patch.object(herdr.Herdr, "run", autospec=True, side_effect=rename) as writes,
+              patch.object(pane_reader.HerdrReader, "run", autospec=True, side_effect=rename) as writes,
               redirect_stderr(io.StringIO()) as errors):
             self.assertTrue(herdr_tab_title.sync({"session_id": worker.current_session}, environment))
             self.assertFalse(herdr_tab_title.sync({"session_id": worker.current_session}, environment))
@@ -358,8 +358,8 @@ class HerdrTabTitleTests(unittest.TestCase):
             return ""
 
         with (patch.object(herdr.Herdr, "retitle", new=REAL_RETITLE),
-              patch.object(herdr.Herdr, "result", autospec=True, side_effect=result) as reads,
-              patch.object(herdr.Herdr, "run", autospec=True, side_effect=run) as writes,
+              patch.object(pane_reader.HerdrReader, "result", autospec=True, side_effect=result) as reads,
+              patch.object(pane_reader.HerdrReader, "run", autospec=True, side_effect=run) as writes,
               patch.object(herdr.Herdr, "order_tabs", return_value={}) as ordered,
               patch.object(herdr.Herdr, "save_layout") as saved,
               patch.object(herdr, "saved_layout", return_value=herdr.SavedLayout(at=0.0, workspaces=[]))):

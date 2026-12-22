@@ -124,7 +124,7 @@ To use the handoff log, pass `--log docs/handoff/<name>-production-log.md` to `a
 Validate every `todo` phase in every unit plan:
 
 ```sh
-~/.claude/scripts/lib/py -m scripts.berth.work_order \
+env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.berth.work_order \
   --repository-root "${REPO}" validate --document "<unit plan>" --phase <N>
 ```
 

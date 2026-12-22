@@ -19,6 +19,8 @@ from time import monotonic
 import unittest
 from unittest import mock
 from collections.abc import Sequence
+from scripts.mac_test import command_capture
+from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.mac_test import offload, mac_test, claim_state
 from scripts.mac_test.offload_test_support import (
@@ -48,7 +50,7 @@ class PendingDispatchTests(OffloadHangBudgetFixture):
                            "PYTHONDONTWRITEBYTECODE": "1", "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1"}
             _ = write_config_fixture(root / "build_admission.conf", "# whole: 0..\nnested_tokens=0\n")
             identity = claim_state.ClaimIdentity("child-claim", "child-episode", "child-attempt")
-            mirror = copies.RemoteMirror("verify", copies.SelectedRepository("hana"), "private-host",
+            mirror = remote_copy_records.RemoteMirror("verify", copies.SelectedRepository("hana"), "private-host",
                                         str(root / "mirrors/hana"), "fixture-session")
             fence = root / offload.start_fence_relative(identity, "mac").with_suffix(".lock")
             prepared = self.run_fence_command(offload.prepare_start_fence_command(identity, "mac"),
@@ -148,10 +150,8 @@ elif "--no-run" not in sys.argv:
                 paths = mac_test.StatePaths(root / "provider")
                 paths.directory.mkdir()
                 (root / "mac_test.conf").touch()
-                _ = (root / "build_targets.conf").write_text(
-                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE,
-                    encoding="utf-8",
-                )
+                _ = write_config_fixture(root / "build_targets.conf",
+                    "targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n" + UNREACHABLE_WAIT_FIXTURE)
                 owner = process_identity.process_start(os.getpid())
                 if not isinstance(owner, process_identity.Started):
                     self.fail("The test process has no checked start identity")
@@ -189,7 +189,7 @@ elif "--no-run" not in sys.argv:
                         failures.append(error)
 
                 def release(arguments: Sequence[str],
-                            deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                            deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     del deadline
                     parsed = mac_test.parser().parse_args(arguments[2:], namespace=mac_test.CliArguments())
                     with redirect_stdout(io.StringIO()):
@@ -320,12 +320,12 @@ elif "--no-run" not in sys.argv:
                         "MAC_TEST_STATE_DIR": str(root / ".local/state/mac-test"),
                         "BUILD_TARGETS_STATE_DIR": str(root / ".local/state/build-targets"),
                     }
-                    _ = (root / "build_targets.conf").write_text(
+                    _ = write_config_fixture(root / "build_targets.conf",
                         "targets=mac,linux\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                         + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux_target.conf\n" + UNREACHABLE_WAIT_FIXTURE)
                     settings = root / ("mac_test.conf" if target == "mac" else "linux_target.conf")
                     for name in ("mac_test.conf", "linux_target.conf"):
-                        _ = write_config_fixture(root / name, "offload=on\nhost=private-host\n", template="mac_test")
+                        _ = write_config_fixture(root / name, "host=private-host\n", template="mac_test")
                     identity = claim_state.ClaimIdentity("cleanup-claim", "cleanup-episode", "cleanup-attempt")
                     prepared = self.run_fence_command(offload.prepare_start_fence_command(identity, target),
                                                       root, environment, "the cleanup fence to open")
@@ -541,10 +541,13 @@ class OffloadCommandTests(OffloadCommandFixture):
         def change() -> None:
             _ = (self.repository / "during-copy.rs").write_text("changed during copy\n")
 
-        self.run_with_copy_change(change, source_changed=True)
+        output = self.run_with_copy_change(change, source_changed=True)
         after = treekey.tree_key(str(self.repository))
         self.assertIsInstance(after, str)
         self.assertNotEqual(before, after)
+        # The decline names both keys, so a log proves the cause (L3159).
+        self.assertIn(f"the copied source differs from the assignment: assignment key {before}, "
+                      + f"copy key unavailable, the key changed during the copy from {before} to {after}", output)
         self.assertFalse(any("BUILDLOG_SENT_TREE_KEY=" in event["args"][-1] for event in self.events_for("ssh")))
         self.assert_stable_copy_sends_key()
 
@@ -555,7 +558,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         def change() -> None:
             _ = self.commit_sent_tree()
 
-        self.run_with_copy_change(change)
+        _ = self.run_with_copy_change(change)
         self.assertIsInstance(treekey.tree_key(str(self.repository)), str)
         self.assertFalse(any(word.startswith("BUILDLOG_SENT_TREE_KEY=") for word in self.sent_command_words()))
         self.assert_stable_copy_sends_key()
@@ -568,7 +571,8 @@ class OffloadCommandTests(OffloadCommandFixture):
         def change() -> None:
             (self.repository / ".git" / "HEAD").unlink()
 
-        self.run_with_copy_change(change, source_changed=True)
+        output = self.run_with_copy_change(change, source_changed=True)
+        self.assertIn("copy key unavailable, after the copy: ", output)
         self.assertIsNone(treekey.tree_key(str(self.repository)))
         self.assertFalse(any("BUILDLOG_SENT_TREE_KEY=" in event["args"][-1] for event in self.events_for("ssh")))
         _ = head_path.write_text(head)

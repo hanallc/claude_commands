@@ -36,7 +36,7 @@ from typing import cast
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.lib import conf, waiting_rows
+from scripts.lib import conf, main_publish, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.message import session_send
 from scripts.lib.process_failure import failure_detail
@@ -71,6 +71,7 @@ ABSENT_FILE = GitFileState("000000", "")
 class Outcome:
     state: str
     detail: str
+    notices: tuple[str, ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -159,6 +160,13 @@ def _finish_interrupted_update(checkout: Path, move: waiting_rows.CheckoutMove,
     remove: list[str] = []
     for name in sorted(tracked | (untracked & added)):
         try:
+            # The move compares cleaned settings and merges both the index and the live file.
+            # A raw restore here would discard local keys before that comparison.
+            if (name in waiting_rows.SETTINGS_PATHS and name in head_files and name in target_files
+                    and head_files[name].mode == target_files[name].mode == "100644"
+                    and (checkout / name).is_file() and not (checkout / name).is_symlink()
+                    and not (checkout / name).parent.is_symlink()):
+                continue
             if name in tracked and index_files.get(name, ABSENT_FILE) not in (
                     head_files.get(name, ABSENT_FILE), target_files.get(name, ABSENT_FILE)):
                 blocking_details.append(name)
@@ -241,7 +249,8 @@ def sync(checkout: Path) -> Outcome:
             tracked = _git(checkout, "update-ref", TRACKING_REF, tip, old_tip or "0" * len(tip))
             if tracked.returncode:
                 return Outcome("fetch-failed", _first_line(tracked))
-            return _advance(checkout, move, pending)
+            outcome = _advance(checkout, move, pending)
+        return outcome
     except waiting_rows.Diverged:
         return Outcome("diverged", f"{checkout} main holds commits not on origin/main, so it cannot fast-forward")
     except (OSError, UnicodeError, ValueError, ProductionPathsError) as error:
@@ -252,15 +261,16 @@ def sync(checkout: Path) -> Outcome:
 
 def _advance(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal) -> Outcome:
     if move.head == move.tip:
+        main_publish.retry_live_readers(checkout)
         return Outcome(CURRENT, move.head[:8])
     blocking_details: list[str] = []
     waiting = set(waiting_rows.waiting_files(checkout)) | waiting_rows.pending_files(checkout, pending).keys()
     interrupted = _finish_interrupted_update(checkout, move, blocking_details, waiting)
     if blocking_details:
         return Outcome("dirty", f"{checkout} has local changes that block the update ({', '.join(blocking_details)})")
-    waiting_rows.apply_move(checkout, waiting_rows.check_move(checkout, move, pending), pending)
+    notices = main_publish.apply_live_move(checkout, move, pending)
     suffix = "; finished an interrupted update" if interrupted else ""
-    return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}")
+    return Outcome(ADVANCED, f"{move.head[:8]}..{move.tip[:8]}{suffix}", notices)
 
 
 def state_dir() -> Path:
@@ -272,8 +282,9 @@ def record(outcome: Outcome, checkout: Path, now: float) -> None:
     folder = state_dir()
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / SYNC_LOG).open("a", encoding="utf-8") as log:
-        _ = log.write(json.dumps({"at": now, "checkout": str(checkout), "state": outcome.state,
-                                  "detail": outcome.detail}) + "\n")
+        for notice in (*outcome.notices, outcome.detail):
+            _ = log.write(json.dumps({"at": now, "checkout": str(checkout), "state": outcome.state,
+                                      "detail": notice}) + "\n")
 
 
 # The main sync failed row on the Alerts page (scripts/alerts/registry.py).
@@ -288,7 +299,7 @@ def notify(name: str, outcome: Outcome) -> None:
     text = (f"main sync on {host}: {outcome.detail}. Commands there stay old until this is "
             + "cleared; the job retries every 15 minutes.")
     _ = subprocess.run(session_send.send_argv("--to", name, "--from", "main-sync", "--text", text,
-                        "--key", f"main-sync-{host}-{outcome.state}", "--repeat-minutes", f"{minutes:g}"),
+                        "--key", f"main-sync-{host}-{outcome.state}", "--repeat-minutes", f"{minutes:g}", urgent=False),
                        check=False, capture_output=True)
 
 

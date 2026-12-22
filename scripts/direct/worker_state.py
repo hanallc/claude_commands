@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Protocol, TextIO, cast
 
 from scripts.agents import worker_lifecycle
+from scripts.direct.phase_paths import phase_files
 from scripts.lib import process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.boot_identity import boot_identity
@@ -102,13 +103,13 @@ def worker_status_paths(run: Path, pattern: str = "*_status*") -> list[Path]:
                 if not isinstance(read_worker_claim(claim), EndedWorkerClaim):
                     continue
                 slot = claim.name.removeprefix("impl_claim_").removesuffix(".json")
-                paths = [*run.glob(f"impl_status_{slot}"), *run.glob(f"phases/*/impl_status_{slot}")]
+                paths = [*run.glob(f"impl_status_{slot}"), *phase_files(run, f"impl_status_{slot}")]
                 status = max(paths, key=lambda path: path.stat().st_mtime, default=None)
                 if status is not None and status.read_text().strip() == "implementing":
                     _ = subprocess.run(["bash", str(Path(__file__).with_name("board.sh")), "post",
                         str(run), slot, "blocked", "launcher: launcher ended; this worker is down"], check=True)
                     write_text_atomic(status, "error\n")
-    return [*run.glob(pattern), *run.glob(f"phases/*/{pattern}")]
+    return [*run.glob(pattern), *phase_files(run, pattern)]
 
 
 def worker_status_path(run: Path, slot: str) -> Path:

@@ -98,6 +98,7 @@ class ReportSpeedTests(unittest.TestCase):
                     call("saved", started_at=stamp, outcome="reused", saved_s=120, hold_wait_s=0),
                     call("blocked", started_at=stamp, mac="declined", mac_reason="blocked",
                          mac_s=1, target="natedev", hold_wait_s=600, wall_s=40),
+                    call("bad-time", started_at=stamp[:16] + ":badZ", verb="check", command="check bad-time"),
                     step("confirmation", started_at=stamp, ended_at=stamp, call_id="passed",
                          step="nextest", caller="verify", status=1, tests_flaky=2),
                 )))
@@ -113,6 +114,7 @@ class ReportSpeedTests(unittest.TestCase):
                 self.assertIn("Mac when usable: 1 of 1", result.stdout)
                 self.assertIn("| Held target | 10.0 min", result.stdout)
                 self.assertIn("| Mac ran | Mac passed | Mac failed |", result.stdout)
+                self.assertNotIn("check bad-time", result.stdout)
                 print(result.stdout, flush=True)
 
     def test_report_command_refuses_an_unknown_user_zone(self) -> None:
@@ -138,7 +140,12 @@ class ReportSpeedTests(unittest.TestCase):
                            "BUILDLOG_TRANSCRIPTS": str(transcripts), "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles"}
             with mock.patch.dict(os.environ, environment):
                 time.tzset()
-                midnight = datetime.combine(datetime.now().date(), datetime.min.time()).astimezone(UTC)
+                now = datetime.now(UTC)
+                span = timedelta(seconds=call_count * 2 + 5)
+                report_day = (now - span).astimezone().date()
+                # Keep all calls in the local day that the report reads.
+                day_end = datetime.combine(report_day + timedelta(days=1), datetime.min.time()).astimezone(UTC)
+                start = min(now, day_end) - span
                 path = root / "natedev" / "timing.jsonl"
                 quarter_path = Path(temporary) / "quarter.jsonl"
                 path.parent.mkdir(parents=True)
@@ -146,7 +153,7 @@ class ReportSpeedTests(unittest.TestCase):
                 # Write both fixtures in one pass. Keep the quarter log outside the index root.
                 with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
                     for number in range(call_count):
-                        at = midnight + timedelta(seconds=number * 2)
+                        at = start + timedelta(seconds=number * 2)
                         started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
                         ended_at = (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
                         timestamps.append((started_at, ended_at))
@@ -175,7 +182,7 @@ class ReportSpeedTests(unittest.TestCase):
                         _ = full_log.write(row)
                         if number % stride == 0:
                             _ = quarter_log.write(row)
-                    hold_rows = timed_hold_events(midnight, datetime.now(UTC))
+                    hold_rows = timed_hold_events(start, now)
                     for hold_row in hold_rows:
                         row = encode(hold_row)
                         _ = full_log.write(row)
@@ -183,10 +190,10 @@ class ReportSpeedTests(unittest.TestCase):
                 quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
                 full_size = call_count + step_count + len(hold_rows)
                 self.assertEqual(index.update(), full_size)
-                full_runs = [measure_cli_work("report", environment, full_size) for _ in range(3)]
+                full_runs = [measure_cli_work("report", environment, full_size, report_day.isoformat()) for _ in range(3)]
                 _ = quarter_path.replace(path)
                 _ = index.reindex()
-                quarter_runs = [measure_cli_work("report", environment, quarter_size) for _ in range(3)]
+                quarter_runs = [measure_cli_work("report", environment, quarter_size, report_day.isoformat()) for _ in range(3)]
                 for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
                         result = measured.result
@@ -1361,6 +1368,11 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("| first build here (1–49 crates) | 1 |") for line in section), section)
         self.assertIn("| edited crate (1–3 crates) | 0 | — | — | — | — | — |", section)
 
+    def test_rebuild_package_groups_exact_and_plain_names(self) -> None:
+        for expression in ("package(hana)", "(package(=hana) | package(=other))"):
+            with self.subTest(expression=expression):
+                self.assertEqual(report.rebuild_package(f"cargo nextest run -E '{expression}'"), "hana")
+
     def test_nextest_rebuilds_show_packages_top_five_and_empty_cold_bin(self) -> None:
         self.write(self.root / "natedev" / "2026-09.jsonl", cargo_build(
             "previous", started_at=HISTORY_STAMP, ended_at=HISTORY_STAMP, argv=["cargo", "nextest", "run"],
@@ -1603,6 +1615,15 @@ class ReportTests(unittest.TestCase):
                 mac_reason="",
                 mac_s=10.0,
             ),
+            call("mac-lint", command="lint hana", target="mac", wall_s=0, ended_at="2026-10-02T16:35:00.000Z"),
+            call("mac-check", command="check hana", target="mac", wall_s=35, ended_at="2026-10-02T12:00:35.000Z"),
+            call("short-wall", command="check widget", target="mac", wall_s=0, ended_at="2026-10-02T12:00:34.000Z"),
+        )
+        self.write(
+            self.root / "Mac" / "2026-10.jsonl",
+            step("mac-lint-step", host="Mac", call_id="mac-lint", duration_s=300.0),
+            step("mac-check-step", host="Mac", call_id="mac-check", duration_s=35.0),
+            step("mac-long-step", host="Mac", call_id="short-wall", duration_s=35.0),
         )
 
         lines = self.render().splitlines()
@@ -1612,6 +1633,23 @@ class ReportTests(unittest.TestCase):
             )
         ]
         self.assertIn("| reused | 1 |  | 1.0 min |", section)
+        self.assertIn("| Command | Worktree | Start | Wall | Wait | Run |", section)
+        self.assertIn(
+            f"| lint hana | feature | {report.local_time(STAMP)} | 4.6 h | 4.5 h | 5.0 min |",
+            section,
+        )
+        self.assertIn(
+            f"| check hana | feature | {report.local_time(STAMP)} | 35.0 s | 0.0 s | 35.0 s |",
+            section,
+        )
+        self.assertIn(
+            f"| check widget | feature | {report.local_time(STAMP)} | 34.0 s | unknown | unknown |",
+            section,
+        )
+        self.assertIn(
+            f"| test hana | feature | {report.local_time(STAMP)} | 0.0 s | unknown | unknown |",
+            section,
+        )
         self.assertFalse(any(line.startswith("| failed |") for line in section))
         self.assertFalse(any(line.startswith("| ran |") for line in section))
 
@@ -2809,31 +2847,46 @@ class ReportTests(unittest.TestCase):
     def test_cpu_disk_pressure_follows_memory_and_reports_two_hosts(self) -> None:
         self.write(self.root / "natedev" / "samples-2026-10.jsonl",
                    sample(STAMP, cpu_stall_some_us=10_000_000, io_stall_some_us=1_000_000,
-                          io_stall_full_us=500_000, cpu_idle_ticks=1000, cpu_iowait_ticks=10, cpu_total_ticks=2000),
+                          io_stall_full_us=500_000,
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=1_000_000, io_stall_full_us=500_000)},
+                          cpu_idle_ticks=1000, cpu_iowait_ticks=10, cpu_total_ticks=2000),
                    sample("2026-10-02T12:01:00.000Z", cpu_stall_some_us=34_720_000,
-                          io_stall_some_us=2_860_000, io_stall_full_us=1_100_000,
+                          io_stall_some_us=55_000_000, io_stall_full_us=30_500_000,
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=2_860_000, io_stall_full_us=1_100_000)},
                           cpu_idle_ticks=6200, cpu_iowait_ticks=50, cpu_total_ticks=12000))
         self.write(self.root / "mac" / "samples-2026-10.jsonl",
                    sample("2026-10-02T12:00:30.000Z", host="mac", cpu_stall_some_us=80_000_000,
                           cpu_stall_full_us=10_000_000, io_stall_some_us=5_000_000, io_stall_full_us=2_000_000,
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=5_000_000, io_stall_full_us=2_000_000)},
                           cpu_idle_ticks=100, cpu_iowait_ticks=20, cpu_total_ticks=200),
                    sample("2026-10-02T12:02:30.000Z", host="mac", cpu_stall_some_us=92_000_000,
                           cpu_stall_full_us=16_000_000, io_stall_some_us=5_000_000, io_stall_full_us=2_000_000,
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=5_000_000, io_stall_full_us=2_000_000)},
                           cpu_idle_ticks=1700, cpu_iowait_ticks=220, cpu_total_ticks=2200))
         text = self.render()
         headings = [line for line in text.splitlines() if line.startswith("### ")]
         self.assertEqual(headings[headings.index("### Memory pressure") + 1], "### CPU and disk pressure")
         section = self.section_lines(text, "### CPU and disk pressure")
-        self.assertIn("Source: 60 s machine samples (/proc/pressure/cpu, /proc/pressure/io, /proc/stat).", section)
-        self.assertIn("natedev: CPU some 41.2%, full —; IO some 3.1%, full 1.0%; CPU idle 52.0%, iowait 0.4% (of 1.0 min sampled)", section)
-        self.assertIn("mac: CPU some 10.0%, full 5.0%; IO some 0.0%, full 0.0%; CPU idle 80.0%, iowait 10.0% (of 2.0 min sampled)", section)
+        self.assertIn("natedev: CPU some 41.2%, full —; builds.slice IO some 3.1%, full 1.0%; CPU idle 52.4% (of 1.0 min sampled)", section)
+        self.assertIn("mac: CPU some 10.0%, full 5.0%; builds.slice IO some 0.0%, full 0.0%; CPU idle 90.0% (of 2.0 min sampled)", section)
+        self.assertIn("Source: 60 s samples. CPU: the machine (/proc/pressure/cpu, /proc/stat). "
+                      + "IO: io.pressure of builds.slice; disk waits outside builds.slice are not counted.", section)
+
+    def test_cpu_disk_pressure_keeps_cpu_when_the_slice_changes(self) -> None:
+        self.write(self.root / "natedev" / "samples-2026-10.jsonl",
+                   sample(STAMP, cpu_stall_some_us=0,
+                          slices={"builds": slice_reading(GIB, identity=1, io_stall_some_us=0, io_stall_full_us=0)}),
+                   sample("2026-10-02T12:01:00.000Z", cpu_stall_some_us=6_000_000,
+                          slices={"builds": slice_reading(GIB, identity=2, io_stall_some_us=300, io_stall_full_us=100)}))
+        section = self.section_lines(self.render(), "### CPU and disk pressure")
+        self.assertIn("natedev: CPU some 10.0%, full —; builds.slice IO some —, full —; CPU idle — (of 1.0 min sampled)", section)
 
     def test_cpu_disk_pressure_does_not_count_across_a_reboot(self) -> None:
         self.write(self.root / "natedev" / "samples-2026-10.jsonl",
-                   sample(STAMP, cpu_stall_some_us=99_000_000, io_stall_some_us=9_000_000,
+                   sample(STAMP, cpu_stall_some_us=99_000_000, slices={"builds": slice_reading(GIB, io_stall_some_us=9_000_000)},
                           cpu_idle_ticks=9000, cpu_iowait_ticks=900, cpu_total_ticks=10000),
                    sample("2026-10-02T12:01:00.000Z", boot_id="new-boot", cpu_stall_some_us=30_000_000,
-                          io_stall_some_us=6_000_000, cpu_idle_ticks=200, cpu_iowait_ticks=20, cpu_total_ticks=1000))
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=6_000_000)}, cpu_idle_ticks=200, cpu_iowait_ticks=20, cpu_total_ticks=1000))
         section = self.section_lines(self.render(), "### CPU and disk pressure")
         self.assertIn("CPU and IO samples: none.", section)
 
@@ -2843,10 +2896,10 @@ class ReportTests(unittest.TestCase):
         end = after_gap + timedelta(seconds=60)
         self.write(self.root / "natedev" / "samples-2026-10.jsonl",
                    sample(STAMP, cpu_stall_some_us=0),
-                   sample(after_gap.isoformat(), cpu_stall_some_us=900_000_000),
-                   sample(end.isoformat(), cpu_stall_some_us=915_000_000))
+                   sample(after_gap.isoformat(), cpu_stall_some_us=900_000_000, io_stall_some_us=0),
+                   sample(end.isoformat(), cpu_stall_some_us=915_000_000, io_stall_some_us=10_000_000))
         section = self.section_lines(self.render(), "### CPU and disk pressure")
-        self.assertIn("natedev: CPU some 25.0%, full —; IO some —, full —; CPU idle —, iowait — (of 1.0 min sampled)", section)
+        self.assertIn("natedev: CPU some 25.0%, full —; builds.slice IO some —, full —; CPU idle — (of 1.0 min sampled)", section)
 
     def test_cpu_disk_pressure_includes_maximum_gap_and_previous_day_baseline(self) -> None:
         self.addCleanup(time.tzset)
@@ -2858,21 +2911,26 @@ class ReportTests(unittest.TestCase):
                        sample(before.isoformat(), cpu_stall_some_us=1_000_000),
                        sample(midnight.isoformat(), cpu_stall_some_us=1_000_000 + report.MAX_SAMPLE_GAP_S * 250_000))
             section = self.section_lines(self.render("2026-10-02"), "### CPU and disk pressure")
-        self.assertIn("natedev: CPU some 25.0%, full —; IO some —, full —; CPU idle —, iowait — (of 5.0 min sampled)", section)
+        self.assertIn("natedev: CPU some 25.0%, full —; builds.slice IO some —, full —; CPU idle — (of 5.0 min sampled)", section)
 
     def test_cpu_disk_pressure_null_pairs_do_not_dilute_individual_shares(self) -> None:
         self.write(self.root / "natedev" / "samples-2026-10.jsonl",
                    sample(STAMP),
                    sample("2026-10-02T12:01:00.000Z", cpu_stall_some_us=100_000_000,
-                          io_stall_some_us=10_000_000, cpu_idle_ticks=100, cpu_iowait_ticks=10, cpu_total_ticks=1000),
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=10_000_000)},
+                          cpu_idle_ticks=100, cpu_iowait_ticks=10, cpu_total_ticks=1000),
                    sample("2026-10-02T12:02:00.000Z", cpu_stall_some_us=130_000_000,
-                          io_stall_some_us=16_000_000, cpu_idle_ticks=600, cpu_iowait_ticks=None, cpu_total_ticks=2000),
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=16_000_000)},
+                          cpu_idle_ticks=600, cpu_iowait_ticks=None, cpu_total_ticks=2000),
                    sample("2026-10-02T12:03:00.000Z", cpu_stall_some_us=None,
-                          io_stall_some_us=28_000_000, cpu_idle_ticks=2600, cpu_iowait_ticks=30, cpu_total_ticks=6000),
+                          slices={"builds": slice_reading(GIB, io_stall_some_us=28_000_000)},
+                          cpu_idle_ticks=2600, cpu_iowait_ticks=30, cpu_total_ticks=6000),
                    sample("2026-10-02T12:04:00.000Z", cpu_stall_some_us=200_000_000,
-                          io_stall_some_us=None, cpu_idle_ticks=2700, cpu_iowait_ticks=40, cpu_total_ticks=None))
+                          slices={"builds": slice_reading(GIB)}, cpu_idle_ticks=2700, cpu_iowait_ticks=40, cpu_total_ticks=None),
+                   sample("2026-10-02T12:05:00.000Z", cpu_idle_ticks=3000, cpu_iowait_ticks=50, cpu_total_ticks=7000),
+                   sample("2026-10-02T12:06:00.000Z", cpu_idle_ticks=3400, cpu_iowait_ticks=150, cpu_total_ticks=8000))
         section = self.section_lines(self.render(), "### CPU and disk pressure")
-        self.assertIn("natedev: CPU some 50.0%, full —; IO some 15.0%, full —; CPU idle 50.0%, iowait — (of 2.0 min sampled)", section)
+        self.assertIn("natedev: CPU some 50.0%, full —; builds.slice IO some 15.0%, full —; CPU idle 50.0% (of 2.0 min sampled)", section)
 
     def test_cpu_disk_pressure_empty_old_and_single_samples_have_no_pairs(self) -> None:
         section = self.section_lines(self.render(), "### CPU and disk pressure")
@@ -2890,7 +2948,7 @@ class ReportTests(unittest.TestCase):
                    sample(STAMP, cpu_idle_ticks=100, cpu_iowait_ticks=10, cpu_total_ticks=200),
                    sample("2026-10-02T12:01:00.000Z", cpu_idle_ticks=500, cpu_iowait_ticks=20, cpu_total_ticks=1200))
         section = self.section_lines(self.render(), "### CPU and disk pressure")
-        self.assertIn("natedev: CPU some —, full —; IO some —, full —; CPU idle 40.0%, iowait 1.0% (of 0.0 s sampled)", section)
+        self.assertIn("natedev: CPU some —, full —; builds.slice IO some —, full —; CPU idle 41.0% (of 0.0 s sampled)", section)
 
     def test_memory_pressure_uses_sample_peaks_and_reboot_counter_deltas(self) -> None:
         self.write(

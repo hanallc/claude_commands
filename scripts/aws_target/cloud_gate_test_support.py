@@ -63,7 +63,15 @@ class FakeGateAws:
         if operation == 'get-cost-and-usage':
             reply = self.billing_pages.pop(0) if self.billing_pages else account_reply(arguments)
         elif operation == 'describe-spot-price-history':
-            reply = {'SpotPriceHistory': self.spot_history.get(args[args.index('--region') + 1], [])}
+            region = args[args.index('--region') + 1]
+            if region in self.spot_history:
+                reply = {'SpotPriceHistory': self.spot_history[region]}
+            elif '--start-time' in args and '--instance-types' in args:
+                types = args[args.index('--instance-types') + 1:args.index('--product-descriptions')]
+                reply = {'SpotPriceHistory': [
+                    {'InstanceType': size, 'AvailabilityZone': zone, 'SpotPrice': '0.20',
+                     'Timestamp': args[args.index('--start-time') + 1]}
+                    for size in types for zone in ('a', 'b', 'fixture-zone', region + 'a', region + 'b', region + 'c')]}
         elif operation == 'export-credentials':
             assert service == 'configure'
             reply = {'AccessKeyId': 'fixture-access', 'SecretAccessKey': 'fixture-secret', 'SessionToken': 'fixture-token'}

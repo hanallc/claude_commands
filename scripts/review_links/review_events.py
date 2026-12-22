@@ -22,6 +22,11 @@ class ReviewLog:
         return self.words.rstrip().splitlines() == ('feedback: ' + text).rstrip().splitlines()
 
 
+def is_staff_reply(event: ReviewLog) -> bool:
+    """Identify a saved staff reply to Nate."""
+    return event.who != "nate" and event.words.startswith("Answer: ") and bool(event.words[8:].strip())
+
+
 class ReviewMark(StrEnum):
     """Whose turn a page action leaves while the store's own record stays open."""
 

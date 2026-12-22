@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Read phase costs and plan history. This command never updates a source store."""
+"""Collect new usage before reading phase costs and plan history."""
 
 from __future__ import annotations
 try:
@@ -1204,13 +1204,7 @@ def measure_doc_pipeline(plans: Sequence[PlanHistory]) -> tuple[DocMilestone, ..
 
 
 def todo_sections(text: str) -> dict[str, str]:
-    headings = list(plan_history.PHASE_HEADING_PATTERN.finditer(text))
-    sections: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        if "status: todo" in heading.group("rest"):
-            end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-            sections[heading.group("id")] = text[heading.start():end]
-    return sections
+    return plan_history.pending_phase_sections(text)
 
 
 def pending_decisions(text: str) -> set[str]:
@@ -1731,7 +1725,7 @@ def main() -> int:
     selected_runs = {phase.run for phase in phases} | {trial.phase.run for trial in eligible}
     directors = tuple({event.director for event in events if event.kind == "run_started" and
                        event.run in selected_runs and isinstance(event.director, DirectorSession)})
-    usage = (read_usage(collect.store_path(), usage_window, directors) if directors else
+    usage = (read_usage(collect.DefaultStore().for_report(), usage_window, directors) if directors else
              NotRecorded("run_started.main_agent.session_id", "no selected phase has a mapped director"))
     trial_runs = {trial.phase.run for trial in eligible}
     trial_directors = tuple({event.director for event in all_events if event.kind == "run_started"

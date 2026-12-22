@@ -19,6 +19,7 @@ from scripts.direct.verify_helper_harness_test_support import verify_helper_harn
 from scripts.direct.verify_mac_offload_test_support import VERIFY
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 INVOKE = VERIFY.parent.parent / "lint/invoke.sh"
@@ -133,7 +134,7 @@ os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *sys.a
         """Run the step functions through the helper as verify.sh runs them, or with no helper when asked."""
         functions = shell_functions(
             VERIFY, "verify_helper", "initialize_step_record", "publish_step_state", "step_state", "step_writes_tree",
-            "run", "run_step", "finish_step_token", "route_compiling_step",
+            "run", "run_step", "finish_step_token", "route_compiling_step", "record_verify_step_plan",
             "wait_for_verify_child", "wait_for_verify_step_group",
             "take_local_placement", "apply_placement_outcome", "publish_placement_wait",
             "sync_token_state", "acquire_token", "record_token_wait", "build_hold_wait_local",
@@ -157,6 +158,8 @@ HOLD_LINT=0 CHECK_LINT=0 METADATA_READY=0
 FEATURE_FLAGS=()
 VERIFY_METADATA_SCRIPT=$TEST_REAL_DIRECT/verify_metadata.py
 FIX_RETURN_SCRIPT=$TEST_REAL_DIRECT/../mac_test/fix_return.py
+GATE_METADATA_FILE="$PWD/cargo-metadata"
+printf '%s\n' "$TEST_METADATA" > "$GATE_METADATA_FILE"
 source "$LINT_CONFIG_READER"
 run_once() { "$@"; }
 ''' + (verify_helper_harness(VERIFY, exit_trap="finish_tree_watch; finish_hold_wait; release_token") if helper else "") + r'''
@@ -185,6 +188,9 @@ initialize_step_record
         self.assertEqual(self.verbs(starts), ["start", "write"])
 
     def test_two_tree_steps_reuse_the_record_and_restore_the_call_decision(self) -> None:
+        # The shell harness has no stop_verify_helper function for a long step.
+        waits = Path(self.fixture.environment["CONF_DIR"]) / "waits.conf"
+        _ = write_config_fixture(waits, f"size.fast.seconds={TEST_HANG_GUARD_SECS}\n")
         starts = self.observe()
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
         reader = Path(self.fixture.environment["LINT_CONFIG_READER"])

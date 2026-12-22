@@ -178,7 +178,7 @@ def elapsed_seconds(value: str) -> float:
 
 
 def darwin_environment(pid: int) -> dict[str, str]:
-    from scripts.herdr.herdr import darwin_process_environment
+    from scripts.herdr.pane_reader import darwin_process_environment
     from scripts.herdr.herdr_types import HerdrFailure
     try:
         return darwin_process_environment(pid)
@@ -233,7 +233,7 @@ def remote_environment(pid: int, ssh_runner: Callable[[list[str]], subprocess.Co
     from scripts.mac_test import eligibility, offload
     # Reuse herdr's stable argv/environment boundary on the machine being inspected.
     program = ("import json; "
-               "from scripts.herdr.herdr import darwin_process_environment; "
+               "from scripts.herdr.pane_reader import darwin_process_environment; "
                f"print(json.dumps(darwin_process_environment({pid})))")
     result = ssh_runner([*offload.ssh_prefix(eligibility.read_config()),
                          "~/.claude/scripts/lib/py -c " + shlex.quote(program)])

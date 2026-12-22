@@ -64,15 +64,17 @@ class AutoSilenceTests(unittest.TestCase):
         self.now += auto_silence.DEFAULT_IDLE
         _ = self.main("check")
         before = silence.state_file().read_bytes()
+        active = staff.Active()
 
         def historical_resume(cause: str, *,
+                              pause: staff.Paused | staff.Active = active,
                               move: resume_message.NoAccountMove | resume_message.AccountMove = resume_message.NO_ACCOUNT_MOVE,
                               workers: resume_message.ResumeWorkers = resume_message.NO_WORKERS,
                               context: str = "",
                               own_pass: resume_message.BusyPass | resume_message.NoOwnPass = resume_message.NO_OWN_PASS,
                               unit: staff.StaffRow | None = None) -> str:
             self.assertEqual(cause, "you were stopped and resumed")
-            return resume_message.resume_message("the herdr server restarted", move=move,
+            return resume_message.resume_message("the herdr server restarted", pause=pause, move=move,
                                                   workers=workers, context=context, own_pass=own_pass, unit=unit)
 
         for name, identity in (("devtools", "33c5eac0-86d3-4b40-907c-8b24fc8831bd"),

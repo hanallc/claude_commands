@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Generator, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 from heapq import merge
 from itertools import batched
@@ -417,41 +417,69 @@ def migrate_profiles(admission: Path, host: str, saved_keys: Sequence[tuple[obje
     return count, unidentified
 
 
-def retained_gate_folders(root: Path, parents: Sequence[Path]) -> set[Path]:
-    trees = {root / build_folders.GATE_TEST_RUNS_NAME, root / build_folders.TEST_RUNS_NAME}
+def retained_gate_folders(root: Path, parents: Sequence[Path], gate_root: Path) -> dict[Path, Path]:
+    trees = {root / name: root / name for name in (build_folders.GATE_TEST_RUNS_NAME, build_folders.TEST_RUNS_NAME)}
     candidates = set(parents)
     if root == LIVE_ROOT.resolve():
-        temporary = {build_folders.configured_gate_root().resolve(), Path("/tmp").resolve()}
+        temporary = {gate_root, Path("/tmp").resolve()}
         temporary.update(Path(value).resolve() for name in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(name)))
         candidates.update(temporary)
-        trees.add(build_folders.build_root().resolve() / build_folders.TEST_RUNS_NAME)
+        build = build_folders.build_root().resolve()
+        trees[build / build_folders.TEST_RUNS_NAME] = build
     suite_prefixes = ("mg-", "g-", "t-", f"{OLD_GATE}-", f"{OLD_AFFECTED}-", "gate-", "test-affected-")
-    for parent in candidates:
+    for parent in sorted(candidates, key=lambda path: (len(path.parts), path)):
         if parent.is_dir() and parent.resolve() == parent:
-            trees.add(parent / build_folders.GATE_TEST_RUNS_NAME)
-            trees.update(path for path in parent.iterdir() if path.name != build_folders.GATE_TEST_RUNS_NAME
-                         and path.name.startswith(suite_prefixes)
-                         and path.is_dir() and not path.is_symlink())
-    folders: set[Path] = set()
-    for tree in trees:
+            _ = trees.setdefault(parent / build_folders.GATE_TEST_RUNS_NAME, parent)
+            for path in parent.iterdir():
+                if (path.name != build_folders.GATE_TEST_RUNS_NAME and path.name.startswith(suite_prefixes)
+                        and path.is_dir() and not path.is_symlink()):
+                    _ = trees.setdefault(path, parent)
+    folders: dict[Path, Path] = {}
+    for tree, boundary in sorted(trees.items(), key=lambda item: (len(item[1].parts), item[0])):
         if tree.resolve() == tree:
             for parent, dirs, _ in os.walk(tree):
                 if Path(parent).name.startswith("mg-") and OLD_FIXTURE_FOLDER in dirs:
-                    folders.add(Path(parent) / OLD_FIXTURE_FOLDER)
-    return {path for path in folders if path.is_dir() and path.resolve() == path}
+                    folder = Path(parent) / OLD_FIXTURE_FOLDER
+                    if folder.is_dir() and folder.resolve() == folder:
+                        _ = folders.setdefault(folder, gate_root if folder.is_relative_to(gate_root) else boundary)
+    return folders
 
 
 def migrate_gate_folders(root: Path, parents: Sequence[Path], *, dry_run: bool) -> int:
-    folders = sorted(retained_gate_folders(root, parents), key=lambda path: (-len(path.parts), path))
-    for path in folders:
+    gate_root = build_folders.configured_gate_root().resolve()
+    folders = retained_gate_folders(root, parents, gate_root)
+    ordered = sorted(folders, key=lambda path: (-len(path.parts), path))
+    for path in ordered:
         target = path.with_name("gate-tests")
         check_path(target)
         if target.exists():
             raise ValueError(f"Move the retained fixtures out of {target} before migration.")
     if not dry_run:
-        for path in folders:
-            _ = path.rename(path.with_name("gate-tests"))
-            sync_folder(path.parent)
+        from scripts.lib.session_move import rename_exclusive
+
+        for path in ordered:
+            target = path.with_name("gate-tests")
+            boundary = folders[path]
+            with build_folders.authorized_removal_parent(path, root=boundary) as parent:
+                managed_gate = gate_root if path.is_relative_to(gate_root) else None
+                run = build_folders.active_test_run_folder()
+                if managed_gate is None and run is not None and boundary.is_relative_to(run):
+                    names = tuple(build_folders.PublicationName(boundary, parent.canonical(name))
+                                  for name in (path, target))
+                    publication = build_folders.fixture_publications(boundary)
+                else:
+                    names = build_folders.removal_publication_names(parent, path, target, gate=managed_gate)
+                    if managed_gate is None and boundary != parent.build_root:
+                        names = tuple(name for name in names if name.root != parent.build_root)
+                    publication = (build_folders.host_publications() if boundary == gate_root
+                                   and any(name.root == gate_root for name in names) else nullcontext())
+                with publication, build_folders.hold_publication_names(names, extend=True):
+                    parent.recheck(path)
+                    if parent.contains(target.name):
+                        raise ValueError(f"Move the retained fixtures out of {target} before migration.")
+                    if not stat.S_ISDIR(parent.check_entry(path.name).st_mode):
+                        raise ValueError(f"{path}: the retained fixture folder changed")
+                    rename_exclusive(parent.directory, path.name, parent.directory, target.name)
     return len(folders)
 
 

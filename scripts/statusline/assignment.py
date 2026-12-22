@@ -1,4 +1,7 @@
-"""Read the session's assignment from its staff row."""
+"""Make the shared file of the status line: the Codex account labels (List 5965).
+
+statusline.sh starts this program when the file is old. The program also starts the comparison refresh.
+"""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -7,332 +10,133 @@ except FileNotFoundError:
 
 import json
 import os
-import subprocess
-import sys
+import signal
 import time
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, TypeVar, cast
+from typing import TypedDict, cast
 
-if TYPE_CHECKING:
-    from scripts.production import staff
+from scripts.lib import atomic_file, file_lock
 
-NO_READ_DEADLINE = 2**63 - 1
-
-
-class RenderSources:
-    """The file versions and deadline that permit reuse of one render."""
-
-    def __init__(self) -> None:
-        self.stamps: dict[Path, str] = {}
-        self.deadline: int = NO_READ_DEADLINE
-        self.complete: bool = True
-
-    def record(self, path: Path, stamp: str) -> None:
-        self.complete &= self.stamps.setdefault(path.absolute(), stamp) == stamp
-
-    def watch(self, path: Path) -> None:
-        try:
-            self.record(path, file_stamp(path))
-        except (OSError, ValueError):
-            self.complete = False
-
-    def verified_absence(self, path: Path) -> bool:
-        return self.stamps.get(path.absolute()) == "missing"
-
-    def mark_incomplete(self) -> None:
-        self.complete = False
-
-    def merge(self, other: RenderSources) -> None:
-        for path, stamp in other.stamps.items():
-            self.record(path, stamp)
-        self.deadline = min(self.deadline, other.deadline)
-        self.complete &= other.complete
+# The Codex footer names its account home here.
+CODEX_HOME_VARIABLE = "STATUSLINE_CODEX_HOME"
+# A read that hangs ends after this time and releases the lock.
+READ_LIMIT_SECONDS = 30
+CLAIM_NAMES = "claim-*"
+# statusline.sh writes the session id of each Herdr pane here. A live pane writes a removed file again.
+PANES_FOLDER = "panes"
+PANE_FILE_SECONDS = 24 * 3600
 
 
-T = TypeVar("T")
+class SharedRows(TypedDict):
+    at: float
+    # A Claude line starts no read before this time.
+    comparison_due: float
+    codex_accounts: dict[str, str]
 
 
-@dataclass(frozen=True)
-class RenderRead(Generic[T]):
-    value: T
-    sources: RenderSources
-
-
-def assignment(record: staff.StaffSnapshot, session_id: str) -> tuple[str, str]:
-    """Return the assignment text and its color role."""
-    row = record.by_current_session(session_id)
-    if row is None:
-        return "unassigned", "unassigned"
-    if row.kind == "showrunner":
-        return f"{row.name} showrunner", "showrunner"
-    if row.kind == "worker":
-        return "worker", "worker"
-    if row.kind == "producer":
-        return f"{row.name} the producer", "producer"
-    parent = record.parent_of(row)
-    label = f"{row.name} unit"
-    if parent is not None:
-        label += f" for {parent.name}"
-    return label, "unit-director"
-
-
-def staff_record(text: str, sources: RenderSources | None = None) -> staff.StaffSnapshot:
-    """Read staff rows without requiring each parent row in the display snapshot."""
-    from scripts.production import staff
-
-    try:
-        value = cast(dict[str, object], json.loads(text))
-        if value["schema"] not in (1, 2):
-            raise ValueError("Unknown staff schema.")
-        rows = value["rows"]
-        if not isinstance(rows, list):
-            raise ValueError("Staff rows must be a list.")
-        return staff.StaffSnapshot(tuple(staff.StaffRow.from_json(row) for row in cast(list[object], rows)))
-    except (ValueError, KeyError, TypeError, staff.StaffUnreadable):
-        if sources is not None:
-            sources.complete = False
-        return staff.StaffSnapshot(())
-
-
-def read_staff(path: Path) -> RenderRead[staff.StaffSnapshot]:
-    sources = RenderSources()
-    sources.watch(path)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        text = ""
-    return RenderRead(staff_record(text, sources), sources)
-
-
-def read_branch(payload: dict[str, object], pwd: str, role: str) -> RenderRead[str]:
-    sources = RenderSources()
-    return RenderRead(current_branch(payload, pwd, sources) if role == "unit-director" else "", sources)
-
-
-def read_adhoc(session_id: str, members: staff.StaffSnapshot) -> RenderRead[str]:
-    """The review count of the session, named by the staff id in the record this render already read."""
-    sources = RenderSources()
-    value = ""
-    if session_id and Path(session_id).name == session_id and not session_id.startswith("."):
-        from scripts.statusline import adhoc_items
-
-        row = members.by_current_session(session_id)
-        try:
-            path = adhoc_items.count_file(session_id if row is None else str(row.id))
-        except ValueError:
-            sources.complete = False
-            return RenderRead(value, sources)
-        sources.watch(path)
-        try:
-            value = adhoc_items.read_row(path)
-        except FileNotFoundError:
-            sources.record(path, "missing")
-        except (OSError, ValueError):
-            sources.complete = False
-    return RenderRead(value, sources)
-
-
-def current_branch(payload: dict[str, object], pwd: str, sources: RenderSources | None = None) -> str:
-    """Read the branch from the repository that contains the displayed folder."""
-    from scripts.lib import git_files
-
-    workspace = cast(dict[str, object], payload.get("workspace") or {})
-    folder = workspace.get("current_dir")
-    if folder is None or folder is False:
-        folder = payload.get("cwd")
-    try:
-        path = Path(str(folder or pwd))
-        if sources is not None:
-            sources.watch(path.expanduser())
-            resolved = path.expanduser().resolve()
-            if resolved.is_dir():
-                for parent in (resolved, *resolved.parents):
-                    marker = parent / ".git"
-                    sources.watch(marker)
-                    if marker.exists() or marker.is_symlink():
-                        break
-        checkout = git_files.locate(path)
-        if sources is not None:
-            for metadata, prefix in ((checkout.toplevel / ".git", "gitdir:"),
-                                     (checkout.git_dir / "commondir", "")):
-                sources.watch(metadata)
-                if metadata.is_file():
-                    try:
-                        text = git_files._read_entry(metadata)  # pyright: ignore[reportPrivateUsage]
-                        target = text.strip().removeprefix(prefix).strip()
-                        sources.watch(metadata.parent / target)
-                    except (OSError, git_files.GitFilesError):
-                        sources.complete = False
-            sources.watch(checkout.git_dir / "HEAD")
-            if git_files.locate(path) != checkout:
-                sources.complete = False
-        head = git_files.head(checkout)
-    except git_files.NotACheckout:
-        return ""
-    except (OSError, ValueError, RuntimeError):
-        if sources is not None:
-            sources.complete = False
-        return ""
-    if isinstance(head, git_files.OnBranch):
-        return head.name
-    return f"detached {head.commit[:7]}" if head.commit else ""
-
-
-def stat_stamp(stat: os.stat_result) -> str:
-    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
-
-
-def file_stamp(path: Path) -> str:
-    try:
-        return stat_stamp(path.stat())
-    except FileNotFoundError:
-        try:
-            return stat_stamp(path.lstat())
-        except FileNotFoundError:
-            return "missing"
-
-
-def state_directory() -> Path:
-    return Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
-
-
-@dataclass(frozen=True)
-class ActionFields:
-    other_count: str
-    waiting_rebuilds: str
-    refresh_due: bool
-
-
-def read_actions(*, remote: bool) -> RenderRead[ActionFields]:
+def refresh_comparison() -> float:
+    """Start one comparison when the cache is due or expires during the read. Else give the time when it is due."""
     from scripts.lib import conf
     from scripts.statusline import rebuild_row
 
-    sources = RenderSources()
-    config = conf.path("statusline")
-    actions_count, waiting_rebuilds = "unavailable", ""
-    refresh_due, deadline = False, 0
+    config = conf.path(rebuild_row.DEFAULT_CONFIG)
+    answer = rebuild_row.read_comparison_cache(config, time.time)
+    if answer.refresh_due or 0 < answer.comparison_deadline <= time.time():
+        _ = rebuild_row.start_refresh(config)
+        return 0.0
+    return float(answer.comparison_deadline)
+
+
+def _login_unreadable(home: Path) -> bool:
+    """Tell whether the home has a login file that this read cannot use. A home with no file is signed out."""
     try:
-        from scripts.review_links import for_you
-
-        if remote:
-            actions = for_you.console_status_line_actions()
-            sources.complete = isinstance(actions.other_count, int)
-        else:
-            snapshot = for_you.read_for_status_line(config, include_reasons=True, watch=sources)
-            actions = snapshot.status_line_actions()
-            deadline = snapshot.comparison_deadline
-            sources.complete &= not snapshot.unavailable and deadline > 0
-            sources.deadline = deadline
-            refresh_due = snapshot.comparison_refresh_due or 0 < deadline <= time.time()
-        waiting_rebuilds = actions.rebuild_text()
-        actions_count = f"{actions.other_count}+" if actions.partial else str(actions.other_count)
-    except Exception:
-        sources.complete = False
-    if remote or not deadline:
-        refresh_due = refresh_due or rebuild_row._read_cache(config, time.time).refresh_due  # pyright: ignore[reportPrivateUsage]
-    if refresh_due and not remote:
-        actions_count = "unavailable"
-        sources.complete = False
-    return RenderRead(ActionFields(actions_count, waiting_rebuilds, refresh_due), sources)
+        _ = cast(object, json.loads((home / "auth.json").read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return False
 
 
-def watch_implementation(sources: RenderSources) -> None:
-    scripts = Path(__file__).absolute().parents[1]
-    for name in (
-        "statusline/statusline.sh", "statusline/statusline.jq", "statusline/assignment.py",
-        "statusline/rebuild_row.py", "statusline/adhoc_items.py",
-        "review_links/for_you.py", "for_you/action.py", "rebuild/need.py", "production/staff.py",
-        "direct/recorder_state.py", "lib/conf_reads.py", "lib/git_files.py",
-        "lib/conf.py", "lib/user_zone.py", "lib/package_root.py",
-    ):
-        path = scripts / name
-        sources.watch(path)
-        sources.complete &= sources.stamps.get(path, "missing") != "missing"
+def codex_accounts(saved: dict[str, str]) -> dict[str, str]:
+    """Give the account label of each Codex home. A home that this read cannot use keeps its saved label.
+
+    A home outside ~/.codex* comes from the footer that uses it, and stays while its folder exists.
+    """
+    homes = {home for home in (*Path.home().glob(".codex*"), *map(Path, saved)) if home.is_dir()}
+    if named := os.environ.get(CODEX_HOME_VARIABLE, ""):
+        homes.add(Path(named))
+    if not homes:
+        return {}
+    from scripts.whoami.agent_accounts import codex_home_role_label
+
+    labels: dict[str, str] = {}
+    for home in sorted(homes):
+        label = saved.get(str(home), "")
+        if not label or not _login_unreadable(home):
+            with suppress(OSError, ValueError):
+                label = codex_home_role_label(home)
+        if label:
+            labels[str(home)] = label
+    return labels
 
 
-def publish_render(target: Path, key: str, fields: dict[str, str], sources: RenderSources) -> None:
-    """Publish the session fields and the exact file versions that produced them."""
-    if (not sources.complete or not sources.stamps or not time.time() < sources.deadline < NO_READ_DEADLINE
-            or any("\0" in value for value in fields.values())):
-        return
-    from datetime import datetime, timezone
-    from scripts.lib import atomic_file
+def _saved_rows(target: Path) -> SharedRows:
+    """Give the last rows. A missing or damaged file gives rows of time 0 with no labels."""
+    try:
+        rows = cast(object, json.loads(target.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        rows = None
+    fields = cast(dict[str, object], rows) if isinstance(rows, dict) else {}
+    at, accounts = fields.get("at"), fields.get("codex_accounts")
+    labels = cast(dict[str, object], accounts) if isinstance(accounts, dict) else {}
+    return SharedRows(at=at if isinstance(at, float) else 0.0, comparison_due=0.0,
+                      codex_accounts={home: label for home, label in labels.items() if isinstance(label, str)})
 
-    def stat_time(nanoseconds: str) -> str:
-        seconds, fraction = divmod(int(nanoseconds), 10**9)
-        moment = datetime.fromtimestamp(seconds, timezone.utc)
-        return f"{moment:%Y-%m-%d %H:%M:%S}.{fraction:09} +0000"
 
-    rows: list[str] = []
-    for path, stamp in sources.stamps.items():
-        if any(separator in str(path) for separator in "\r\n\t"):
+def _remove_old_pane_files(folder: Path) -> None:
+    limit = time.time() - PANE_FILE_SECONDS
+    for path in folder.glob("*"):
+        with suppress(OSError):
+            if path.stat().st_mtime < limit:
+                path.unlink()
+
+
+def _write_private(target: Path, text: str) -> None:
+    """Publish a file that only its owner can read."""
+    before = os.umask(0o077)
+    try:
+        atomic_file.atomic_sample(target, text)
+    finally:
+        _ = os.umask(before)
+
+
+def make_shared_rows(target: Path) -> None:
+    """Read the sources once and publish the rows, unless another process did so after this call."""
+    asked = time.time()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(target.with_suffix(".lock")):
+        saved = _saved_rows(target)
+        if asked <= saved["at"] <= time.time():
             return
-        if stamp != "missing":
-            device, inode, modified, changed = stamp.split(":")
-            stamp = f"{device}:{inode}:{stat_time(modified)}:{stat_time(changed)}"
-        rows.append(f"{path}\t{stamp}")
-    content = "\n".join((key, str(sources.deadline), str(len(rows)), json.dumps(fields), *rows, ""))
-    with atomic_file.prepared_replacement(target, content, mode=0o600) as temporary:
-        if all(file_stamp(path) == stamp for path, stamp in sources.stamps.items()) and time.time() < sources.deadline:
-            _ = temporary.replace(target)
-
-
-def render_status(*, remote: bool) -> None:
-    payload = cast(dict[str, object], json.load(sys.stdin))
-    file = Path(os.environ["STAFF_FILE"])
-    session_id = str(payload.get("session_id", ""))
-    key = os.environ.get("STATUSLINE_RENDER_KEY", "")
-    safe_session = len(session_id) <= 128 and all(
-        value.isascii() and (value.isalnum() or value in "-_") for value in session_id)
-    sources = RenderSources()
-    cacheable = bool(key and safe_session and not remote)
-    # Save renders below counts to preserve the watched state directory's modification time.
-    target = state_directory() / "counts" / "statusline-render-v2" / f"s-{session_id}"
-    if cacheable:
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            watch_implementation(sources)
-        except OSError:
-            sources.complete = False
-    members = read_staff(file)
-    label, role = assignment(members.value, session_id)
-    pwd = next((value for option, name, value in zip(sys.argv, sys.argv[1:], sys.argv[2:])
-                if option == "--arg" and name == "pwd"), os.getcwd())
-    branch = read_branch(payload, pwd, role)
-    adhoc = read_adhoc(session_id, members.value)
-    actions = read_actions(remote=remote)
-    if actions.value.refresh_due:
-        from scripts.lib import conf
-        from scripts.statusline import rebuild_row
-
-        try:
-            _ = subprocess.Popen(
-                [sys.executable, "-I", str(Path(rebuild_row.__file__).resolve()), "refresh",
-                 "--config", str(conf.path("statusline"))],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError:
-            pass
-    if cacheable:
-        from scripts.lib import conf
-
-        sources.watch(conf.path("user_zone"))
-    fields = dict(assignment=label, role=role, branch=branch.value,
-                  adhoc=adhoc.value, for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
-    if cacheable:
-        for read in (members, branch, adhoc, actions):
-            sources.merge(read.sources)
-        with suppress(OSError, ValueError, OverflowError):
-            publish_render(target, key, fields, sources)
-    arguments = [argument for name, value in fields.items() for argument in ("--arg", name, value)]
-    os.execvp("jq", ["jq", "-n", "--argjson", "payload", json.dumps(payload), *arguments, *sys.argv[1:]])
+        # A claim that appears during this read belongs to the next read.
+        claims = list(target.parent.glob(CLAIM_NAMES))
+        at = time.time()
+        comparison_due = 0.0
+        # A comparison failure must leave the account labels available.
+        with suppress(Exception):
+            comparison_due = refresh_comparison()
+        _write_private(target, json.dumps(SharedRows(at=at, comparison_due=comparison_due,
+                                                     codex_accounts=codex_accounts(saved["codex_accounts"]))))
+        for claim in claims:
+            claim.unlink(missing_ok=True)
+        _remove_old_pane_files(target.parent / PANES_FOLDER)
 
 
 def main() -> None:
-    render_status(remote=(os.environ.get("STATUSLINE_SYSTEM") or os.uname().sysname) == "Darwin")
+    _ = signal.alarm(READ_LIMIT_SECONDS)
+    make_shared_rows(Path(os.environ["STATUSLINE_SHARED_ROWS"]))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ from typing import Literal, NamedTuple, TypedDict, cast
 from scripts.buildlog import store
 from scripts.buildlog import cgroup_capture, filesystem
 from scripts.lib.boot_identity import parse_boot_id as parse_boot_id
-from scripts.lib.cargo_output import CargoOutputRoots, read_cargo_output_roots
 from scripts.buildlog.cgroup_capture import (Unmeasured as Unmeasured, StallTotals as StallTotals,
                             PartialStallTotals as PartialStallTotals, read_pressure as read_pressure,
                             parse_pressure as parse_pressure)
@@ -246,12 +245,15 @@ class FilesystemMeasured(TypedDict):
 
 
 def filesystem_reading() -> FilesystemMeasured | cgroup_capture.ReadingUnavailable:
+    # Cargo output lives under the build root, so a pass needs no cargo process (item 2734).
     path = os.environ.get("BUILDLOG_TARGET_FILESYSTEM", "")
     if not path:
-        roots = read_cargo_output_roots(Path(os.environ.get("BUILDLOG_WORKSPACE", os.getcwd())))
-        if not isinstance(roots, CargoOutputRoots):
+        from scripts.lib import build_folders
+
+        try:
+            path = str(build_folders.build_root())
+        except (OSError, ValueError, RuntimeError):
             return {"state": "unavailable"}
-        path = str(roots.build_directory)
     existing = Path(path)
     while not existing.exists() and existing != existing.parent:
         existing = existing.parent

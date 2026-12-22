@@ -7,10 +7,10 @@ import signal
 from typing import override
 import unittest
 
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 
 
-class VerifyStepRoutesTests(VerifyStepRoutesFixture):
+class VerifyStepRoutesTests(StepSequenceFixture):
     @override
     def setUp(self) -> None:
         super().setUp()

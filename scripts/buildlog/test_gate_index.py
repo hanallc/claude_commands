@@ -127,7 +127,8 @@ class GateIndexTests(unittest.TestCase):
         expected_suites = [{**suite, **child} for suite in run["suites"]]
         self.assertCountEqual(table_rows("gate_suites"), expected_suites)
         expected_modules = [{**{key: value for key, value in module.items() if key not in {"tests", "started_at", "ended_at"}}, **child,
-                             "module_started_at": module.get("started_at"), "module_ended_at": module.get("ended_at")}
+                             "module_started_at": module.get("started_at"), "module_ended_at": module.get("ended_at"),
+                             "used_reads_set": None}
                             for module in run["modules"]]
         self.assertCountEqual(table_rows("gate_modules"), expected_modules)
         expected_tests: list[Record] = []

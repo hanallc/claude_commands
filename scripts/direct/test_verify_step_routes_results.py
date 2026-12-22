@@ -4,10 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture, TARGETS, RUNNER
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture, TARGETS, RUNNER
 
 
-class VerifyStepRoutesTests(VerifyStepRoutesFixture):
+class VerifyStepRoutesTests(StepSequenceFixture):
     def test_declined_lost_and_invalid_mac_results_return_to_waiting_mac(self) -> None:
         for answer in ("mac=declined\nreason=busy\n", "mac=lost\n", "invalid\n"):
             with self.subTest(answer=answer):

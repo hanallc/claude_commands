@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
 
-from scripts.lib import build_folders, limit_stops
+from scripts.lib import build_folders, limit_stops, testing_marker
 from scripts.lint.memory_test_support import write_config_fixture
 
 ZONE = "America/New_York"
@@ -89,7 +89,7 @@ class LimitStopsTests(unittest.TestCase):
                   self.assertRaisesRegex(limit_stops.LiveRecordInTest, "Give the test its own XDG_STATE_HOME")):
                 limit_stops.record(limit, 2, "session a still ran")
             self.assertFalse(home.exists())
-            with patch.object(build_folders, "active_test_run_folder", return_value=None):
+            with patch.object(testing_marker, "active_test_run_folder", return_value=None):
                 limit_stops.record(limit, 2, "session a still ran")
         self.assertTrue((home / ".local/state" / limit_stops.RECORD_NAME).is_file())
 

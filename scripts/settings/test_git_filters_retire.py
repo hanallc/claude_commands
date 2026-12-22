@@ -14,8 +14,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 TABLE = Path(__file__).with_name("git_filters_table.sh")
 BASH = shutil.which("bash") or "/bin/bash"
-DEFAULTS = registry_text({"direct.codex": {"impl": "gpt-a:xhigh"}, "codex.agents": {"gpt-a": "high,xhigh", "gpt-b": "high,xhigh"}})
-LOCAL = registry_text({"direct.codex": {"impl": "gpt-b:high   # this machine's row, longer than the default"}, "codex.agents": {"gpt-a": "high,xhigh", "gpt-b": "high,xhigh"}})
+CATALOG = {"gpt-a": "high,xhigh", "gpt-b": "high,xhigh"}
+DEFAULTS = registry_text({"roles": {"worker.implement": "codex:gpt-a:xhigh"}, "codex.agents": CATALOG})
+LOCAL = registry_text({"roles": {"worker.implement": "codex:gpt-b:high   # A longer local row"}, "codex.agents": CATALOG})
 # The clean filter the repo used to run on config/agents.conf: it pinned the index blob.
 PIN = """#!/usr/bin/env bash
 git rev-parse --verify --quiet :config/agents.conf >/dev/null || exec cat

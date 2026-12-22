@@ -21,6 +21,7 @@ from threading import Lock
 from typing import IO, cast
 
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import conf, lock_holder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff, session_staff
@@ -47,17 +48,17 @@ def row_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
     tree = _row_worktree(row, record, facts)
     if isinstance(tree, (staff.PresentWorktree, staff.RemovedWorktree)):
         return tree.machine, _saved_launch_folder(tree.machine, tree.path)
-    if row.kind == "unit":
+    if base_kind(row.kind) == "unit":
         raise ValueError(f"{row.name}: the staff worktree is unavailable")
     if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
-        if row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc):
+        if base_kind(row.kind) == "showrunner" and isinstance(row.doc, staff.LiveDoc):
             document = facts.production_doc(row)
             if isinstance(document, session_staff.ProductionDoc):
                 return document.machine, facts.production_launch_directory(document)
             if row.doc.path.name.endswith(LIVE_DOCUMENT_SUFFIX):
                 raise ValueError(f"{row.name}: {document.reason}")
         return row.doc.machine, row.doc.path.parent
-    if row.kind == "producer":
+    if base_kind(row.kind) == "producer":
         from scripts.agents import remote
 
         return remote.local_machine(), Path.home()
@@ -95,6 +96,9 @@ def _holder_folder() -> Path:
 
 
 _RECORD_LOCK_SECONDS: ContextVar[float | None] = ContextVar("_RECORD_LOCK_SECONDS", default=None)
+
+
+COMMAND_LIMIT = "the command time limit ended before the restart record step"
 
 
 class RecordBusy(TimeoutError):
@@ -309,12 +313,14 @@ def update(*, started: list[str], pending: list[str]) -> None:
         if wait is None:
             fcntl.flock(lock, fcntl.LOCK_EX)
         else:
+            lock_deadline = time.monotonic() + wait
             try:
-                worker_lifecycle.acquire_flock(lock, deadline=time.monotonic() + wait)
+                worker_lifecycle.acquire_flock(lock, deadline=lock_deadline)
             except worker_lifecycle.OperationDeadlineExpired as error:
                 action = (f"remove {', '.join(started)} from" if started else
                           f"save {', '.join(pending)} to" if pending else "update")
-                raise RecordBusy(f"could not {action} the restart record: the record is busy") from error
+                reason = COMMAND_LIMIT if worker_lifecycle.effective_deadline() < lock_deadline else "the record is busy"
+                raise RecordBusy(f"could not {action} the restart record: {reason}") from error
         save([row for row in read() if row not in started] + pending)
 
 

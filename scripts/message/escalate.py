@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, c
 from scripts.alerts import switch
 from scripts.lib.process_failure import failure_detail
 from scripts.production.showrunners import load_settings
-from scripts.production import staff
+from scripts.production import duty_alert, staff
 from scripts.message import send_budget, session_send
 from scripts.notify import push_texts
 from scripts.notify import push_reference
@@ -455,7 +455,8 @@ def close(key: str) -> bool:
             reference = held.reference if isinstance(held, RegisteredHold) else push_reference.NO_REFERENCE
             identity = push_reference.PushIdentity(JOB, user_key(key), reference)
             command = (session_send.send_argv("question-push-clear", identity.sender, identity.key,
-                                             json.dumps(identity.question.reference), "--emergency", send_script=SEND)
+                                             json.dumps(identity.question.reference), "--emergency", send_script=SEND,
+                                             urgent=False)
                        if identity.question is not None
                        else push_texts.user_retire_argv(identity.sender, identity.key, send_script=SEND))
             try:
@@ -491,14 +492,16 @@ def _cancel_outgoing_codex_holds(home: Path, login: str) -> None:
             relays = held.relays if isinstance(held, HeldMessage) else ()
             if not relays:
                 try:
-                    names = [*load_settings()["always"], *(f"session:{row.current_session}" for row in staff.active(staff.snapshot(), "showrunner"))]
+                    membership = staff.snapshot()
+                    recipient = duty_alert.recipient(load_settings()["always"], membership)
+                    names = [recipient.address, *(f"session:{row.current_session}" for row in staff.active(membership, "showrunner"))]
                 except (OSError, ValueError):
                     continue
                 label = held.owner.label if isinstance(held, HeldMessage) and isinstance(held.owner, KnownCodexAccount) else "Codex"
                 relays = tuple(HeldRelay(recipient=name, key=f"5-hour {label}") for name in dict.fromkeys(names))
             for relay in relays:
                 _ = subprocess.run(session_send.send_argv("retire", "--to", relay["recipient"],
-                                    "--from", "quota_alert", "--key", relay["key"], send_script=SEND),
+                                    "--from", "quota_alert", "--key", relay["key"], send_script=SEND, urgent=False),
                                    capture_output=True, text=True, check=False)
             path.unlink(missing_ok=True)
 
@@ -542,7 +545,8 @@ def forward_review_hold(held: HeldMessage, reason: str, entry_key: str) -> list[
         try:
             done = subprocess.run(session_send.send_argv("--to", relay["recipient"], "--from", JOB,
                                    "--key", relay["key"], "--summary", "Relayed push needs revision",
-                                   "--text", f"Your relayed push {held.summary!r} was not sent. {reason} Revise and resend it.", send_script=SEND),
+                                   "--text", f"Your relayed push {held.summary!r} was not sent. {reason} Revise and resend it.", send_script=SEND,
+                                   urgent=False),
                                   capture_output=True, text=True, check=False, timeout=send_budget.seconds())
             if done.returncode not in (0, 1):
                 errors.append(f"{relay['recipient']}: {failure_detail(done)}")

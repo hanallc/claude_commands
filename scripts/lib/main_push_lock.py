@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -19,7 +20,7 @@ import sys
 import time
 from typing import cast
 
-from scripts.lib import conf
+from scripts.lib import conf, git_files
 
 
 _HELD_LOCKS: set[str] = set()
@@ -27,6 +28,11 @@ RECORD_NAME = "main-push-lock.jsonl"
 
 
 def _lock_path(checkout: Path) -> str:
+    try:
+        directory = git_files.standard_checkout(checkout)[0].common_dir
+        return str((directory / "main-push.lock").resolve())
+    except git_files.GitFilesError:
+        pass
     common = subprocess.run(
         ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
@@ -108,10 +114,15 @@ def main_push_lock(checkout: Path, holder: str = "", *, wait: bool = True) -> Ge
 
 
 MERGE_LOCK_PREFIX = "showrunner-merge-"
+_MERGE_LOCK_FDS: ContextVar[tuple[int, ...]] = ContextVar("merge_lock_fds", default=())
 
 
 def common_directory(checkout: Path) -> Path:
     """The absolute Git common directory of `checkout`; OSError when it is not in Git."""
+    try:
+        return git_files.standard_checkout(checkout)[0].common_dir
+    except git_files.GitFilesError:
+        pass
     common = subprocess.run(
         ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
@@ -122,27 +133,49 @@ def common_directory(checkout: Path) -> Path:
 
 
 @contextmanager
-def merge_lock(checkout: Path, name: str) -> Generator[None]:
-    """Hold a production's lock for checkpoint integration and unit renames."""
-    with (common_directory(checkout) / f"{MERGE_LOCK_PREFIX}{name}.lock").open("a") as lock:
+def merge_lock(checkout: Path, name: str, *, inherited_fd: int | None = None) -> Generator[None]:
+    """Hold the merge lock. The caller owns an inherited descriptor."""
+    path = common_directory(checkout) / f"{MERGE_LOCK_PREFIX}{name}.lock"
+    with ExitStack() as locks:
+        if inherited_fd is None:
+            descriptor = locks.enter_context(path.open("a")).fileno()
+        else:
+            descriptor = inherited_fd
+            if not os.path.samestat(os.fstat(descriptor), path.stat()):
+                raise OSError(f"The inherited merge lock does not match {path}.")
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print(f"merge lock: waiting — another operation holds {name}'s checkpoint lock", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        descriptors = _MERGE_LOCK_FDS.set((descriptor,))
+        try:
+            yield
+        finally:
+            # The last process to close the descriptor releases the lock.
+            _MERGE_LOCK_FDS.reset(descriptors)
 
 
-def merge_running(checkout: Path) -> bool:
-    """Whether a process holds any production's merge lock in this repository."""
+def held_merge_lock_fds() -> tuple[int, ...]:
+    """Return the active merge lock descriptors for a child process."""
+    return _MERGE_LOCK_FDS.get()
+
+
+def running_merge(checkout: Path) -> str | None:
+    """Return the production of a held merge lock without waiting."""
     for path in common_directory(checkout).glob(f"{MERGE_LOCK_PREFIX}*.lock"):
         with path.open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                return True
+                return path.stem.removeprefix(MERGE_LOCK_PREFIX)
             fcntl.flock(lock, fcntl.LOCK_UN)
-    return False
+    return None
+
+
+def merge_running(checkout: Path) -> bool:
+    """Check if a process holds a merge lock in this repository."""
+    return running_merge(checkout) is not None
 
 
 class LockCommand(argparse.Namespace):

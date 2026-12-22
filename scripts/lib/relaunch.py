@@ -19,6 +19,7 @@ from queue import SimpleQueue
 from threading import Lock, Thread
 from typing import NotRequired, TypedDict, cast
 
+from scripts.production.development_roles import base_kind
 from scripts.production import staff
 from scripts.agents import pane_record
 from scripts.agents.launch_names import LaunchNames
@@ -50,18 +51,24 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
     restored.update({key: environment[key] for key in NAMED_ACCOUNT_VARIABLES if key in environment})
     if not parsed.has_prompt and environment.get("RELAUNCH_PROMPT_DELIVERY") != "pane":
         workers: ResumeWorkers | WorkersHeld = NO_WORKERS
+        pause: staff.Paused | staff.Active = staff.Active()
         row: staff.StaffRow | None = None
         try:
             record = staff.snapshot()
             row = record.by_current_session(identity)
             if row is not None:
-                workers = worker_mode()
-                if not isinstance(workers, WorkersHeld):
-                    from scripts.production import worker
-                    workers = worker.resume_workers(row.id, record)
+                if base_kind(row.kind) in ("unit", "showrunner") and isinstance(row.paused, staff.Paused):
+                    pause = row.paused
+                else:
+                    workers = worker_mode()
+                    if not isinstance(workers, WorkersHeld):
+                        from scripts.production import worker
+                        workers = worker.resume_workers(row.id, record)
         except (OSError, ValueError) as error:
             print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
-        argv = [*argv, resume_message("you were stopped and resumed", workers=workers, unit=row)]
+        why = ("the terminal is restoring your saved conversation" if isinstance(pause, staff.Paused)
+               else "you were stopped and resumed")
+        argv = [*argv, resume_message(why, pause=pause, workers=workers, unit=row)]
     return argv, restored
 
 

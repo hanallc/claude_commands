@@ -16,7 +16,8 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.lib import prompt_ledger
-from scripts.production import prompt_record
+from scripts.production import prompt_record, staff
+from scripts.production.staff_test_support import duty_holder_fixture
 
 START = datetime(2026, 11, 30, 23, 59, 50, tzinfo=UTC)
 TODAY = date(2026, 11, 30)
@@ -33,7 +34,7 @@ class PromptLedgerTests(unittest.TestCase):
         config = root / "config"
         config.mkdir()
         settings = (f"# text: nonempty path\ndirectory={self.folder}\n# whole: 1..120\nmatch_seconds=10\n"
-                    + "# text: nonempty name\nalert_to=fixture\n")
+                    + "# text: nonempty name\nalert_to=prompt-ledger-alerts\n")
         _ = (config / "prompt_ledger.conf").write_text(settings)
         self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
 
@@ -132,6 +133,16 @@ class PromptLedgerTests(unittest.TestCase):
         with patch.object(prompt_ledger, "alert") as alert:
             self.assertEqual(prompt_ledger.main(["daily"]), 1)
         alert.assert_called_once()
+
+    def test_chain_break_alert_sends_to_the_duty_holder(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.PROMPT_LEDGER_ALERTS)
+        with (staff.supplied_snapshot(staff.StaffSnapshot((holder,))),
+              patch("scripts.lib.prompt_ledger.subprocess.run") as send):
+            prompt_ledger.alert((prompt_ledger.Break("", 3, "broken chain"),))
+        send.assert_called_once()
+        command = cast(list[str], send.call_args.args[0])
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{holder.id}")
+        self.assertIn("broken chain", command[command.index("--text") + 1])
 
     def test_each_source_takes_only_its_own_keys(self) -> None:
         base = {"session_id": "s1", "prompt_sha256": "a" * 64, "time": "2026-11-30T20:00:00.000+00:00",

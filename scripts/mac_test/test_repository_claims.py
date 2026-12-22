@@ -69,6 +69,33 @@ class RepositoryKeyTests(unittest.TestCase):
                 self.assertEqual(eligibility.repository_identity(self.root),
                                  eligibility.KnownRepository("project", "https://fixture.invalid/Team/Project"))
 
+    def source_key(self) -> str:
+        source = repository.mac_source_repository(str(self.root), str(self.root / ".git"))
+        assert isinstance(source, repository.MacSourceRepository)
+        return source.key
+
+    def test_mac_origin_runs_git_again_only_after_a_configuration_change(self) -> None:
+        account = self.root.parent / "account-config"
+        replacement = '[url "https://fixture.invalid/Other/"]\n\tinsteadOf = https://fixture.invalid/Team/\n'
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(account), "GIT_CONFIG_NOSYSTEM": "1"}):
+            _ = self.git("config", "remote.origin.url", "https://fixture.invalid/Team/One.git")
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Team/One")
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError("Git ran again")):
+                self.assertEqual(self.source_key(), "https://fixture.invalid/Team/One")
+            _ = self.git("config", "remote.origin.url", "https://fixture.invalid/Team/Second.git")
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Team/Second")
+            _ = account.write_text(replacement)
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Other/Second")
+            account.unlink()
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Team/Second")
+
+    def test_mac_origin_reads_an_included_configuration_file_each_time(self) -> None:
+        included = self.root.parent / "included-config"
+        _ = self.git("config", "include.path", str(included))
+        for name in ("One", "Second"):
+            _ = included.write_text(f'[remote "origin"]\n\turl = https://fixture.invalid/Team/{name}.git\n')
+            self.assertEqual(self.source_key(), f"https://fixture.invalid/Team/{name}")
+
     def test_real_repository_without_origin_keeps_the_root_commit_key(self) -> None:
         root_commit = commit_repository(self.root, "Fixture", allow_empty=True)
         self.assertEqual(eligibility.repository_identity(self.root),
@@ -132,7 +159,7 @@ class RepositoryClaimTests(unittest.TestCase):
         self.common = {}
         self.dead = set()
         settings = (
-            "offload=on\nci_repo=\nblock_hours=4\nblock_max_hours=48\n"
+            "ci_repo=\nblock_max_hours=2\n"
             "mirror_root=~/.local/state/mac-test/test-mirror\n"
             "block_warn_minutes=15\ngh_timeout_s=1\nclaim_idle_minutes=15\n"
             "claim_poll_seconds=60\nconnect_timeout_s=1\nprobe_timeout_s=1\n"
@@ -147,7 +174,10 @@ class RepositoryClaimTests(unittest.TestCase):
         _ = registry.write_text(
             "targets=mac,linux,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n"
             + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
-            + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE
+            + "kind.natedev=local\nplatform.natedev=linux\n"
+            + "enabled.mac=on\nenabled.linux=on\nenabled.natedev=on\n"
+            + "lanes.mac.hana=1\nlanes.mac.project=1\nlanes.mac.claude_commands=1\n"
+            + "lanes.linux.project=1\nlanes.linux.other=1\n" + UNREACHABLE_WAIT_FIXTURE
         )
         private = copies_environment(self.root)
         _ = shutil.copy2(Path(private["CONF_DIR"]) / "build_folders.conf", self.root / "build_folders.conf")
@@ -195,6 +225,8 @@ class RepositoryClaimTests(unittest.TestCase):
 
     def git_reply(self, argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
         self.assertEqual(argv[0], "git", f"Unexpected external command: {argv}")
+        if "var" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")
         directory = argv[argv.index("-C") + 1] if "-C" in argv else str(_options.get("cwd", ""))
         if "config" in argv and "--git-dir" in argv:
             origin = self.origins[str(Path(directory).parent)]
@@ -258,6 +290,7 @@ class RepositoryClaimTests(unittest.TestCase):
                 for claim in mac_test.read_claims(mac_test.state_paths(target))}
 
     def test_origin_forms_and_clone_names_share_repository_capacity(self) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", "lanes.mac-linux.hana=1\n")
         main = self.repository("hana", "git@GitHub.com:Nate/Hana.git")
         clone = self.repository("tmp/phase-copy", "https://github.com/nate/hana/")
         linked = self.repository("worktrees/feature", "ssh://git@github.com:22/nate/hana.git", main)
@@ -275,6 +308,7 @@ class RepositoryClaimTests(unittest.TestCase):
         paths = mac_test.state_paths("mac")
         for worktree, pid, expected in ((main, 101, 0), (clone, 102, 11)):
             args = self.arguments("mac", worktree, pid)
+            args.claim_id = f"{mac_test.MAC_LINUX_CLAIM_ID_PREFIX}{pid}"
             mirror = claim_state.mac_repository_identity(args.worktree)
             assert isinstance(mirror, claim_state.ResolvedMacMirror)
             saved = mirror.claim_repository()
@@ -288,9 +322,11 @@ class RepositoryClaimTests(unittest.TestCase):
             else:
                 self.assertIsInstance(result, mac_test.ClaimBusy)
 
-        self.assertEqual(self.claim("mac", linked, 103)[0], 11)
+        self.assertEqual(self.claim("mac", linked, 103)[0], 0)
+        self.assertEqual(self.claim("mac", clone, 102)[0], 11)
         self.assertNotIn("slot", self.claims("mac")[101])
         self.release("mac", 101)
+        self.release("mac", 103)
         self.assertEqual(self.claim("mac", clone, 102), (0, "claimed\n"))
 
     def test_saved_github_key_in_mixed_case_still_holds_capacity(self) -> None:
@@ -518,7 +554,8 @@ class RepositoryClaimTests(unittest.TestCase):
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace(
             "targets=mac,linux,natedev", "targets=mac,linux,darwin,natedev")
-            + "kind.darwin=ssh\nplatform.darwin=macos\nsettings.darwin=mac.conf\n")
+            + "kind.darwin=ssh\nplatform.darwin=macos\nsettings.darwin=mac.conf\n"
+            + "enabled.darwin=on\nlanes.darwin.project=1\n")
         root = self.repository("project", "https://github.com/nate/project.git")
         identity = eligibility.repository_identity(root)
         if not isinstance(identity, eligibility.KnownRepository):
@@ -538,7 +575,9 @@ class RepositoryClaimTests(unittest.TestCase):
 
     def test_target_state_includes_each_repository_claim(self) -> None:
         registry = self.root / "build_targets.conf"
-        _ = registry.write_text(registry.read_text().replace('targets=mac,linux,', 'targets=mac,linux-one,').replace('.linux=', '.linux-one=').replace('=linux.conf', '=linux-one.conf'))
+        _ = registry.write_text(registry.read_text().replace('targets=mac,linux,', 'targets=mac,linux-one,')
+                                .replace('.linux=', '.linux-one=').replace('.linux.', '.linux-one.')
+                                .replace('=linux.conf', '=linux-one.conf'))
         _ = (self.root / "linux.conf").rename(self.root / "linux-one.conf")
         root = self.repository("project", "https://github.com/nate/project.git")
         other = self.repository("other", "https://github.com/nate/other.git")

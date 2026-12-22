@@ -18,7 +18,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 class VerifyMacLocalReleaseTests(VerifyMacOffloadFixture):
     def test_renewer_cleanup_keeps_inherited_jobs(self) -> None:
         functions = shell_functions(Path(__file__).with_name("verify.sh"),
-                                    "collect_child", "start_token_renewer", "stop_token_renewer")
+                                    "collect_child", "wait_for_token_renewal", "start_token_renewer", "stop_token_renewer")
         for renewal_side_job in (False, True):
             with self.subTest(renewal_side_job=renewal_side_job):
                 fifo = self.root / f"renewer-{renewal_side_job}.fifo"
@@ -29,8 +29,9 @@ class VerifyMacLocalReleaseTests(VerifyMacOffloadFixture):
 set -euo pipefail
 exec 3<>"$TEST_RENEWER_FIFO"
 TOKEN_HELD=1 TOKEN_RENEW_S=300 TOKEN_RENEWER_PID=""
+BOARD_HELPER="" BOARD_DIR="" BOARD_SLOT="" TOKEN_HOLD_S=900
 renew_token() {{
-    if [[ "$BASHPID" != "$$" && {'1' if renewal_side_job else '0'} == 1 ]]; then
+    if [[ "$BASHPID" != "${{1:-$$}}" && {'1' if renewal_side_job else '0'} == 1 ]]; then
         command sleep 300 &
         printf '%s\\n' "$!" >&3
     fi
@@ -44,6 +45,7 @@ sleep() {{
     printf '%s\\n' "$BASHPID" >&3
     exec env sleep "$@"
 }}
+export -f sleep
 {'true' if renewal_side_job else 'command sleep 300 & other=$!'}
 start_token_renewer
 {'IFS= read -r other' + ' <&3' if renewal_side_job else 'true'}

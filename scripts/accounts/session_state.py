@@ -77,7 +77,7 @@ def running_detached_work(record: staff.StaffSnapshot, *, additional_runs: Seque
     live_evidence = cast(Callable[..., RunEvidence],
                          import_module("scripts.agents.detached_runs").live_run_evidence_in_folders)
     worker_directories = cast(Callable[[staff.StaffSnapshot], LauncherRunDirectories],
-                              import_module("scripts.herdr.worker_panes").worker_run_directories)
+                              import_module("scripts.herdr.worker_panes").worker_detached_directories)
 
     # Workers of one parent share folders; resolve each folder once.
     resolved: dict[Path, Path] = {}
@@ -94,9 +94,12 @@ def running_detached_work(record: staff.StaffSnapshot, *, additional_runs: Seque
             if isinstance(row.run, staff.OpenRun):
                 owned(row.run.path).add(row.id)
     directories = worker_directories(record) if worker_runs is None else worker_runs
+    workers_by_folders: dict[tuple[Path, ...], set[staff.StaffId]] = {}
     for identity, folders in directories.by_worker.items():
+        workers_by_folders.setdefault(folders, set()).add(identity)
+    for folders, workers in workers_by_folders.items():
         for folder in folders:
-            owned(folder).add(identity)
+            owned(folder).update(workers)
     identities = directories.by_worker.keys()
     for folder in additional_runs:
         owned(folder).update(identities)

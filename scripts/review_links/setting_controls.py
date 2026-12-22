@@ -1,7 +1,48 @@
-"""Render the shared Slider, Amount box and Go button."""
+"""Render the shared Slider, Amount box, Go button and Switch."""
 
+from dataclasses import dataclass
 from decimal import Decimal
+from enum import StrEnum
 from html import escape
+
+from scripts.review_links import latest_save
+
+
+class SwitchHook(StrEnum):
+    """Name the data attribute that a switch action reads."""
+
+    ALERT = "data-alert-switch"
+    CREDIT_ACCOUNT = "data-credit-account"
+    MACHINE_SETTING = "data-switch"
+    MACHINE_TYPE = "data-machine-switch"
+    PAUSE_MEMBER = "data-pause-member"
+
+
+@dataclass(frozen=True)
+class SwitchData:
+    hook: SwitchHook
+    value: str
+
+
+@dataclass(frozen=True)
+class SwitchSubmit:
+    name: str
+    value: str
+    description_id: str
+
+
+def switch(label: str, *, on: bool, binding: SwitchData | SwitchSubmit, disabled: bool = False) -> str:
+    """Render a switch with the label and the current state."""
+    if isinstance(binding, SwitchSubmit):
+        button_type = "submit"
+        extra = (f' name="{escape(binding.name)}" value="{escape(binding.value)}"'
+                 f' aria-describedby="{escape(binding.description_id)}"')
+    else:
+        button_type = "button"
+        extra = f' {binding.hook.value}="{escape(binding.value)}"'
+    checked = "true" if on else "false"
+    return (f'<button type="{button_type}" class="setting-switch" role="switch" aria-checked="{checked}" '
+            f'aria-label="{escape(label)}"{" disabled" if disabled else ""}{extra}></button>')
 
 
 def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, step: Decimal,
@@ -66,7 +107,20 @@ def go_button(identity: str, label: str, *, page: str, key: str) -> str:
     )
 
 
-STYLE = r'''
+SWITCH_STYLE = '''
+button.setting-switch{position:relative;display:inline-block;box-sizing:border-box;flex:none;width:34px;height:20px;
+min-height:0;padding:0;margin:0;border:0;border-radius:10px;background:#5a5a5e;vertical-align:middle;cursor:pointer;
+transition:background-color .15s}
+.setting-switch::before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
+background:#fff;box-shadow:0 1px 3px var(--edge);transition:transform .15s}
+button.setting-switch[aria-checked=true]{background:var(--accent)}
+.setting-switch[aria-checked=true]::before{transform:translateX(14px)}
+button.setting-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button.setting-switch:disabled{opacity:.62;cursor:not-allowed}
+@media(prefers-reduced-motion:reduce){button.setting-switch,.setting-switch::before{transition:none}}
+'''
+
+STYLE = SWITCH_STYLE + r'''
 .setting-slider>label{display:block;color:var(--ink-2);font-size:.875rem}
 .setting-slider>output{display:block;margin:2px 0 8px;font-size:1.9rem;font-weight:700;font-variant-numeric:tabular-nums}
 .setting-slider-scale{position:relative}
@@ -104,7 +158,21 @@ border-color:var(--filter-selected-bg);--button-hover-tint:rgb(255 255 255 / 10%
 .setting-error:empty{margin:0}
 '''
 
-SCRIPT = r'''
+REQUEST_SCRIPT = r'''
+async function requestSettingSave(fields,undoText=''){
+ const path='/console/tune';
+ const tokenResponse=await fetch(path,{cache:'no-store'});
+ const {token,reason}=await tokenResponse.json();
+ if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
+ const request={method:'POST',body:new URLSearchParams({...fields,token})};
+ const response=await (undoText ? heldFetch(path,{...request,undoText},null) : fetch(path,request));
+ return {response,result:await response.json()};
+}
+'''
+
+REQUEST_ASSET = f"<script>{REQUEST_SCRIPT}</script>"
+
+SCRIPT = latest_save.SCRIPT + REQUEST_SCRIPT + r'''
 const pageSettingControls=(()=>{
  function connectSlider(root){
   const input=root.querySelector('input');
@@ -144,13 +212,13 @@ const pageSettingControls=(()=>{
   const cancel=root.querySelector('[data-setting-cancel]');
   const error=root.querySelector('[data-setting-error]');
   const currency=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'});
-  let chosen, saving=false;
+  let chosen;
   function close(){
    line.hidden=true;
    go.setAttribute('aria-expanded','false');
   }
   function cancelConfirmation(){
-   if(!saving && !line.hidden){
+   if(!line.hidden){
     const moveFocus=line.contains(document.activeElement);
     close();
     if(moveFocus) go.focus();
@@ -173,46 +241,40 @@ const pageSettingControls=(()=>{
   });
   slider.input.addEventListener('input',cancelConfirmation);
   amount?.addEventListener('input',cancelConfirmation);
-  confirm.addEventListener('click',async()=>{
-   if(saving || line.hidden) return;
+  // The Now mark moves at the press of Confirm; a failed save moves it back and shows the failure.
+  let note='';
+  const save=pageLatestSave({
+   saved:slider.live,
+   show:value=>slider.setLive(value,Number(value)===Number(chosen?.value) ? note : ''),
+   send:async value=>{
+    const {response,result}=await requestSettingSave({page:root.dataset.page,key:root.dataset.key,value:String(value)});
+    const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
+    if(!response.ok || result.state!=='saved'){
+     // A refusal can name the live value; the Now mark goes there.
+     if(Number.isFinite(live)) save.saved(live);
+     throw new Error(typeof result.reason==='string' ? result.reason : '');
+    }
+    if(!Number.isFinite(live)) throw new Error('The live value is not available.');
+    root.dispatchEvent(new CustomEvent('setting-saved',{bubbles:true,detail:{value:live}}));
+    return live;
+   },
+   failed:failure=>{
+    error.textContent=failure instanceof Error && failure.message.trim()
+     ? failure.message.trim().replace(/\s+/g,' ') : 'The setting could not be saved.';
+   },
+  });
+  confirm.addEventListener('click',()=>{
+   if(line.hidden) return;
    if(chosen.value!==slider.input.value || chosen.live!==slider.live || chosen.amount!==amount?.value){
     cancelConfirmation();
     return;
    }
-   saving=true;
-   const controls=[go,confirm,cancel,slider.input,amount].filter(Boolean);
-   const disabled=controls.map(control=>control.disabled);
-   controls.forEach(control=>control.disabled=true);
-   let saved=false;
-   try{
-    const tokenResponse=await fetch('/console/tune',{cache:'no-store'});
-    const {token,reason}=await tokenResponse.json();
-    if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
-    const response=await fetch('/console/tune',{
-     method:'POST',
-     body:new URLSearchParams({page:root.dataset.page,key:root.dataset.key,value:chosen.value,token})
-    });
-    const result=await response.json();
-    const live=typeof result.live_value==='string' && result.live_value.trim() ? Number(result.live_value) : NaN;
-    if(Number.isFinite(live) && live!==slider.live){
-     slider.setLive(live,live===Number(chosen.value) ? chosen.liveNote : '');
-    }
-    if(!response.ok || result.state!=='saved'){
-     throw new Error(typeof result.reason==='string' ? result.reason : '');
-    }
-    saved=Number.isFinite(live);
-    if(!saved) error.textContent='The live value is not available.';
-   }catch(failure){
-    error.textContent=failure instanceof Error && failure.message.trim()
-     ? failure.message.trim().replace(/\s+/g,' ') : 'The setting could not be saved.';
-   }finally{
-    saving=false;
-    const moveFocus=line.contains(document.activeElement) || document.activeElement===document.body;
-    close();
-    controls.forEach((control,index)=>control.disabled=disabled[index]);
-    if(moveFocus) go.focus();
-   }
-   if(saved) root.dispatchEvent(new CustomEvent('setting-saved',{bubbles:true,detail:{value:slider.live}}));
+   const moveFocus=line.contains(document.activeElement) || document.activeElement===document.body;
+   close();
+   if(moveFocus) go.focus();
+   error.textContent='';
+   note=chosen.liveNote;
+   save(Number(chosen.value));
   });
   return {setLabel(label){go.textContent=label;},cancelConfirmation};
  }

@@ -91,6 +91,7 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assert_wire("failed", "")
 
     def test_cleanup_success_keeps_the_reported_test_result_and_hides_markers(self) -> None:
+        self.use_fixture_probe()
         for status in (0, 1, 42):
             with self.subTest(status=status):
                 self.fixture["run_status_line"] = f"mac_exit={status}"
@@ -106,6 +107,7 @@ class OffloadCommandTests(SeededCleanupFixture):
                     + "31.2 GiB; Mac free 59 GiB under the 60 GiB floor\n"), 1)
 
     def test_cleanup_failure_reports_once_without_changing_test_result(self) -> None:
+        self.use_fixture_probe()
         for status in (0, 42):
             with self.subTest(status=status):
                 self.fixture["run_status_line"] = f"mac_exit={status}"
@@ -118,6 +120,7 @@ class OffloadCommandTests(SeededCleanupFixture):
                 self.assertNotIn("mac_cleanup=", result.stdout)
 
     def test_kept_build_output_releases_claim_without_leftover_check_or_notice(self) -> None:
+        self.use_fixture_probe()
         self.fixture["run_cleanup_line"] = "mac_cleanup=kept"
         for status in (0, 42):
             with self.subTest(status=status):
@@ -132,6 +135,7 @@ class OffloadCommandTests(SeededCleanupFixture):
                 self.assertNotIn("mac_cleanup=", result.stdout)
 
     def test_other_target_dir_reports_kept_output_without_changing_test_result(self) -> None:
+        self.use_fixture_probe()
         for status in (0, 42):
             with self.subTest(status=status):
                 self.fixture["run_status_line"] = f"mac_exit={status}"

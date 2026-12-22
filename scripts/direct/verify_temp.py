@@ -40,7 +40,13 @@ def restore_output(source: Path) -> bool:
     output = worktrees.checked_output(layout)
     if target.readlink() != output:
         return False
-    worktrees.ensure_target_link(source, output)
+    names = build_folders.checkout_publication_names(source, output)
+    with build_folders.hold_publication_names(names):
+        if worktrees.worktree_output(source) != layout:
+            raise ValueError(f"{source}: the Verify assignment changed during publication lock acquisition")
+        if not target.is_symlink() or target.readlink() != output or target.exists():
+            return False
+        worktrees.ensure_target_link(source, output)
     return True
 
 
@@ -89,8 +95,12 @@ def claim(path: Path) -> None:
 
 def remove(path: Path) -> None:
     """Release Verify's flock and remove the folder when its locks are free."""
-    fcntl.flock(0, fcntl.LOCK_UN)
-    _ = build_folders.remove_build_folder(path, wait=False, repair_access=True)
+    with build_folders.authorized_removal_parent(path) as parent:
+        if not build_folder_lock.lock_current(path, parent.directory, 0):
+            raise ValueError(f"{path}: the temporary folder lock changed")
+        expected = parent.check_entry(path.name)
+        fcntl.flock(0, fcntl.LOCK_UN)
+        _ = build_folders.remove_build_folder(path, parent=parent, expected=expected, wait=False, repair_access=True)
 
 
 def wait_step_group(group: int) -> None:

@@ -98,12 +98,15 @@ class AvailabilityRowTests(unittest.TestCase):
         snapshots = (snapshot(MAC, MAC_BLOCK), snapshot(NATEDEV, *NATEDEV_HOLDS))
         rows = target_availability.availability_rows(snapshots, LABELS, UTC)
         self.assertEqual(rows, [
-            {"target": "mac", "state": "Blocked", "reason": "Mac CI restore", "holder": "research", "unit": "research",
+            {"target": "mac", "state": "Blocked", "reason": "Mac CI restore",
+             "holder": "research", "unit": "research",
              "showrunner": "hana", "since": "since 13:50 UTC",
              "until": "awaiting unblock; requested expiry was 15:10 UTC"},
-            {"target": "natedev", "state": "Held", "reason": "disk walk", "holder": "report", "unit": "report",
+            {"target": "natedev", "state": "Held", "reason": "disk walk",
+             "holder": "report", "unit": "report",
              "showrunner": "builds", "since": "since 13:50 UTC", "until": "expected release 15:10 UTC"},
-            {"target": "natedev", "state": "Held", "reason": "cargo sweep", "holder": "unnamed", "unit": "—",
+            {"target": "natedev", "state": "Held", "reason": "cargo sweep",
+             "holder": "unnamed", "unit": "—",
              "showrunner": "—", "since": "start not recorded", "until": "until released"},
         ])
         self.assertEqual(target_availability.holder_sessions(snapshots),
@@ -174,7 +177,7 @@ class MacRouteTests(unittest.TestCase):
         (root / "mac.conf").touch()
         _ = (root / "build_targets.conf").write_text(
             "targets=mac,natedev\n"
-            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n"
+            + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\nenabled.mac=on\n"
             + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE,
             encoding="utf-8",
         )
@@ -188,7 +191,8 @@ class MacRouteTests(unittest.TestCase):
     def test_holds_names_each_mac_state_and_a_free_mac_gives_nothing(self) -> None:
         cases: tuple[tuple[targets.TargetState, str], ...] = (
             (MAC_BLOCK, "build hold by research (hana) awaiting unblock; requested expiry was 15:10 UTC — Mac CI restore"),
-            (held("solo", "unknown-session", end=targets.ExpiresAt(LATER), reason=""), "build hold by solo until 15:10 UTC"),
+            (held("solo", "unknown-session", end=targets.ExpiresAt(LATER), reason=""),
+             "build hold by solo until 15:10 UTC"),
             (targets.Unreachable("probe failed"), "unreachable, probe failed"),
             (targets.StateUnreadable("block.json: bad"), "state unreadable, block.json: bad"),
             (targets.Free(), ""),
@@ -293,6 +297,7 @@ class MacRouteTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
 
     def test_retired_mac_claim_leaves_no_kept_row(self) -> None:
+        self.use_target_config()
         with tempfile.TemporaryDirectory() as directory:
             paths = claim_state.StatePaths(Path(directory))
             saved = claim_state.CleanupOnlyMacRepository("hana-key", "hana", "hana.json", "hana",
@@ -327,6 +332,7 @@ class MacRouteTests(unittest.TestCase):
             self.assertEqual(len(claim_state.read_lost_mac_fences(paths)), 1)
 
     def test_target_status_omits_kept_work_without_removing_the_claim(self) -> None:
+        self.use_target_config()
         with tempfile.TemporaryDirectory() as directory:
             paths = claim_state.StatePaths(Path(directory))
             record: claim_state.RemoteJobClaim = {
@@ -363,7 +369,8 @@ class MacRouteTests(unittest.TestCase):
         Allowed, Unreadable = target_availability.Allowed, target_availability.FitUnreadable
         cases: tuple[tuple[targets.TargetState, target_availability.TargetFit], ...] = (
             (MAC_BLOCK, Allowed("blocked by research (hana) awaiting unblock; requested expiry was 15:10 UTC")),
-            (held("solo", "unknown-session", end=targets.ExpiresAt(LATER)), Allowed("blocked by solo until 15:10 UTC")),
+            (held("solo", "unknown-session", end=targets.ExpiresAt(LATER)),
+             Allowed("blocked by solo until 15:10 UTC")),
             (targets.Unreachable("probe failed"), Allowed("unreachable, probe failed")),
             (targets.StateUnreadable("block.json: bad"), Unreadable("Mac state unreadable, block.json: bad")),
             (targets.Free(), Allowed("no block or claim recorded")),

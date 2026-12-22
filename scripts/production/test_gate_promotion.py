@@ -5,6 +5,8 @@ from __future__ import annotations
 from scripts.production.staff_test_support import foreign_hostname
 
 import ast
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 
 import json
@@ -13,16 +15,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 from typing import cast, final, override
+from zoneinfo import ZoneInfo
 from contextlib import redirect_stdout
 from unittest import mock
 from scripts.agents import remote
-from scripts.production import behavior_check, change_review, gate, promotion, showrunners, staff
+from scripts.production import (behavior_check, change_review, checkpoint_gate, gate, production_doc, promotion,
+                                showrunners, staff)
 from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import MergeGateFixture, wait_for_file
-from scripts.lib import land_main, waiting_rows
+from scripts.lib import file_lock, land_main, main_push_lock
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.main_push_lock_test_support import publish_after_contender
@@ -100,6 +106,82 @@ class ProductionPublicationBoundaryTests(unittest.TestCase):
                 self.assertIn("promotion.integration_push_script(production)", source)
 
 
+    def test_a_legacy_main_push_adds_the_changes_first_and_a_failed_add_pushes_nothing(self) -> None:
+        """Opus read point 2: push_checkpoint and push_validate push main themselves, so the add comes first."""
+        legacy = production_doc.ProductionDocument(Path("/fixture/doc.md"), "legacy", "main", Path("/fixture/repo"),
+                                                   Path("/fixture/log"), ZoneInfo("UTC"))
+        enrolled = production_doc.ProductionDocument(Path("/fixture/doc.md"), "enrolled", "main", Path("/fixture/repo"),
+                                                     Path("/fixture/log"), ZoneInfo("UTC"), enrolled_main=Path("/fixture/main"))
+        steps: list[str] = []
+
+        def add(*_arguments: object) -> list[str]:
+            steps.append("add")
+            return []
+
+        def push(*_arguments: object) -> None:
+            steps.append("push")
+
+        failure = change_review.ChangeReviewError("the change is not added to its item: L1 abcdef12; main did not move")
+        with mock.patch.object(change_review, "add_changes", side_effect=add), \
+                mock.patch.object(promotion, "_push_exact", side_effect=push), \
+                mock.patch.object(main_push_lock, "main_push_lock", return_value=contextlib.nullcontext()):
+            promotion.push_checkpoint(legacy, "a" * 40, run_push=mock.Mock())
+            self.assertEqual(steps, ["add", "push"])
+            steps.clear()
+            promotion.add_before_direct_main(enrolled, "a" * 40)
+            self.assertEqual(steps, [], "an enrolled production pushes no main here")
+        with mock.patch.object(change_review, "add_changes", side_effect=failure), \
+                mock.patch.object(promotion, "_push_exact") as exact, \
+                mock.patch.object(main_push_lock, "main_push_lock", return_value=contextlib.nullcontext()):
+            with self.assertRaisesRegex(checkpoint_gate.Stop, "main did not move"):
+                promotion.push_checkpoint(legacy, "a" * 40, run_push=mock.Mock())
+            exact.assert_not_called()
+
+
+@final
+class AddChangesTimeLimitTests(unittest.TestCase):
+    def test_a_lock_held_past_the_limit_stops_the_push_before_a_write_in_any_thread(self) -> None:
+        """Opus read tip 2c, point 3: the limit is on the lock waits, so no write stops halfway."""
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "merge_checkpoint.conf").write_text("# whole: 1..\nreview_publication_timeout_seconds=1\n")
+            lock = Path(folder) / "list.lock"
+            writes: list[str] = []
+
+            def blocked(*_arguments: object) -> list[str]:
+                with file_lock.exclusive(lock):
+                    writes.append("row")
+                return []
+
+            def add() -> None:
+                with (mock.patch.dict(os.environ, {"CONF_DIR": folder}),
+                      mock.patch.object(change_review, "add_changes", side_effect=blocked),
+                      self.assertRaises(checkpoint_gate.Stop) as stopped):
+                    promotion.add_changes(Path(folder), Path(folder) / "doc.md", "main", "0" * 40)
+                self.assertIn("past 1 seconds", stopped.exception.detail)
+                self.assertIn("main did not move", stopped.exception.message)
+
+            started = time.monotonic()
+            with file_lock.exclusive(lock):
+                add()
+                with ThreadPoolExecutor(1) as pool:
+                    pool.submit(add).result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertLess(time.monotonic() - started, TEST_HANG_GUARD_SECS)
+        self.assertEqual(writes, [])
+
+
+    def test_a_hung_git_step_stops_the_push_with_the_rerun_step(self) -> None:
+        """List 2607 tip 4 review, finding 2: a git step past its time limit is a Stop, not a traceback."""
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "merge_checkpoint.conf").write_text("# whole: 1..\nreview_publication_timeout_seconds=1\n")
+            with (mock.patch.dict(os.environ, {"CONF_DIR": folder}),
+                  mock.patch.object(change_review, "git_step_timeout", return_value=1.0),
+                  mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 1)),
+                  self.assertRaises(checkpoint_gate.Stop) as stopped):
+                promotion.add_changes(Path(folder), Path(folder) / "doc.md", "main", "0" * 40)
+        self.assertIn("no answer after 1 s", stopped.exception.detail)
+        self.assertIn("main did not move", stopped.exception.message)
+
+
 @final
 class MergeGatePromotionTests(MergeGateFixture):
     @override
@@ -118,7 +200,19 @@ class MergeGatePromotionTests(MergeGateFixture):
         _ = self.enterContext(mock.patch.object(
             showrunners, "SHOWRUNNER_STATE_DIR", Path(self.environment["SHOWRUNNER_STATE_DIR"])))
 
-    def test_failed_main_push_leaves_rows_unlisted_until_promote_only_succeeds(self) -> None:
+    def test_a_failed_legacy_push_takes_back_only_what_origin_main_does_not_hold(self) -> None:
+        """Opus read round 2, point 2: a push that origin took keeps its entries; an unread origin keeps them too."""
+        self.write(self.checkout / "legacy.txt", "legacy\n")
+        _ = self.git(self.checkout, "add", "legacy.txt")
+        _ = self.git(self.checkout, "commit", "-m", "legacy push")
+        merged = self.git(self.checkout, "rev-parse", "HEAD")
+        self.assertFalse(gate.reached_origin_main(self.checkout, merged))
+        _ = self.git(self.checkout, "push", "origin", f"{merged}:refs/heads/main")
+        self.assertTrue(gate.reached_origin_main(self.checkout, merged))
+        _ = self.git(self.checkout, "remote", "set-url", "origin", str(self.root / "missing-origin"))
+        self.assertTrue(gate.reached_origin_main(self.checkout, "0" * 40))
+
+    def test_failed_main_push_keeps_the_entry_not_on_main_until_promote_only_succeeds(self) -> None:
         review, _ = self.review_list()
         before = review.read_bytes()
         checkpoint = self.checkpoint_commit("checkpoint(fixture): ready\n\nChange-Review: Published | Read | Ready | image 012345abcdef")
@@ -128,9 +222,9 @@ class MergeGatePromotionTests(MergeGateFixture):
         hook.chmod(0o755)
         failed = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertEqual(review.read_bytes(), before)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
         published = self.git(self.origin, "rev-parse", "integration")
+        self.assert_only_the_entry(review, before, published)
         hook.unlink()
         retried = self.run_promote_only("--production", "fixture-showrunner")
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
@@ -141,70 +235,13 @@ class MergeGatePromotionTests(MergeGateFixture):
         self.assertEqual(self.run_promote_only("--production", "fixture-showrunner").returncode, 0)
         self.assertEqual(review.read_bytes(), written)
 
-    def test_failed_mac_pull_leaves_rows_unlisted_until_the_next_good_promotion(self) -> None:
-        review, _ = self.review_list()
-        before = review.read_bytes()
-        checkpoint = self.checkpoint_commit("checkpoint(fixture): live\n\nChange-Review: Installed | Read | Live | image 012345abcdef")
-        self.write(self.state / "mac-answer", "ff_rc=1\nfixture-head\n")
-        failed = self.run_gate("--promote", "--production", "fixture-showrunner", checkpoint=checkpoint)
-        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertEqual(review.read_bytes(), before)
-        published = self.git(self.origin, "rev-parse", "integration")
-        self.assertEqual(self.git(self.origin, "rev-parse", "main"), published)
-        self.write(self.state / "mac-answer", "ff_rc=0\nfixture-head\n")
-        retried = self.run_promote_only("--production", "fixture-showrunner")
-        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
-        self.assertEqual([row["Change"] for row in change_review.pending(review)], ["old", "Installed"])
-        self.assertEqual(change_review.pending(review)[-1]["Merged"].split(" · ")[1], published[:8])
-
-    def test_remote_tracked_check_runs_without_repository_modules(self) -> None:
-        self.write(self.unit / "subject.txt", "promoted contents\n")
-        self.checkpoint = self.commit(self.unit, "update subject")
-        empty = self.root / "isolated-python"
-        empty.mkdir()
-        index_path = Path(self.git(self.main, "rev-parse", "--git-path", "index"))
-        index = index_path.read_bytes()
-        isolation = """import sys
-class NoRepositoryModules:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "scripts" or fullname.startswith("scripts."):
-            raise ModuleNotFoundError("remote host has no repository modules")
-sys.meta_path.insert(0, NoRepositoryModules())
-"""
-        environment = {**self.environment, "GIT_DIR": self.git(self.main, "rev-parse", "--absolute-git-dir"),
-                       "GIT_WORK_TREE": str(self.main)}
-        for edited in (False, True):
-            with self.subTest(edited=edited):
-                if edited:
-                    self.write(self.main / "subject.txt", "remote local edit\n")
-                result = subprocess.run([sys.executable, "-I", "-c",
-                                         isolation + gate.PROMOTION_TRACKED_CHECK, self.checkpoint],
-                                        cwd=empty, env=environment, text=True,
-                                        capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, int(edited), result.stdout + result.stderr)
-                self.assertEqual(result.stderr, "")
-                if edited:
-                    self.assertIn('promotion refused: tracked edits overlap promotion: "subject.txt"', result.stdout)
-                else:
-                    self.assertEqual(result.stdout, "")
-                self.assertEqual(index_path.read_bytes(), index)
-
-    def test_mac_timeout_or_interruption_reports_that_main_was_already_promoted(self) -> None:
-        args = self.publish_for_promotion()
-        promote_mac = gate.promote_mac
-        for failure in (subprocess.TimeoutExpired("fake-ssh", 25), GateRefused("interrupted by SIGTERM"), KeyboardInterrupt()):
-            with self.subTest(failure=type(failure).__name__), mock.patch.dict(os.environ, self.environment):
-                def fail_mac(options: gate.GateArguments, main: Path, published: promotion.PublishedMain) -> None:
-                    with mock.patch.object(gate, "subprocess", SimpleNamespace(
-                            run=mock.Mock(side_effect=failure), DEVNULL=subprocess.DEVNULL,
-                            SubprocessError=subprocess.SubprocessError)):
-                        promote_mac(options, main, published)
-
-                with mock.patch.object(gate, "promote_mac", side_effect=fail_mac):
-                    with self.assertRaisesRegex(
-                            GateRefused, f"main promoted to {self.checkpoint}; Mac fast-forward failed"):
-                        gate.promote(args)
-                self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
+    def assert_only_the_entry(self, review: Path, before: bytes, published: str) -> None:
+        """List 2607: the merge added its change to its item before main moved; nothing else changed."""
+        self.assertNotEqual(review.read_bytes(), before)
+        old, entry = change_review.pending(review)
+        self.assertEqual(old["Change"], "old")
+        self.assertTrue(change_review.record_entry(entry[change_review.CHECK]), entry)
+        self.assertEqual(entry["Merged"].split(" · ")[1], published[:8])
 
     def test_promotion_retries_its_recorded_fast_forward_after_push_failure(self) -> None:
         args = self.publish_for_promotion()
@@ -220,7 +257,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
         result = self.run_promote_only()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "ssh"]), 1)
+        self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
 
     def test_behavior_refusal_keeps_live_main_at_its_current_tip(self) -> None:
         args = self.publish_for_promotion()
@@ -313,7 +350,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), latest)
                 self.assertEqual(self.git(self.origin, "rev-parse", "main"), latest)
-                self.assertEqual(len([call for call in self.calls() if call["tool"] == "ssh"]), 1)
+                self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
 
     def test_checkpoint_and_promote_only_refuse_a_branch_other_than_the_production_branch(self) -> None:
         for mode in ("checkpoint", "promote-only"):
@@ -340,7 +377,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
     def test_a_legacy_gate_retries_a_merge_with_a_local_production_doc_commit(self) -> None:
         _ = self.git(self.main, "switch", "--detach", "main")
         _ = self.git(self.checkout, "switch", "main")
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n")
+        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n"
+                   + "- **Change review:**\n")
         self.write(self.checkout / "production-note.md", "Retire alpha.\n")
         local = self.commit(self.checkout, "production(fixture): retire alpha")
         hook = self.origin / "hooks/pre-receive"
@@ -374,7 +412,8 @@ sys.meta_path.insert(0, NoRepositoryModules())
     def test_a_legacy_main_gate_refuses_a_checkpoint_without_behavior_review(self) -> None:
         _ = self.git(self.main, "switch", "--detach", "main")
         _ = self.git(self.checkout, "switch", "main")
-        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n")
+        self.write(self.quiet_production, "# quiet\n\n- **Merge branch:** `main`\n"
+                   + "- **Change review:**\n")
         test_path = Path("scripts/lib/test_fixture_behavior.py")
         original = "def test_fixture_behavior():\n    assert 1\n"
         self.write(self.checkout / test_path, original)
@@ -457,16 +496,14 @@ sys.meta_path.insert(0, NoRepositoryModules())
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), local)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
 
-    def test_promote_fast_forwards_scratch_main_and_checks_mac_result(self) -> None:
+    def test_promote_publishes_main_without_contacting_an_unreachable_mac(self) -> None:
         result = self.run_gate("--promote")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         head = self.git(self.checkout, "rev-parse", "HEAD")
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), head)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), head)
-        ssh_calls = [call for call in self.calls() if call["tool"] == "ssh"]
-        self.assertEqual(len(ssh_calls), 1)
-        self.assertIn("--ff-only", " ".join(ssh_calls[0]["args"]))
-        self.assertIn("ff_rc=", " ".join(ssh_calls[0]["args"]))
+        self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
+        self.assertNotRegex(result.stdout + result.stderr, r"(?i)\bmac\b")
 
         with self.subTest(holder="another process"):
             _ = self.git(self.unit, "fetch", "origin", "integration")
@@ -476,7 +513,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
             _ = self.publish_for_promotion()
             command = [sys.executable, str(Path(gate.__file__)), "--repo", str(self.checkout),
                        "--merge-branch", "integration", "--promote-only", "--main-repo", str(self.main),
-                       "--ssh", str(self.bin / "ssh"), "--production", "quiet"]
+                       "--production", "quiet"]
             result = publish_after_contender(self, self.main, self.origin, command, self.environment, cwd=self.root)
             self.assertEqual(cast(list[str], result.args)[:2], [sys.executable, str(Path(gate.__file__))])
             self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
@@ -486,7 +523,7 @@ sys.meta_path.insert(0, NoRepositoryModules())
         result = self.run_promote_only()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.git(self.origin, "rev-parse", "main"))
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "ssh"]), 2)
+        self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
 
     def test_finished_release_and_live_command_text_do_not_block_promotion(self) -> None:
         args = self.publish_for_promotion()
@@ -563,7 +600,38 @@ sys.meta_path.insert(0, NoRepositoryModules())
             gate.promote(args)
             self.assertEqual(list(release.iterdir()), [])
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "ssh"]), 2)
+        self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
+
+    def publish_settings(self, live_deny: str) -> None:
+        def settings(tui: str, deny: str, command: str) -> str:
+            return json.dumps({"permissions": {"deny": [deny]}, "tui": tui,
+                               "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}},
+                              indent=2) + "\n"
+
+        self.write(self.unit / "settings.json", settings("fullscreen", "old", "before"))
+        self.base = self.commit(self.unit, "add shared settings")
+        _ = self.git(self.main, "merge", "--ff-only", "unit-phase")
+        _ = self.git(self.main, "push", "origin", "main")
+        self.write(self.unit / "settings.json", settings("fullscreen", "new", "after"))
+        self.checkpoint = self.commit(self.unit, "change permissions and a hook")
+        _ = self.publish_for_promotion()
+        self.write(self.main / "settings.json", settings("default", live_deny, "before"))
+
+    def test_promotion_keeps_the_live_tui_and_updates_permissions_and_hooks(self) -> None:
+        self.publish_settings("old")
+        result = self.run_promote_only()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
+        diff = self.git(self.main, "diff", "HEAD", "--", "settings.json")
+        self.assertEqual([line for line in diff.splitlines() if line.startswith(("+ ", "- "))],
+                         ['-  "tui": "fullscreen",', '+  "tui": "default",'])
+
+    def test_promotion_keeps_both_changes_to_the_permissions_list(self) -> None:
+        self.publish_settings("local")
+        result = self.run_promote_only()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
+        self.assertEqual(json.loads((self.main / "settings.json").read_text())["permissions"]["deny"], ["new", "local"])
 
     def test_promote_allows_unrelated_local_edits_and_keeps_untracked_files(self) -> None:
         _ = self.publish_for_promotion()
@@ -678,79 +746,6 @@ sys.meta_path.insert(0, NoRepositoryModules())
         self.assertEqual(self.git(self.main, "rev-parse", "HEAD"), self.checkpoint)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
 
-    def test_mac_promotion_checks_real_files_and_index_in_a_private_clone(self) -> None:
-        self.write(self.unit / "subject.txt", "promoted contents\n")
-        self.checkpoint = self.commit(self.unit, "update subject")
-        args = self.publish_for_promotion()
-        self.write(self.bin / "ssh", f'#!{sys.executable}\nimport subprocess, sys\n'
-                   + 'raise SystemExit(subprocess.call(["sh", "-c", sys.argv[-1]]))\n')
-        for state in ("modified", "staged", "assume-unchanged", "skip-worktree", "unrelated", "untracked", "clean"):
-            with self.subTest(state=state):
-                mac = self.root / ("mac-" + state)
-                _ = self.git(self.root, "clone", "-q", "--branch", "main", str(self.origin), str(mac))
-                # Keep each Mac at the old promotion, even after natedev advances.
-                _ = self.git(mac, "reset", "--hard", self.base)
-                args.mac_repo = str(mac)
-                if state in ("assume-unchanged", "skip-worktree"):
-                    _ = self.git(mac, "update-index", "--" + state, "subject.txt")
-                if state == "unrelated":
-                    self.write(mac / "settings.json", "local settings\n")
-                    _ = self.git(mac, "add", "settings.json")
-                    self.write(mac / "settings.json", "more local settings\n")
-                elif state not in ("untracked", "clean"):
-                    self.write(mac / "subject.txt", "Mac local contents\n")
-                if state == "staged":
-                    _ = self.git(mac, "add", "subject.txt")
-                if state == "untracked":
-                    self.write(mac / "local.lock", "keep\n")
-                with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()):
-                    if state in ("unrelated", "untracked", "clean"):
-                        gate.promote(args)
-                        self.assertEqual(self.git(mac, "rev-parse", "HEAD"), self.checkpoint)
-                    else:
-                        with self.assertRaisesRegex(GateRefused, 'Mac fast-forward failed:.*"subject.txt"'):
-                            gate.promote(args)
-                        self.assertEqual(self.git(mac, "rev-parse", "HEAD"), self.base)
-                        self.assertEqual((mac / "subject.txt").read_text(), "Mac local contents\n")
-                self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.checkpoint)
-                if state == "unrelated":
-                    self.assertEqual((mac / "settings.json").read_text(), "more local settings\n")
-                    self.assertEqual(self.git(mac, "show", ":settings.json"), "local settings")
-                if state == "untracked":
-                    self.assertEqual((mac / "local.lock").read_text(), "keep\n")
-
-    def test_mac_retry_recovers_a_settings_move_after_head_advanced(self) -> None:
-        args = self.publish_for_promotion()
-        mac = self.root / "mac-retry"
-        _ = self.git(self.root, "clone", "-q", "--branch", "integration", str(self.origin), str(mac))
-        args.mac_repo = str(mac)
-        relative = "config/retry.conf"
-        file = mac / relative
-        self.write(file, "limit=5\n")
-        head = self.commit(mac, "Mac settings update")
-        plan = waiting_rows.MovePlan(
-            source=self.checkpoint, target=head,
-            before={relative: "limit=5\n"}, after={relative: "limit=6\n"},
-            writes=waiting_rows.MoveWrites(
-                index_before=self.git(mac, "rev-parse", f"{self.checkpoint}^{{tree}}"),
-                expected_index=self.git(mac, "rev-parse", "HEAD^{tree}"),
-                files_before={relative: waiting_rows.file_version(file)}))
-        receipt = mac / ".git/waiting-rows.move"
-        self.write(receipt, json.dumps(plan))
-        self.write(self.bin / "ssh", f'#!{sys.executable}\nimport subprocess, sys\n'
-                   + 'raise SystemExit(subprocess.call(["sh", "-c", sys.argv[-1]]))\n')
-        self.write(mac / "scripts/lib/py", '#!/bin/sh\nshift\n'
-                   + 'exec "$GATE_TEST_REPO/scripts/lib/py" "$GATE_TEST_REPO/scripts/lib/waiting_rows.py" "$@"\n')
-        (mac / "scripts/lib/py").chmod(0o755)
-        self.write(mac / "scripts/lib/waiting_rows.py", "")
-
-        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()):
-            gate.promote(args)
-
-        self.assertFalse(receipt.exists())
-        self.assertEqual(file.read_text(), "limit=6\n")
-        self.assertEqual(self.git(mac, "rev-parse", "HEAD"), head)
-
     def test_promote_preserves_local_edits_that_block_fast_forward(self) -> None:
         self.write(self.unit / "subject.txt", "checkpoint changes this file\n")
         self.checkpoint = self.commit(self.unit, "touch subject")
@@ -788,27 +783,6 @@ sys.meta_path.insert(0, NoRepositoryModules())
         self.assertEqual(self.git(self.main, "branch", "--show-current"), "other-main")
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), self.base)
         self.assertFalse(any(call["tool"] == "ssh" for call in self.calls()))
-
-    def test_mac_nonzero_ff_rc_is_failure_even_when_ssh_exits_zero(self) -> None:
-        self.write(self.state / "mac-answer", "ff_rc=1\nfixture-head\n")
-        result = self.run_gate("--promote")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("ff_rc=1", result.stdout + result.stderr)
-        head = self.git(self.origin, "rev-parse", "main")
-        self.assertIn(f"main promoted to {head}; Mac fast-forward failed", result.stderr)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "ssh"]), 1)
-
-    def test_mac_missing_ff_rc_is_failure(self) -> None:
-        self.write(self.state / "mac-answer", "fixture-head\n")
-        result = self.run_gate("--promote")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "ssh"]), 1)
-
-    def test_mac_conflicting_ff_rc_lines_are_failure(self) -> None:
-        self.write(self.state / "mac-answer", "ff_rc=0\nff_rc=1\nfixture-head\n")
-        result = self.run_gate("--promote")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len([call for call in self.calls() if call["tool"] == "ssh"]), 1)
 
 
 if __name__ == "__main__":

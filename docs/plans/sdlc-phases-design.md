@@ -1278,8 +1278,8 @@ Matching metadata:
 
 | Phase / instance prefix | Mode | Scope class | Worker model and pass kinds | Source for scope and gates | Gates |
 | --- | --- | --- | --- | --- | --- |
-| 17z / `0922b6b4` | NotRecorded | medium (14 paths) | `codex / gpt-6.1-sol / high` (fix, impl, review) | `/tmp/claude/unit/1ce2e169-3129-4f89-b65d-25ead85f2048/phases/17z/dispatch_1_prompt.txt`; `/tmp/claude/unit/1ce2e169-3129-4f89-b65d-25ead85f2048/phases/17z/files_17z` | basedpyright; git diff --check; verify.py hook tests |
-| 18c / `f9e6d1c1` | NotRecorded | small (5 paths) | `codex / gpt-6.1-sol / high` (fix, impl, review) | `/tmp/claude/unit/1ce2e169-3129-4f89-b65d-25ead85f2048/phases/18c/dispatch_1_prompt.txt`; `/tmp/claude/unit/1ce2e169-3129-4f89-b65d-25ead85f2048/phases/18c/files_18c` | test_scratch_guard, test_codex_hooks, test_hook_dispatch, test_copy_guard in the worktree and baseline clone; basedpyright; git diff --check |
+| 17z / `0922b6b4` | NotRecorded | medium (14 paths) | `codex / gpt-6.1-sol / high` (fix, impl, review) | `/session/efficiency/run/21e184f7-e493-4580-b218-17ae74e731ef/archive/1ce2e169/phases/17z/dispatch_1_prompt.txt`; `/session/efficiency/run/21e184f7-e493-4580-b218-17ae74e731ef/archive/1ce2e169/phases/17z/files_17z` | basedpyright; git diff --check; verify.py hook tests |
+| 18c / `f9e6d1c1` | NotRecorded | small (5 paths) | `codex / gpt-6.1-sol / high` (fix, impl, review) | `/session/efficiency/run/21e184f7-e493-4580-b218-17ae74e731ef/archive/1ce2e169/phases/18c/dispatch_1_prompt.txt`; `/session/efficiency/run/21e184f7-e493-4580-b218-17ae74e731ef/archive/1ce2e169/phases/18c/files_18c` | test_scratch_guard, test_codex_hooks, test_hook_dispatch, test_copy_guard in the worktree and baseline clone; basedpyright; git diff --check |
 
 ### claude-natedev-unit-board
 
@@ -1762,9 +1762,9 @@ Matching metadata:
 | `54fb1c7e-28f5-4eed-b9ef-08c60ce15bf6/17` | NotRecorded | medium (7 paths) | NotRecorded: no worker pass | `/tmp/claude/unit/54fb1c7e-28f5-4eed-b9ef-08c60ce15bf6/phases/17/implementation_prompt.md` | verify.sh test cargo-handler; verify.sh lint cargo-handler |
 | `54fb1c7e-28f5-4eed-b9ef-08c60ce15bf6/19` | NotRecorded | small (3 paths) | NotRecorded: no worker pass | `/tmp/claude/unit/54fb1c7e-28f5-4eed-b9ef-08c60ce15bf6/phases/19/implementation_prompt.md` | verify.sh test cargo-handler; verify.sh lint cargo-handler |
 | `54fb1c7e-28f5-4eed-b9ef-08c60ce15bf6/20` | NotRecorded | small (4 paths) | NotRecorded: no worker pass | `/tmp/claude/unit/54fb1c7e-28f5-4eed-b9ef-08c60ce15bf6/phases/20/implementation_prompt.md` | verify.sh test cargo-handler; verify.sh lint cargo-handler |
-| `1ce2e169-3129-4f89-b65d-25ead85f2048/20` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (fix, impl, review) | `/tmp/claude/unit/1ce2e169-3129-4f89-b65d-25ead85f2048/phases/20/implementation_prompt.md` | NotRecorded |
-| `1ce2e169-3129-4f89-b65d-25ead85f2048/21` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (impl, review) | `/tmp/claude/unit/1ce2e169-3129-4f89-b65d-25ead85f2048/phases/21/implementation_prompt.md` | NotRecorded |
-| `1ce2e169-3129-4f89-b65d-25ead85f2048/23` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (impl, review) | `/tmp/claude/unit/1ce2e169-3129-4f89-b65d-25ead85f2048/phases/23/implementation_prompt.md` | NotRecorded |
+| `1ce2e169-3129-4f89-b65d-25ead85f2048/20` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (fix, impl, review) | `/session/efficiency/run/21e184f7-e493-4580-b218-17ae74e731ef/archive/1ce2e169/phases/20/implementation_prompt.md` | NotRecorded |
+| `1ce2e169-3129-4f89-b65d-25ead85f2048/21` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (impl, review) | `/session/efficiency/run/21e184f7-e493-4580-b218-17ae74e731ef/archive/1ce2e169/phases/21/implementation_prompt.md` | NotRecorded |
+| `1ce2e169-3129-4f89-b65d-25ead85f2048/23` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (impl, review) | `/session/efficiency/run/21e184f7-e493-4580-b218-17ae74e731ef/archive/1ce2e169/phases/23/implementation_prompt.md` | NotRecorded |
 | `e6fe66d2-6674-4a1f-b9ec-6b6c3152b158/1` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (fix, impl, review, test) | NotRecorded | NotRecorded |
 | `e7c0912e-f757-4711-81ff-578259d1d73f/1` | NotRecorded | NotRecorded | NotRecorded: `unknown / unknown / unset` (impl, review, test) | NotRecorded | NotRecorded |
 | `60608201-0621-435b-87a7-62f0d3c82a39/1` | NotRecorded | NotRecorded | NotRecorded: no worker pass | NotRecorded | NotRecorded |

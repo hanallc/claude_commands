@@ -24,8 +24,8 @@ from typing import BinaryIO, TypedDict, Unpack
 
 from scripts.lib import build_folders, atomic_file, cancellation, conf
 from scripts.lib.descendants import reap_exited_children
-from scripts.buildlog import store
-from scripts.build_queue import admission_records
+from scripts.buildlog import repository, store
+from scripts.build_queue import admission_records, placement
 from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
@@ -57,6 +57,7 @@ class RepositoryProgramRow:
 
 CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
 _SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
+_NO_CARGO_FOLDER = placement.NoCargoFolder()
 
 
 class ProgramPurpose(Enum):
@@ -351,6 +352,72 @@ class QueuePlace:
                 f"{grant.reservation}\t{os.getpid()}\t{directory}\t{socket_path}\t{cpu_pool}")
         return child
 
+    def program_command(self, argv: Sequence[str], prefix: Sequence[str], holder_pid: int,
+                        holder_start: str) -> tuple[Path, list[str]]:
+        """Give the ownership record path and the command that publishes it and then runs argv."""
+        cleanup_program_starts(self.configuration)
+        directory = program_starts()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        record = directory / (uuid.uuid4().hex + ".json")
+        wrapper = [sys.executable, str(Path(__file__).with_name("program_start.py").resolve())]
+        reservation = (startup.ScopeReservation.HELD if isinstance(self.reservation, HeldReservation)
+                       else startup.ScopeReservation.UNRESERVED)
+        command = ([*prefix, *wrapper, "--scope-start", *reservation.arguments(), str(self.sidecar), str(holder_pid),
+                    holder_start, str(record), *argv]
+                   if prefix else [*wrapper, "--program-start", str(record), str(holder_pid), holder_start, *argv])
+        return record, command
+
+    def wait_in_shell(self, argv: Sequence[str], pass_fds: Sequence[int]) -> None:
+        """Replace this holder with queue_place_wait.sh while the scoped program runs (List 2710).
+
+        Bash starts the program, samples its scope and waits for it, so no Python process stays during the run.
+        The holder keeps its pid, start time and command line, so the queue and the Kill route still know it.
+        Bash then runs queue_place.py --shell-wait-end, which stops the scope and releases the reservation.
+        Only the cargo wrapper route uses it. Return with nothing started when the shell wait cannot run;
+        the caller then uses popen.
+        """
+        if (sys.platform != "linux" or self.purpose != ProgramPurpose.BATCH or not argv or Path(argv[0]).name != "cargo"
+                or not isinstance(self.reservation, HeldReservation) or isinstance(self.program, StartedProgram)
+                or os.environ.get("BUILDLOG_SCOPE") == "0" or (self.arguments and tuple(argv) != self.arguments)):
+            return
+        holder_pid = os.getpid()
+        holder_start = admission_records.process_start_time(holder_pid)
+        with redirect_stdout(sys.stderr):
+            prefix = probe_scope_prefix()
+        if holder_start is None or not prefix:
+            return
+        record, command = self.program_command(argv, prefix, holder_pid, holder_start)
+        reserved = admission_client.RESERVED_STEP_ENV
+        folder = self.sidecar.parent
+        program = ["setsid", "env", f"{reserved}={self.child_environment({})[reserved]}", *command]
+        state = {"record": str(record), "sidecar": str(self.sidecar), "peak_file": str(self.path.with_suffix(".max")),
+                 "wave_file": str(self.path.with_suffix(".wave")),
+                 "sample_seconds": str(self.configuration.program_sample_seconds),
+                 "wave_seconds": str(int(self.configuration.peak_wave_seconds))}
+        lines = [f"command=({shlex.join(program)})", *(f"{key}={shlex.quote(text)}" for key, text in state.items())]
+        _ = (folder / SHELL_WAIT_STATE).write_text("\n".join(lines) + "\n")
+        _ = (folder / SHELL_WAIT_GRANT).write_text(wire.encode_reply(self.reservation.grant))
+        environment = {**os.environ, "BASH_ENV": str(SHELL_WAIT_SCRIPT), SHELL_WAIT_FOLDER: str(folder),
+                       SHELL_WAIT_PYTHON: sys.executable}
+        _ = environment.pop("SHELLOPTS", None)
+        for descriptor in pass_fds:
+            os.set_inheritable(descriptor, True)
+        # Popen gives a program default SIGPIPE and SIGXFSZ; Bash cannot reset a signal that it starts with ignored.
+        handlers = {number: signal.signal(number, signal.SIG_DFL) for number in (signal.SIGPIPE, signal.SIGXFSZ)}
+        mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, cancellation.CANCELLATION_SIGNALS)
+        try:
+            # bash -s with BASH_ENV runs the wait file and keeps the queue_place.py command line.
+            exec_bash_wait(argv, environment)
+        except OSError as error:
+            print(f"queue place: Bash wait not started ({error}); the wait stays in Python", file=sys.stderr)
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            for number, handler in handlers.items():
+                _ = signal.signal(number, handler)
+            for descriptor in pass_fds:
+                os.set_inheritable(descriptor, False)
+            (folder / SHELL_WAIT_STATE).unlink(missing_ok=True)
+            (folder / SHELL_WAIT_GRANT).unlink(missing_ok=True)
+
     def popen(self, argv: Sequence[str], **popen_arguments: Unpack[PopenArguments]) -> subprocess.Popen[bytes]:
         if sys.platform != "linux":
             raise QueuePlaceRefused("a queued program requires Linux")
@@ -375,16 +442,7 @@ class QueuePlace:
         holder_start = admission_records.process_start_time(holder_pid)
         if holder_start is None:
             raise QueuePlaceRefused("the queue place holder has no live process identity")
-        cleanup_program_starts(self.configuration)
-        directory = program_starts()
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        record = directory / (uuid.uuid4().hex + ".json")
-        wrapper = [sys.executable, str(Path(__file__).with_name("program_start.py").resolve())]
-        reservation = (startup.ScopeReservation.HELD if isinstance(self.reservation, HeldReservation)
-                       else startup.ScopeReservation.UNRESERVED)
-        command = ([*prefix, *wrapper, "--scope-start", *reservation.arguments(), str(self.sidecar), str(holder_pid),
-                    holder_start, str(record), *argv]
-                   if prefix else [*wrapper, "--program-start", str(record), str(holder_pid), holder_start, *argv])
+        record, command = self.program_command(argv, prefix, holder_pid, holder_start)
         with cancellation.defer_cleanup_signals():
             process = subprocess.Popen(command, **popen_arguments)
             stopped = threading.Event()
@@ -527,31 +585,32 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
     refreshed = admission_client.step_request(list(local.argv), local.cwd, wire.Owner(request.owner.pid, request.owner.start_time),
                                               request.since, local.sidecar, request.episode, profile, run=request.run)
     return replace(request, profile=refreshed.profile,
-                   local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
+                   local=replace(local_context(refreshed), trace_sampling=local.trace_sampling, admit_only=local.admit_only))
+
+
+def _stay() -> bool:
+    return False
 
 
 def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                        team_hint: admission_client.TeamRunsHint | admission_client.NoTeamRunsHint
-                       = admission_client.NO_TEAM_RUNS_HINT) -> PlacementEnd:
+                       = admission_client.NO_TEAM_RUNS_HINT,
+                       leave: Callable[[], bool] = _stay) -> PlacementEnd:
     """Send the placement request until the queue gives it a machine or ends its episode.
 
     An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
     gives no machine, and an error, cancel the episode with cancel_reason. A first-step wait names the
-    other waiting runs of its unit through team_hint.
+    other waiting runs of its unit through team_hint. When leave gives True between checks, the wait
+    cancels the episode and gives LeftQueue.
     """
     output = admission_client.WaitOutput(team_hint=team_hint)
     try:
-        with admission_client.placement_acquisition():
+        with admission_client.placement_acquisition(), output.placement_wait():
             while True:
                 answer = admission_client.acquire_placement(request)
-                if isinstance(answer, admission_client.LeftQueue):
+                if not isinstance(answer, wire.PlacementWait):
                     break
                 output.placement_notices(answer, placement_events=False)
-                if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
-                    output.finished(left=isinstance(answer, wire.Assignment))
-                    return answer
-                if isinstance(answer, wire.DispatchStatus):
-                    break
                 if isinstance(answer.wait, wire.Wait):
                     output(answer.wait, since=answer.since)
                     cause = answer.wait.reason
@@ -562,6 +621,13 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
                 time.sleep(admission_records.read_memory_config().waiting_pass_seconds)
+                if leave():
+                    answer = admission_client.LeftQueue()
+                    break
+        if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+            output.placement_notices(answer, placement_events=False)
+            output.finished(left=isinstance(answer, wire.Assignment))
+            return answer
     except admission_client.RunReplaced:
         # The newer run holds this place now, so this run has no placement left to cancel.
         raise
@@ -572,6 +638,183 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
     _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner,
                                                                cancel_reason))
     return answer
+
+
+# List 2710: a caller waits for its placement with no Python process alive between checks.
+# wait.sh runs "queue_place.py place-once" at each check, and a status other than 0 ends its wait.
+WAIT_SCRIPT = Path(__file__).resolve().parents[1] / "lib/wait.sh"
+PLACE_ONCE_PLACED = 10
+PLACE_ONCE_LEFT = 75
+PLACE_ONCE_REFUSED = 2
+
+
+@dataclass(frozen=True)
+class PlaceOnceFiles:
+    """The files of one placement wait: the saved request, and the grant that ends the wait."""
+
+    request: Path
+    assignment: Path
+
+    def _beside(self, suffix: str) -> Path:
+        return self.assignment.with_name(self.assignment.name + suffix)
+
+    @property
+    def notice(self) -> Path:
+        """The wait lines of the earlier checks."""
+        return self._beside(".wait")
+
+    @property
+    def outage(self) -> Path:
+        """The start and the last line time of an outage that an earlier check handed off."""
+        return self._beside(".outage")
+
+    @property
+    def stopped(self) -> Path:
+        """Present after a stop: no later check asks for a place."""
+        return self._beside(".stopped")
+
+    @property
+    def refusal(self) -> Path:
+        """The reason when the queue ends the placement with no machine."""
+        return self._beside(".refused")
+
+    def words(self) -> list[str]:
+        return ["--request-file", str(self.request), "--assignment-file", str(self.assignment)]
+
+
+def placement_wait_command(files: PlaceOnceFiles, request: wire.PlacementRequest, cancel_reason: str, finish: str, *,
+                           team_hint: bool = False) -> list[str]:
+    """Save the request and give the wait.sh command that places it. The caller replaces itself with it (exec).
+
+    finish is the command that wait.sh runs at the end, with WAIT_END set: "step 10" after a grant. read_placement_end
+    reads the result. A stop cancels the placement, and the wait ends with the stop.
+    """
+    atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+    for path in (files.notice, files.outage, files.stopped, files.refusal):
+        path.unlink(missing_ok=True)
+    place = [sys.executable, str(Path(__file__).resolve()), "place-once", *files.words(), "--cancel-reason", cancel_reason]
+    return ["bash", str(WAIT_SCRIPT), "--interval", f"{admission_records.read_memory_config().waiting_pass_seconds:g}",
+            "--step", shlex.join([*place, *(["--team-hint"] if team_hint else [])]),
+            "--on-stop", shlex.join([*place, "--stop"]), "--finish", finish]
+
+
+def read_placement_end(files: PlaceOnceFiles, wait_end: str) -> PlacementEnd:
+    """The end of a placement wait from its WAIT_END and its files."""
+    if wait_end == f"step {PLACE_ONCE_PLACED}":
+        return admission_client.read_assignment(files.assignment)
+    if wait_end == f"step {PLACE_ONCE_REFUSED}" and files.refusal.exists():
+        raise wire.AdmissionUnavailable(files.refusal.read_text().strip() or "the placement ended with no machine")
+    return admission_client.LeftQueue()
+
+
+def _placement_expired(answer: wire.PlacementWait) -> bool:
+    if not isinstance(answer.wait, wire.Wait):
+        return False
+    cause = answer.wait.reason
+    if isinstance(cause, admission_records.HeadAdmissionStatus):
+        cause = cause.cause
+    return isinstance(cause, admission_records.EstimateExpired)
+
+
+def _cancel_once(request: wire.PlacementRequest, reason: str) -> None:
+    try:
+        _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner, reason))
+    except wire.AdmissionUnavailable as error:
+        print(f"placement cancel failed: {error.reason}", file=sys.stderr, flush=True)
+
+
+def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = False, stop: bool = False) -> int:
+    """Send the saved request once. 0: the request waits. PLACE_ONCE_PLACED: the grant is in the assignment file.
+
+    A refusal or the end of the placement cancels the episode with cancel_reason. stop cancels it at once,
+    and every later check ends the wait with PLACE_ONCE_LEFT.
+    """
+    if files.stopped.exists():
+        return PLACE_ONCE_LEFT
+    request = wire.parse_request(files.request.read_text())
+    if not isinstance(request, wire.PlacementRequest):
+        raise ValueError("the request file holds no placement request")
+    if stop:
+        files.stopped.touch()
+        _cancel_once(request, cancel_reason)
+        return PLACE_ONCE_LEFT
+    hint = (admission_client.TeamRunsHint(request.run) if team_hint and isinstance(request.run, wire.RunIdentity)
+            else admission_client.NO_TEAM_RUNS_HINT)
+    output = admission_client.WaitOutput(team_hint=hint)
+    if (saved := admission_client.read_wait_notice(files.notice)) is not None:
+        admission_client.resume_wait_output(output, saved)
+    outage = files.outage.read_text().split() if files.outage.exists() else []
+    since, noticed = (float(outage[0]), float(outage[1])) if len(outage) == 2 else (None, None)
+    try:
+        with admission_client.outage_hand_off(since, noticed), output.placement_wait():
+            answer = admission_client.acquire_placement(request)
+            while (isinstance(answer, wire.PlacementWait) and _placement_expired(answer)
+                   and isinstance(request.local, wire.LocalAdmissionContext)):
+                request = refreshed_placement(request, request.local)
+                atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+                answer = admission_client.acquire_placement(request)
+            files.outage.unlink(missing_ok=True)
+            if isinstance(answer, wire.PlacementWait):
+                output.placement_notices(answer, placement_events=False)
+                if isinstance(answer.wait, wire.Wait):
+                    output(answer.wait, since=answer.since)
+                elif isinstance(answer.wait, wire.PlacementResourceWait):
+                    output.resource_wait(answer.wait)
+                if isinstance(answer.wait, (wire.Wait, wire.PlacementResourceWait)) or output.exclusion_line:
+                    admission_client.save_wait_notice(files.notice, output, answer.wait,
+                                                      admission_client.CLOCK.monotonic(), request.episode)
+                elif saved is not None and saved.exclusion_line:
+                    files.notice.unlink(missing_ok=True)
+                return 0
+            if isinstance(answer, (wire.Assignment, wire.LocalPlacementGranted)):
+                output.placement_notices(answer, placement_events=False)
+                output.finished(left=isinstance(answer, wire.Assignment))
+                admission_client.write_assignment(files.assignment, answer)
+                files.notice.unlink(missing_ok=True)
+                return PLACE_ONCE_PLACED
+    except admission_client.OutageHandOff as handed:
+        atomic_file.write_text_atomic(files.outage, f"{handed.since:.6f} {handed.noticed:.6f}\n", new_file_mode=0o600)
+        return 0
+    except admission_client.RunReplaced as replaced:
+        # The newer run holds this place now, so this run has no placement left to cancel.
+        _ = files.refusal.write_text(f"{replaced}\n")
+        return PLACE_ONCE_REFUSED
+    except (wire.AdmissionUnavailable, OSError, ValueError) as error:
+        _cancel_once(request, cancel_reason)
+        _ = files.refusal.write_text(f"{error}\n")
+        return PLACE_ONCE_REFUSED
+    _cancel_once(request, cancel_reason)
+    files.notice.unlink(missing_ok=True)
+    if isinstance(answer, admission_client.LeftQueue):
+        return PLACE_ONCE_LEFT
+    _ = files.refusal.write_text(f"{answer.reason or 'the placement ended with no machine'}\n")
+    return PLACE_ONCE_REFUSED
+
+
+class PlaceOnceArguments(argparse.Namespace):
+    request_file: Path = Path()
+    assignment_file: Path = Path()
+    cancel_reason: str = ""
+    team_hint: bool = False
+    stop: bool = False
+
+
+def place_once_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="queue_place.py place-once",
+                                     description="Send a saved placement request once; wait.sh waits between checks.")
+    _ = parser.add_argument("--request-file", type=Path, required=True)
+    _ = parser.add_argument("--assignment-file", type=Path, required=True)
+    _ = parser.add_argument("--cancel-reason", required=True)
+    _ = parser.add_argument("--team-hint", action="store_true")
+    _ = parser.add_argument("--stop", action="store_true")
+    args = parser.parse_args(argv, namespace=PlaceOnceArguments())
+    files = PlaceOnceFiles(args.request_file, args.assignment_file)
+    try:
+        return place_once(files, args.cancel_reason, team_hint=args.team_hint, stop=args.stop)
+    except (OSError, ValueError) as error:
+        print(f"placement check failed: {error}", file=sys.stderr, flush=True)
+        _ = files.refusal.write_text(f"{error}\n")
+        return PLACE_ONCE_REFUSED
 
 
 def release_place(reservation: str, status: int, timing: wire.CleanupTiming,
@@ -587,22 +830,54 @@ class HeldReservation:
     status: int = 1
 
 
+# A process that execs scripts/lib/wait.sh keeps its grants: the queue knows the holder by pid and start time.
+# This variable carries each grant with a resume key, and the resumed process adopts it instead of a new request.
+HELD_GRANTS_ENV = "WAIT_HELD_GRANTS"
+_held_grants: dict[str, wire.Admitted] = {}
+_inherited_grants: dict[str, wire.Admitted] | None = None
+
+
+def held_grants_value() -> str:
+    """Name each grant held with a resume key for HELD_GRANTS_ENV."""
+    return "\n".join(f"{key}\t{wire.encode_reply(grant)}" for key, grant in sorted(_held_grants.items()))
+
+
+def _inherited_grant(key: str) -> wire.Admitted | None:
+    global _inherited_grants
+    if _inherited_grants is None:
+        _inherited_grants = {}
+        for line in os.environ.get(HELD_GRANTS_ENV, "").splitlines():
+            name, _, text = line.partition("\t")
+            grant = wire.parse_reply(text)
+            if not isinstance(grant, wire.Admitted):
+                raise QueuePlaceRefused(f"{HELD_GRANTS_ENV}: {name} is not an admission grant")
+            _inherited_grants[name] = grant
+    return _inherited_grants.pop(key, None)
+
+
 @contextmanager
 def held_reservation(request: QueueRequest, *,
-                     before_check: Callable[[], None] = no_hold_wait) -> Generator[HeldReservation]:
-    """Wait for admission, then release the grant with the holder's status."""
-    # service_admit sets the service estimate timing on the output.
+                     before_check: Callable[[], None] = no_hold_wait,
+                     resume_key: str = "") -> Generator[HeldReservation]:
+    """Wait for admission, then release the grant with the holder's status.
+
+    With a resume_key, a grant that this process held before it execed wait.sh is used again."""
     output = admission_client.WaitOutput()
-    reply = request_place(request, output, before_check=before_check)
+    inherited = _inherited_grant(resume_key) if resume_key else None
+    # service_admit sets the service estimate timing on the output.
+    reply = inherited if inherited is not None else request_place(request, output, before_check=before_check)
     if isinstance(reply, wire.Refused):
         raise QueuePlaceRefused(reply.reason)
     if not isinstance(reply, wire.Admitted):
         raise QueuePlaceRefused("left the admission queue")
     held = HeldReservation(reply)
+    if resume_key:
+        _held_grants[resume_key] = reply
     try:
         output.finished()
         yield held
     finally:
+        _ = _held_grants.pop(resume_key, None)
         _ = release_place(reply.reservation, held.status, reply.cleanup_timing)
 
 
@@ -645,7 +920,8 @@ class PlaceSetup:
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER,
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
 
@@ -696,6 +972,10 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
                     list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
                 if isinstance(row, RepositoryProgramRow):
                     request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
+                if isinstance(cargo_folder, placement.CargoFolder):
+                    # The request carries Cargo's resolved output path, including a path set by the environment.
+                    argv = (*request.argv[:2], "--target-dir", str(cargo_folder.path), *request.argv[2:])
+                    request = replace(request, argv=argv)
                 return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
@@ -706,16 +986,37 @@ def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 before_check: Callable[[], None] = no_hold_wait,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW) -> Generator[QueuePlace]:
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW,
+                cargo_folder: placement.CargoFolder | placement.NoCargoFolder = _NO_CARGO_FOLDER
+                ) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row) as setup,
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row,
+                      cargo_folder=cargo_folder) as setup,
           ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:
             grant = reservation.enter_context(held_reservation(RefreshedRequest(setup.request), before_check=before_check))
         with setup.place(grant) as place:
             yield place
+
+
+@contextmanager
+def admitted_step(repo: Path, argv: Sequence[str]) -> Generator[QueuePlace]:
+    """Hold a queue place for the step argv of the repository repo while the step runs.
+
+    A step with no history takes the first peak of a Cargo build. The row shows the repository name.
+    """
+    try:
+        first = step_estimator.memory_config().program_first_peaks.get("cargo")
+    except conf.Unusable as error:
+        raise QueuePlaceRefused(str(error)) from error
+    if first is None:
+        raise QueuePlaceRefused(f"{conf.path('build_admission')}: program_first_peak_gib.cargo is missing or invalid")
+    sizing = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
+    row = RepositoryProgramRow(repository.repo_name(str(repo)) or repo.name)
+    with queue_place(tuple(argv), repo, sizing=sizing, row=row) as place:
+        yield place
 
 
 class ShellArguments(argparse.Namespace):
@@ -731,6 +1032,13 @@ class ShellArguments(argparse.Namespace):
 
 
 SHELL_ACTIONS = ("admit", "launch", "release")
+# The scoped cargo route waits in Bash (List 2710): QueuePlace.wait_in_shell writes these files in the place folder.
+SHELL_WAIT_SCRIPT = Path(__file__).resolve().with_name("queue_place_wait.sh")
+SHELL_WAIT_STATE = "shell-wait.state"
+SHELL_WAIT_GRANT = "shell-wait.grant"
+SHELL_WAIT_FOLDER = "QUEUE_PLACE_WAIT"
+SHELL_WAIT_PYTHON = "QUEUE_PLACE_PYTHON"
+SHELL_WAIT_END = "--shell-wait-end"
 
 
 def shell_arguments(argv: list[str]) -> ShellArguments:
@@ -852,11 +1160,240 @@ def withdraw(argv: list[str]) -> int:
     return 0
 
 
+def shell_wait_end(argv: Sequence[str]) -> int:
+    """End a place that queue_place_wait.sh held: stop the scope, release the reservation, remove the folder.
+
+    argv is FOLDER CHILD KIND VALUE. KIND is status (VALUE is the program status), stopped (VALUE is INT, HUP or
+    TERM) or unstarted (the program ended before it published its ownership).
+    """
+    if len(argv) != 4 or not argv[1].isdecimal():
+        print(f"usage: queue_place.py {SHELL_WAIT_END} FOLDER CHILD KIND VALUE", file=sys.stderr)
+        return 2
+    folder, child, kind, value = Path(argv[0]), int(argv[1]), argv[2], argv[3]
+    status = 1
+    if kind == "status" and value.isdecimal():
+        status = int(value)
+    elif kind == "stopped" and value in ("INT", "HUP", "TERM"):
+        status = 128 + signal.Signals[f"SIG{value}"]
+    elif kind == "unstarted":
+        print("queue place: the program exited before it published its ownership", file=sys.stderr)
+    grant: wire.Admitted | None = None
+    try:
+        reply = wire.parse_reply((folder / SHELL_WAIT_GRANT).read_text())
+        grant = reply if isinstance(reply, wire.Admitted) else None
+        config = step_estimator.memory_config()
+        state = {key: shlex.split(text)[0] for key, _, text in
+                 (line.partition("=") for line in (folder / SHELL_WAIT_STATE).read_text().splitlines())
+                 if key in ("record", "sidecar")}
+        with cancellation.defer_cleanup_signals():
+            scope = Path(state["sidecar"]).read_text().strip()
+            if scope:
+                stop_scope(Path(scope), time.monotonic() + config.program_stop_seconds, config.program_sample_seconds)
+            if child:
+                try:
+                    _ = os.waitpid(child, 0)
+                except ChildProcessError:
+                    pass  # Bash has the status of a program that it saw end.
+            Path(state["record"]).unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, IndexError, conf.Unusable) as error:
+        print(f"queue place: {error}", file=sys.stderr)
+        status = 1
+    finally:
+        with cancellation.defer_cleanup_signals():
+            placed = folder / ADMIT_WAIT_ASSIGNMENT
+            local = admission_client.read_assignment(placed) if grant is not None and placed.exists() else None
+            if isinstance(local, wire.LocalPlacementGranted):
+                close_local_grant(local, status)
+            elif grant is not None:
+                _ = release_place(grant.reservation, status, grant.cleanup_timing)
+            _ = build_folders.remove_build_folder(folder)
+    return status
+
+
+
+# The scoped cargo route also waits for its grant in Bash (List 2710 phase 5). The service ends an AdmitRequest wait
+# when its socket closes, so a check-once wait sends a natedev-only PlacementRequest: its waiter holds no socket.
+ADMIT_WAIT_SCRIPT = Path(__file__).resolve().with_name("queue_place_admit.sh")
+ADMIT_WAIT_ARGUMENTS = "admit-wait.arguments"
+ADMIT_WAIT_REQUEST = "admit-wait.request"
+ADMIT_WAIT_ASSIGNMENT = "admit-wait.assignment"
+ADMIT_WAIT_RESUME = "--place-resume"
+ADMIT_WAIT_CANCEL = "the cargo step left the queue"
+CARGO_OUTPUT_LOCK_ENV = "CARGO_OUTPUT_LOCK_FD"
+
+
+def admit_wait_files(folder: Path) -> PlaceOnceFiles:
+    return PlaceOnceFiles(folder / ADMIT_WAIT_REQUEST, folder / ADMIT_WAIT_ASSIGNMENT)
+
+
+def local_placement_request(local: wire.AdmitRequest, repo: Path) -> wire.PlacementRequest:
+    """The placement request of a step that runs only on this machine, with the local part of local."""
+    from scripts.build_queue import execution_identity
+    from scripts.build_targets import target_config
+    from scripts.direct import step_selection
+    from scripts.mac_test import claim_state
+
+    step = local.profile.step if isinstance(local.profile, admission_records.StepProfile) else "build"
+    kind: placement.StepCommandKind = ("test" if step == "nextest" else "lint" if step in ("clippy", "mend-check")
+                                       else step if step in placement.STEP_COMMAND_KINDS else "build")
+    # The builder loads build_targets at the call, so this module does not import the Mac and copy modules.
+    constraints = admission_client.placement_constraint_builder()(
+        repo, "", kind, tuple(local.argv), claim_state.submitting_session(claim_state.CALLING_SESSION),
+        execution_identity.SourceKeyUnavailable("a cargo step names no commit"), target_config.ANY_ELIGIBLE_TARGET,
+        step_selection.ROUTED, writes_tree=False)
+    candidates = tuple(item for item in constraints.candidates if item.destination.provider == "local")
+    if not candidates:
+        raise QueuePlaceRefused("build_targets.conf names no local target")
+    owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
+    # The request is the check-once form of an admit: the queue gives it only this machine (L5641).
+    return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
+                                 replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
+                                 local=replace(local_context(local), admit_only=True), plan=local.plan)
+
+
+def exec_bash_wait(argv: Sequence[str], environment: Mapping[str, str]) -> None:
+    """Replace this process with bash -s -- queue_place.py -- argv, which runs the BASH_ENV wait file.
+
+    With a terminal on stdin and stderr, bash -s is interactive and reads no BASH_ENV (List 5800). So Bash
+    gets /dev/null as stdin. A non-interactive Bash gives its background program /dev/null as stdin too, so
+    a program sees the same stdin from a terminal as from an agent. An OSError restores stdin.
+    """
+    terminal = os.dup(0)
+    null = os.open(os.devnull, os.O_RDONLY)
+    _ = os.dup2(null, 0)
+    os.close(null)
+    try:
+        os.execvpe("bash", ["bash", "-s", "--", str(Path(__file__).resolve()), "--", *argv], environment)
+    except OSError:
+        _ = os.dup2(terminal, 0)
+        raise
+    finally:
+        os.close(terminal)
+
+
+def shell_route(argv: Sequence[str]) -> bool:
+    """True when QueuePlace.wait_in_shell can take the run of argv: a scoped cargo step on Linux."""
+    return (sys.platform == "linux" and bool(argv) and Path(argv[0]).name == "cargo"
+            and os.environ.get("BUILDLOG_SCOPE") != "0" and program_purpose(argv) == ProgramPurpose.BATCH)
+
+
+def wait_for_grant_in_shell(argv: Sequence[str], repo: Path, pass_fds: Sequence[int]) -> None:
+    """Replace this process with wait.sh until the queue grants the place of argv (List 2710 phase 5).
+
+    wait.sh runs place-once at each check, so no Python process stays during the wait. At the end it runs
+    queue_place.py --place-resume, which starts the program as wait_in_shell does. Return with nothing sent
+    when the shell wait cannot run; the caller then waits in Python.
+    """
+    if not shell_route(argv):
+        return
+    with redirect_stdout(sys.stderr):
+        if not probe_scope_prefix():
+            return
+    with place_setup(argv, repo) as setup:
+        if setup.request is None:
+            return
+        local = setup.request()
+        request = local_placement_request(local, repo)
+        files = admit_wait_files(setup.folder)
+        resume = [sys.executable, str(Path(__file__).resolve()), ADMIT_WAIT_RESUME, str(setup.folder), "--", *argv]
+        command = placement_wait_command(files, request, ADMIT_WAIT_CANCEL, shlex.join(resume))
+        arguments = setup.folder / ADMIT_WAIT_ARGUMENTS
+        _ = arguments.write_bytes(b"".join(word.encode() + b"\0" for word in command[2:]))
+        environment = {**os.environ, "BASH_ENV": str(ADMIT_WAIT_SCRIPT), "QUEUE_PLACE_ADMIT": str(arguments),
+                       "QUEUE_PLACE_WAIT_SH": str(WAIT_SCRIPT)}
+        _ = environment.pop("SHELLOPTS", None)
+        if pass_fds:
+            environment[CARGO_OUTPUT_LOCK_ENV] = str(pass_fds[0])
+        for descriptor in pass_fds:
+            os.set_inheritable(descriptor, True)
+        mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, cancellation.CANCELLATION_SIGNALS)
+        try:
+            # bash -s with BASH_ENV runs wait.sh and keeps the queue_place.py command line.
+            exec_bash_wait(argv, environment)
+        except OSError as error:
+            print(f"queue place: Bash wait not started ({error}); the wait stays in Python", file=sys.stderr)
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            for descriptor in pass_fds:
+                os.set_inheritable(descriptor, False)
+            # The request was never sent: the episode has no waiter to cancel.
+
+
+def _stop_like_the_signal(name: str) -> int:
+    """End as the Python wait ended at this signal: with the default action of the signal."""
+    number = signal.Signals[f"SIG{name}"]
+    _ = signal.signal(number, signal.SIG_DFL)
+    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, (number,))
+    os.kill(os.getpid(), number)
+    return 128 + number
+
+
+def resume_after_grant(argv: Sequence[str]) -> int:
+    """Run the program of a grant that wait.sh waited for: queue_place.py --place-resume FOLDER -- PROGRAM..."""
+    if len(argv) < 3 or argv[1] != "--":
+        print(f"usage: queue_place.py {ADMIT_WAIT_RESUME} FOLDER -- PROGRAM...", file=sys.stderr)
+        return 2
+    folder, program = Path(argv[0]), list(argv[2:])
+    files = admit_wait_files(folder)
+    wait_end = os.environ.pop("WAIT_END", "")
+    descriptor = os.environ.pop(CARGO_OUTPUT_LOCK_ENV, "")
+    pass_fds = (int(descriptor),) if descriptor else ()
+    for fd in pass_fds:
+        os.set_inheritable(fd, False)
+    try:
+        if wait_end.startswith("stopped "):
+            # The on-stop check cancelled the placement.
+            _ = build_folders.remove_build_folder(folder)
+            return _stop_like_the_signal(wait_end.removeprefix("stopped "))
+        try:
+            end = read_placement_end(files, wait_end)
+        except (OSError, ValueError, wire.AdmissionUnavailable) as error:
+            raise QueuePlaceRefused(str(error)) from error
+        if not isinstance(end, wire.LocalPlacementGranted):
+            raise QueuePlaceRefused("left the admission queue")
+        return _run_local_grant(folder, program, end, pass_fds)
+    except QueuePlaceRefused as error:
+        print(f"queue place: {error}", file=sys.stderr)
+        return 1
+    finally:
+        # A program that runs in Bash never comes back here (exec), and its shell end removes the folder.
+        _ = build_folders.remove_build_folder(folder)
+
+
+def _run_local_grant(folder: Path, program: list[str], granted: wire.LocalPlacementGranted,
+                     pass_fds: Sequence[int]) -> int:
+    """Start program in the place of granted. The shell end or the end of this call closes the grant."""
+    held = HeldReservation(granted.grant)
+    try:
+        config = step_estimator.memory_config()
+        setup = PlaceSetup(folder, folder / "program.cgroup", config, ProgramPurpose.BATCH, tuple(program), None)
+        with setup.place(held) as place:
+            place.wait_in_shell(program, pass_fds)
+            return place.popen(program, pass_fds=pass_fds).wait()
+    except (conf.Unusable, OSError, ValueError) as error:
+        raise QueuePlaceRefused(str(error)) from error
+    finally:
+        close_local_grant(granted, held.status)
+
+
+def close_local_grant(granted: wire.LocalPlacementGranted, status: int) -> None:
+    """Release the grant with the program status and close its attempt."""
+    with cancellation.defer_cleanup_signals():
+        try:
+            _ = admission_client.finish_local(granted, status)
+        except wire.AdmissionUnavailable as error:
+            print(f"queue place: {error.reason}", file=sys.stderr)
+
 def main(argv: list[str] | None = None) -> int:
     """Run a program in its queue place, withdraw a waiting run, or serve a shell step's admit, launch or release."""
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["withdraw"]:
         return withdraw(argv[1:])
+    if argv[:1] == ["place-once"]:
+        return place_once_main(argv[1:])
+    if argv[:1] == [SHELL_WAIT_END]:
+        return shell_wait_end(argv[1:])
+    if argv[:1] == [ADMIT_WAIT_RESUME]:
+        return resume_after_grant(argv[1:])
     # A run that loaded queue_place.py before this change still calls these actions.
     if argv[:1] in (["--program-start"], ["--scope-start"]):
         return startup.main(argv)
@@ -876,7 +1413,9 @@ def main(argv: list[str] | None = None) -> int:
         pass_fds = (int(descriptor),) if descriptor else ()
         for fd in pass_fds:
             os.set_inheritable(fd, False)
+        wait_for_grant_in_shell(argv, Path.cwd(), pass_fds)
         with queue_place(argv, Path.cwd()) as place:
+            place.wait_in_shell(argv, pass_fds)
             return place.popen(argv, pass_fds=pass_fds).wait()
     except (QueuePlaceRefused, OSError, ValueError) as error:
         print(f"queue place: {error}", file=sys.stderr)

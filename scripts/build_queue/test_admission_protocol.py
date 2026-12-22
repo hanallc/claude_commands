@@ -141,6 +141,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_client_startup_imports_only_the_wire_without_record_readers(self) -> None:
         identity = wire.Identity("session", "caller", "test-modules", "/fixture", job=StepJob("test-modules", modules=3))
+        with_item = replace(identity, item=records.ItemRecord("L2467", "SUBMITTED"))
         for operation in ("import", "release reply", "recorded job"):
             with self.subTest(operation=operation):
                 source = "import json, sys; from scripts.build_queue import admission_client; "
@@ -154,8 +155,10 @@ class ProtocolTests(unittest.TestCase):
                     source += (
                         "wire = admission_client.wire; "
                         "identity = wire.parse_record(sys.argv[1], wire.Identity); "
-                        "assert identity.job.modules == 3; ")
-                    arguments.append(wire.encode_record(identity))
+                        "assert identity.job.modules == 3 and identity.item is None; "
+                        "with_item = wire.parse_record(sys.argv[2], wire.Identity); "
+                        "assert with_item.item == wire.ItemRecord('L2467', 'SUBMITTED'); ")
+                    arguments.extend((wire.encode_record(identity), wire.encode_record(with_item)))
                 source += "print(json.dumps(sorted(sys.modules)))"
                 result = subprocess.run([sys.executable, "-c", source, *arguments],
                     cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
@@ -327,8 +330,8 @@ class ProtocolTests(unittest.TestCase):
                     expected = json.dumps({"v": wire.VERSION, "type": name,
                         "data": codec.snapshot_value(reply)}, separators=(",", ":"),
                         ensure_ascii=False, allow_nan=False) + "\n"
-                    # Older replies omit the field when the step has no gate targets.
-                    expected = expected.replace(',"gate_targets":null', "")
+                    # Keep the reply shape when the step has no gate targets or List item.
+                    expected = expected.replace(',"gate_targets":null', "").replace(',"item":null', "")
                     self.assertEqual(wire.encode_reply(reply), expected)
                     self.assertEqual(wire.parse_reply(expected), reply)
             self.assertIsInstance(grant, wire.Admitted)

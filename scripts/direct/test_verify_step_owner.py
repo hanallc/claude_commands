@@ -17,6 +17,7 @@ from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_function
+from scripts.lib import testing_folders
 
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -70,6 +71,8 @@ class VerifyStepOwnerTests(unittest.TestCase):
         for name in ("home", "tmp", "runtime", "state", "buildlog", "stubs"):
             (self.root / name).mkdir()
         self.environment = {
+            # The run marker and private roots keep the sweep off the live build state.
+            **testing_folders.run_environment(),
             "PATH": stub_build_tool_path(self.root / "stubs"),
             "HOME": str(self.root / "home"),
             "TMPDIR": str(self.root / "tmp"),

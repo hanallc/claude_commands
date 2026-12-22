@@ -7,6 +7,12 @@ full.
 time — a work order composed from memory is the most common source of a phase
 that builds the wrong thing.
 
+In a sequenced plan, the List selects the next item. Its number is the phase ID.
+Use `--phase <number>` in step 1.
+In step 3, start the item with `--item L<number>`. Omit `--plan-doc` because `--item` identifies the work.
+Skip step 5.
+After each edit, run `plan_tool.py save --plan <document>` as described in “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
+
 1. For a phased plan, validate the target Work Order before reading any of its
    fields:
 
@@ -53,6 +59,10 @@ that builds the wrong thing.
    for ad hoc work it reuses the latest plan-backed clock for the exact working
    directory and branch, or starts at this run when none exists. Never
    calculate, pass, edit, or correct a project timestamp in the agent.
+   Then set `PHASE_DIR` to the output of `progress_history.py work-folder
+   --session-dir "${SESSION_DIR}" --phase-id <id> --phase-title <title>`. Run it before
+   the first file of the phase. Add `--plan-doc <path>` or `--item L<n>` when
+   `start-phase` gets it: the folder takes its name from the item, else from the plan.
 4. A direct-ready plan has `## Delegation Context` and a target
    `#### Work Order` per `~/.claude/docs/direct_plan_format.md`. `verbose`
    requires one.
@@ -97,7 +107,7 @@ Use `build_folders.py run --owner O --name N -- CMD...` for a build experiment.
 
 Build the fallback prompt only from this unit's own Work Order, plan and
 conversation. Never read, copy or transform another unit's prompt files in its
-run folder (`/session/<name>/run/*` or `/tmp/claude/unit/*`): they are another session's state. When this unit's Work
+session folder (`/session/<name>/*` or `/tmp/claude/unit/*`): they are another session's state. When this unit's Work
 Order does not say what a build needs, send the gap to the showrunner for a
 production unit, or the user otherwise; do not borrow another unit's prompt.
 

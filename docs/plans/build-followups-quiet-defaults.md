@@ -7,7 +7,7 @@ It reads `job.interval_seconds` and `job.timeout_seconds` in `config/herdr_upkee
 The project removed the desktop note and shutdown recovery snapshots.
 The phase notes below describe the earlier implementation.
 
-> Scheduler update (2026-10-31). The agent-notes job handles notes, quota alerts, the pacer and refusal moves.
+> Scheduler update (2026-10-31). The agent-notes job handles notes, quota alerts and refusal moves.
 > It also handles crash recovery, phase-note pruning, the hierarchy note and its vault commit.
 > `job.timeout_seconds` in `config/agent_notes.conf` limits each pass.
 > The watchdog no longer sends notices or pushes.

@@ -8,15 +8,17 @@ A rename sets the staff name and the display labels before it moves the folder.
 A same-name request sets the session, tab, and pane names to the staff name.
 A finished rename prints `unchanged`.
 
-## Former unit names
+## Former names
 
-The staff row keeps former unit names in order from oldest to newest.
+A unit, producer, or showrunner row keeps its former names in order from oldest to newest.
 Older rows without a saved history start with an empty history.
-Admission and rename refuse a new unit name that matches another row's former name.
+Admission and rename refuse a new name that matches another row's former name.
 This comparison ignores case.
 The staff row records the previous name even if another row still uses it.
+A `send.py` send to a name that matches only a former name fails with "<old> is now <new>; send to <new>".
 
-For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <unit staff id> --name=<former name>`.
+For a rename that predates this record, run `scripts/lib/py scripts/production/staff.py add-former-name <staff id> --name=<former name>`.
+The staff id names a unit, producer, or showrunner.
 The staff owner writes the name under the staff lock.
 The command refuses names that another row holds and leaves a repeat request unchanged.
 For multiple backfills, enter the newest former name first.
@@ -64,26 +66,57 @@ It repeats the same explanation for an unresolved row and prints `unchanged` whe
 
 A new-name rename changes the staff name and sets the displays.
 It reads the folder from staff and the branch from Git.
-The bare branch `<old name>` becomes `<new name>`.
+The staff row's folder is the unit's home, whatever its short name.
+The home branch becomes `<new name>`, the branch that a new unit gets.
+`--to-branch NAME` sets that branch instead.
+A rename to the same name keeps the branch; `rename U U --to-branch U` repairs a home branch off the rule.
+A home that is a main working tree keeps its branch.
 In the managed layout, the checkout keeps its short name under the new unit folder.
-The matching branch `<old name>-<short name>` becomes `<new name>-<short name>`.
-In the legacy layout, the command checks the folder and branch names separately.
-It replaces a trailing `-<old name>` with `-<new name>` and keeps the parent folder.
-An unmatched legacy name stays unchanged and prints one `anomaly:` line.
+In the legacy layout, the command replaces a trailing `-<old name>` in the folder name with `-<new name>` and keeps the parent folder.
+An unmatched legacy folder name stays unchanged and prints one `anomaly:` line.
 
 A rename never stops or restarts the director, its workers, or their commands.
-It sends the director and each worker one message with the new director name.
+The Claude project and session temp folders that the live director uses keep their old paths.
+The next resume moves its conversation to the new checkout's project folder.
+The idle shell of the director's saved pane does not delay the move.
+Before the move, the pending rename record saves whether the director runs.
+If the director runs, the command prints this line as soon as the folder moves, before the branch push.
+
+```text
+<name>: the folder moved while its session runs; when it is idle, run agents restart --all --only <staff id>
+```
+
+If the push fails, the caller still sees the restart line.
+A retry of an unfinished rename can print the line again.
+An incomplete or unreadable session list does not cancel the saved restart request.
+The retry cancels the request only if it proves that the director stopped or started again in the new folder.
+A completed rename prints no restart line on a retry.
+If both paths have real project or temp folders, a unit rename keeps both folders in place.
+If the move fails or the command defers it before the folder moves, each member gets the new name.
+The name message tells each member to continue the current work.
+When the folder moves with a live director, the director and each worker get one move message.
+They get it even if they already received the name message.
+The move message gives the new name and both paths.
+Use the new path for each command and each file.
+Do not create the old folder again.
+The message tells each member to continue its work in the new folder.
+Only the director needs a restart, and the message gives its command.
+The agent that ran the rename runs that command once, while the director is idle.
+Without `--all`, `agents restart --only` restarts no live session.
+No member restarts its own session.
+If the director ran the rename, it asks its showrunner to run the command.
+It also asks its showrunner if no restart came when its current work ends.
 The command uses the shared send path and stable staff IDs.
 The sender is `agents rename`.
-A separate notice file keeps a delivery key and pending recipient IDs.
-Messages use the current staff name at delivery.
+The name and move messages use different delivery keys.
+The notice file keeps the move message, its key, and the pending recipient IDs for each retry.
 A second name change prepares all members again with a new delivery key.
 Each member receives the final name, including members that received an earlier name.
 The command removes this file when no message or folder move remains.
 Document moves use current staff, files, and Git evidence.
 The command ignores legacy rename journals.
 One message timeout prints one anomaly line and keeps that recipient pending.
-Other recipients and the folder move still run.
+The command still sends the message to the other recipients.
 The send path can queue a message for a stopped member.
 A message key prevents duplicate delivery if the command stops before it saves the delivery result.
 
@@ -99,7 +132,8 @@ The folder and branch move while copies run or wait in the build queue.
 A copies run releases the source checkout after it saves its snapshot.
 The rename uses the release record for detached copies.
 The command keeps the folder and branch while a copy takes its snapshot.
-Other live processes and detached runs still defer the move.
+The live director and its child processes do not delay the move.
+Other active processes and detached runs still defer the move.
 The command verifies the supervisor for each detached run that it checks.
 It prints one line when it defers the move.
 The pending move remains saved.
@@ -135,7 +169,8 @@ Staff supplies the new folder for runs, panes, recovery, and resume.
 The managed move record supplies the new path for a saved launch folder.
 Claude transcripts and Codex threads keep their native IDs.
 The managed move renames Claude transcript and session temp folders to the project name for the new checkout.
-The temp roots are `<session root>/<shown name>/claude-<uid>` and `/tmp/claude-<uid>`.
+The temp roots are `<session root>/<shown name>/unit/tmp/claude-<uid>` and `/tmp/claude-<uid>`.
+A session that started before List 5699 has its temp root at `<session root>/<shown name>/claude-<uid>`.
 Each temp folder retains its session IDs, scratchpads, and task output.
 A unit rename keeps the session temp root for the shown name at its original path.
 Before the first rename, the move checks all destinations and checks for live sessions that can use the folders.
@@ -153,7 +188,7 @@ See `production-rename.md` for the showrunner move steps.
 
 ## Tests
 
-`scripts/agents/test_shutdown_cli.py` covers row names, display repair, live messages, deferred moves, and idle recovery.
+`scripts/agents/test_shutdown_cli_rename.py` covers row names, display repair, live messages, deferred moves, and idle recovery.
 The `test_unit_move.py` module covers interruption recovery across the folder and branch operations.
 The `test_herdr.py` module covers the new tab position and the saved order of other tabs.
 Tests use private staff records, private processes, and fake sessions and terminals.

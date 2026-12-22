@@ -118,27 +118,6 @@ def _record_activity(session_id: str, source: str, prompt: str, record: staff.St
         print(f"conversation-pause: auto silence: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
-def _idle_update_context(session_id: str, typed: bool, now: int, record: staff.StaffSnapshot) -> str:
-    """Record nate's typed time, or return the idle update context for any other prompt."""
-    try:
-        from scripts.hooks import conversation_pause, idle_update
-
-        if not idle_update.has_role(record):
-            return ""
-        if typed:
-            idle_update.typed(session_id, now)
-            idle_update.sweep(now, idle_update.limits())
-            return ""
-        if conversation_pause.director_turn(session_id, record=record) is conversation_pause.DirectorTurn.HOLD:
-            return ""
-        return idle_update.context(session_id, now, idle_update.limits())
-    except Exception as error:
-        lines = str(error).splitlines()
-        detail = lines[0] if lines else ""
-        print(f"conversation-pause: idle update: {type(error).__name__}: {detail}", file=sys.stderr)
-        return ""
-
-
 def main(*, budgeted: bool = False) -> None:
     payload = cast(PromptPayload, json.loads(sys.stdin.read()))
     try:
@@ -162,6 +141,13 @@ def main(*, budgeted: bool = False) -> None:
             conversation_pause.scheduled_senders,
             lambda: conversation_pause.read_scheduled_prompts(session_id),
         )
+        if "Shown sender: shutdown" in prompt:
+            from scripts.accounts import moves
+
+            try:
+                moves.record_resume_delivery(session_id, prompt)
+            except OSError as error:
+                print(f"Could not save resume delivery: {error}", file=sys.stderr)
         typed = source is conversation_pause.PromptSource.TYPED
         if typed:
             _record_in_ledger(session_id, prompt, payload.get("transcript_path", ""))
@@ -178,28 +164,22 @@ def main(*, budgeted: bool = False) -> None:
 
             finish_turn_wait(run, session_id, source=source.name, prompt=prompt)
         from scripts.message import review_hold
-        from scripts.production import staff
 
-        try:
-            review_hold.sweep_legacy_reviews(staff.local_snapshot)
-        except (OSError, ValueError, staff.StaffRefused) as error:
-            print(f"saved review messages: {error}", file=sys.stderr)
         if typed:
             _record_typed_prompt()
             from scripts.hooks import review_hold_delivery
 
             try:
-                review_hold_delivery.migrate_legacy_review(record, session_id)
+                review_hold_delivery.release_saved_review(record, session_id)
                 key = review_hold_delivery.key_in(record, session_id)
                 if isinstance(key, review_hold.BatchRecipientKey):
                     review_hold.record_user_prompt(key, now)
-            except (OSError, ValueError, KeyError, TypeError) as error:
+            except review_hold.BATCH_READ_ERRORS as error:
                 print(f"producer batch: {error}", file=sys.stderr)
 
         activity_source = activity_name(source, prompt)
         _record_activity(session_id, activity_source, prompt, record)
         goal_context = goal_card.context(record, is_typed=lambda: typed)
-        idle_context = _idle_update_context(session_id, typed, now, record)
         reply = conversation_pause.message_arrived(session_id, source, prompt, now, record=record)
         mac_context = ""
         if typed and "/Users/" in prompt:
@@ -210,7 +190,7 @@ def main(*, budgeted: bool = False) -> None:
             except (OSError, ValueError, KeyError):
                 pass
         pause_context = "" if reply is conversation_pause.NoReply.NOTHING else reply.context
-        context = "\n\n".join(filter(None, (goal_context, pause_context, mac_context, idle_context)))
+        context = "\n\n".join(filter(None, (goal_context, pause_context, mac_context)))
         if context:
             result: dict[str, object] = {
                 "hookSpecificOutput": {

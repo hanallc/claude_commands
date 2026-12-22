@@ -10,11 +10,12 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import syslog
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from functools import partial
@@ -23,38 +24,19 @@ from threading import Lock
 from typing import Protocol, cast
 from urllib.parse import quote
 
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, peer_reach
 from scripts.rebuild import need
 
 DEFAULT_CONFIG: str | Path = "statusline"
 MACHINES = ("natedev", "mac")
 CHANGE_LIMIT = 5
-SHORT_REASON_LIMIT = 60
 CHANGES_NOT_READ = "Changes not read yet"
-REASON_NOT_READ = "reason not read"
 
 
-def rebuild_names(machines: Iterable[str], reasons: Mapping[str, str] | None = None) -> str:
-    """Name each waiting machine and show its short reason when supplied."""
+def rebuild_names(machines: Iterable[str]) -> str:
+    """Write the machine names in the order of the comparison cache."""
     waiting = set(machines)
-    labels: list[str] = []
-    for machine in MACHINES:
-        if machine not in waiting:
-            continue
-        label = f"rebuild {machine}"
-        reason = (reasons.get(machine) or REASON_NOT_READ) if reasons is not None else ""
-        labels.append(f"{label}: {reason}" if reason else label)
-    return ", ".join(labels)
-
-
-def short_reason(reason: str, more: int = 0) -> str:
-    """Fit a reason and its remaining count in the status line."""
-    words = " ".join("".join(char for char in reason if char.isprintable() or char.isspace()).split())
-    suffix = f" +{more}" if more > 0 else ""
-    limit = SHORT_REASON_LIMIT - len(suffix)
-    if len(words) > limit:
-        words = words[:limit - 1].rstrip() + "…"
-    return words + suffix
+    return ", ".join(f"rebuild {machine}" for machine in MACHINES if machine in waiting)
 
 
 @dataclass(frozen=True)
@@ -269,10 +251,12 @@ def _probe_running_systems(settings: RebuildSettings, run: Callable[[list[str]],
     observations: dict[str, ConfirmedRunningSystem] = {}
     for machine, command in (
         ("natedev", ["realpath", "/run/current-system"]),
-        ("mac", ["ssh", "-o", "BatchMode=yes", settings.ssh, "realpath /run/current-system"]),
+        ("mac", ["ssh", *peer_reach.ssh_options(), settings.ssh, "realpath /run/current-system"]),
     ):
         try:
-            running = run(command)
+            # A Mac that did not answer a recent peer call is not probed again until its record ends.
+            down = machine == "mac" and peer_reach.recent_not_reached(settings.ssh) is not None
+            running = "" if down else run(command)
         except (OSError, ValueError):
             running = ""
         if system_path(running):
@@ -467,7 +451,7 @@ def more_changes(total: int) -> str:
     return f"+{total - CHANGE_LIMIT} more" if total > CHANGE_LIMIT else ""
 
 
-def comparison_reason(changes: ComparedChanges | None, *, configured_subject: str = "", compact: bool = False) -> str:
+def comparison_reason(changes: ComparedChanges | None, *, configured_subject: str = "") -> str:
     """Name pending subjects or changed paths."""
     subjects = tuple(change.reason for change in commits_with_subjects(changes))
     entries = subjects or (changes.paths if changes else ())
@@ -476,15 +460,12 @@ def comparison_reason(changes: ComparedChanges | None, *, configured_subject: st
             if changes.active_revision.endswith("-dirty"):
                 return "The running build has local changes."
             return "The two revisions have the same files."
-        reason = f"{CHANGES_NOT_READ} · {configured_subject}" if configured_subject else CHANGES_NOT_READ
-        return short_reason(reason) if compact else reason
+        return f"{CHANGES_NOT_READ} · {configured_subject}" if configured_subject else CHANGES_NOT_READ
     prefix = ""
     if not subjects:
         compared_paths = changes is not None and changes.paths_between_revisions
         prefix = ("Files changed between revisions: " if compared_paths
                   else "Files changed in the configured commit: ")
-    if compact:
-        return short_reason(prefix + entries[0], len(entries) - 1)
     shown = entries[:CHANGE_LIMIT]
     more = more_changes(len(entries))
     return prefix + " · ".join((*shown, more) if more else shown)
@@ -692,10 +673,8 @@ def _decode_recorded_changes(value: object) -> CachedChanges:
                            tuple(cast(list[str], paths)), compared_paths, legacy_commits)
 
 
-def _read_changes(cache: Path, watch: need.SourceWatch | None = None) -> dict[str, CachedChanges]:
+def _read_changes(cache: Path) -> dict[str, CachedChanges]:
     path = changes_path(cache)
-    if watch is not None:
-        watch.watch(path)
     try:
         value = cast(object, json.loads(path.read_text(encoding="utf-8")))
         if not isinstance(value, dict):
@@ -705,25 +684,17 @@ def _read_changes(cache: Path, watch: need.SourceWatch | None = None) -> dict[st
             try:
                 result[machine] = _decode_recorded_changes(changes)
             except (ValueError, KeyError, TypeError, RecursionError):
-                if watch is not None:
-                    watch.mark_incomplete()
+                continue
         return result
-    except FileNotFoundError:
-        if watch is not None and not watch.verified_absence(path):
-            watch.mark_incomplete()
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        if watch is not None:
-            watch.mark_incomplete()
-    return {}
+        return {}
 
 
-def read_recorded_changes(config: str | Path, *, watch: need.SourceWatch | None = None) -> dict[str, CachedChanges]:
+def read_recorded_changes(config: str | Path) -> dict[str, CachedChanges]:
     """Read both the current and legacy forms of the changes cache."""
     try:
-        return _read_changes(cache_path(config), watch)
+        return _read_changes(cache_path(config))
     except (OSError, ValueError, KeyError):
-        if watch is not None:
-            watch.mark_incomplete()
         return {}
 
 
@@ -757,22 +728,21 @@ def _with_saved_running_paths(answer: RebuildAnswer,
     return replace(answer, saved_running_paths=answer.saved_running_paths | paths)
 
 
-def read_compared_changes(config: str | Path, answer: RebuildAnswer, *,
-                          watch: need.SourceWatch | None = None) -> dict[str, ComparedChanges]:
+def read_compared_changes(config: str | Path, answer: RebuildAnswer) -> dict[str, ComparedChanges]:
     """Read change lists that match the two systems compared."""
     if not answer.configured_revision():
         return {}
-    return {machine: changes for machine, cached in read_recorded_changes(config, watch=watch).items()
+    return {machine: changes for machine, cached in read_recorded_changes(config).items()
             if (changes := matched_changes(answer, machine, cached)) is not None}
 
 
 def read(config: str | Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = time.time,
-         watch: need.SourceWatch | None = None) -> RebuildAnswer:
-    """Combine the cached comparison with open rebuild needs."""
-    answer = _read_cache(config, clock, watch=watch)
+         read_only: bool = False) -> RebuildAnswer:
+    """Combine cached comparisons and open rebuild needs. A read-only call leaves observations intact."""
+    answer = read_comparison_cache(config, clock, read_only=read_only)
     errors: list[str] = []
     try:
-        needs = tuple(need.read_needs(errors) if watch is None else need.read_needs(errors, watch=watch))
+        needs = tuple(need.read_needs(errors))
         machines = set(answer.machines) | {summary.newest["machine"] for summary in needs}
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         return replace(answer, needs=RebuildNeedsUnavailable(str(error)))
@@ -811,21 +781,18 @@ def _observation_lock(path: Path, report_close_failure: Callable[[Exception], No
 
 
 def _report_observation_failure(cache: Path, machine: str, error: Exception,
-                                report_failure: Callable[[str], None], watch: need.SourceWatch | None) -> None:
+                                report_failure: Callable[[str], None]) -> None:
     report_failure(f"rebuild observed needs: {cache}: {machine}: {error}")
-    if watch is not None:
-        watch.mark_incomplete()
 
 
 @contextmanager
-def _lock_observations(cache: Path, *, report_failure: Callable[[str], None] = _report_comparison_failure,
-                       watch: need.SourceWatch | None = None) -> Generator[set[str]]:
+def _lock_observations(cache: Path, *, report_failure: Callable[[str], None] = _report_comparison_failure) -> Generator[set[str]]:
     """Lock each machine in order and record failures through release."""
     unavailable: set[str] = set()
 
     def report_lock_failure(machine: str, error: Exception) -> None:
         unavailable.add(machine)
-        _report_observation_failure(cache, machine, error, report_failure, watch)
+        _report_observation_failure(cache, machine, error, report_failure)
 
     with ExitStack() as resources:
         for machine in MACHINES:
@@ -837,14 +804,10 @@ def _lock_observations(cache: Path, *, report_failure: Callable[[str], None] = _
         yield unavailable
 
 
-def _read_observed_need(path: Path, watch: need.SourceWatch | None) -> bool:
-    if watch is not None:
-        watch.watch(path)
+def _read_observed_need(path: Path) -> bool:
     try:
         data = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
-        if watch is not None and not watch.verified_absence(path):
-            raise
         return False
     if data is not True:
         raise ValueError("Invalid observed rebuild need.")
@@ -865,12 +828,11 @@ class ObservedMachineNeed:
 
 
 def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
-                          locked: bool, report_failure: Callable[[str], None],
-                          watch: need.SourceWatch | None = None) -> ObservedMachineNeed:
+                          locked: bool, report_failure: Callable[[str], None]) -> ObservedMachineNeed:
     comparison = machine_rebuild_need(answer, machine)
     try:
         path = observed_need_path(cache, machine)
-        observed = _read_observed_need(path, watch)
+        observed = _read_observed_need(path)
         comparison = machine_rebuild_need(answer, machine, observed_need=observed)
         if locked and machine not in answer.unreadable_comparisons:
             if observed and not comparison.needed:
@@ -878,35 +840,33 @@ def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
             elif not observed and comparison.needed and machine not in answer.compared:
                 atomic_file.atomic_sample(path, "true")
     except (OSError, ValueError, RecursionError) as error:
-        _report_observation_failure(cache, machine, error, report_failure, watch)
+        _report_observation_failure(cache, machine, error, report_failure)
         return ObservedMachineNeed(comparison.needed, True)
-    return ObservedMachineNeed(comparison.needed, not locked)
+    return ObservedMachineNeed(comparison.needed, False)
 
 
-def _read_cache(config: str | Path, clock: Callable[[], float], *,
-                watch: need.SourceWatch | None = None) -> RebuildAnswer:
+def read_comparison_cache(config: str | Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
     """Read the configured comparison cache without evaluating systems."""
     try:
         source = conf.path(config)
-        if watch is not None:
-            watch.watch(source)
         cache = cache_path(config)
     except (OSError, ValueError, KeyError) as error:
-        _report_cache_path_failure(Path(config), Path(config), error)
+        if not read_only:
+            _report_cache_path_failure(Path(config), Path(config), error)
         return RebuildAnswer((), False)
-    if not cache.exists():
+    if not read_only and not cache.exists():
         # Lock files beside a missing cache would change the folder that its watchers read.
-        answer = _read_cache_file(source, cache, clock, watch)
+        answer = _read_cache_file(source, cache, clock)
         if not answer.configured_revision():
             return answer
-    with _lock_observations(cache, watch=watch) as unavailable:
-        answer = _read_cache_file(source, cache, clock, watch)
+    with (nullcontext(set[str]()) if read_only else _lock_observations(cache)) as unavailable:
+        answer = _read_cache_file(source, cache, clock, read_only=read_only)
         if answer.configured_revision():
-            answer = _with_saved_running_paths(answer, lambda: _read_changes(cache, watch))
+            answer = _with_saved_running_paths(answer, lambda: _read_changes(cache))
             compared: list[str] = []
             for machine in MACHINES:
-                result = _observe_machine_need(cache, machine, answer, locked=machine not in unavailable,
-                                               report_failure=_report_comparison_failure, watch=watch)
+                result = _observe_machine_need(cache, machine, answer, locked=not read_only and machine not in unavailable,
+                                               report_failure=_report_comparison_failure)
                 if result.needed:
                     compared.append(machine)
                 if result.unavailable:
@@ -961,21 +921,20 @@ def _decode_machine_comparison(machine: str, marker: RebuildNeedMarker, *,
     return DecodedMachineComparison(marker is RebuildNeedMarker.VALID, outcome, reading, path)
 
 
-def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float],
-                     watch: need.SourceWatch | None) -> RebuildAnswer:
+def _read_cache_file(config: Path, cache: Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
     """Read the comparison cache without evaluating systems."""
     try:
-        if watch is not None:
-            watch.watch(cache)
         with cache.open(encoding="utf-8") as stream:
             lines = stream.read().splitlines()
             stamp = os.fstat(stream.fileno())
         config_stamp = config.stat()
     except (OSError, ValueError) as error:
-        _report_cache_path_failure(config, cache, error)
+        if not read_only:
+            _report_cache_path_failure(config, cache, error)
         return RebuildAnswer((), True)
-    with _cache_path_failure_lock:
-        _ = _cache_path_failures.pop(config, None)
+    if not read_only:
+        with _cache_path_failure_lock:
+            _ = _cache_path_failures.pop(config, None)
     try:
         if len(lines) < 4 or not lines[1].isascii() or not lines[1].isdecimal():
             return RebuildAnswer((), True)
@@ -1115,21 +1074,49 @@ def _refresh_expected_systems(settings: RebuildSettings, answer: RebuildAnswer, 
     return EvaluationFailure(commit, source, clock(), tuple(current))
 
 
+def start_refresh(config: str | Path) -> bool:
+    """Start one refresh unless one runs. True when a refresh runs after this call.
+
+    The reader takes the refresh lock and passes it to the refresh, so no second reader starts one (List 2924).
+    """
+    try:
+        source = conf.path(config)
+        lock = cache_path(config).with_suffix(".lock").open("a")
+    except (OSError, ValueError, KeyError):
+        return False
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        try:
+            _ = subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__).resolve()), "refresh", "--config", str(source),
+                 "--locked-fd", str(lock.fileno())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=(lock.fileno(),), start_new_session=True,
+            )
+        except OSError:
+            return False
+    return True
+
+
 def write(config: str | Path, run: CommandRunner = command_output, *, clock: Callable[[], float] = time.time,
-          report_failure: Callable[[str], None] = _report_comparison_failure) -> None:
-    """Refresh the configured cache without concurrent evaluations."""
+          report_failure: Callable[[str], None] = _report_comparison_failure, locked: bool = False) -> None:
+    """Refresh the configured cache without concurrent evaluations. locked: the caller holds the refresh lock."""
     try:
         source = conf.path(config)
         cache = cache_path(config)
     except (OSError, ValueError, KeyError):
         return
     cache.parent.mkdir(parents=True, exist_ok=True)
-    with cache.with_suffix(".lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
-        answer = _read_cache_file(source, cache, clock, None)
+    with nullcontext() if locked else cache.with_suffix(".lock").open("a") as lock:
+        if lock is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+        answer = _read_cache_file(source, cache, clock)
         if not answer.refresh_due:
             return
         began = time.time_ns()
@@ -1190,6 +1177,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("mode", choices=("read", "refresh"))
     _ = parser.add_argument("--config", type=Path)
+    _ = parser.add_argument("--locked-fd", type=int, help="the open refresh lock that start_refresh passes")
     args = parser.parse_args(argv)
     config = cast("Path | None", getattr(args, "config")) or DEFAULT_CONFIG
     mode = cast(str, getattr(args, "mode"))
@@ -1201,8 +1189,11 @@ def main(argv: list[str]) -> int:
             syslog.syslog(syslog.LOG_WARNING, message)
 
         syslog.openlog("rebuild-refresh")
-        write(config, command_output, report_failure=report_failure)
-        write_changes(config)
+        locked_fd = cast("int | None", getattr(args, "locked_fd"))
+        # The refresh holds the lock until it ends: its readers keep the old rows until then.
+        with nullcontext() if locked_fd is None else os.fdopen(locked_fd, "a"):
+            write(config, command_output, report_failure=report_failure, locked=locked_fd is not None)
+            write_changes(config)
     return 0
 
 

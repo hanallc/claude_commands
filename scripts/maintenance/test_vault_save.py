@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import override
+from typing import cast, override
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -21,6 +21,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import vault_commit, vault_save
 from scripts.maintenance.settings import Part
+from scripts.production import duty_alert, staff
 
 
 def job_config_fixture() -> str:
@@ -57,11 +58,16 @@ class VaultSaveTests(unittest.TestCase):
         self.vault.mkdir(parents=True)
         self.origin.mkdir()
         _ = write_config_fixture(root / "agent_notes.conf", job_config_fixture())
+        _ = write_config_fixture(root / "user_zone.conf")
         _ = (root / "main_push_lock.conf").write_text("# whole: 1..\nrecord_days=1\n")
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(root),
             "CONF_DIR": str(root),
+            "STAFF_FILE": str(root / "staff.json"),
         }, clear=True))
+        _ = (root / "staff.json").write_text('{"schema": 2, "rows": []}\n', encoding="utf-8")
+        _ = self.enterContext(patch.object(vault_save, "producer_folders", return_value=tuple(
+            self.vault / name for name in ("bob", "brain", "dwight", "morty"))))
         _ = self.git("init", "-q", "-b", "main")
         _ = self.git("init", "-q", "--bare", "-b", "main", repo=self.origin)
         self.write(".gitignore", ".obsidian/\nsettings.local.json\n")
@@ -307,10 +313,152 @@ class VaultSaveTests(unittest.TestCase):
         self.write("reviewed.md", "Unstaged user content.\n")
         self.write("unrelated.md", "Pending vault text.\n")
         code, output, errors = self.command()
-        self.assertEqual(code, 0, errors)
-        self.assertIn("the index has staged changes", output)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the index has staged changes. 1 changed text files stay uncommitted.", errors)
+        self.assertIn("Staged: reviewed.md", errors)
         self.assertEqual(self.git("show", ":reviewed.md"), "Staged user content.")
-        self.assertEqual(self.git("status", "--short"), "AM reviewed.md\n?? unrelated.md")
+        self.assertEqual(self.git("show", "HEAD:unrelated.md"), "Pending vault text.")
+        self.assertEqual(self.git("status", "--short"), "AM reviewed.md")
+
+    def test_an_index_entry_older_than_head_fails_the_first_run_and_the_other_text_is_saved(self) -> None:
+        # List 2584: the live index held a copy of one note older than HEAD, and the save reported ok for 6 days.
+        self.mark_first_save_published()
+        self.write("bob/synthesis.md", "Line one.\n")
+        self.assertEqual(self.command()[0], 0)
+        older = self.git("rev-parse", ":bob/synthesis.md")
+        self.write("bob/synthesis.md", "Line one.\nLine two.\n")
+        self.assertEqual(self.command()[0], 0)
+        _ = self.git("update-index", "--cacheinfo", f"100644,{older},bob/synthesis.md")
+        self.write("bob/synthesis.md", "Line one.\nLine two.\nLine three.\n")
+        self.write("dwight/open.md", "Pending vault text.\n")
+        code, output, errors = self.command()
+        self.assertEqual(code, 1, output)
+        self.assertIn("Staged: bob/synthesis.md", errors)
+        self.assertEqual(self.git("show", "HEAD:dwight/open.md"), "Pending vault text.")
+        self.assertEqual(self.git("rev-parse", ":bob/synthesis.md"), older)
+
+    def test_a_write_during_the_commit_leaves_no_index_entry_older_than_head(self) -> None:
+        self.mark_first_save_published()
+        self.write("bob/synthesis.md", "Line one.\n")
+        self.assertEqual(self.command()[0], 0)
+        older = self.git("rev-parse", ":bob/synthesis.md")
+        self.write("bob/synthesis.md", "Line one.\nLine two.\n")
+        commit_paths = vault_save.with_paths
+
+        def racing_commit(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+            commit_paths(vault, paths, *args, env=env)
+            if args[0] == "commit":
+                # The real index keeps the bytes from before the write; the commit has the bytes after it.
+                _ = self.git("update-index", "--cacheinfo", f"100644,{older},bob/synthesis.md")
+
+        with patch.object(vault_save, "with_paths", racing_commit):
+            code, output, errors = self.command()
+        self.assertEqual(code, 0, errors)
+        self.assertIn("Saved 1 paths", output)
+        self.assertEqual(self.git("rev-parse", ":bob/synthesis.md"), self.git("rev-parse", "HEAD:bob/synthesis.md"))
+        self.assertEqual(self.git("status", "--short"), "")
+
+    def delete_before(self, step: str, *names: str) -> None:
+        """Delete the files just before the first Git call of this step that names paths."""
+        with_paths = vault_save.with_paths
+        pending = set(names)
+
+        def racing(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+            if args[0] == step:
+                for name in pending:
+                    (self.vault / name).unlink()
+                pending.clear()
+            with_paths(vault, paths, *args, env=env)
+
+        _ = self.enterContext(patch.object(vault_save, "with_paths", racing))
+
+    def test_a_new_file_deleted_before_the_commit_leaves_no_index_entry(self) -> None:
+        # List 5918: the commit had nothing to save, failed, and left the intent-to-add entry in the index.
+        self.mark_first_save_published()
+        self.write("other.md", "Another session marks this note.\n")
+        _ = self.git("add", "--intent-to-add", "other.md")
+        self.write("staged.md", "Another session stages this note.\n")
+        _ = self.git("add", "staged.md")
+        self.write("other.png", "This fixture is not text.\n")
+        _ = self.git("add", "--intent-to-add", "other.png")
+        (self.vault / "other.md").unlink()
+        (self.vault / "staged.md").unlink()
+        index = self.git("ls-files", "--stage")
+        head = self.git("rev-parse", "HEAD")
+        self.write("short.md", "Delete this note during the save.\n")
+        self.delete_before("commit", "short.md")
+        code, output, errors = self.command()
+        self.assertEqual((code, output, errors), (0, "The vault has no text changes.\n", ""))
+        self.assertEqual(self.git("ls-files", "--stage"), index)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_a_new_file_deleted_before_the_commit_does_not_stop_the_other_text(self) -> None:
+        self.mark_first_save_published()
+        names = ("gone.md", "kept.md", "later.md")
+        for size in (1, vault_save.PATH_BATCH):
+            with self.subTest(batch=size), patch.object(vault_save, "PATH_BATCH", size):
+                for name in names:
+                    self.write(name, f"Batches of {size}.\n")
+                self.write("remove.md", f"Changed text, batches of {size}.\n")
+                self.delete_before("commit", "gone.md")
+                code, output, errors = self.command()
+                self.assertEqual(code, 0, errors)
+                self.assertIn("Saved 3 paths", output)
+                for name in ("kept.md", "later.md"):
+                    self.assertEqual(self.git("show", f"HEAD:{name}"), f"Batches of {size}.")
+                self.assertEqual(self.git("show", "HEAD:remove.md"), f"Changed text, batches of {size}.")
+                self.assertEqual(self.git("ls-files", "gone.md"), "")
+                self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_new_file_deleted_before_the_add_does_not_stop_the_other_text(self) -> None:
+        self.mark_first_save_published()
+        self.write("gone.md", "Delete this note during the save.\n")
+        self.write("kept.md", "Save this note.\n")
+        self.delete_before("add", "gone.md")
+        code, output, errors = self.command()
+        self.assertEqual(code, 0, errors)
+        self.assertIn("Saved 1 paths", output)
+        self.assertEqual(self.git("show", "HEAD:kept.md"), "Save this note.")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_failed_commit_leaves_no_intent_entry_and_the_next_run_saves(self) -> None:
+        self.mark_first_save_published()
+        hook = self.vault / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        _ = hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o700)
+        self.write("note.md", "Save this note.\n")
+        code, _, errors = self.command()
+        self.assertEqual(code, 1)
+        self.assertIn("git commit failed", errors)
+        self.assertEqual(self.git("status", "--porcelain"), "?? note.md")
+        hook.unlink()
+        self.assertEqual(self.command()[0], 0)
+        self.assertEqual(self.git("show", "HEAD:note.md"), "Save this note.")
+
+    def test_a_stop_on_two_runs_in_a_row_alerts_the_duty_holder_once(self) -> None:
+        self.mark_first_save_published()
+        self.write("reviewed.md", "Staged user content.\n")
+        _ = self.git("add", "reviewed.md")
+        recipient = duty_alert.Recipient(staff.StaffId("holder"))
+        with (patch.object(duty_alert, "recipient", return_value=recipient) as lookup,
+              patch.object(vault_save, "send_message") as send):
+            self.assertEqual(self.command()[0], 1)
+            send.assert_not_called()
+            self.assertEqual(self.command()[0], 1)
+            self.assertEqual(self.command()[0], 1)
+        lookup.assert_called_once_with(staff.Duty.VAULT_SAVE_ALERTS)
+        send.assert_called_once()
+        address, sender, message = cast(tuple[str, str, str], send.call_args.args)
+        self.assertEqual((address, sender), (recipient.address, "vault_save"))
+        self.assertIn("Reason: the index has staged changes.", message)
+        self.assertIn(f"git -C {self.vault} restore --staged -- <path>", message)
+        self.assertTrue(message.endswith("\nreviewed.md"))
+        _ = self.git("restore", "--staged", "--", "reviewed.md")
+        code, output, errors = self.command()
+        self.assertEqual(code, 0, errors)
+        self.assertIn("Saved 1 paths", output)
+        self.assertFalse((self.vault / ".git" / vault_save.STOP_STATE).exists())
 
     def test_vault_save_defers_during_bisect(self) -> None:
         self.mark_first_save_published()
@@ -319,8 +467,8 @@ class VaultSaveTests(unittest.TestCase):
         self.assertEqual(self.git("branch", "--show-current"), "main")
         self.write("pending.md", "Keep this change pending.\n")
         code, output, errors = self.command()
-        self.assertEqual(code, 0, errors)
-        self.assertIn("deferred", output)
+        self.assertEqual(code, 1, output)
+        self.assertIn("Vault save stopped: main is unavailable. 1 changed text files stay uncommitted.", errors)
         self.assertEqual(self.git("rev-parse", "HEAD"), head)
 
     def test_vault_save_rejected_scan_leaves_index_and_objects_unchanged(self) -> None:
