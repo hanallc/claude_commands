@@ -4408,12 +4408,39 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     self.assertNotIn(self.sources[3], copy.files_naming(copy.synced_commit(), "path", ("*.rs", "*.md")))
                 with self.assertRaisesRegex(style_ledger.LedgerError, "path must be relative"):
                     _ = copy.ticket_yield("7001", "../outside")
-                self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
+                rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+                method = "_proof_read" if rust else "_yielded_findings"
+                read = cast(Callable[..., object], getattr(copy, method))
+                attempts = 0
+
+                def change_ticket(*args: object, **kwargs: object) -> object:
+                    nonlocal attempts
+                    result = read(*args, **kwargs)
+                    attempts += 1
+                    if attempts == 1:
+                        with closing(sqlite3.connect(copy.database)) as peer, peer:
+                            _ = peer.execute("UPDATE tickets SET updated_at='changed' WHERE id='7001'")
+                    return result
+
+                def catalog() -> dict[str, object]:
+                    return _rule_request.read("rule_catalog", global_root=str(self.rule_dir), names=["missing"])
+
+                with (_rule_request.session() if rust else nullcontext(),
+                      mock.patch.object(copy, method, side_effect=change_ticket)):
+                    before = catalog() if rust else None
+                    with (mock.patch.object(subprocess, "Popen", side_effect=AssertionError("reader restarted"))
+                          if rust else nullcontext()):
+                        self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
+                        if rust:
+                            self.assertEqual(catalog(), before)
+                self.assertEqual(attempts, 2)
                 if files:
                     self.assertNotIn(self.sources[3], copy.open_ticket_reservation(copy.ticket_get("7001")).paths, copy.database)
             self.assertIn(copy.ticket_get("7001"), copy.proposal_tickets())
-            self.assertEqual(copy.ticket_yield("7001", self.sources[2]), ())
-            self.assertEqual(copy.ticket_yield("7001", "./" + self.sources[2]), ())
+            with (mock.patch.object(_rule_request, "read", side_effect=AssertionError("reader called")),
+                  mock.patch.object(subprocess, "Popen", side_effect=AssertionError("process started"))):
+                self.assertEqual(copy.ticket_yield("7001", self.sources[2]), ())
+                self.assertEqual(copy.ticket_yield("7001", "./" + self.sources[2]), ())
 
         def yield_named(copy: style_ledger.Ledger) -> None:
             for names, reason in (((), "at least one"), (("missing",), "does not belong"),
@@ -4422,6 +4449,22 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     _ = copy.ticket_yield_findings("7001", names)
             self.assertEqual(copy.ticket_yield_findings("7001", (named,)), (style_ledger.YieldedFinding(named, "named"),))
             self.assertEqual(copy.ticket_yield_findings("7001", (named,)), ())
+
+        def yield_read(copy: style_ledger.Ledger) -> None:
+            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+            with (mock.patch.object(subprocess, "Popen", side_effect=AssertionError("process started"))
+                  if rust else nullcontext()):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "is not in ticket files"):
+                    _ = copy.ticket_yield("14", self.sources[2])
+                self.assertEqual(copy.ticket_yield("14", self.sources[1]), ())
+                self.assertEqual(copy.ticket_yield("14", self.sources[1]), ())
+
+        seed = self.ledger()
+        seed.set_tip(self.initial_tip, "main")
+        seed.ticket_add("14", ticket_owner_id("read"), "read", "names", "crates/alpha",
+                        list(self.sources[:2]), [self.rule("read")])
+        seed.ticket_assign("14", "main")
+        self.compare_ticket_writers(seed, ("yield-path", "reservation"), yield_read)
 
         for kept, files in (
             ((self.sources[0], "type", "u8", "u16"), {}),
