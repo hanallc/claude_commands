@@ -4227,7 +4227,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         return review_save_bug.SavePage.REVIEW
 
     def review_failure_fields(self, reason: str, key: str | list_page.ListActionRequest,
-                              attempt: str) -> dict[str, object]:
+                              attempt: str, *, action: str = "") -> dict[str, object]:
         """Record an authenticated failure and name the current duty holder."""
         result: dict[str, object] = {}
         try:
@@ -4235,7 +4235,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 page, card = review_save_bug.SavePage.STUDIO, f"{key.keeper}/{key.identity}"
             else:
                 page, card = self.review_save_page(), key
-            if (notice := review_save_bug.save_failed(page, card, reason, attempt)) is not None:
+            if (notice := review_save_bug.save_failed(page, card, reason, attempt, action=action)) is not None:
                 result.update(notice)
         except (OSError, ValueError, RuntimeError):
             result['alert_pending'] = True
@@ -4503,7 +4503,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def report_review_failure(self, reason: str, fields: dict[str, list[str]], attempt: str) -> None:
         try:
             if self.signed_review_save(fields):
-                _ = self.review_failure_fields(reason, fields['row'][0], attempt or secrets.token_hex(16))
+                _ = self.review_failure_fields(reason, fields['row'][0], attempt or secrets.token_hex(16),
+                                               action=fields['outcome'][0])
         except (OSError, ValueError) as error:
             print(f"review-links Review save report: {error}", file=sys.stderr)
 

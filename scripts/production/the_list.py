@@ -3920,9 +3920,22 @@ def _read_question_route_log(log: str, number: int) -> Iterator[ItemChange]:
         yield read(rest.partition("\n")[0])
 
 
+def exchange_naming(*keys: str) -> tuple[str, ...]:
+    """Name the last part of each source key for a scan of the rows that hold it.
+
+    A row can hold a key in an encoded link. The last part stays the same in each encoding.
+    A last part that a link can encode selects every row.
+    """
+    parts = tuple(dict.fromkeys(key.rpartition("/")[2] for key in keys))
+    return parts if all(re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in parts) else ()
+
+
 def scan_exchange_destinations(key: str, *, linked: list_destination.ListDestination | NextNumber = NextNumber.AVAILABLE
                                ) -> tuple[ScannedListRow, ...]:
-    """Read the List. Skip a damaged row only if its saved routes exclude this source."""
+    """Read the rows that name this source, its linked row and its reserved row.
+
+    Skip a damaged row only if its saved routes exclude this source.
+    """
     def unrelated(keeper: staff.StaffId, identity: str) -> bool:
         try:
             destination = list_destination.ListDestination(keeper, int(identity[1:]))
@@ -3952,7 +3965,19 @@ def scan_exchange_destinations(key: str, *, linked: list_destination.ListDestina
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return False
 
-    return list_records.scan_list_records(skip_unreadable=unrelated)
+    rows = list_records.scan_list_records(naming=exchange_naming(key), skip_unreadable=unrelated)
+    known = [linked] if isinstance(linked, list_destination.ListDestination) else []
+    # A caller that needs the reservation reads it again and reports its damage.
+    with suppress(OSError, ValueError):
+        if isinstance(reserved := exchange_reservation(key), ExchangeDestination):
+            known.append(reserved.destination)
+    missing = [destination for destination in unique_destinations(known)
+               if not any(same_destination(row.destination, destination) for row in rows)]
+    if not missing:
+        return rows
+    numbered = list_records.scan_list_records(only_items=frozenset(f"L{destination.number}" for destination in missing),
+                                              skip_unreadable=unrelated)
+    return (*rows, *(row for row in numbered if any(same_destination(row.destination, destination) for destination in missing)))
 
 
 class ReservedNewExchangeRow(Enum):

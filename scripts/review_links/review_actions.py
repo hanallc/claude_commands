@@ -555,6 +555,64 @@ def replay_list_question_action(root: Path, key: str, action: str, words: str, r
     return _saved_question_action(row.keeper, row.item, prior, status)
 
 
+def _question_answer(record: update_registration.QuestionRecord, row: list_records.ScannedListRow | None) -> str | None:
+    """Read nate's last saved answer to a closed question."""
+    if row is not None and row.item.conversation is not None:
+        for message in reversed(row.item.conversation.messages):
+            if message.sender is list_exchange.Nate.USER and message.action is list_exchange.ConversationAction.ANSWER:
+                return message.words
+    for event in reversed(review_events.decode(record.item.get('review_log', ''))):
+        if event.who == 'nate' and event.words.startswith('answer: '):
+            return event.words.removeprefix('answer: ')
+    return None
+
+
+def save_later_question_words(root: Path, key: str, action: str, words: str, request: str,
+                              status: change_page.DeliveryStatus
+                              ) -> tuple[ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
+    """Accept words for a question that already has nate's answer (List 5988).
+
+    The same answer gives the saved result. Other words stay on the List item and go to the asker.
+    """
+    from scripts.review_links.answer_sources import file_saved_question, filed_question_row
+
+    if not key.startswith('question/') or action not in ('answer', 'feedback', 'question') or not words.strip():
+        return None
+    members = staff.snapshot()
+    try:
+        item = review_items.read_reply_target(root, key, members)
+    except review_items.ReviewRecordMissing:
+        return None
+    if not isinstance(source := item.source, review_items.QuestionSource):
+        return None
+    record = source.record
+    if record.status != 'closed' or 'review_submission' in record.item:
+        return None
+    row = filed_question_row(record)
+    answer = _question_answer(record, row)
+    if answer is None:
+        return None
+    if row is None:
+        # A server stop can leave a saved answer without its List row.
+        file_saved_question(record, members)
+        row = filed_question_row(record)
+    if action != 'question' and words.strip() == answer.strip():
+        return change_page.NoMessageDelivery(), answer
+    if row is None:
+        raise OSError('The List item of this question is unavailable.')
+    route = change_browser.shown_question_route(record, members)
+    known = isinstance(route, change_browser.QuestionRoute)
+    recipient = change_browser.question_receiver(route.owner, 'answer', route.relay) if known else record.asker
+    message = (change_browser.question_message('answer', route.production.name if known else '', item.title,
+                                               route.relay.unit if known else '', words.strip(), item.key)
+               + '\nThese words came after the saved answer: ' + answer.strip())
+    digest = hashlib.sha256('\0'.join((key, action, request or words.strip())).encode()).hexdigest()
+    notice = list_records.PageFeedback(f'later-words-{digest}', message, action='action-words', recipient=recipient,
+                                       origin=list_records.PageNoticeOrigin.CLI, carries_action_words=True)
+    saved = the_list.save_feedback(row.keeper, row.item.id, notice)
+    return StudioNoticeDelivery(row.keeper, row.item.id, saved.request, status), words
+
+
 @dataclass(frozen=True)
 class ListFeedbackDelivery:
     keeper: staff.StaffId

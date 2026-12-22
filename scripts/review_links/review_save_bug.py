@@ -425,10 +425,13 @@ def _clear(key: str, source: str = "", *, now: datetime | None, observed: float 
         _deliver(key, now)
 
 
-def save_failed(page: SavePage, card: str, reason: str, attempt: str, *,
+def save_failed(page: SavePage, card: str, reason: str, attempt: str, *, action: str = "",
                 now: datetime | None = None) -> SaveNotice | None:
-    identity = card if re.fullmatch(r"[\w.-]+/[CQIL]?[0-9]+", card) else "unavailable"
+    """Record a failed save and name its card and its action. The action is empty when only the browser saw the failure."""
+    identity = card if re.fullmatch(r"[\w.-]+/[CQIL]?[0-9]+|question/[\w.-]+/[QL][0-9]+[.]md", card) else "unavailable"
     location = f"Page: {page}. Card: {identity}." if page in CARD_PAGES else f"Page: {page}."
+    if re.fullmatch(r"[a-z][a-z ]{0,29}", action):
+        location += f" Action: {action}."
     notice = _record(page.value, f"{page} save failed", location, reason, attempt, now=now)
     if notice is None:
         return None
