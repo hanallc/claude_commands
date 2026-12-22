@@ -4620,7 +4620,7 @@ class Ledger:
                     raise LedgerError(f"{reference}: no unique staff entry")
                 raise LedgerError(f"{reference}: staff ticket ownership is unavailable")
             except (LedgerError, staff.StaffUnreadable) as error:
-                owners[reference] = reference
+                owners[reference] = identity
                 if report:
                     print(f"anomaly: {reference}: " + " ".join(str(error).splitlines()))
         return owners
@@ -4702,7 +4702,13 @@ class Ledger:
                        for batch, members in groups.items() for ticket in members]
         changes: list[str] = []
         paths = set(references)
-        if identities:
+        if writer is not None:
+            scan, targets = cast(tuple[bool, list[str]], _decision(
+                writer, "staff-sources", bool(identities), bool(references), list(owners.values())))
+        else:
+            scan = bool(identities)
+            targets = [] if references else sorted(set(owners.values()))
+        if scan:
             from scripts.direct import phase_reservation
 
             if writer is None:
@@ -4715,20 +4721,27 @@ class Ledger:
                     paths.add(path)
             # These files belong to this ledger, rather than a guessed unit folder.
             paths.update((self.database.parent / "bulk_review").glob("*.json"))
-            if not references:
+            if targets:
                 from scripts.agents import remote
                 from scripts.production import unit_config
 
-                for identity in sorted(set(owners.values())):
+                for identity in targets:
                     if self.staff_resolver().record.by_id(staff.StaffId(identity)) is None:
                         continue
                     row = self.unit_row(identity)
                     resolver = self.staff_resolver()
-                    if row.kind == "showrunner":
+                    production = (row.kind == "showrunner" if writer is None else
+                                  _decision(writer, "staff-kind", row.kind) == "production")
+                    if production:
                         document = resolver.production_doc(row)
-                        if not isinstance(document, session_staff.ProductionDoc):
+                        if writer is not None:
+                            _ = _decision(writer, "staff-location", row.name, remote.local_machine(),
+                                          document.machine if isinstance(document, session_staff.ProductionDoc) else "",
+                                          "" if isinstance(document, session_staff.ProductionDoc) else str(document))
+                            document = cast(session_staff.ProductionDoc, document)
+                        elif not isinstance(document, session_staff.ProductionDoc):
                             raise LedgerError(f"{row.name}: migration references unavailable: {document}")
-                        if document.machine != remote.local_machine():
+                        elif document.machine != remote.local_machine():
                             raise LedgerError(f"{row.name}: migrate references on {document.machine}")
                         paths.add(document.path)
                         for line in _git(self.repo, "worktree", "list", "--porcelain").splitlines():
@@ -4740,11 +4753,18 @@ class Ledger:
                         continue
                     tree = resolver.unit_worktree(row)
                     config = resolver.unit_config(row)
-                    if not isinstance(tree, (staff.PresentWorktree, staff.RemovedWorktree)):
+                    if writer is not None:
+                        available = isinstance(tree, (staff.PresentWorktree, staff.RemovedWorktree))
+                        _ = _decision(writer, "staff-location", row.name, remote.local_machine(),
+                                      tree.machine if available else "", "no worktree" if not available else
+                                      "" if isinstance(config, unit_config.UnitConfig) else str(config))
+                        tree = cast(staff.PresentWorktree | staff.RemovedWorktree, tree)
+                        config = cast(unit_config.UnitConfig, config)
+                    elif not isinstance(tree, (staff.PresentWorktree, staff.RemovedWorktree)):
                         raise LedgerError(f"{row.name}: migration references unavailable: no worktree")
-                    if tree.machine != remote.local_machine():
+                    elif tree.machine != remote.local_machine():
                         raise LedgerError(f"{row.name}: migrate references on {tree.machine}")
-                    if not isinstance(config, unit_config.UnitConfig):
+                    elif not isinstance(config, unit_config.UnitConfig):
                         raise LedgerError(f"{row.name}: migration references unavailable: {config}")
                     if isinstance(config.plan, unit_config.PlanFile):
                         paths.add(tree.path / config.plan.path)
@@ -4752,19 +4772,31 @@ class Ledger:
                     if intent.exists():
                         paths.add(intent)
         pattern = (re.compile(r"(?<![\w-])(?:" + "|".join(re.escape(key) for key in sorted(identities, key=len, reverse=True))
-                              + r")(?![\w-])") if identities else None)
+                              + r")(?![\w-])") if writer is None and identities else None)
         for path in sorted(paths):
             original = path.read_text(encoding="utf-8")
-            content = pattern.sub(lambda match: identities[match.group()], original) if pattern is not None else original
             target = path
-            if path.parent == self.database.parent / "bulk_review" and path.stem in identities:
-                target = path.with_stem(identities[path.stem])
-            if content != original or target != path:
-                # Check the current owner before each reference publication.
+            review = path.parent == self.database.parent / "bulk_review"
+            if writer is not None:
+                publish, content, stem = cast(tuple[bool, str, str], _decision(
+                    writer, "staff-reference", identities, original, review, path.stem))
+                if stem != path.stem:
+                    target = path.with_stem(stem)
+            else:
+                content = pattern.sub(lambda match: identities[match.group()], original) if pattern is not None else original
+                if review and path.stem in identities:
+                    target = path.with_stem(identities[path.stem])
+                publish = content != original or target != path
+            if publish:
                 self._check_migration_owners(owners)
-                if target != path and target.exists() and target.read_text(encoding="utf-8") != content:
-                    raise LedgerError(f"{target}: migration target has different content")
-                if not target.exists() or target.read_text(encoding="utf-8") != content:
+                if writer is not None:
+                    existing = target.read_text(encoding="utf-8") if target.exists() else None
+                    write = bool(_decision(writer, "staff-target", str(target), content, existing, target != path))
+                else:
+                    if target != path and target.exists() and target.read_text(encoding="utf-8") != content:
+                        raise LedgerError(f"{target}: migration target has different content")
+                    write = not target.exists() or target.read_text(encoding="utf-8") != content
+                if write:
                     write_text_atomic(target, content)
                 if target != path:
                     from scripts.lib.atomic_file import sync_folder
@@ -4820,7 +4852,10 @@ class Ledger:
 
     def _check_migration_owners(self, owners: Mapping[str, str]) -> None:
         self._staff_resolver = None
-        if self._migration_owners(report=False) != owners:
+        current = self._migration_owners(report=False)
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "staff-ownership", owners, current)
+        elif current != owners:
             raise LedgerError("staff ownership changed; rerun the migration")
 
     def next_ticket_id(self) -> str:

@@ -1488,11 +1488,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                   self.assertRaisesRegex(style_ledger.LedgerError, "migrate references on remote")):
                 _ = copy.migrate_staff_ids()
             reference = copy.database.with_suffix(".json")
-            _ = reference.write_text('["old-unit-1"]')
+            _ = reference.write_text('["old-unit-1", "old-unit-1-more", "éold-unit-1", "(old-unit-1)"]')
             self._check_writer_rollback(copy, "UPDATE ON ticket_counter",
                                         lambda: copy.migrate_staff_ids(references=(reference,)))
             self.assertEqual(copy.migrate_staff_ids(references=(reference,)), (str(copy.database),))
-            identity, = cast(list[str], json.loads(reference.read_text()))
+            identity, *unchanged = cast(list[str], json.loads(reference.read_text()))
+            self.assertEqual(unchanged, ["old-unit-1-more", "éold-unit-1", f"({identity})"])
             self.assertEqual(copy.ticket_get(identity)["unit"], str(first.id))
             before = self.ledger_contents(copy)
             self.assertEqual(copy.migrate_staff_ids(references=(reference,)), ())
