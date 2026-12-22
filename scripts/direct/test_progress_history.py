@@ -5060,6 +5060,26 @@ with patch.object(fcntl, "flock", admission):
             self.assertEqual([event["launcher_command"] for event in finished],
                              [["bash", "assign.sh", role, "prompt with spaces", "--literal=$HOME"] for role in roles])
 
+    def test_repeated_launch_finishes_the_open_pass_with_its_original_task(self) -> None:
+        for task in ("worker.impl", "direct.impl"):
+            with self.subTest(task=task):
+                name = "old-task-" + task
+                session = self.start_run(name, 41_000)
+                self.start_phase(session, 41_010)
+                command = ["bash", "assign.sh", "--role", "implement"]
+                self.start_slot_pass(session, "impl", "impl", 41_020, "gpt-called", 0,
+                                     "--called-task", task, "--launcher-command", json.dumps(command))
+                opened = self.pass_slots(session)["impl"]
+                for retry in (task, "worker.implement"):
+                    self.start_slot_pass(session, "impl", "impl", 41_030, "gpt-called", 0,
+                                         "--called-task", retry)
+                    self.assertEqual(self.pass_slots(session)["impl"], opened)
+                self.finish_slot_pass(session, "impl", "completed", 41_040)
+                finished, = self.pass_events(name, "pass_finished")
+                self.assertEqual(finished["pass_instance_id"], opened["instance_id"])
+                self.assertEqual(finished["called_task"], task)
+                self.assertEqual(finished["launcher_command"], command)
+
     def test_launcher_recovery_keeps_the_active_pass_and_saved_command(self) -> None:
         for status, finished_at, minutes in (("active", 41_040, 0), ("error", 41_140, 1)):
             with self.subTest(status=status):
@@ -5196,17 +5216,22 @@ with patch.object(fcntl, "flock", admission):
         parent = fixture_member("showrunner", name="called-parent")
         prompt = self.root / "called-prompt.txt"
         atomic_file.write_text_atomic(prompt, "Read the requested files.\n")
-        cases = (("impl", progress_history.CalledAgent("codex", "gpt-called", "high"),
+        unknown = {"family": "unknown", "model": "unknown", "effort": "unset"}
+        cases = (("impl", "worker.implement", progress_history.CalledAgent("codex", "gpt-called", "high"),
                   {"family": "codex", "model": "gpt-called", "effort": "high"}),
-                 ("test", progress_history.CALLED_AGENT_NOT_RECORDED,
-                  {"family": "unknown", "model": "unknown", "effort": "unset"}))
-        for index, (slot, called, expected) in enumerate(cases):
+                 ("test", "worker.test", progress_history.CALLED_AGENT_NOT_RECORDED, unknown),
+                 ("review", "worker.review", progress_history.CALLED_AGENT_NOT_RECORDED, unknown),
+                 ("astra-designer", "designer", progress_history.CALLED_AGENT_NOT_RECORDED, unknown),
+                 ("astra-reviewer", "design_reviewer", progress_history.CALLED_AGENT_NOT_RECORDED, unknown))
+        for index, (slot, task, called, expected) in enumerate(cases):
             member = fixture_worker(slot, parent.id, runtime_id=fixture_runtime_id(f"called-{slot}"))
             with self.subTest(slot=slot), patch.dict(os.environ, {"UNIT_NOW_EPOCH": str(41_020 + index * 20)}):
                 _ = progress_history.begin_dispatch(session, slot=slot, phase="3", role=cast(staff.WorkerRole, slot),
                     worker_name=member.name, worker_id=member.id, launcher_command=["assign.sh"],
                     prompt=prompt, kind="broad", lens="contract", called=called)
                 started = self.pass_events("called-model", "pass_started")[-1]
+                self.assertEqual(started["called_task"], task)
+                self.assertEqual(self.pass_slots(session)[slot]["called_task"], task)
                 agent = cast(dict[str, object], started["called_agent"])
                 self.assertEqual({key: agent[key] for key in expected}, expected)
 
@@ -5448,6 +5473,8 @@ with patch.object(fcntl, "flock", admission):
         self.assertEqual(record["instance_id"], instance)
         self.assertEqual((record["fix_pass"], record["activity"]), (2, "repair the recorder gate"))
         started, = self.pass_events("fix-dispatch", "pass_started")
+        self.assertEqual(started["called_task"], "worker.fix")
+        self.assertEqual(record["called_task"], "worker.fix")
         self.assertEqual(cast(dict[str, object], started["launch_check"])["fix_cause"], "The recorder gate failed")
 
     def test_three_slots_each_record_a_start_and_a_finish_of_their_own(self) -> None:
@@ -7538,8 +7565,6 @@ with patch.object(fcntl, "flock", admission):
             str(session_dir),
             "--activity",
             "reviewing the diff the writer is still producing",
-            "--called-task",
-            "direct.review",
             at=at,
         )
 
@@ -7555,6 +7580,7 @@ with patch.object(fcntl, "flock", admission):
         )
         state = cast(dict[str, object], json.loads((session_dir / "progress_history_state.json").read_text()))
         armed = cast(dict[str, object], recorder_state.open_phases(state)[0]["early_review"])
+        self.assertEqual(armed["called_task"], "worker.review")
         self.assertEqual(armed["status_file"], str(session_dir / "phases" / "3" / "review7_status_adversary"))
         self.assertEqual(armed["pid_file"], str(session_dir / "phases" / "3" / "review7_pid_adversary"))
 
