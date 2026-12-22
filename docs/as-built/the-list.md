@@ -631,6 +631,10 @@ The approval flag records whether the log contains a Plan approval.
 
 ## Plan approval
 
+The signed List action `approve-plan` uses the Undo hold and the List stop.
+The `revision` field names the saved document. The `words` field selects **Work on now** or **Add to queue**.
+The action reads the saved text from `plan_approval.approved_text`. With the new model off, it changes nothing and sends nothing.
+
 The caller holds List admission while `plan_approval.approve` applies one button to a revision.
 The SHA-256 of the document text identifies the revision.
 
@@ -658,6 +662,13 @@ After a failure, repeat the request to finish the approval.
 The first log entry identifies items that this revision created.
 A retry keeps the saved start notice and repairs the queue order.
 After approval, a retry leaves the After links as they are.
+
+The reply gives `plan_approved` and a `plan_lines` entry for each numbered result, including failures.
+Each entry gives the number, title, creation flag, result and reason.
+The action sends each pending start notice to its item owner.
+It saves one message on the Plan for all lines that need a correction and sends it to the producer.
+A retry uses the first message for that request and skips notices that the sender confirmed.
+Delivery continues after a failure and reports the first result without confirmation.
 
 ## Work queue
 
