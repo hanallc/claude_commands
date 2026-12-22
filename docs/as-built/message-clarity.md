@@ -217,17 +217,14 @@ Send reports `KEPT` after the save. The group timer controls delivery.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 Send includes all changes in each full write of `keys.json`.
-With `APPEND_KEY_CHANGES` off, Send always writes the full file.
-With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
-Send appends one line under the shared lock.
-Each line contains all edits from one write. A null value removes a key.
-Readers always apply the changes to the current base. The last edit for each key takes precedence.
-If the base changes during a read, the reader tries again up to three reads in total.
-Readers ignore an incomplete final line. The next writer removes that part.
-A strict reader reports damage to a complete line.
-When the changes reach the limit, Send combines both files.
-Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
-The same rules apply in `notice-recovery`.
+Send checks for old event keys at most once every 24 hours.
+It saves the check time in the `postmaster:message-key-prune` record in `keys.json`.
+Only keys with the prefixes `worker-completion:`, `producer-batch:` and `detached-run:` can expire.
+Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
+Only `once_accepted` and `once_confirmed` can accompany `last`. Each flag must be true if present.
+Send keeps records with unreadable data, open work or other fields.
+Send prepares the replacement outside the shared lock.
+It replaces the file only if it can take the lock immediately and the original file has not changed.
 
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.

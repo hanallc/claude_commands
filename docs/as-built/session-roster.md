@@ -483,7 +483,7 @@ The client writes `outbox/.<id>.json.tmp` and publishes `outbox/<id>.json` with 
 A keyed send stores one postmaster stage record under the registered recipient's session ID.
 Different addresses for that session use the same record.
 The record contains the entry ID, owner PID, process start time, and stage.
-Send syncs the changed records in `keys.changes` or the replacement `keys.json` before the next step starts.
+Send syncs the replacement `keys.json` before the next step starts.
 Send also syncs the directory when it creates or replaces a file.
 
 | Stage | Meaning and recovery |

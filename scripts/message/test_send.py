@@ -3724,7 +3724,6 @@ class SendTests(SendFixture):
     def test_old_and_new_senders_retry_after_an_acceptance_clears(self) -> None:
         self.session("id-1", "recipient")
         base = send.STATE / "keys.json"
-        changes = send.STATE / "keys.changes"
         _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
         for old_sends in (True, False):
             with self.subTest(old_sends=old_sends):
@@ -3738,7 +3737,6 @@ class SendTests(SendFixture):
                 else:
                     with send.key_states(require_readable=True) as states:
                         states[key]["notice_failures"] = 1
-                self.assertFalse(changes.exists())
                 old = cast(send.KeyStates, json.loads(base.read_bytes()))
                 if not old_sends:
                     del old[key]["once_accepted"]
@@ -3753,7 +3751,6 @@ class SendTests(SendFixture):
                     ]))
                 self.assertEqual(result.outcome, "sent", result.detail)
                 self.assertIn(key, [message.text for message in self.relayed])
-                self.assertFalse(changes.exists())
 
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
