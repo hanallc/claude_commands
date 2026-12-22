@@ -936,6 +936,61 @@ class TheListTests(unittest.TestCase):
                 self.assertEqual(sent, [RUNNER.id])
                 self.assertIn("the_list: changes: question reminder: ", errors.getvalue())
 
+    def test_question_on_a_change_with_no_readable_time_sends_both_orders_once(self) -> None:
+        _ = self.change_question()
+        store = list_records.item_store(MORTY.id)
+        delivery = next((self.root / "reviews").iterdir())
+        saved = cast(dict[str, object], json.loads(delivery.read_text()))
+        for name, value in (("absent", None), ("bad", "yesterday")):
+            with self.subTest(name=name):
+                fields = {key: field for key, field in saved.items() if key != "handed_at"}
+                _ = delivery.write_text(json.dumps(fields if value is None else fields | {"handed_at": value}))
+                sent: list[tuple[staff.StaffId, int]] = []
+                minutes = 0
+
+                def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
+                           sent: list[tuple[staff.StaffId, int]] = sent) -> None:
+                    self.assertTrue(urgent and once_key)
+                    self.assertRegex(text, r"^URGENT: nate asked a question on change runner/C11 \(List item \d+\), and it ")
+                    sent.append((recipient.id, minutes))
+
+                with (patch.object(the_list, "_question_receipts", return_value=self.root / name),
+                      patch.object(the_list, "_send_assignment_notice", side_effect=record)):
+                    for minutes in (0, 9, 10, 20, 60):
+                        # A later save of the delivery file changes no order.
+                        os.utime(delivery)
+                        with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                            the_list.remind_unanswered_questions(store, staff.snapshot())
+                self.assertEqual(sent, [(OWNER.id, 0), (BOB.id, 10)])
+
+    def test_question_on_a_change_with_no_owner_at_work_sends_one_order_to_the_producer(self) -> None:
+        _ = self.change_question()
+        store = list_records.item_store(MORTY.id)
+        members = staff.snapshot()
+        keepers = tuple(row for row in members.rows if row.id not in (OWNER.id, RUNNER.id, BOB.id))
+        exited = replace(BOB, exited=staff.Exited("2026-11-16T12:00:00-05:00", str(MORTY.id), "The work ended."))
+        for name, rows, producer in (("producer at work", (*keepers, BOB), BOB.id),
+                                     ("producer not in the staff", keepers, MORTY.id),
+                                     ("producer exited", (*keepers, exited), MORTY.id)):
+            with self.subTest(name=name):
+                sent: list[tuple[staff.StaffId, int]] = []
+                minutes = 0
+
+                def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
+                           sent: list[tuple[staff.StaffId, int]] = sent) -> None:
+                    self.assertTrue(urgent and once_key.endswith("-producer"))
+                    self.assertIn(", and it has no answer. ", text)
+                    sent.append((recipient.id, minutes))
+
+                with (patch.object(the_list, "_question_receipts", return_value=self.root / name),
+                      patch.object(the_list, "_send_assignment_notice", side_effect=record)):
+                    for minutes in (9, 10, 12, 20, 60):
+                        with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                            the_list.remind_unanswered_questions(store, replace(members, rows=rows))
+                    # A later owner gets no second order.
+                    self.assertEqual(the_list.due_change_question_orders(store, members, START + timedelta(days=1)), [])
+                self.assertEqual(sent, [(producer, 10)])
+
     def test_question_on_a_change_with_a_verdict_gets_no_order(self) -> None:
         _ = self.change_question(verdict=change_review.WITHDRAWN)
         self.assertEqual(the_list.due_change_question_orders(
