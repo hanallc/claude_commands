@@ -2473,13 +2473,14 @@ class SendTests(SendFixture):
 
     def test_typing_batch_keeps_one_result(self) -> None:
         at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=10")
         worker = self.stopped_source()
         self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], kind="showrunner")
         key = review_hold.BatchRecipientKey("recipient")
         review_hold.record_user_prompt(key, at.timestamp())
         self.retry_stopped_source(worker)
         self.assertEqual(key.state_path.read_text().count("Private output"), 1)
-        self.release_producer_batch(at + timedelta(minutes=8))
+        self.release_producer_batch(at + timedelta(minutes=11))
         self.assertEqual(sum(self.batch_text(m).count("Private output") for m in self.relayed), 1)
 
     def test_resume_accepts_a_result_queued_before_pause(self) -> None:
@@ -2507,7 +2508,7 @@ class SendTests(SendFixture):
         target = "staff:recipient"
         receipt = send.result_peer_key(target, key, body)
         options = local_options(["--to", target, "--from", "send.py", "--text", body,
-                                 "--key", key, "--once-per-key"])._replace(peer_receipt=receipt, forwarded_kept=True,
+                                 "--key", key, "--once-per-key"])._replace(peer_receipt=receipt,
                                      result_context=send.ResultContext(role="handoff", after_stop=True))
         self.assertIsInstance(send.send(options), send.PauseHandoff)
         second = send.send(options)
