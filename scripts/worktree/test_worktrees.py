@@ -2310,7 +2310,8 @@ for path in paths:
             self.assertEqual(occupied.returncode, 1, occupied.stdout + occupied.stderr)
             self.assertIn("editable repository destination is occupied", occupied.stderr)
             # Both moved trees stay in use, so the idle-worktree refusal of make does not apply.
-            in_use = checkout_safety.ProcessDirectoriesRead(tuple(destinations / name for name in names))
+            in_use = checkout_safety.ProcessDirectoriesRead(tuple(
+                checkout_safety.ProcessDirectory(42, destinations / name) for name in names))
             snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
             self.environment["CODEX_THREAD_ID"] = next(row.current_session for row in snapshot.rows
                                                         if row.name == "fixture-unit")
