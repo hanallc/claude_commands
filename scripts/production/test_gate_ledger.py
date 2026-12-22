@@ -199,7 +199,6 @@ patterns.legacy-unique={{purpose}}{{suffix}}
 patterns.legacy-stable={{purpose}}
 patterns.tool={{purpose}}{{suffix}}
 prefixes.merge-gate=merge-gate-
-prefixes.merge-gate-nightly=merge-gate-nightly-
 prefixes.suite-module={{owner}}-
 prefixes.queue-place=queue-place-
 prefixes.admit-sock=admit-sock-

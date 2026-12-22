@@ -425,7 +425,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "prefixes.linux-cache-stage",
             "prefixes.linux-step",
             "prefixes.merge-gate",
-            "prefixes.merge-gate-nightly",
             "prefixes.production-scratch",
             "prefixes.promotion-index",
             "prefixes.queue-place",
