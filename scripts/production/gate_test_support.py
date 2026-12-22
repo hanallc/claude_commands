@@ -487,7 +487,8 @@ class GateFixtureSeed:
     checkpoint: str
 
 
-# Resolve rm before a fixture replaces PATH.
+# Resolve both tools before a fixture replaces PATH.
+CP = shutil.which("cp") or "cp"
 RM = shutil.which("rm") or "rm"
 
 
@@ -507,7 +508,8 @@ def seal_runtime(snapshot: Path) -> None:
 
 def restore_seed(snapshot: Path, root: Path) -> None:
     """Copy the private case files and keep the links to the sealed runtime."""
-    copy_fixture_snapshot(snapshot, root)
+    # save_fixture_seed excludes publication state at every depth.
+    _ = subprocess.run([CP, "-a", "--", f"{snapshot}/.", str(root)], check=True)
 
 
 def remove_tree(path: Path) -> None:
@@ -736,7 +738,7 @@ class MergeGateFixture(unittest.TestCase):
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "gate",
             "NOTIFIER_SESSIONS_DIR": str(home / "sessions"),
         })
-        # The seed is copied with copytree; create the FIFO only in restored cases.
+        # Each case needs its own FIFO after the snapshot is complete.
         if self.origin.exists():
             os.mkfifo(self.environment["BUILDLOG_JOBSERVER_FIFO"])
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
