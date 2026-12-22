@@ -3371,6 +3371,24 @@ class ListSummary:
 _PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
 
 
+_whole_rows: dict[Path, int] = {}
+
+
+def _links_are_whole(store: record_store.NumberedRecords, path: Path, saved: bytes) -> bool:
+    """Check the header and the link fields of a row. Keep the result until the text changes."""
+    text = hash(saved)
+    if _whole_rows.get(path) == text:
+        return True
+    try:
+        fields = store.parse_text(path.stem, saved.decode()).fields
+        for name in ("reviews", "filed_exchanges", "later_reports"):
+            _ = cast(object, json.loads(fields.get(name) or "[]"))
+    except (ValueError, ListError, RecursionError):
+        return False
+    _whole_rows[path] = text
+    return True
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
                       naming: tuple[str, ...] = (),
@@ -3380,6 +3398,7 @@ def scan_list_records(*, require_root: bool = False,
 
     With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
     the decode of each row. A key that JSON or the record header can escape selects every row.
+    A row with damaged links can have lost a key, so the scan reads it too and reports its damage.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
@@ -3413,9 +3432,11 @@ def scan_list_records(*, require_root: bool = False,
                     continue
                 location = f"{keeper}/{row.stem}"
                 if wanted:
-                    saved = row.read_bytes()
-                    if not any(key in saved for key in wanted):
-                        continue
+                    # The read below reports a row that this read cannot open.
+                    with suppress(OSError):
+                        saved = row.read_bytes()
+                        if not any(key in saved for key in wanted) and _links_are_whole(store, row, saved):
+                            continue
                 try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
                 except (OSError, ListError, RecursionError) as error:
