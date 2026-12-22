@@ -612,8 +612,10 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   If the trim gave no detail, the new status has the detail `output above budget after trim`.
 - **Nextest output.** The Mac saves both output streams in a private file under `~/.local/state/mac-test/logs`.
   After success, the runner sends the full output and deletes the file.
-  After failure, it reports the saved path and sends a tail of `nextest_failure_tail_bytes` bytes (65,536 by default).
-  It also sends the last nextest Summary line, up to `nextest_failure_summary_bytes` bytes (1,024 by default).
+  After failure, it reports the saved path and sends the failure details.
+  If no test supplies details, it sends the last `nextest_failure_tail_bytes` bytes (65,536 by default).
+  If the tail lacks the last summary, the Mac sends the summary and complete final rows separately.
+  The summary and these rows share the `nextest_failure_summary_bytes` limit (1,024 bytes by default).
   `tmp_sweep.py`, run by hand on the Mac, lists closed, owned logs for vetted manual removal after `nextest_failure_log_days` days (seven by default).
   It measures age from the failure time or, for an interrupted run, the last write time.
   On the Mac, read a saved log with `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/nextest_log.py read PATH`.

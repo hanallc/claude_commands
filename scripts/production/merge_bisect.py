@@ -475,7 +475,13 @@ def observe(plan: Plan, action: Run | GateToRun, result: GateResult | MergeConfl
         raise ValueError("The result does not match the next run.")
     gate = result if isinstance(result, GateResult) else None
     if isinstance(action, GateToRun):
-        if gate is None or (gate.commit, gate.tree, gate.selected) != (action.commit, action.tree, action.selected):
+        if gate is None or (gate.commit, gate.tree) != (action.commit, action.tree):
+            raise ValueError("The result must match the authorized gate.")
+        # A failed group can stop early. Keep only the commands that ran, in authorized order.
+        if gate.selected != action.selected and not (
+            any(isinstance(result, Failed) for result in gate.results.values())
+            and gate.selected == tuple(command for command in action.selected if command in gate.results)
+        ):
             raise ValueError("The result must match the authorized gate.")
     elif gate is not None and gate.commit and gate.tree:
         checked = prepare_gate(plan, run, gate.commit, gate.tree, gate.selected)
@@ -703,8 +709,11 @@ def _row_decision(plan: Plan, history: _History, row: str, run: Run,
             other != row and other not in merged for other in run.rows):
         return None
     main = history.complete.get((plan.main_commit, (), plan.scope))
+    main_trees = {obs.gate.tree for obs in plan.gates
+                  if obs.run.base_commit == plan.main_commit and not obs.run.rows}
     evidence = frozenset((command, name) for command, name in _stable(history, gate.gate)
-                         if main is None or command not in main.gate.selected or history.passed(main.gate.tree, command))
+                         if (main is not None and main.gate.green)
+                         or any(history.passed(tree, command) for tree in main_trees))
     if not evidence:
         return None
     return RowResult(row, Outcome.SENT_BACK, frozenset(name for _, name in evidence), evidence=evidence)
