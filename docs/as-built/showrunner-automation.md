@@ -36,7 +36,9 @@ A plan has no production-name header; its unit's staff parent selects the produc
 Callers share one staff snapshot within an operation.
 
 `agents retire NAME` finds the unit and its workers in one staff snapshot.
-Uncommitted work and commits outside the merge branch can prevent retirement.
+Uncommitted work can prevent retirement.
+Retirement and wrap also accept commits on `origin/main` when the production merge branch lacks them.
+Commits that neither branch contains can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
 Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
 It releases build holds, berth reservations, and Mac claims.
@@ -747,6 +749,7 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
   A wait mark permits a Working item without an owner. An explicit ETA still must be valid for Working.
   Add and update save `No ETA yet` when a wait mark permits Working without an ETA.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
+  For a question with fixed answers, name the answers with `ask --kind choice`.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
 - A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
 
@@ -815,19 +818,20 @@ An empty optional time removes that time.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
 The ids are `A1`, `A2` and on for each item.
-Only the item's producer or the List producer can open an ask. The target must have a staff row.
+The item producer and the List producer can open asks. The target must have a staff row.
+See the-list.md, Commands and callers, for choice labels and owner permissions.
 `--config` marks a settings.json, CLAUDE.md or config change. The page shows the same button for it.
 Each ask stores the kind, What, Why, the target, the config flag, the opened time, the closed time and the go id.
 The frontmatter stores the asks as JSON. Old records without the field load with no asks and are not written.
 An open ask makes the item unread, and the log gets an “Ask opened” line.
-Only the item's producer or the List producer can withdraw an ask.
+The item producer and the List producer can withdraw any open ask.
 Withdrawal closes the ask without a go id and saves a withdrawal flag.
 The log records “Ask withdrawn” with the ask, the caller's staff name and the reason.
 The List removes the button for the withdrawn ask. `go_check.py` refuses it.
 The List page Go closes the ask with its go id and logs a “Go given” line; see review-links.md, [Asks for nate's Go](review-links.md#asks-for-nates-go).
 When no ask that shows a box stays open, the item becomes read if it has no other unread change.
 An ask whose target has no staff row shows no box.
-A Go that leaves no ask with a box on a Needs me item also sets Working and asks the producer for the next step, as Mark read does.
+When a Go or Mark read clears Needs me, the notice gives the current state and requests the next step.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
 

@@ -880,7 +880,7 @@ raise SystemExit(codex_hooks.main())
             def save_staff() -> None:
                 _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows.values()]}))
 
-            with isolated_staff_file(staff_file, env):
+            with isolated_staff_file(staff_file, env, message_root=self.root):
                 save_staff()
                 for role, expected in (
                     ("producer", ("commands/producer/produce.md",) * 3),

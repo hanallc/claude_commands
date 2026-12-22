@@ -6574,10 +6574,12 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 elif case == "claim":
                     claim = replace(claim, claim_id="another-claim")
                 for restart in (False, True):
+                    key = fixture.server.host_evidence_key(request, original.destination)
                     if restart:
                         fixture.restart()
+                        # A new service has no evidence before its first background read. Without this, "claim" races that read.
+                        fixture.server.publish_host_evidence(fixture.provider_evidence[key])
                     if case in ("stale", "unavailable"):
-                        key = fixture.server.host_evidence_key(request, assignment.destination)
                         evidence = (placement.StaleHostEvidence(key, fixture.clock.now() - 20, "provider evidence expired")
                             if case == "stale" else placement.HostEvidenceUnavailable(key, fixture.clock.now(), "claim read failed"))
                         fixture.provider_evidence[key] = evidence
