@@ -264,11 +264,11 @@ def check_failures() -> None:
 
 
 @contextmanager
-def protect_fixture(path: str) -> Generator[None]:
-    """Exercise the live guard on an additional temporary folder."""
+def protect_fixture(*paths: str) -> Generator[None]:
+    """Put the live guard on additional folders."""
     global _live
     original = _live
-    _live += (os.path.realpath(path) + "/",)
+    _live += tuple(os.path.realpath(path) + "/" for path in paths)
     with private_report():
         try:
             yield

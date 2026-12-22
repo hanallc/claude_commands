@@ -229,4 +229,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    These commands select the work name and the recorded reservation.
    Legacy work uses its original Berth key until release.
    Release removes the name from the unit's allocation list.
+6. Run a probe of phase or berth state only with
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/closed_copy.py --session-dir <run> --repo <repo> -- <program>`.
+   The probe reads the real paths. Its writes end with it and change no live run.
 </CoordinatePhaseReservation>

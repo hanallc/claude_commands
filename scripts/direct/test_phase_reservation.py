@@ -30,10 +30,11 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
+from scripts.direct.live_runs_test_support import refuse_live_runs
 from scripts.agents import worker_lifecycle
 from scripts.berth import work_name
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files
+from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files, session_folder
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -43,6 +44,10 @@ from scripts.worktree import worktree_records, worktrees
 
 ACTIVE: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": "r1", "coordination_run_id": "c1", "phase": "34h", "phase_start_head": "a" * 40}}
+
+
+def setUpModule() -> None:
+    unittest.enterModuleContext(refuse_live_runs())
 
 
 def checkout_board(checkout: Path) -> dict[str, object]:
@@ -3383,6 +3388,18 @@ class PhaseRepairTests(unittest.TestCase):
         self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         self.board({"r1": "released"})
         self.assert_reopen_refusal(self.repair())
+
+    def test_a_test_can_not_write_a_live_run_folder(self) -> None:
+        # List 6018: a probe wrote the phase record of a live run.
+        root = self.root / "sessions"
+        runs = root / "one" / "unit", root / "two" / "run" / "id"
+        for run in runs:
+            directory = phase_reservation.phase_directory(run, "34h")
+            directory.mkdir(parents=True)
+            with (self.subTest(run=run), mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)}),
+                  self.assertRaisesRegex(AssertionError, "Unsafe message write"), refuse_live_runs()):
+                _ = phase_reservation.enroll(directory, "34h", "board_ready")
+            self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_repair_takes_only_a_mapped_reservation_of_its_own_folder(self) -> None:
         # List 6018: the ad hoc phase moved to a new folder, and repair wrote the reservation of the old one.
