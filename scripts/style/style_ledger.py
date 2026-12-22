@@ -4530,8 +4530,24 @@ class Ledger:
             texts.append(PinnedRuleText(rule_id, blob, rows[0][0]))
         return tuple(texts)
 
+    def _shared_read(self, selection: object) -> object:
+        # A read-only ledger skips migration and opens no writer in __init__.
+        writer = self._ticket_writer or style_reader.TicketWriter(self._connection)
+        return _decision(writer, "shared", selection)
+
+    def _ticket_list(self, selection: object) -> tuple[TicketRecord, ...]:
+        rows = cast(list[str], self._shared_read(selection))
+        tickets = [cast(TicketRecord, json.loads(row)) for row in rows]
+        for ticket in tickets:
+            ticket["widened"] = tuple(ticket["widened"])
+            ticket["yielded"] = tuple(ticket["yielded"])
+            ticket["removed"] = tuple(ticket["removed"])
+        return tuple(tickets)
+
     def queued_tickets(self, unit: str) -> tuple[TicketRecord, ...]:
         unit = str(self.unit_row(unit).id)
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return self._ticket_list({"queued": unit})
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT id FROM tickets WHERE unit=? AND state='queued' ORDER BY created_at,id", (unit,),
         ).fetchall())
@@ -4540,6 +4556,9 @@ class Ledger:
     def last_issued_ticket_kind(self, unit: str) -> TicketKind | NoIssuedTicket:
         """Read the kind of the last ticket assigned to the unit."""
         unit = str(self.unit_row(unit).id)
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            kind = cast(TicketKind | None, self._shared_read({"last_issued": unit}))
+            return NoIssuedTicket() if kind is None else kind
         # A predecessor can merge after its successor starts. Read the predecessors in one pass.
         rows = cast(list[tuple[TicketKind]], self._connection.execute(
             "SELECT kind FROM tickets WHERE unit=? AND branch!='' AND id NOT IN ("
@@ -8106,12 +8125,23 @@ class Ledger:
             )
 
     def sync_waits(self) -> tuple[SyncWait, ...]:
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            waits = cast(list[tuple[str, str, str]], self._shared_read("waits"))
+            return tuple(SyncWait(*wait) for wait in waits)
         rows = cast(list[tuple[str, str, str]], self._connection.execute(
             "SELECT unit,since,token FROM sync_waits ORDER BY since,unit",
         ).fetchall())
         return tuple(SyncWait(unit, since, token) for unit, since, token in rows)
 
     def ticket_origin(self, id: str) -> ApprovedProposal | SelectedByCoverage:
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            origin = cast(dict[str, object], self._shared_read({"origin": id}))
+            if "coverage" in origin:
+                return SelectedByCoverage(str(origin["coverage"]))
+            return ApprovedProposal(Path(str(origin["proposal"])), str(origin["unit"]),
+                                    tuple(cast(list[str], json.loads(str(origin["findings"])))),
+                                    tuple(cast(list[str], origin["paths"])), str(origin["base"]),
+                                    tuple(map(Path, cast(list[str], origin["others"]))))
         ticket = self._ticket(id)
         if ticket["kind"] != "proposal":
             return SelectedByCoverage(ticket["base"])
@@ -8125,6 +8155,8 @@ class Ledger:
 
     def ticket_proposals(self, id: str) -> tuple[Path, ...]:
         """Every decision a ticket builds, including the primary decision of a legacy ticket."""
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return tuple(map(Path, cast(list[str], self._shared_read({"issues": id}))))
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT proposal FROM ticket_proposals WHERE ticket=? ORDER BY proposal", (id,),
         ).fetchall())
@@ -8134,6 +8166,8 @@ class Ledger:
         return (Path(proposal),) if proposal else ()
 
     def proposal_tickets(self) -> tuple[TicketRecord, ...]:
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return self._ticket_list("proposals")
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT id FROM tickets WHERE kind='proposal' ORDER BY created_at,id",
         ).fetchall())
@@ -8141,6 +8175,8 @@ class Ledger:
 
     def merged_proposal_ticket_ids(self, issue: Path) -> tuple[str, ...]:
         """Read the merged tickets that build this issue."""
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return tuple(cast(list[str], self._shared_read({"merged": str(issue)})))
         rows = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT t.id,coalesce(p.proposal,t.proposal) "
             + "FROM tickets t LEFT JOIN ticket_proposals p ON p.ticket=t.id "
@@ -8186,6 +8222,8 @@ class Ledger:
 
     def open_tickets(self, *, include_queued: bool = False) -> tuple[TicketRecord, ...]:
         """Read all assigned and checkpointed tickets without requiring an owner filter."""
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return self._ticket_list({"open": {"include_queued": include_queued}})
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT id FROM tickets WHERE state IN ('assigned','checkpointed') OR (? AND state='queued') "
             + "ORDER BY created_at,id", (include_queued,),
@@ -8194,6 +8232,8 @@ class Ledger:
 
     def ticket_open(self, unit: str) -> tuple[TicketRecord, ...]:
         unit = str(self.unit_row(unit).id)
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return self._ticket_list({"unit_open": unit})
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT id FROM tickets WHERE unit=? AND state IN ('assigned','checkpointed') ORDER BY created_at,id", (unit,),
         ).fetchall())
@@ -8202,6 +8242,8 @@ class Ledger:
     def assigned_ticket_ids(self, unit: str) -> tuple[str, ...]:
         """Read the assigned tickets in phase order."""
         unit = str(self.unit_row(unit).id)
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return tuple(cast(list[str], self._shared_read({"assigned": unit})))
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT id FROM tickets WHERE unit=? AND state='assigned' ORDER BY created_at,id", (unit,),
         ).fetchall())
@@ -8210,6 +8252,8 @@ class Ledger:
     def open_ticket_files(self, unit: str) -> frozenset[str]:
         """Read the files of assigned and checkpointed tickets."""
         unit = str(self.unit_row(unit).id)
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return frozenset(cast(list[str], self._shared_read({"files": unit})))
         rows = cast(list[tuple[str]], self._connection.execute(
             "SELECT files FROM tickets WHERE unit=? AND state IN ('assigned','checkpointed')", (unit,),
         ).fetchall())
@@ -8338,6 +8382,8 @@ class Ledger:
             self._merge_handoff(checkpoint, actual_merge)
 
     def pending_handoffs(self) -> tuple[dict[str, str], ...]:
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            return tuple(cast(dict[str, str], json.loads(row)) for row in cast(list[str], self._shared_read("pending")))
         rows = cast(list[tuple[str, str, str, str, str, str]], self._connection.execute(
             "SELECT checkpoint,state,merge_commit,sent_to,created_at,updated_at FROM handoffs WHERE state!='merged' ORDER BY created_at,checkpoint",
         ).fetchall())
@@ -8345,6 +8391,9 @@ class Ledger:
 
     def tip_seen(self, tip: str) -> ProcessedTipReason | UnseenTip:
         tip = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
+        if self._ticket_source is style_config.ReaderSource.RUST:
+            reason = cast(ProcessedTipReason | None, self._shared_read({"seen": tip}))
+            return UnseenTip() if reason is None else reason
         rows = cast(list[tuple[ProcessedTipReason]], self._connection.execute(
             "SELECT reason FROM processed_tips WHERE tip=?", (tip,)).fetchall())
         return rows[0][0] if rows else UnseenTip()

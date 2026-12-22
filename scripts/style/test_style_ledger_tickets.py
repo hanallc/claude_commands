@@ -215,6 +215,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self._check_writer_rollback(copy, "INSERT ON tickets", add)
             add()
             add()
+            ticket = copy.ticket_get("1")
+            self.assertEqual(copy.proposal_tickets(), (ticket,))
+            self.assertEqual(copy.ticket_proposals("1"), tuple(sorted((issue, other))))
+            self.assertEqual(copy.ticket_origin("1"), style_ledger.ApprovedProposal(
+                issue, ticket["unit"], tuple(ticket["finding_ids"]), (), ticket["base"], (other,)))
+            self.assertEqual(copy.merged_proposal_ticket_ids(other), ())
             replies.append(self._held_output(copy))
             self.assertEqual(replies[-1][0], 0)
 
@@ -253,9 +259,23 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             connection.create_function("random", 0, lambda: next(revisions))
             copy.ticket_add("1", ticket_owner_id("judge"), "read", "names", "crates/alpha", paths, [rule])
             observe()
+            judge = ticket_owner_id("judge")
+            queued = copy.ticket_get("1")
+            self.assertEqual(copy.queued_tickets(judge), (queued,))
+            self.assertEqual(copy.open_tickets(include_queued=True), (queued,))
+            self.assertEqual(copy.open_tickets(), ())
+            self.assertEqual(copy.ticket_origin("1"), style_ledger.SelectedByCoverage(queued["base"]))
+            self.assertIsInstance(copy.last_issued_ticket_kind(judge), style_ledger.NoIssuedTicket)
             _ = self.git("switch", "review")
             copy.ticket_assign("1", "review")
             observe()
+            with copy.selection_write():
+                assigned = copy.ticket_get("1")
+                self.assertEqual(copy.ticket_open(judge), (assigned,))
+                self.assertEqual(copy.open_tickets(), (assigned,))
+                self.assertEqual(copy.assigned_ticket_ids(judge), ("1",))
+                self.assertEqual(copy.open_ticket_files(judge), frozenset(paths))
+                self.assertEqual(copy.last_issued_ticket_kind(judge), "read")
             self.assertEqual(copy.ticket_base("1"), start)
             observe()
             ids: list[str] = []
@@ -270,6 +290,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 ids.append(held.finding_id)
             copy.ticket_checkpoint("1", start)
             observe()
+            self.assertEqual(copy.ticket_open(judge), (copy.ticket_get("1"),))
+            self.assertEqual(copy.assigned_ticket_ids(judge), ())
+            self.assertEqual(copy.open_ticket_files(judge), frozenset(paths))
             self.assertEqual(copy.ticket_merge("1"), ())
             observe()
             copy.ticket_add("2", ticket_owner_id("names"), "proposal", "names", "crates/alpha", paths, [rule],
@@ -284,6 +307,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             observe()
             self.assertEqual(copy.ticket_merge("2"), ())
             observe()
+            self.assertEqual(copy.merged_proposal_ticket_ids(issue), ("2",))
+            self.assertEqual(copy.proposal_tickets(), (copy.ticket_get("2"),))
+            self.assertEqual(copy.open_ticket_files(ticket_owner_id("names")), frozenset())
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket missing"):
+                _ = copy.ticket_origin("missing")
             self.assertTrue(all(isinstance(row.state, style_ledger.Built) for row in copy.named_held(ids)))
             copy.handoff_add(checkpoint)
             observe()
@@ -536,6 +564,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         split = style_ledger.RecordedSplit(3, 2, 1, 0, "2026-12-20T00:00:00+00:00")
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            self.assertIsInstance(copy.tip_seen(self.initial_tip), style_ledger.UnseenTip)
             copy.tip_done(self.initial_tip, "own hand-off")
             copy.tip_done(self.initial_tip)
             self.assertEqual(copy.tip_seen(self.initial_tip), "own hand-off")
@@ -1714,6 +1743,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = copy.reconcile("main", "main")
             for _ in range(2):
                 copy.handoff_add(tip)
+            pending, = copy.pending_handoffs()
+            self.assertEqual((pending["checkpoint"], pending["state"], pending["merge_commit"]), (tip, "pending", ""))
             for _ in range(2):
                 copy.handoff_send(tip, "first")
             for _ in range(2):
@@ -3523,6 +3554,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
                 if files:
                     self.assertNotIn(self.sources[3], copy.open_ticket_reservation(copy.ticket_get("7001")).paths, copy.database)
+            self.assertIn(copy.ticket_get("7001"), copy.proposal_tickets())
             self.assertEqual(copy.ticket_yield("7001", self.sources[2]), ())
 
         def yield_named(copy: style_ledger.Ledger) -> None:
@@ -3609,6 +3641,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 _ = copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset(extra))
             _ = copy.ticket_widen("2", extra, "move", "holder", lambda: frozenset[str]())
             _ = copy.ticket_widen("2", extra, "move", "holder", lambda: self.fail("repeat approval"))
+            self.assertIn(copy.ticket_get("2"), copy.proposal_tickets())
             with self.assertRaisesRegex(style_ledger.LedgerError, "already widened for another reason: move"):
                 _ = copy.ticket_widen("2", extra, "new reason", "holder", lambda: frozenset[str]())
             _ = copy.ticket_refuse("2", (ids[0],), "holder", "unrelated")
