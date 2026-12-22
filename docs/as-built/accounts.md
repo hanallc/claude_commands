@@ -1811,9 +1811,10 @@ The notes job uses its one stored-usage status read for the Roles samples and fo
 Only natedev runs the fault watch.
 `account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
 `~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
-It also holds each fault key with its first read, last read, read count, last alert time, and clean read count.
+It also holds each fault key with its first read, last read, read count, last alert time, clean read count, and first failed usage attempt.
 Alert 75, **Accounts fault**, appears under **Accounts and keys** on the Alerts page.
 A fault must stay for `fault_bug.after_minutes` (10 minutes) before the watch alerts the `account-faults` duty holder.
+If the usage service is busy, refuses the read, or the read fails, the first alert also needs a later failed attempt.
 The alert gives the fault, machine, and start time in the configured time zone.
 It tells the holder to check for an open List item titled `Accounts page: <words> on <machine>`.
 The holder adds the read to an open item or makes and assigns one item if none exists.
