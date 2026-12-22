@@ -8856,6 +8856,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                             owner=RUNNER.id, made=False, source="runner")
             self.assertEqual((opened.eta, opened.working_count), (START, item.working_count))
 
+    def test_queue_row_end_of_a_task_in_the_new_model(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        state = list_records.ItemState
+        for end, after in ((the_list.QueueRowEnd.OPENED, state.WORKING), (the_list.QueueRowEnd.REMOVED, state.CLOSED)):
+            with self.subTest(end=end):
+                item = self.add(changes={"item_type": list_records.ItemType.TASK})
+                _ = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+                self.assertEqual(queue_order.read(RUNNER.id), (item.id,))
+                ended = the_list.end_queue_row(MORTY.id, item.id, f"{RUNNER.id}/{item.number}", end,
+                                               owner=RUNNER.id, made=True, source="runner")
+                self.assertIs(ended.state, after)
+                self.assertEqual(queue_order.read(RUNNER.id), ())
+
     def test_queue_row_retry_repairs_the_order_once(self) -> None:
         item = the_list.queue_item(MORTY.id, self.add().id, top=False, source="runner")
         row = f"{RUNNER.id}/1"

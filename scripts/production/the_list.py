@@ -9957,13 +9957,13 @@ def end_queue_row(keeper: staff.StaffId, identity: str, row: str, end: QueueRowE
             return _closed_item(item, moment, QUEUE_ROW_REMOVED, source, NoSchedule.UNSET)
         return item
 
-    with queue_order.locked(owner):
-        ended = _change(keeper, identity, edit, list_records.QueueDone(row), source, unread=False,
-                        question_move=QuestionMove.CLOSE if end is QueueRowEnd.REMOVED else QuestionMove.OTHER).item
-        # A retry repairs the order if the first call stopped after the item write.
-        if ended.owner == owner and ended.state is not ItemState.QUEUED:
-            _remove_queue_place(owner, identity)
-        return ended
+    # The write of a Task takes the queue lock itself, so do not hold that lock here.
+    ended = _change(keeper, identity, edit, list_records.QueueDone(row), source, unread=False,
+                    question_move=QuestionMove.CLOSE if end is QueueRowEnd.REMOVED else QuestionMove.OTHER).item
+    # A retry repairs the order if the first call stopped after the item write.
+    if ended.owner == owner and ended.state is not ItemState.QUEUED:
+        _leave_queue(keeper, ended)
+    return ended
 
 
 def _remove_queue_place(owner: staff.StaffId, identity: str) -> None:
