@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 import shutil
@@ -173,6 +175,44 @@ class ObsoleteRecordsTests(unittest.TestCase):
                 notify.assert_not_called()
         self.assertEqual(archive.run_joins(path), 0)
         self.assertEqual(list_records.load(OTHER.id, "L1").reviews, linked.reviews)
+
+    def test_join_scans_once_for_open_and_closed_items_and_skips_completed_work(self) -> None:
+        item = the_list.add(OTHER.id, "Second", owner=OTHER.id, source="test", changes={})
+        path = self.join_list("batch", "P571", "P800")
+        with path.open("a") as plan:
+            _ = plan.write(f"change\tlinus/C1\t{item.id}\tjoin\tEvidence\n")
+        with patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as scan:
+            self.assertEqual(archive.run_joins(path), 0)
+            self.assertEqual(scan.call_count, 1)
+            scan.reset_mock()
+            self.assertEqual(archive.run_joins(path), 0)
+            self.assertEqual(scan.call_count, 0)
+            self.assertEqual(list_records.load(OTHER.id, item.id).reviews, ("linus/C1",))
+            self.assertEqual(list_records.load(OTHER.id, "L1").reviews,
+                             (self.key("P570"), self.key("P571"), self.key("P800")))
+            self.assertEqual(archive.run_joins(path, undo=True), 0)
+            self.assertEqual(scan.call_count, 0)
+
+    def test_join_keeps_another_items_link_and_continues(self) -> None:
+        item = the_list.add(OTHER.id, "Second", owner=OTHER.id, source="test", changes={})
+        path = self.join_list("conflict", "P571", "P570", "P800", item=item.id)
+        with redirect_stderr(StringIO()) as errors:
+            self.assertEqual(archive.run_joins(path), 1)
+        self.assertIn(f"{item.id}: another List item already holds {self.key('P570')}", errors.getvalue())
+        self.assertEqual(list_records.load(OTHER.id, "L1").reviews, (self.key("P570"),))
+        self.assertEqual(list_records.load(OTHER.id, item.id).reviews, (self.key("P571"), self.key("P800")))
+
+    def test_join_checks_new_holders_only_within_the_original_lock(self) -> None:
+        item = the_list.add(OTHER.id, "Second", owner=OTHER.id, source="test", changes={})
+        keys = ("linus/C1", "linus/C2")
+        with the_list.LockedReviewLinks.hold(keys) as links:
+            _ = the_list.link(OTHER.id, "L1", keys[:1], source=archive.JOIN_SOURCE, keep_unread=True, review_links=links)
+            with self.assertRaisesRegex(list_records.ListError, "another List item already holds linus/C1"):
+                _ = the_list.link(OTHER.id, item.id, keys[:1], source=archive.JOIN_SOURCE, keep_unread=True, review_links=links)
+        _ = the_list.link(OTHER.id, "L1", keys[1:], source="person")
+        with self.assertRaisesRegex(RuntimeError, "original List destination lock"):
+            _ = the_list.link(OTHER.id, item.id, keys[1:], source=archive.JOIN_SOURCE, keep_unread=True, review_links=links)
+        self.assertEqual(list_records.load(OTHER.id, item.id), item)
 
     def test_join_refuses_changed_records(self) -> None:
         bad = self.join_list("bad", "P571", "missing")

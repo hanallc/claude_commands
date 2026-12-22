@@ -4833,6 +4833,57 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         return destination
 
 
+class _ReviewLookup(Enum):
+    SCAN = "Read the current review links"
+
+
+class LockedReviewLinks:
+    """Track the holders of selected keys during one destination lock."""
+
+    def __init__(self, keys: Collection[str]) -> None:
+        self._keys: frozenset[str] = frozenset(keys)
+        self._holders: dict[str, list[ScannedListRow]] = {}
+        self._owner: threading.Thread | None = None
+
+    @staticmethod
+    @contextmanager
+    def hold(keys: Collection[str]) -> Generator[LockedReviewLinks]:
+        with record_store.list_destination_lock():
+            links = LockedReviewLinks(keys)
+            links._owner = threading.current_thread()
+            try:
+                yield links
+            finally:
+                links._owner = None
+
+    def _check_lock(self) -> None:
+        if self._owner is not threading.current_thread():
+            raise RuntimeError("The review links need their original List destination lock.")
+
+    def initial_rows(self) -> tuple[ScannedListRow, ...]:
+        """Share the first scan with the writer of the recovery file."""
+        self._check_lock()
+        if self._holders:
+            raise RuntimeError("The review links are already loaded.")
+        rows = _scan_change_links(self._keys)
+        self._holders = {key: [] for key in self._keys}
+        for row in rows:
+            for key in self._keys.intersection(row.item.reviews):
+                self._holders[key].append(row)
+        return rows
+
+    def holders(self, keys: tuple[str, ...]) -> tuple[ScannedListRow, ...]:
+        self._check_lock()
+        if not self._holders:
+            _ = self.initial_rows()
+        return tuple(row for key in keys for row in self._holders[key])
+
+    def linked(self, keeper: staff.StaffId, item: ListItem, keys: tuple[str, ...]) -> None:
+        self._check_lock()
+        for key in keys:
+            self._holders[key] = [ScannedListRow(keeper, item)]
+
+
 def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, datetime], ListItem],
             what: ListEvent | Callable[[ListItem], ListEvent], source: str, *,
             unread: bool | Callable[[ListItem], bool] = True, keep_unread: bool = False,
@@ -4841,7 +4892,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             question_move: QuestionMove = QuestionMove.OTHER,
             action_words: str = "",
             follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None = None,
-            review_keys: tuple[str, ...] = (),
+            review_keys: tuple[str, ...] = (), review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN,
             reply_cutoff: Callable[[], Timestamp] | None = None,
             read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
             refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
@@ -4851,7 +4902,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     """
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
-                            follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
+                            follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread)
     if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
             and result.item.state is ItemState.CLOSED and result.item.reviews):
@@ -4911,7 +4962,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    question_move: QuestionMove,
                    action_words: str,
                    follow: Callable[[ListItem, ListItem, datetime], tuple[ItemChange, ...]] | None,
-                   review_keys: tuple[str, ...], reply_cutoff: Callable[[], Timestamp] | None = None,
+                   review_keys: tuple[str, ...], review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN,
+                   reply_cutoff: Callable[[], Timestamp] | None = None,
                    locked_store: _LockedListStore | None = None, keep_unread: bool = False,
                    read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
                    refusal: update_registration.QuestionRecord | None = None) -> ListEdit:
@@ -4944,7 +4996,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         changed = edit(item, moment)
         if item.state is ItemState.CLOSED and review_keys and isinstance(what, ReviewLinksChanged):
             # List 2304. Only the link and its log entry change. Keep the time of the last work.
-            _require_available_reviews(keeper, identity, review_keys)
+            _require_available_reviews(keeper, identity, review_keys, review_links)
             if changed == item:
                 return UnchangedEdit(item)
             changed = replace(changed, log=(*item.log, ItemChange(moment, what, source)))
@@ -5065,8 +5117,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                           PAGE_SOURCE))
         read_closes = question_move is QuestionMove.READ and changed.state is ItemState.CLOSED
         ids = open_question_ids(item) if read_closes else frozenset[str]()
+        holders = review_links.holders(review_keys) if isinstance(review_links, LockedReviewLinks) else None
         with (_question_locks(store.path(identity), ids, wait=False),
-              _assign_review_keys(store, identity, review_keys) if review_keys else nullcontext()):
+              _assign_review_keys(store, identity, review_keys, holders) if review_keys else nullcontext()):
             if not entries:
                 return UnchangedEdit(item)
             if isinstance(item.question_kind, QuestionItemKind):
@@ -7634,21 +7687,26 @@ def _stored_proposal_key(selection: ReviewByShownId | ReviewByKey, members: staf
 
 
 def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source: str,
-         keep_unread: bool = False) -> ListItem:
+         keep_unread: bool = False, review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN) -> ListItem:
     """Assign the review keys to this item."""
     chosen = tuple(dict.fromkeys(reviews))
     validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
         return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *chosen))))
-    with record_store.list_destination_lock():
-        if keep_unread:
-            _require_available_reviews(keeper, identity, chosen)
-        return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
-                       review_keys=chosen, keep_unread=keep_unread).item
+    with nullcontext() if isinstance(review_links, LockedReviewLinks) else record_store.list_destination_lock():
+        if keep_unread or isinstance(review_links, LockedReviewLinks):
+            _require_available_reviews(keeper, identity, chosen, review_links)
+        item = _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
+                       review_keys=chosen, review_links=review_links, keep_unread=keep_unread).item
+        if isinstance(review_links, LockedReviewLinks):
+            review_links.linked(keeper, item, chosen)
+        return item
 
 
-def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...]) -> None:
-    for row in _scan_change_links(keys):
+def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...],
+                               review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN) -> None:
+    rows = review_links.holders(keys) if isinstance(review_links, LockedReviewLinks) else _scan_change_links(keys)
+    for row in rows:
         for key in keys:
             if key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, keeper, identity):
                 raise ListError(f"{identity}: another List item already holds {key}")

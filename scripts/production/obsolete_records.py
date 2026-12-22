@@ -567,13 +567,17 @@ class OldRecords:
 
 def old_records() -> OldRecords:
     """Read the records without opening a proof lock or updating an index."""
+    return _old_records(list_records.scan_list_records(require_root=True))
+
+
+def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords:
     root = record_store.state_root()
     docs = Path.home() / "rust/hanadocs"
     sources: dict[str, OldSource] = {}
     aliases: list[tuple[str, str]] = []
     destinations: list[tuple[str, ListDestination]] = []
     rows: dict[str, list_records.ScannedListRow] = {}
-    for row in list_records.scan_list_records(require_root=True):
+    for row in scanned:
         if row.item.id in rows:
             raise ValueError(f"Ambiguous item {row.item.id}")
         rows[row.item.id] = row
@@ -737,7 +741,7 @@ def link_history(item: list_records.ListItem, key: str) -> LinkHistory:
     return LinkHistory.OTHER
 
 
-def join_row(entry: JoinRecovery, *, undo: bool) -> None:
+def join_row(entry: JoinRecovery, links: the_list.LockedReviewLinks, *, undo: bool) -> None:
     keeper, identity, key = entry["keeper"], entry["item"], entry["key"]
     item = list_records.load(keeper, identity)
     if undo:
@@ -754,33 +758,32 @@ def join_row(entry: JoinRecovery, *, undo: bool) -> None:
     fields, _ = list_records.item_store(keeper).parse_text(identity, entry["before"])
     if (fields["state"] == list_records.ItemState.CLOSED) != (item.state is list_records.ItemState.CLOSED):
         raise ValueError("The open or closed state changed. Make a new list file with this row.")
-    _ = the_list.link(keeper, identity, [key], source=JOIN_SOURCE, keep_unread=True)
+    _ = the_list.link(keeper, identity, [key], source=JOIN_SOURCE, keep_unread=True, review_links=links)
 
 
 def run_joins(path: Path, *, undo: bool = False) -> int:
     plans = joins(path)
     journal = path.with_name(path.name + ".recovery.json")
-    with record_store.list_destination_lock():
+    with the_list.LockedReviewLinks.hold([plan.key for plan in plans]) as links:
         if journal.exists() or undo:
             entries = cast(list[JoinRecovery], json.loads(journal.read_text()))
         else:
-            entries = checked_joins(old_records(), plans, show=False)
+            entries = checked_joins(_old_records(links.initial_rows()), plans, show=False)
             if len(entries) != len(plans):
                 return 1
             if not atomic_file.create_text_atomic(journal, json.dumps(entries)):
                 raise ValueError("Recovery file already exists")
-    for plan, entry in zip(plans, entries, strict=True):
-        if (plan.key, plan.item, plan.kind) != (entry["key"], entry["item"], entry["kind"]):
-            raise ValueError("Join list changed")
-    errors = 0
-    for entry in reversed(entries) if undo else entries:
-        try:
-            with record_store.list_destination_lock():
-                join_row(entry, undo=undo)
-        except (OSError, ValueError, KeyError) as error:
-            print(entry["key"], entry["item"], error, file=sys.stderr)
-            errors += 1
-    return int(bool(errors))
+        for plan, entry in zip(plans, entries, strict=True):
+            if (plan.key, plan.item, plan.kind) != (entry["key"], entry["item"], entry["kind"]):
+                raise ValueError("Join list changed")
+        errors = 0
+        for entry in reversed(entries) if undo else entries:
+            try:
+                join_row(entry, links, undo=undo)
+            except (OSError, ValueError, KeyError) as error:
+                print(entry["key"], entry["item"], error, file=sys.stderr)
+                errors += 1
+        return int(bool(errors))
 
 
 def main() -> int:
