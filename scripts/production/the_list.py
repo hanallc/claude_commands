@@ -9777,7 +9777,11 @@ def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, as
     """Use the published parking history and the current question turn for the Needs me filter."""
     if item.state is ItemState.CLOSED or (parked and not asked_after_park):
         return False
-    if ItemMark.NEEDS_ME in item.marks or needs_me_asks(item, members):
+    if needs_me_asks(item, members):
+        return True
+    # The mark of a question item stays while its unit answers nate, so the turn of the conversation decides.
+    marked = ItemMark.NEEDS_ME in item.marks
+    if marked and (item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY):
         return True
     if item.conversation is not None:
         return item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS

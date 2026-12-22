@@ -99,7 +99,8 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
     assert list_page.count_list_row(entry, chip, {"show": "all"}, counts, needs_me=needs_me, open_ask=approval,
                                     agent_question=agent, open_followup=followup, parked=False, matches_tags=True)
     chips = [expected]
-    if expected != "needs-me" and (expected == "question" or approval or list_records.ItemMark.NEEDS_ME in item.marks):
+    if expected != "needs-me" and (expected == "question" or approval or (
+            list_records.ItemMark.NEEDS_ME in item.marks and item.question_kind is list_records.NoQuestionItem.ORDINARY)):
         chips.append("needs-me")
     assert counts["show"] == Counter(["all", *chips]), (item.id, counts["show"])
     return {"marks": json.dumps(list_records.ordered_marks(item.marks)), "id": item.id, "state": item.state.value, "replyChip": reply.chip.value,
