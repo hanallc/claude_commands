@@ -9252,8 +9252,7 @@ class Ledger:
         if self._ticket_writer is not None:
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
-                reply = self._candidate_snapshot({"record_candidate": {
-                    "ticket": ticket, "path": path, "line": line, "idea": idea}})
+                reply = json_object(_decision(self._ticket_writer, "record-candidate", ticket, path, line, idea))
                 self._apply_rust_ticket("candidate", {**json_object(reply["candidate"]), "now": _now()})
             return
         path = self._path(path)

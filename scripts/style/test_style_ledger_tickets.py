@@ -759,7 +759,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             replies.append([])
-            for line, idea in ((0, "idea"), (1, "  "), (1, "two\nlines")):
+            for line, idea in ((0, "idea"), (1, "  "), (1, "two\nlines"), (1, "two\u2028lines"), (1, "\x1f")):
                 with self.assertRaisesRegex(style_ledger.LedgerError, "candidate requires a positive line and one line of text"):
                     copy.record_candidate("missing", self.sources[0], line, idea)
             self._check_writer_rollback(copy, "INSERT ON rule_candidates",
@@ -791,8 +791,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         def exercise(copy: style_ledger.Ledger) -> None:
             self._check_writer_rollback(copy, "INSERT ON rule_candidates",
                                         lambda: copy.record_candidate("1", self.sources[0], 1, "idea"))
-            for _ in range(2):
-                copy.record_candidate("1", self.sources[0], 1, "idea")
+            with mock.patch.object(copy, "_candidate_snapshot", side_effect=AssertionError("candidate started a reader")):
+                for path in (self.sources[0], "./" + self.sources[0]):
+                    copy.record_candidate("1", path, 1, "idea")
             self.assertEqual(len(copy.rule_candidates()), 1)
             location = style_ledger.LedgerLocation(self.repo, copy.database)
             with mock.patch.object(style_ledger, "ledger_location", return_value=location):
